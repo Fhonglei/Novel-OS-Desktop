@@ -1,0 +1,43 @@
+# Novel OS Desktop — Python sidecar 依赖
+#
+# 规格依据：第 9.4 节（框架版本）、第 25 章（技术选型）、第 9.10 节（版本锁定）。
+# 规则：全部用 == 精确锁定，不用 >= 或 ^。升级前先按 9.10 节走流程。
+# 所有版本号已于 2026-08-13 在 PyPI 实测存在。
+#
+# 安装：
+#   . D:\Novel-OS-Desktop\scripts\dev-env.ps1
+#   D:\Novel-OS-Desktop\backend\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# ---------- 编排：LangGraph（规格第 9 章） ----------
+# langgraph-checkpoint 是 Checkpointer 基类所在包，必须显式声明，
+# 不能只依赖 langgraph 的传递依赖（规格 9.4）。
+langgraph==1.2.11
+langgraph-checkpoint==4.2.0
+langgraph-prebuilt==1.1.0
+
+# langgraph-checkpoint-sqlite 只用于阅读参考实现，运行时不用它建表（规格 9.6）。
+# 本项目自己实现 Checkpointer，读写项目的 workflow_checkpoints 表。
+langgraph-checkpoint-sqlite==3.1.1
+
+# ---------- 多角色协作：CrewAI（规格第 9.7 节） ----------
+# 仅在三个 LangGraph 节点内部使用。memory 与 knowledge 必须禁用，遥测必须关闭。
+crewai==1.15.15
+
+# ---------- Web 框架 ----------
+fastapi==0.141.1
+uvicorn==0.52.1
+# SSE 流式响应用 starlette 自带的 StreamingResponse，不额外引入 sse-starlette。
+
+# ---------- 数据校验 ----------
+# CrewAI 1.15.15 要求 pydantic>=2.11.9,<2.13（规格第 25 章），
+# 因此停在 2.12.5 而不是 PyPI 最新的 2.13.4。
+pydantic==2.12.5
+pydantic-settings==2.15.0
+
+# ---------- 测试 ----------
+pytest==9.1.1
+pytest-asyncio==1.4.0
+httpx==0.28.1
+
+# ---------- 打包（Phase 11 使用，此处先锁定） ----------
+pyinstaller==6.22.0

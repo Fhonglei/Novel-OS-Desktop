@@ -1,0 +1,372 @@
+"""CrewAI LLM 显式注入测试。
+
+规格依据：第 9.7 节第 6 条（Crew 的 LLM 必须显式注入，不允许 CrewAI
+读环境变量自行选模型）、第 9.7 节第 3 条（不用 Tools 让 Agent 自行查库）、
+第 3.6 节（运行记录字段含 token 用量）、第 24.1 节（测试不依赖真实 Key）。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+from crewai.llms.base_llm import BaseLLM
+
+from database.connection import Database
+from database.model_config_store import ModelConfigStore
+from models.resolver import ModelNotBoundError, ModelResolver
+from providers.anthropic import AnthropicProvider
+from providers.base import ProviderError, ProviderErrorType
+from providers.crew_llm import NovelOSCrewLLM, build_crew_llm
+from schemas.model_config import (
+    CapabilitySlot,
+    ModelResolution,
+    ProviderType,
+    ResolvedBy,
+    ResolvedModel,
+)
+from tests.conftest_db import make_test_db
+
+FAKE_BASE = "https://provider.example.com"
+FAKE_MODEL = "fake-model-for-test"
+
+
+def ok_transport(text: str = "这是模型的回复。") -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": FAKE_MODEL,
+                "content": [{"type": "text", "text": text}],
+                "usage": {
+                    "input_tokens": 50,
+                    "output_tokens": 20,
+                    "cache_read_input_tokens": 5,
+                },
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def capture_transport(sink: dict) -> httpx.MockTransport:
+    """记录请求体，供断言 payload 内容。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        sink["payload"] = json.loads(request.content)
+        sink["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "model": FAKE_MODEL,
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def make_resolution(
+    *,
+    agent_id: str = "plot_planner",
+    context_window: int = 200_000,
+    max_output_tokens: int | None = 4096,
+) -> ModelResolution:
+    resolved = ResolvedModel(
+        model_config_id="mc-1",
+        model_name=FAKE_MODEL,
+        provider_id="p-1",
+        provider_type=ProviderType.ANTHROPIC,
+        base_url=FAKE_BASE,
+        api_key_ref="ref-1",
+        context_window=context_window,
+        max_output_tokens=max_output_tokens,
+        supports_structured=True,
+        supports_streaming=True,
+        supports_embedding=False,
+        embedding_dimensions=None,
+    )
+    return ModelResolution(
+        agent_id=agent_id,
+        capability_slot=CapabilitySlot.PLANNING_REASONING,
+        resolved_model=resolved,
+        resolved_by=ResolvedBy.CAPABILITY_SLOT,
+    )
+
+
+def make_llm(transport: httpx.MockTransport, **kwargs) -> NovelOSCrewLLM:
+    provider = AnthropicProvider(
+        base_url=FAKE_BASE, api_key="test-key-not-real", transport=transport
+    )
+    return NovelOSCrewLLM(provider=provider, resolution=make_resolution(), **kwargs)
+
+
+# ============================================================================
+# 契约：必须是 CrewAI 认可的 BaseLLM
+# ============================================================================
+
+
+class TestBaseLLMContract:
+    def test_is_crewai_base_llm(self) -> None:
+        """必须是 CrewAI 的 BaseLLM 子类，否则 Crew 不接受。"""
+        assert isinstance(make_llm(ok_transport()), BaseLLM)
+
+    def test_model_name_from_resolution(self) -> None:
+        """模型名来自四级解析，不是环境变量（规格 9.7 第 6 条）。"""
+        assert make_llm(ok_transport()).model == FAKE_MODEL
+
+    def test_context_window_from_config_not_hardcoded(self) -> None:
+        provider = AnthropicProvider(
+            base_url=FAKE_BASE, api_key="k", transport=ok_transport()
+        )
+        llm = NovelOSCrewLLM(
+            provider=provider, resolution=make_resolution(context_window=32_000)
+        )
+        assert llm.get_context_window_size() == 32_000
+
+    def test_function_calling_disabled(self) -> None:
+        """规格 9.7 第 3 条：不用 Tools 让 Agent 自行查库。"""
+        assert make_llm(ok_transport()).supports_function_calling() is False
+
+    def test_agent_id_traceable(self) -> None:
+        """带着 agent_id 便于日志追溯「这个 Agent 用了哪个模型」。"""
+        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        llm = NovelOSCrewLLM(
+            provider=provider, resolution=make_resolution(agent_id="character_keeper")
+        )
+        assert llm.agent_id == "character_keeper"
+
+    def test_model_provider_is_our_instance(self) -> None:
+        """`model_provider` 必须拿到本项目的 Provider 实例。
+
+        不能叫 `provider`：BaseLLM 自己有一个 `provider: str` 字段
+        （vendor base_llm.py:183），同名属性会被它遮蔽，
+        取到字符串而非实例——实测报 `'str' object has no attribute 'complete'`。
+        """
+        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        llm = NovelOSCrewLLM(provider=provider, resolution=make_resolution())
+
+        assert llm.model_provider is provider
+        # BaseLLM 自己的 provider 字段仍是字符串，互不干扰
+        assert isinstance(llm.provider, str)
+
+
+# ============================================================================
+# 调用与协议转换
+# ============================================================================
+
+
+class TestCall:
+    def test_string_input(self) -> None:
+        llm = make_llm(ok_transport("规划完成。"))
+        assert llm.call("请规划本章事件链。") == "规划完成。"
+
+    def test_message_list_input(self) -> None:
+        llm = make_llm(ok_transport("好的。"))
+        result = llm.call(
+            [
+                {"role": "system", "content": "你是剧情策划。"},
+                {"role": "user", "content": "请规划。"},
+            ]
+        )
+        assert result == "好的。"
+
+    def test_system_message_becomes_top_level_field(self) -> None:
+        """Anthropic 的 system 是顶层字段，不是 messages 里的一条。"""
+        sink: dict = {}
+        llm = make_llm(capture_transport(sink))
+        llm.call(
+            [
+                {"role": "system", "content": "红线：不得暴露真实血脉"},
+                {"role": "user", "content": "继续"},
+            ]
+        )
+
+        assert sink["payload"]["system"] == "红线：不得暴露真实血脉"
+        assert all(m["role"] != "system" for m in sink["payload"]["messages"])
+
+    def test_multiple_system_messages_joined(self) -> None:
+        sink: dict = {}
+        llm = make_llm(capture_transport(sink))
+        llm.call(
+            [
+                {"role": "system", "content": "第一段"},
+                {"role": "system", "content": "第二段"},
+                {"role": "user", "content": "继续"},
+            ]
+        )
+        assert sink["payload"]["system"] == "第一段\n\n第二段"
+
+    def test_only_system_messages_gets_synthetic_user(self) -> None:
+        """全是 system 时补一条 user，否则上游会拒绝。"""
+        sink: dict = {}
+        llm = make_llm(capture_transport(sink))
+        llm.call([{"role": "system", "content": "只有系统提示"}])
+
+        messages = sink["payload"]["messages"]
+        assert len(messages) == 1
+        assert messages[0]["role"] == "user"
+
+    def test_max_output_tokens_from_config(self) -> None:
+        sink: dict = {}
+        llm = make_llm(capture_transport(sink))
+        llm.call("测试")
+        assert sink["payload"]["max_tokens"] == 4096
+
+    def test_max_output_tokens_override(self) -> None:
+        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        llm = NovelOSCrewLLM(
+            provider=provider, resolution=make_resolution(), max_output_tokens=1024
+        )
+        assert llm.max_output_tokens_value == 1024
+
+    def test_falls_back_when_config_has_no_limit(self) -> None:
+        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        llm = NovelOSCrewLLM(
+            provider=provider, resolution=make_resolution(max_output_tokens=None)
+        )
+        assert llm.max_output_tokens_value == 4096
+
+    def test_hits_expected_url(self) -> None:
+        sink: dict = {}
+        llm = make_llm(capture_transport(sink))
+        llm.call("测试")
+        assert sink["url"] == f"{FAKE_BASE}/v1/messages"
+
+    def test_tools_ignored_with_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        """规格 9.7 第 3 条：传入 tools 要忽略并留痕。"""
+        llm = make_llm(ok_transport())
+        with caplog.at_level("WARNING"):
+            llm.call("测试", tools=[{"name": "query_db"}])
+
+        combined = "\n".join(r.getMessage() for r in caplog.records)
+        assert "已忽略" in combined
+        assert "ContextPacket" in combined
+
+
+# ============================================================================
+# token 用量累计（规格 3.6）
+# ============================================================================
+
+
+class TestUsageTracking:
+    def test_accumulates_across_calls(self) -> None:
+        llm = make_llm(ok_transport())
+
+        llm.call("第一次")
+        llm.call("第二次")
+
+        assert llm.call_count == 2
+        assert llm.total_input_tokens == 100
+        assert llm.total_output_tokens == 40
+        assert llm.total_cached_tokens == 10
+
+    def test_starts_at_zero(self) -> None:
+        llm = make_llm(ok_transport())
+        assert (llm.call_count, llm.total_input_tokens, llm.total_output_tokens) == (0, 0, 0)
+
+    def test_failed_call_does_not_count(self) -> None:
+        """失败的调用不该计入用量。"""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+
+        llm = make_llm(httpx.MockTransport(handler))
+        with pytest.raises(ProviderError):
+            llm.call("测试")
+
+        assert llm.call_count == 0
+        assert llm.total_input_tokens == 0
+
+
+# ============================================================================
+# 错误传播
+# ============================================================================
+
+
+class TestErrorPropagation:
+    def test_provider_error_propagates(self) -> None:
+        """不吞异常：让 LangGraph 节点按规格 17.5、23.1 决定重试或上报。"""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={"error": {"message": "bad key"}})
+
+        llm = make_llm(httpx.MockTransport(handler))
+        with pytest.raises(ProviderError) as exc:
+            llm.call("测试")
+
+        assert exc.value.error_type is ProviderErrorType.AUTH_FAILED
+
+    def test_timeout_propagates(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.TimeoutException("timed out", request=request)
+
+        llm = make_llm(httpx.MockTransport(handler))
+        with pytest.raises(ProviderError) as exc:
+            llm.call("测试")
+
+        assert exc.value.error_type is ProviderErrorType.TIMEOUT
+
+
+# ============================================================================
+# build_crew_llm：唯一入口
+# ============================================================================
+
+
+class _StubSecretStore:
+    def load_key(self, ref: str) -> str:
+        return "test-key-not-real"
+
+
+@pytest.fixture
+def db(tmp_path: Path):
+    database = make_test_db(tmp_path)
+    yield database
+    database.close()
+
+
+class TestBuildCrewLlm:
+    def test_builds_from_agent_id(self, db: Database) -> None:
+        """强制走四级解析，因此不可能出现 CrewAI 自行选模型。"""
+        store = ModelConfigStore(db)
+        provider = store.create_provider(
+            display_name="测试站",
+            provider_type=ProviderType.ANTHROPIC,
+            base_url=FAKE_BASE,
+            api_key_ref="ref-1",
+            api_key_last4="1234",
+        )
+        model = store.create_model_config(
+            provider_id=provider.provider_id,
+            model_name=FAKE_MODEL,
+            context_window=200_000,
+            max_output_tokens=4096,
+        )
+        store.bind_capability_slot(
+            CapabilitySlot.PLANNING_REASONING, model_config_id=model.model_config_id
+        )
+
+        llm = build_crew_llm(
+            agent_id="plot_planner",
+            resolver=ModelResolver(db),
+            secret_store=_StubSecretStore(),
+            transport=ok_transport("已规划。"),
+        )
+
+        assert isinstance(llm, NovelOSCrewLLM)
+        assert llm.agent_id == "plot_planner"
+        assert llm.resolution.resolved_by is ResolvedBy.CAPABILITY_SLOT
+        assert llm.call("请规划") == "已规划。"
+
+    def test_unbound_agent_raises(self, db: Database) -> None:
+        """未绑定模型时不能构造 LLM——阻断而不是回退。"""
+        with pytest.raises(ModelNotBoundError):
+            build_crew_llm(
+                agent_id="plot_planner",
+                resolver=ModelResolver(db),
+                secret_store=_StubSecretStore(),
+            )

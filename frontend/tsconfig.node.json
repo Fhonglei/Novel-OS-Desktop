@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "allowSyntheticDefaultImports": true,
+    "strict": true,
+
+    // 被 tsconfig.json 通过 references 引用，必须开 composite。
+    // composite 要求可以 emit，所以这里不能设 noEmit；
+    // 把 .tsbuildinfo 放进 node_modules 以免污染工作区（已被 .gitignore 排除）。
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "declaration": true,
+    "outDir": "node_modules/.tmp/tsconfig-node",
+    "tsBuildInfoFile": "node_modules/.tmp/tsconfig-node.tsbuildinfo",
+
+    "types": ["node"]
+  },
+  "include": ["vite.config.ts"]
+}

@@ -1,0 +1,761 @@
+"""模型配置 API 测试。
+
+规格依据：第 26.1 节（12 个接口）、第 19.1 节（前端不得持有明文 Key）、
+第 19.3 节（日志不记完整 Key）、第 25.1.1 节（Base URL 规则）、
+第 18.5 节（未绑定必需槽位时置灰）、第 24.3 节验收清单第 12 项。
+
+这些测试同时覆盖 DPAPI 密钥存储的真实往返——`SecretStore` 走真实
+Windows DPAPI，不 mock。密钥目录由 pytest 的 tmp_path 提供，
+落在 D 盘（见 pytest.ini 的 --basetemp）。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from main import create_app, generate_launch_token
+from utils.auth import TOKEN_HEADER
+from utils.paths import RuntimePaths
+
+
+def _mock_transport_ok() -> httpx.MockTransport:
+    """模拟一个正常响应的 Anthropic 兼容站。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_fake",
+                "model": FAKE_MODEL,
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "pong"}],
+                "usage": {"input_tokens": 5, "output_tokens": 2},
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _mock_transport_status(status: int, body: dict) -> httpx.MockTransport:
+    """模拟一个返回指定状态码的站点。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json=body)
+
+    return httpx.MockTransport(handler)
+
+#: 测试用的假 Key。明显不是真 Key，且不含任何真实前缀
+#: （守卫测试会扫 sk-ant-api 等前缀）。
+FAKE_KEY = "test-key-not-real-abcd1234"
+FAKE_KEY_TAIL = "1234"
+FAKE_MODEL = "fake-model-for-test"
+FAKE_BASE = "https://provider.example.com"
+
+
+@pytest.fixture
+def token() -> str:
+    return generate_launch_token()
+
+
+@pytest.fixture
+def client(token: str, temp_data_dir: Path):
+    paths = RuntimePaths.resolve(str(temp_data_dir))
+    app = create_app(launch_token=token, paths=paths)
+    with TestClient(app) as test_client:
+        test_client.headers.update({TOKEN_HEADER: token})
+        # 把 paths 挂上，测试里要查 secrets 目录。
+        test_client.novel_os_paths = paths  # type: ignore[attr-defined]
+        yield test_client
+
+
+def create_provider(client: TestClient, **overrides) -> dict:
+    payload = {
+        "display_name": "测试中转站",
+        "provider_type": "anthropic",
+        "base_url": FAKE_BASE,
+        "api_key": FAKE_KEY,
+    }
+    payload.update(overrides)
+    response = client.post("/api/providers", json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def create_model(client: TestClient, provider_id: str, **overrides) -> dict:
+    payload = {
+        "provider_id": provider_id,
+        "model_name": FAKE_MODEL,
+        "context_window": 200_000,
+        "supports_structured": True,
+        "supports_streaming": True,
+    }
+    payload.update(overrides)
+    response = client.post("/api/models", json=payload)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+# ============================================================================
+# 明文 Key 绝不外泄（规格 19.1、第 3 章）
+# ============================================================================
+
+
+class TestNoPlaintextKeyLeak:
+    def test_create_response_has_no_plaintext(self, client: TestClient) -> None:
+        response = client.post(
+            "/api/providers",
+            json={
+                "display_name": "测试站",
+                "provider_type": "anthropic",
+                "base_url": FAKE_BASE,
+                "api_key": FAKE_KEY,
+            },
+        )
+        assert FAKE_KEY not in response.text
+        body = response.json()
+        assert body["has_api_key"] is True
+        assert body["api_key_last4"] == FAKE_KEY_TAIL
+        assert "api_key" not in body
+
+    def test_list_response_has_no_plaintext(self, client: TestClient) -> None:
+        create_provider(client)
+        response = client.get("/api/providers")
+
+        assert FAKE_KEY not in response.text
+        assert response.json()[0]["api_key_last4"] == FAKE_KEY_TAIL
+
+    def test_update_response_has_no_plaintext(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        new_key = "test-key-rotated-wxyz9999"
+
+        response = client.put(
+            f"/api/providers/{provider['provider_id']}", json={"api_key": new_key}
+        )
+        assert new_key not in response.text
+        assert response.json()["api_key_last4"] == "9999"
+
+    def test_key_never_stored_in_database(self, client: TestClient) -> None:
+        """数据库里只有 ref 与 last4，没有明文（规格 19.1）。"""
+        create_provider(client)
+        db = client.app.state.db
+
+        row = db.query_one("SELECT * FROM model_providers LIMIT 1")
+        for value in dict(row).values():
+            if isinstance(value, str):
+                assert FAKE_KEY not in value
+
+        assert row["api_key_ref"] is not None
+        assert row["api_key_last4"] == FAKE_KEY_TAIL
+
+    def test_ciphertext_file_has_no_plaintext(self, client: TestClient) -> None:
+        """DPAPI 密文文件里不含明文。"""
+        create_provider(client)
+        secrets_dir: Path = client.novel_os_paths.secrets_dir  # type: ignore[attr-defined]
+
+        files = list(secrets_dir.glob("*.bin"))
+        assert len(files) == 1
+        assert FAKE_KEY.encode("utf-8") not in files[0].read_bytes()
+
+    def test_all_endpoints_free_of_plaintext(self, client: TestClient) -> None:
+        """扫全部只读端点的响应体，断言没有明文 Key。"""
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": model["model_config_id"]},
+        )
+
+        for path in (
+            "/api/providers",
+            "/api/models",
+            "/api/capability-bindings",
+            "/api/agents",
+            "/api/readiness",
+            "/api/agents/plot_planner/resolution",
+        ):
+            response = client.get(path)
+            assert response.status_code == 200, f"{path} -> {response.status_code}"
+            assert FAKE_KEY not in response.text, f"{path} 泄漏了明文 Key"
+
+
+# ============================================================================
+# Provider CRUD（规格 26.1）
+# ============================================================================
+
+
+class TestProviderCrud:
+    def test_empty_initially(self, client: TestClient) -> None:
+        assert client.get("/api/providers").json() == []
+
+    @pytest.mark.parametrize(
+        "given",
+        [FAKE_BASE, f"{FAKE_BASE}/", f"{FAKE_BASE}/v1", f"{FAKE_BASE}/v1/"],
+    )
+    def test_base_url_normalized_on_create(self, client: TestClient, given: str) -> None:
+        """规格 25.1.1 第 1、3 条：写入前规范化，保存后回读校验。"""
+        body = create_provider(client, base_url=given)
+        assert body["base_url"] == FAKE_BASE
+
+    def test_base_url_normalized_on_update(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        response = client.put(
+            f"/api/providers/{provider['provider_id']}",
+            json={"base_url": "https://other.example.com/v1/"},
+        )
+        assert response.json()["base_url"] == "https://other.example.com"
+
+    def test_invalid_base_url_rejected(self, client: TestClient) -> None:
+        response = client.post(
+            "/api/providers",
+            json={
+                "display_name": "坏站",
+                "provider_type": "anthropic",
+                "base_url": "not-a-url",
+            },
+        )
+        assert response.status_code == 400
+        assert "http" in response.json()["detail"]["message"]
+
+    def test_provider_without_key_allowed(self, client: TestClient) -> None:
+        """可以先建 Provider 再补 Key。"""
+        body = create_provider(client, api_key=None)
+        assert body["has_api_key"] is False
+        assert body["api_key_last4"] is None
+
+    def test_blank_key_treated_as_absent(self, client: TestClient) -> None:
+        body = create_provider(client, api_key="   ")
+        assert body["has_api_key"] is False
+
+    def test_clear_api_key(self, client: TestClient) -> None:
+        """清除 Key 与「不改 Key」必须能区分。"""
+        provider = create_provider(client)
+        secrets_dir: Path = client.novel_os_paths.secrets_dir  # type: ignore[attr-defined]
+        assert len(list(secrets_dir.glob("*.bin"))) == 1
+
+        response = client.put(
+            f"/api/providers/{provider['provider_id']}", json={"clear_api_key": True}
+        )
+        assert response.json()["has_api_key"] is False
+        # 密文文件也应删掉，不留孤儿
+        assert list(secrets_dir.glob("*.bin")) == []
+
+    def test_update_without_key_preserves_existing(self, client: TestClient) -> None:
+        """只改名字不该动 Key。"""
+        provider = create_provider(client)
+        response = client.put(
+            f"/api/providers/{provider['provider_id']}", json={"display_name": "改名了"}
+        )
+        body = response.json()
+        assert body["display_name"] == "改名了"
+        assert body["has_api_key"] is True
+        assert body["api_key_last4"] == FAKE_KEY_TAIL
+
+    def test_delete_removes_provider_and_ciphertext(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        secrets_dir: Path = client.novel_os_paths.secrets_dir  # type: ignore[attr-defined]
+
+        response = client.delete(f"/api/providers/{provider['provider_id']}")
+        assert response.status_code == 200
+        assert client.get("/api/providers").json() == []
+        assert list(secrets_dir.glob("*.bin")) == []
+
+    def test_delete_cascades_to_models(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        create_model(client, provider["provider_id"])
+        assert len(client.get("/api/models").json()) == 1
+
+        client.delete(f"/api/providers/{provider['provider_id']}")
+        assert client.get("/api/models").json() == []
+
+    def test_delete_unbinds_slot_not_deletes_it(self, client: TestClient) -> None:
+        """规格 3.2：删模型不能连带删掉槽位定义，应变成未绑定。"""
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": model["model_config_id"]},
+        )
+
+        client.delete(f"/api/providers/{provider['provider_id']}")
+
+        bindings = client.get("/api/capability-bindings").json()
+        assert len(bindings) == 9  # 槽位行仍在
+        planning = next(b for b in bindings if b["capability_slot"] == "planning_reasoning")
+        assert planning["model_config_id"] is None
+
+    def test_delete_missing_provider_404(self, client: TestClient) -> None:
+        assert client.delete("/api/providers/no-such-id").status_code == 404
+
+    def test_model_count_reported(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        create_model(client, provider["provider_id"])
+        create_model(client, provider["provider_id"], model_name="fake-model-two")
+
+        assert client.get("/api/providers").json()[0]["model_count"] == 2
+
+
+# ============================================================================
+# 模型配置
+# ============================================================================
+
+
+class TestModelConfigApi:
+    def test_create_and_list(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        created = create_model(client, provider["provider_id"])
+
+        models = client.get("/api/models").json()
+        assert len(models) == 1
+        assert models[0]["model_config_id"] == created["model_config_id"]
+        assert models[0]["context_window"] == 200_000
+
+    def test_filter_by_provider(self, client: TestClient) -> None:
+        first = create_provider(client, display_name="站甲")
+        second = create_provider(client, display_name="站乙", api_key=None)
+        create_model(client, first["provider_id"])
+
+        assert len(client.get(f"/api/models?provider_id={first['provider_id']}").json()) == 1
+        assert client.get(f"/api/models?provider_id={second['provider_id']}").json() == []
+
+    def test_unknown_provider_rejected(self, client: TestClient) -> None:
+        response = client.post(
+            "/api/models",
+            json={"provider_id": "no-such", "model_name": FAKE_MODEL, "context_window": 1000},
+        )
+        assert response.status_code == 400
+        assert "不存在" in response.json()["detail"]["message"]
+
+    def test_zero_context_window_rejected(self, client: TestClient) -> None:
+        """Pydantic 的 gt=0 校验。"""
+        provider = create_provider(client)
+        response = client.post(
+            "/api/models",
+            json={
+                "provider_id": provider["provider_id"],
+                "model_name": FAKE_MODEL,
+                "context_window": 0,
+            },
+        )
+        assert response.status_code == 422
+
+
+# ============================================================================
+# 绑定与解析
+# ============================================================================
+
+
+class TestBindings:
+    def test_nine_slots_listed(self, client: TestClient) -> None:
+        bindings = client.get("/api/capability-bindings").json()
+        assert len(bindings) == 9
+        assert all(b["model_config_id"] is None for b in bindings)
+
+    def test_bind_and_resolve(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+
+        response = client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": model["model_config_id"]},
+        )
+        assert response.status_code == 200
+        assert response.json()["bound"] is True
+
+        resolution = client.get("/api/agents/plot_planner/resolution").json()
+        assert resolution["resolved_by"] == "capability_slot"
+        assert resolution["resolved_model"]["model_config_id"] == model["model_config_id"]
+
+    def test_unbind_slot(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": model["model_config_id"]},
+        )
+
+        response = client.put(
+            "/api/capability-bindings/planning_reasoning", json={"model_config_id": None}
+        )
+        assert response.json()["bound"] is False
+        # 解绑后功能被阻断
+        assert "阻断" in response.json()["message"]
+        assert client.get("/api/agents/plot_planner/resolution").status_code == 409
+
+    def test_invalid_slot_name_422(self, client: TestClient) -> None:
+        response = client.put(
+            "/api/capability-bindings/not_a_real_slot", json={"model_config_id": None}
+        )
+        assert response.status_code == 422
+
+    def test_agent_binding_overrides_slot(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        slot_model = create_model(client, provider["provider_id"])
+        agent_model = create_model(
+            client, provider["provider_id"], model_name="fake-model-agent-level"
+        )
+
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": slot_model["model_config_id"]},
+        )
+        response = client.put(
+            "/api/agents/plot_planner/binding",
+            json={"model_config_id": agent_model["model_config_id"]},
+        )
+        assert response.json()["bound"] is True
+
+        resolution = client.get("/api/agents/plot_planner/resolution").json()
+        assert resolution["resolved_by"] == "agent_binding"
+        assert resolution["resolved_model"]["model_config_id"] == agent_model["model_config_id"]
+
+    def test_clear_agent_binding(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        slot_model = create_model(client, provider["provider_id"])
+        agent_model = create_model(
+            client, provider["provider_id"], model_name="fake-model-agent-level"
+        )
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": slot_model["model_config_id"]},
+        )
+        client.put(
+            "/api/agents/plot_planner/binding",
+            json={"model_config_id": agent_model["model_config_id"]},
+        )
+
+        response = client.put(
+            "/api/agents/plot_planner/binding", json={"model_config_id": None}
+        )
+        assert response.json()["bound"] is False
+        assert "回落" in response.json()["message"]
+
+        resolution = client.get("/api/agents/plot_planner/resolution").json()
+        assert resolution["resolved_by"] == "capability_slot"
+
+    def test_unknown_agent_rejected(self, client: TestClient) -> None:
+        response = client.put(
+            "/api/agents/no_such_agent/binding", json={"model_config_id": None}
+        )
+        assert response.status_code == 400
+        assert "第 27 章" in response.json()["detail"]["message"]
+
+    def test_resolution_409_message_is_chinese(self, client: TestClient) -> None:
+        """规格 24.3 第 12 项：未绑定时正确阻断而不是崩溃。"""
+        response = client.get("/api/agents/plot_planner/resolution")
+        assert response.status_code == 409
+
+        message = response.json()["detail"]["message"]
+        assert any("一" <= ch <= "鿿" for ch in message)
+        assert "模型设置" in message
+
+
+# ============================================================================
+# GET /api/agents
+# ============================================================================
+
+
+class TestAgentsEndpoint:
+    def test_lists_thirty_agents(self, client: TestClient) -> None:
+        agents = client.get("/api/agents").json()
+        assert len(agents) == 30
+
+    def test_unbound_agents_return_200_with_errors(self, client: TestClient) -> None:
+        """单个 Agent 未绑定不能让整个接口 500。"""
+        response = client.get("/api/agents")
+        assert response.status_code == 200
+
+        agents = response.json()
+        assert all(a["resolution"] is None for a in agents)
+        assert all(a["error"] is not None for a in agents)
+
+    def test_partial_binding_shows_mixed_state(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": model["model_config_id"]},
+        )
+
+        agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
+        # planning_reasoning 下的已就绪
+        assert agents["plot_planner"]["resolution"] is not None
+        # 其他槽位仍未就绪
+        assert agents["prose_writer"]["resolution"] is None
+
+
+# ============================================================================
+# GET /api/readiness（规格 18.5）
+# ============================================================================
+
+
+class TestReadinessEndpoint:
+    def test_fresh_install_not_ready(self, client: TestClient) -> None:
+        body = client.get("/api/readiness").json()
+
+        assert body["ready"] is False
+        assert len(body["unbound_required_slots"]) == 7
+        assert len(body["unbound_optional_slots"]) == 2
+        assert body["blocked_features"]
+
+    def test_ready_after_binding_all_required(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+
+        for slot in (
+            "conversation_reasoning", "setting_structuring", "creative_longform",
+            "planning_reasoning", "review_reasoning", "extraction_structured",
+            "continuity_check",
+        ):
+            client.put(
+                f"/api/capability-bindings/{slot}",
+                json={"model_config_id": model["model_config_id"]},
+            )
+
+        body = client.get("/api/readiness").json()
+        assert body["ready"] is True
+        assert body["unbound_required_slots"] == []
+        # 可选槽位仍未绑，仍有降级说明（规格 15.2 禁止静默跳过）
+        assert body["degraded_features"]
+
+    def test_provider_issues_reported(self, client: TestClient) -> None:
+        create_provider(client, display_name="没配 Key 的站", api_key=None)
+        body = client.get("/api/readiness").json()
+
+        assert any("尚未配置 API Key" in issue for issue in body["provider_issues"])
+
+
+# ============================================================================
+# 连接测试（规格 26.1、25.1.1 第 4 条）
+# ============================================================================
+
+
+class TestConnectionTestEndpoint:
+    def test_requires_model_config(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        response = client.post(f"/api/providers/{provider['provider_id']}/test")
+
+        assert response.status_code == 400
+        assert "模型配置" in response.json()["detail"]["message"]
+
+    def test_requires_api_key(self, client: TestClient) -> None:
+        provider = create_provider(client, api_key=None)
+        create_model(client, provider["provider_id"])
+
+        response = client.post(f"/api/providers/{provider['provider_id']}/test")
+        assert response.status_code == 400
+        assert "API Key" in response.json()["detail"]["message"]
+
+    def test_missing_provider_404(self, client: TestClient) -> None:
+        assert client.post("/api/providers/no-such/test").status_code == 404
+
+    def test_success_path(self, client: TestClient) -> None:
+        """连接成功时记录延迟与请求 URL。
+
+        用 MockTransport 模拟一个正常响应的 Anthropic 兼容站，
+        全程无网络（规格 24.1）。
+        """
+        client.app.state.http_transport = _mock_transport_ok()
+
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+        assert response.status_code == 200
+
+        body = response.json()
+        assert body["success"] is True
+        assert body["latency_ms"] is not None
+        assert body["request_url"] == f"{FAKE_BASE}/v1/messages"
+        assert "连接成功" in body["message"]
+
+    def test_success_recorded_and_clears_readiness_issue(self, client: TestClient) -> None:
+        client.app.state.http_transport = _mock_transport_ok()
+
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+
+        db = client.app.state.db
+        row = db.query_one("SELECT * FROM model_test_results ORDER BY tested_at DESC LIMIT 1")
+        assert row["success"] == 1
+
+        # 测试通过后不再报「尚未做过连接测试」
+        body = client.get("/api/readiness").json()
+        assert not any("尚未做过连接测试" in issue for issue in body["provider_issues"])
+
+    def test_404_failure_returns_200_with_request_url(self, client: TestClient) -> None:
+        """连接失败返回 200 + success=false，不是 500。
+
+        前端要展示失败原因，拿到 500 反而不好处理。
+        规格 25.1.1 第 5 条：404 必须给出实际请求 URL。
+        """
+        client.app.state.http_transport = _mock_transport_status(
+            404, {"error": {"message": "model not found"}}
+        )
+
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+        assert response.status_code == 200
+
+        body = response.json()
+        assert body["success"] is False
+        assert body["http_status"] == 404
+        assert body["error_type"] == "not_found"
+        assert body["request_url"] == f"{FAKE_BASE}/v1/messages"
+        # 失败原因必须是中文，且提示 /v1 问题（规格 23.1、25.1.1）
+        assert any("一" <= ch <= "鿿" for ch in body["message"])
+        assert "/v1" in body["message"]
+
+    def test_auth_failure_classified(self, client: TestClient) -> None:
+        client.app.state.http_transport = _mock_transport_status(
+            401, {"error": {"message": "invalid key"}}
+        )
+
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+
+        body = response.json()
+        assert body["success"] is False
+        assert body["error_type"] == "auth_failed"
+
+    def test_failure_recorded_in_database(self, client: TestClient) -> None:
+        client.app.state.http_transport = _mock_transport_status(
+            500, {"error": {"message": "boom"}}
+        )
+
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+
+        db = client.app.state.db
+        row = db.query_one("SELECT * FROM model_test_results ORDER BY tested_at DESC LIMIT 1")
+        assert row is not None
+        assert row["success"] == 0
+        assert row["http_status"] == 500
+        # 规格 25.1.1 第 5 条：必须记录实际请求 URL
+        assert row["request_url"] is not None
+
+    def test_failed_test_surfaces_in_readiness(self, client: TestClient) -> None:
+        client.app.state.http_transport = _mock_transport_status(
+            500, {"error": {"message": "boom"}}
+        )
+
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+
+        body = client.get("/api/readiness").json()
+        assert any("连接测试失败" in issue for issue in body["provider_issues"])
+
+    def test_temporary_key_used_when_provider_has_none(self, client: TestClient) -> None:
+        """用户填了 Key 但还没保存就点连接测试。
+
+        临时 Key 只用于这一次请求，不落盘。
+        """
+        client.app.state.http_transport = _mock_transport_ok()
+
+        provider = create_provider(client, api_key=None)
+        model = create_model(client, provider["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={
+                "model_config_id": model["model_config_id"],
+                "api_key": "test-key-temporary-5678",
+            },
+        )
+        assert response.json()["success"] is True
+
+        # Provider 仍然没配 Key —— 临时 Key 不落盘
+        assert client.get("/api/providers").json()[0]["has_api_key"] is False
+        secrets_dir: Path = client.novel_os_paths.secrets_dir  # type: ignore[attr-defined]
+        assert list(secrets_dir.glob("*.bin")) == []
+
+
+# ============================================================================
+# 令牌校验（规格 19.2）
+# ============================================================================
+
+
+class TestTokenStillEnforced:
+    @pytest.mark.parametrize(
+        "method,path",
+        [
+            ("get", "/api/providers"),
+            ("post", "/api/providers"),
+            ("get", "/api/models"),
+            ("get", "/api/capability-bindings"),
+            ("get", "/api/agents"),
+            ("get", "/api/readiness"),
+        ],
+    )
+    def test_missing_token_rejected(
+        self, token: str, temp_data_dir: Path, method: str, path: str
+    ) -> None:
+        """新增的路由必须同样受令牌保护。"""
+        paths = RuntimePaths.resolve(str(temp_data_dir))
+        app = create_app(launch_token=token, paths=paths)
+
+        with TestClient(app) as bare_client:
+            response = getattr(bare_client, method)(path)
+            assert response.status_code == 401
+
+    def test_forged_token_rejected(self, token: str, temp_data_dir: Path) -> None:
+        paths = RuntimePaths.resolve(str(temp_data_dir))
+        app = create_app(launch_token=token, paths=paths)
+
+        with TestClient(app) as bare_client:
+            response = bare_client.get(
+                "/api/readiness", headers={TOKEN_HEADER: "forged-token"}
+            )
+            assert response.status_code == 403
+
+
+# ============================================================================
+# 日志脱敏（规格 19.3）
+# ============================================================================
+
+
+class TestLoggingRedaction:
+    def test_log_file_has_no_plaintext_key(
+        self, client: TestClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """日志只记录 Key 尾 4 位，不记完整 Key。"""
+        with caplog.at_level("DEBUG"):
+            provider = create_provider(client)
+            model = create_model(client, provider["provider_id"])
+            client.put(
+                "/api/capability-bindings/planning_reasoning",
+                json={"model_config_id": model["model_config_id"]},
+            )
+            client.get("/api/agents/plot_planner/resolution")
+
+        combined = "\n".join(record.getMessage() for record in caplog.records)
+        assert FAKE_KEY not in combined
+        # 但尾 4 位是允许出现的
+        assert FAKE_KEY_TAIL in combined or not combined

@@ -1,0 +1,178 @@
+/*
+ * 全局样式。
+ *
+ * 规格依据：第 18.6 节。默认深色主题，圆角不超过 8px，
+ * 不使用营销风格的大标题区块，信息密度优先。
+ *
+ * Phase 0 只写最小样式，完整设计系统在 Phase 10 落地。
+ */
+
+:root {
+  --bg: #16181c;
+  --bg-panel: #1d2025;
+  --border: #2c3037;
+  --fg: #dfe3e8;
+  --fg-dim: #8b939f;
+  --accent: #5b9cf5;
+  --ok: #4cae6a;
+  --warn: #d98b3a;
+  --error: #d9564f;
+
+  --radius: 6px;
+
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.6;
+  /* 桌面应用不要文本选中反白闪烁，但正文编辑区需要可选中，
+     所以只在外壳上禁用，不用 * 通配。 */
+  -webkit-font-smoothing: antialiased;
+}
+
+code {
+  font-family: 'Cascadia Mono', Consolas, monospace;
+  font-size: 0.92em;
+  background: #00000040;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.phase0-shell {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 28px 24px 48px;
+}
+
+.phase0-shell h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.subtitle {
+  margin: 4px 0 24px;
+  color: var(--fg-dim);
+  font-size: 13px;
+}
+
+.panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+}
+
+.panel h2 {
+  margin: 0 0 14px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.panel h3 {
+  margin: 22px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-dim);
+  text-transform: none;
+}
+
+.hint {
+  margin: 0 0 10px;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.status {
+  margin: 0 0 14px;
+}
+
+.status-pending {
+  color: var(--fg-dim);
+}
+
+.status-ok {
+  color: var(--ok);
+}
+
+.status-error {
+  color: var(--error);
+}
+
+.status-error p {
+  margin: 0 0 10px;
+}
+
+/* 键值表。信息密度优先，两列紧凑排布。 */
+.kv {
+  display: grid;
+  grid-template-columns: minmax(160px, auto) 1fr;
+  gap: 4px 16px;
+  margin: 0;
+}
+
+.kv dt {
+  color: var(--fg-dim);
+  font-size: 13px;
+}
+
+.kv dd {
+  margin: 0;
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.flag {
+  font-size: 12px;
+  padding: 1px 8px;
+  border-radius: 4px;
+}
+
+.flag-ok {
+  color: var(--ok);
+  background: #4cae6a1f;
+}
+
+.flag-warn {
+  color: var(--warn);
+  background: #d98b3a1f;
+}
+
+button {
+  margin-top: 16px;
+  background: #2a2f37;
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 16px;
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #333941;
+  border-color: #3d434c;
+}
+
+/* 键盘可达，焦点可见（规格 18.6）。 */
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
