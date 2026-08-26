@@ -15,6 +15,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentCenter } from '@/features/agents/AgentCenter';
+import { EMPTY_WORKFLOW, type WorkflowState } from '@/features/agents/WorkflowTimeline';
 import type { AgentModelStatus, CapabilitySlot, ResolvedBy } from '@/types/models';
 
 function agentStub(
@@ -76,8 +77,10 @@ function renderCenter(options: {
   aiStyleSlotBound?: boolean;
   onOpenPrompts?: () => void;
   onOpenSettings?: () => void;
+  workflow?: WorkflowState;
 } = {}) {
   const onRetry = vi.fn();
+  const onRetryWorkflow = vi.fn();
   const result = render(<AgentCenter
     agents={options.agents ?? FOUR_GROUPS}
     loading={options.loading ?? false}
@@ -86,8 +89,10 @@ function renderCenter(options: {
     aiStyleSlotBound={options.aiStyleSlotBound ?? true}
     onOpenPrompts={options.onOpenPrompts}
     onOpenSettings={options.onOpenSettings}
+    workflow={options.workflow ?? EMPTY_WORKFLOW}
+    onRetryWorkflow={onRetryWorkflow}
   />);
-  return { ...result, onRetry };
+  return { ...result, onRetry, onRetryWorkflow };
 }
 
 describe('数量与分类来自真实 API', () => {

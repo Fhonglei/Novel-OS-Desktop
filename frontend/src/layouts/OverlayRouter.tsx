@@ -152,6 +152,7 @@ export function OverlayRouter(props: Props) {
     />}
 
     {view === 'agents' && <AgentCenterOverlay
+      projectId={projectId}
       readiness={props.readiness.readiness}
       onOpenPrompts={() => props.onOpenView('prompts')}
       onOpenSettings={() => props.onOpenView('settings')}

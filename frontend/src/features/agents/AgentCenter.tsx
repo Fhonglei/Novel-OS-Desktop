@@ -30,6 +30,9 @@ import { useMemo, useState } from 'react';
 import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
+import {
+  WorkflowTimeline, workflowTitle, type WorkflowState,
+} from '@/features/agents/WorkflowTimeline';
 import { SLOT_LABELS } from '@/features/settings/slots';
 import type { AgentModelStatus } from '@/types/models';
 
@@ -72,10 +75,17 @@ interface Props {
    * 所以这个状态要显式展示三层，而不是一个「AI 味检测：不可用」。
    */
   aiStyleSlotBound: boolean;
+  /**
+   * 「当前工作流」的数据：展示哪个任务、它的节点事件。
+   * 取数在外壳（活跃任务优先、运行中轮询），这里只渲染。
+   */
+  workflow: WorkflowState;
+  onRetryWorkflow: () => void;
 }
 
 export function AgentCenter({
   agents, loading, error, onRetry, onOpenPrompts, onOpenSettings, aiStyleSlotBound,
+  workflow, onRetryWorkflow,
 }: Props) {
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set(GROUP_ORDER));
   /** 左栏搜索词。按 agent_name 与 agent_id 过滤已载入的清单。 */
@@ -146,6 +156,14 @@ export function AgentCenter({
   const selected = agents.find(item => item.agent_id === selectedId) ?? null;
 
   const blockedTotal = agents.filter(item => item.resolution === null).length;
+
+  /*
+   * 折叠头「执行中」标记的条件。提出来存变量，不写进 className 模板——
+   * 样式覆盖守卫扫 className 表达式时会把内嵌数组的 'pending'/'running'
+   * 误认成类名。
+   */
+  const workflowActive = workflow.job !== null
+    && (workflow.job.status === 'pending' || workflow.job.status === 'running');
 
   /*
    * 用 MkScope 包裹，不把 mk 写在这个 div 上：mockup.css 的规则是后代
@@ -223,6 +241,10 @@ export function AgentCenter({
         当前工作流（设计稿 `.sec` + `.flow`）。
         这里**不显示百分比**——后端只给阶段与耗时，一个算出来的百分比
         会被当成「还剩多久」，而它并不是。没有任务在跑时走空态。
+
+        时间线数据来自 `/api/jobs/{id}/node-events`（agent_runs 的回放），
+        设计稿画的「等待中」行不画——后端没有计划节点清单（WorkflowTimeline
+        文件头有完整理由）。
       */}
       <section className="ac-sec">
         <div className="flow">
@@ -234,18 +256,21 @@ export function AgentCenter({
           >
             <div>
               <span className="lbl">当前工作流</span>
-              <h4>没有运行中的工作流</h4>
+              {/* 折叠着也要看得出「有没有任务、到哪一步了」，否则没人会点开。 */}
+              <h4>{workflow.job === null
+                ? '没有运行中的工作流'
+                : workflowTitle(workflow.job)}</h4>
             </div>
-            <span className="chev sp" aria-hidden="true">{showWorkflow ? '▾' : '▸'}</span>
+            {workflowActive && <span className="tag purple sp">
+              <i className="dot run" aria-hidden="true" style={{ marginRight: 5 }} />执行中
+            </span>}
+            <span
+              className={`chev${workflowActive ? '' : ' sp'}`}
+              aria-hidden="true"
+            >{showWorkflow ? '▾' : '▸'}</span>
           </button>
           {showWorkflow && <div className="fbody">
-            <StateBlock
-              size="mini"
-              type="empty"
-              title="还没有跑过工作流"
-              description={<>工作流由章节生成发起。开始写第一章时，这里会显示每个节点的
-                执行进度与耗时。</>}
-            />
+            <WorkflowTimeline workflow={workflow} onRetry={onRetryWorkflow} />
           </div>}
         </div>
         <p className="hint">

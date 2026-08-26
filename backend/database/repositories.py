@@ -1368,6 +1368,47 @@ class UsageRepository:
         )
         return [dict(row) for row in rows]
 
+    def list_runs_by_job(self, job_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        """一次任务的调用记录，**正序**，带 Agent 中文名与分组。
+
+        与 `list_runs_by_chapter` 的分工：那个按章节倒序，回答「这一章
+        最近发生了什么」；这个按任务正序，服务于工作流时间线——
+        时间线是从头到尾读的（总编先跑、审校后跑），倒序会把因果读反。
+
+        只返回**确实发生过的调用**。还没跑到的节点这里没有，也不该有：
+        后端没有「计划节点清单」，编一份等待中的节点列表出来是交接文档
+        明令禁止的（设计稿旁注也写了「不显示百分比，后端只给阶段与耗时」）。
+
+        不返回 `output_payload` 与 `evidence`：可能有几万字，列表接口
+        不带（规格 19.3）。
+        """
+        rows = self._db.query_all(
+            """
+            SELECT
+                r.run_id, r.job_id, r.agent_id, r.node_name, r.capability_slot,
+                r.provider, r.model_name, r.input_tokens, r.output_tokens,
+                r.cached_tokens, r.cost, r.latency_ms, r.status,
+                r.error_type, r.error_detail, r.retry_count, r.created_at,
+                j.project_id, j.job_type,
+                a.agent_name, a.agent_group
+            FROM agent_runs AS r
+            JOIN jobs AS j ON j.job_id = r.job_id
+            LEFT JOIN agents AS a ON a.agent_id = r.agent_id
+            WHERE r.job_id = ?
+            ORDER BY r.created_at ASC, r.rowid ASC
+            LIMIT ?
+            """,
+            (job_id, limit),
+        )
+        return [dict(row) for row in rows]
+
+    def count_runs_by_job(self, job_id: str) -> int:
+        """一次任务的调用总条数，不受 limit 影响，给截断判断用。"""
+        value = self._db.query_scalar(
+            "SELECT COUNT(*) FROM agent_runs WHERE job_id = ?", (job_id,)
+        )
+        return int(value or 0)
+
     def count_runs_by_chapter_status(self, chapter_id: str) -> dict[str, int]:
         """某一章各状态的条数。
 

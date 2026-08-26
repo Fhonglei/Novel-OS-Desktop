@@ -356,6 +356,26 @@ export interface ActivityLog {
   message: string;
 }
 
+/**
+ * 一次任务的节点执行时间线（`GET /api/jobs/{id}/node-events`）。
+ *
+ * `entries` 复用 ActivityLogEntry（后端同一张 `agent_runs`、同一批 JOIN），
+ * 但方向相反：创作日志倒序（最近的在上），时间线**正序**（从头到尾）。
+ *
+ * 只有已发生的调用。后端没有「计划节点清单」，所以没有「等待中」的行——
+ * 设计稿画的 wait 态在真实数据下不存在，正在跑的节点靠 `current_node` 画。
+ */
+export interface JobNodeEvents {
+  job_id: string;
+  job_type: string;
+  job_status: string;
+  current_node: string | null;
+  entries: ActivityLogEntry[];
+  total_count: number;
+  truncated: boolean;
+  message: string;
+}
+
 // ========================================================================
 // 后台任务
 // ========================================================================

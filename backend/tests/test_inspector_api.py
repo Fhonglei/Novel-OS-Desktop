@@ -93,11 +93,15 @@ def add_agent_run(
     *,
     agent_id: str = "reviewer_reader",
     job_id: str | None = None,
+    node_name: str | None = None,
     capability_slot: str = "review_reasoning",
     input_tokens: int = 1200,
     output_tokens: int = 340,
     cost: float = 0.021,
+    latency_ms: int = 800,
     status: str = "ok",
+    error_type: str | None = None,
+    error_detail: str | None = None,
     created_at: str | None = None,
 ) -> str:
     """写一条 agent_runs。
@@ -109,15 +113,16 @@ def add_agent_run(
     db.execute(
         """
         INSERT INTO agent_runs
-            (run_id, job_id, agent_id, contract_version, schema_version,
+            (run_id, job_id, agent_id, node_name, contract_version, schema_version,
              prompt_version, provider, model_name, capability_slot,
              input_tokens, output_tokens, cached_tokens, cost, latency_ms,
-             status, retry_count, created_at)
-        VALUES (?, ?, ?, '1', '1', 'v1', 'openai_compatible', 'wire-model-a', ?,
-                ?, ?, 0, ?, 800, ?, 0, ?)
+             status, error_type, error_detail, retry_count, created_at)
+        VALUES (?, ?, ?, ?, '1', '1', 'v1', 'openai_compatible', 'wire-model-a', ?,
+                ?, ?, 0, ?, ?, ?, ?, ?, 0, ?)
         """,
-        (run_id, job_id, agent_id, capability_slot, input_tokens, output_tokens,
-         cost, status, created_at or utcnow_iso()),
+        (run_id, job_id, agent_id, node_name, capability_slot, input_tokens,
+         output_tokens, cost, latency_ms, status, error_type, error_detail,
+         created_at or utcnow_iso()),
     )
     return run_id
 

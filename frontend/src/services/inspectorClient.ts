@@ -19,6 +19,7 @@ import type {
   ForeshadowReminders,
   InspectArchiveResult,
   JobListResponse,
+  JobNodeEvents,
   NarrativeLineHealthReport,
   OutlineQueryResponse,
   ProjectExportResult,
@@ -164,6 +165,16 @@ export function fetchJobs(
   if (options.status) params.set('status', options.status);
   params.set('limit', String(options.limit ?? 50));
   return callSidecar(`/api/jobs?${params.toString()}`);
+}
+
+/**
+ * 一次任务的节点执行时间线，**正序**（Agent 中心「当前工作流」）。
+ *
+ * SSE（`streamJob`）断开就没有回放；这个接口就是回放——每次调用结束时
+ * 落库，跨重启仍在。运行中的节点还没有记录，靠响应里的 `current_node` 画。
+ */
+export function fetchJobNodeEvents(jobId: string): Promise<JobNodeEvents> {
+  return callSidecar(`/api/jobs/${q(jobId)}/node-events`);
 }
 
 export function pauseJob(jobId: string): Promise<unknown> {

@@ -469,6 +469,37 @@ class ActivityLogResponse(BaseModel):
     message: str
 
 
+class JobNodeEventsResponse(BaseModel):
+    """一次任务的节点执行时间线（Agent 中心「当前工作流」）。
+
+    ## 只有已发生的调用，没有「等待中的节点」
+
+    `entries` 来自 `agent_runs`，正序。后端没有「这个任务计划要跑哪些节点」
+    的清单，所以这里不编一份 wait 列表——设计稿画的等待行在真实数据下
+    不存在，前端只能画「已发生 + 正在跑（current_node）」。
+
+    ## 复用 ActivityLogEntry
+
+    字段与创作日志完全同源（同一张 `agent_runs`、同一批 JOIN），
+    再造一个只是字段名不同的模型会让两边慢慢漂移。
+    """
+
+    model_config = _DTO
+
+    job_id: str
+    #: chapter_generate / selection_polish 等（迁移 017 后共 10 种）。
+    job_type: str
+    #: 任务当前状态。前端据此决定「正在跑」行画不画。
+    job_status: str
+    #: 正在执行的节点名。终态任务下是最后停留的节点。
+    current_node: str | None = None
+    entries: list[ActivityLogEntry] = Field(default_factory=list)
+    #: 总条数，不受 limit 影响。
+    total_count: int = 0
+    truncated: bool = False
+    message: str
+
+
 class UsageRunView(BaseModel):
     """一次模型调用的明细（不含输出正文与 prompt）。"""
 

@@ -25,19 +25,10 @@ import { useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { StateBlock } from '@/components/StateBlock';
+import { JOB_STATUS_LABELS as STATUS_LABEL } from '@/features/console/jobLabels';
 import { usePanelData } from '@/hooks/usePanelData';
 import { cancelJob, fetchJobs, pauseJob, resumeJob } from '@/services/inspectorClient';
 import type { JobStatus, JobView } from '@/types/inspector';
-
-const STATUS_LABEL: Record<JobStatus, string> = {
-  pending: '排队中',
-  running: '进行中',
-  paused: '已暂停',
-  awaiting_user: '等你处理',
-  completed: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-};
 
 /** 终态任务不能再控制。列在这里而不是散在各个按钮的条件里。 */
 const TERMINAL: JobStatus[] = ['completed', 'failed', 'cancelled'];

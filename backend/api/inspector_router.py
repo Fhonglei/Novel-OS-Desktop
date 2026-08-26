@@ -64,6 +64,7 @@ from schemas.inspector import (
     FindingView,
     ForeshadowReminder,
     ForeshadowRemindersResponse,
+    JobNodeEventsResponse,
     ReviewPerspective,
     StoryHealthReport,
     ThreePerspectiveReviewResponse,
@@ -191,6 +192,16 @@ def _require_chapter(request: Request, chapter_id: str) -> dict[str, Any]:
             detail=f"章节 {chapter_id} 不存在。请在左栏重新选择章节。",
         )
     return chapter
+
+
+def _require_job(request: Request, job_id: str) -> dict[str, Any]:
+    job = JobRepository(_db(request)).get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"任务 {job_id} 不存在。它可能属于已删除的项目。",
+        )
+    return job
 
 
 def _to_finding(row: dict[str, Any]) -> FindingView:
@@ -1015,6 +1026,84 @@ def build_inspector_router() -> APIRouter:
             # 带 status 时要拿该状态的条数比，否则会误报截断。
             truncated=len(entries) >= limit
             and (counts.get(status, 0) if status else total) > len(entries),
+            message=message,
+        )
+
+    @router.get("/jobs/{job_id}/node-events", response_model=JobNodeEventsResponse)
+    def get_job_node_events(
+        job_id: str,
+        request: Request,
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> JobNodeEventsResponse:
+        """一次任务的节点执行时间线（Agent 中心「当前工作流」）。
+
+        与 `/chapters/{id}/activity-log` 同源（同一张 `agent_runs`），分工不同：
+        那个按章节倒序，回答「这一章最近发生了什么」；这个按任务**正序**，
+        回答「这一次任务是怎么一步步执行的」。
+
+        放在 inspector 而不是 jobs_router：它是跨 `agent_runs` / `jobs` /
+        `agents` 的只读聚合，与本文件其余端点同族，且复用这里的
+        状态与分组中文映射。`/api/jobs/{id}` 其余子资源仍在 jobs_router。
+
+        SSE（`/api/jobs/{id}/stream`）断开就没有回放；这个端点就是回放——
+        `agent_runs` 在每次调用结束时落库，跨重启仍在。
+        """
+        job = _require_job(request, job_id)
+
+        repo = UsageRepository(_db(request))
+        rows = repo.list_runs_by_job(job_id, limit=limit)
+        total = repo.count_runs_by_job(job_id)
+
+        entries = [
+            ActivityLogEntry(
+                run_id=row["run_id"],
+                job_id=row["job_id"],
+                job_type=row.get("job_type"),
+                agent_id=row["agent_id"],
+                # agents 表被清过时 JOIN 不到名字，回落到 agent_id（同 activity-log）。
+                agent_name=row.get("agent_name") or row["agent_id"],
+                agent_group=row.get("agent_group"),
+                agent_group_label=_AGENT_GROUP_LABELS.get(row.get("agent_group") or ""),
+                node_name=row.get("node_name"),
+                capability_slot=row["capability_slot"],
+                model_name=row["model_name"],
+                provider=row["provider"],
+                status=row["status"],
+                status_label=_RUN_STATUS_LABELS.get(row["status"], row["status"]),
+                succeeded=row["status"] == "ok",
+                latency_ms=row.get("latency_ms"),
+                input_tokens=int(row.get("input_tokens") or 0),
+                output_tokens=int(row.get("output_tokens") or 0),
+                cost=float(row.get("cost") or 0.0),
+                retry_count=int(row.get("retry_count") or 0),
+                error_type=row.get("error_type"),
+                error_detail=row.get("error_detail"),
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
+        # 空时间线要说清是哪一种空：任务还没跑到第一次模型调用，
+        # 和任务不存在（上面已 404），是两件事。
+        if total == 0:
+            message = (
+                "这个任务还没有产生任何模型调用。任务开始执行后，"
+                "每个节点的调用会按先后顺序记在这里。"
+            )
+        else:
+            failed = sum(1 for entry in entries if not entry.succeeded)
+            message = f"共 {total} 次调用" + (
+                f"，其中 {failed} 次未成功。" if failed else "，全部成功。"
+            )
+
+        return JobNodeEventsResponse(
+            job_id=job_id,
+            job_type=str(job["job_type"]),
+            job_status=str(job["status"]),
+            current_node=job.get("current_node"),
+            entries=entries,
+            total_count=total,
+            truncated=total > len(entries),
             message=message,
         )
 
