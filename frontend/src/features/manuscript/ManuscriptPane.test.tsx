@@ -103,14 +103,21 @@ vi.mock('@/services/selectionClient', () => ({
 
 const getJob = vi.fn();
 const cancelJob = vi.fn();
+const listUnfinishedJobs = vi.fn(async () => []);
 vi.mock('@/services/wizardClient', async () => {
   // VERSION_SOURCE_LABELS 那一类常量不在这个模块里，但 chapterVersionClient
-  // 的真实实现会连带引入它。只替掉两个取数函数，其余保留。
+  // 的真实实现会连带引入它。只替掉取数函数，其余保留。
   const real = await import('@/services/wizardClient');
   return {
     ...real,
     getJob: (...args: unknown[]) => getJob(...args),
     cancelJob: (...args: unknown[]) => cancelJob(...args),
+    /*
+     * 候选条挂在纸面上方，会自己查一次未完成任务。默认回空数组
+     * （没有活跃任务 → 整条不渲染），不 mock 会走真实 callSidecar。
+     * 候选条自身的行为在 CandBar.test.tsx 里覆盖。
+     */
+    listUnfinishedJobs: () => listUnfinishedJobs(),
   };
 });
 

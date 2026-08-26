@@ -25,6 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MkScope } from '@/components/MkScope';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { AiToolbar } from '@/features/manuscript/AiToolbar';
+import { CandBar } from '@/features/manuscript/CandBar';
 import { type AiCommand } from '@/features/manuscript/aiCommands';
 import { DiffView } from '@/features/manuscript/DiffView';
 import { GoalChecklist } from '@/features/manuscript/GoalChecklist';
@@ -748,6 +749,17 @@ export function ManuscriptPane({
                       onRunJob={command => runAiCommand(command)}
                       onInsert={command => setInserting(command.id)}
                       onOpenPanel={() => onOpenReview?.()}
+                    />
+
+                    {/*
+                      候选条（设计稿 `.cand-bar`）。本章有活跃生成任务且已产出
+                      候选时出现，否则整条不渲染。数据流与暂缓解除的理由见
+                      CandBar.tsx 文件头。
+                    */}
+                    <CandBar
+                      projectId={projectId}
+                      chapterId={chapterId}
+                      readOnly={readOnly}
                     />
 
                     {/* 任务进度与取消（规格 18.6）。失败时错误原文不折叠。 */}
