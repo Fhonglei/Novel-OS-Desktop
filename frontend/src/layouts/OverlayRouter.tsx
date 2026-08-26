@@ -3,23 +3,28 @@
  *
  * 把改版前中栏那 6 个非工作区标签、加上设定与上下文明细与运行日志，
  * 全部挂到覆盖层里。手稿在底下继续存在，关掉覆盖层就回到原来那一段。
+ *
+ * ## 覆盖层全部按需加载（React.lazy）
+ *
+ * 十几个覆盖层用户不会同时打开，却曾全部打进主包——主包 875 KB，
+ * vite 每次构建都在警告。这里是天然的分割点：工作区（手稿、左栏、坞）
+ * 保持静态导入常驻主包，覆盖层各自成 chunk，第一次打开时才加载。
+ *
+ * 两个前提都验证过才这么做的：
+ * - 13 个覆盖层组件除 CanonConfirmPanel（被 ChapterWizard 静态引用，
+ *   会随 wizard chunk 一起走）外，只有这一个文件引用它们；
+ * - Tauri 生产态（tauri.localhost）下动态 import 可用（安装态 CDP 实测，
+ *   见 docs/mockup-migration.md 的验证记录）。
+ *
+ * lazy 的 `.then(m => ({ default: m.X }))` 是因为这些组件全是命名导出；
+ * 不为 lazy 改成默认导出——默认导出会让 IDE 重命名与 re-export 都变脆。
  */
 
-import { AgentCenterOverlay } from '@/features/agents/AgentCenterOverlay';
-import { ArchivePanel } from '@/features/archive/ArchivePanel';
-import { BibleOverlay } from '@/features/browser/BibleOverlay';
-import { ChapterWizard } from '@/features/wizard/ChapterWizard';
-import { ConsoleOverlay } from '@/features/console/ConsoleOverlay';
-import { ContextReport } from '@/features/context/ContextReport';
-import { GeneralSettingsPanel } from '@/features/settings/GeneralSettingsPanel';
-import { ModelSettingsPanel } from '@/features/settings/ModelSettingsPanel';
-import { Phase8Workspace } from '@/features/phase8/Phase8Workspace';
-import { PromptsWorkspace } from '@/features/prompts/PromptsWorkspace';
-import { CanonConfirmPanel } from '@/features/phase9/CanonConfirmPanel';
+import { lazy, Suspense } from 'react';
+
+import { StateBlock } from '@/components/StateBlock';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
-import { KnowledgePanel } from '@/features/knowledge/KnowledgePanel';
 import { NAV_DESTINATIONS } from '@/layouts/navDestinations';
-import { StatsPanel } from '@/features/stats/StatsPanel';
 import { OverlayHost } from '@/layouts/OverlayHost';
 import type { CloudTransmissionConsentController } from '@/hooks/useCloudTransmissionConsent';
 import type { OperationController } from '@/hooks/useOperation';
@@ -27,6 +32,26 @@ import type { ProsePreferences } from '@/hooks/useProsePreferences';
 import type { ReadinessController } from '@/hooks/useReadiness';
 import type { ThemeController } from '@/hooks/useTheme';
 import type { OverlayView } from '@/types/ui';
+
+const AgentCenterOverlay = lazy(() => import('@/features/agents/AgentCenterOverlay').then(m => ({ default: m.AgentCenterOverlay })));
+const ArchivePanel = lazy(() => import('@/features/archive/ArchivePanel').then(m => ({ default: m.ArchivePanel })));
+const BibleOverlay = lazy(() => import('@/features/browser/BibleOverlay').then(m => ({ default: m.BibleOverlay })));
+const ChapterWizard = lazy(() => import('@/features/wizard/ChapterWizard').then(m => ({ default: m.ChapterWizard })));
+const ConsoleOverlay = lazy(() => import('@/features/console/ConsoleOverlay').then(m => ({ default: m.ConsoleOverlay })));
+const ContextReport = lazy(() => import('@/features/context/ContextReport').then(m => ({ default: m.ContextReport })));
+const GeneralSettingsPanel = lazy(() => import('@/features/settings/GeneralSettingsPanel').then(m => ({ default: m.GeneralSettingsPanel })));
+const ModelSettingsPanel = lazy(() => import('@/features/settings/ModelSettingsPanel').then(m => ({ default: m.ModelSettingsPanel })));
+const Phase8Workspace = lazy(() => import('@/features/phase8/Phase8Workspace').then(m => ({ default: m.Phase8Workspace })));
+const PromptsWorkspace = lazy(() => import('@/features/prompts/PromptsWorkspace').then(m => ({ default: m.PromptsWorkspace })));
+const CanonConfirmPanel = lazy(() => import('@/features/phase9/CanonConfirmPanel').then(m => ({ default: m.CanonConfirmPanel })));
+const KnowledgePanel = lazy(() => import('@/features/knowledge/KnowledgePanel').then(m => ({ default: m.KnowledgePanel })));
+const StatsPanel = lazy(() => import('@/features/stats/StatsPanel').then(m => ({ default: m.StatsPanel })));
+
+/**
+ * chunk 还在路上时的占位。本地文件加载通常一帧内完成，但仍要有它：
+ * Suspense 没有 fallback 时挂起会把整棵树换成空白，看起来像点了没反应。
+ */
+const OVERLAY_LOADING = <StateBlock size="mini" type="loading" title="正在打开……" />;
 
 interface Props {
   view: OverlayView | null;
@@ -71,23 +96,30 @@ export function OverlayRouter(props: Props) {
     两个对话框。所以它走自己的路径，由 open/onClose 控制。
   */
   if (view === 'settings') {
-    return <ModelSettingsPanel
-      open
-      onClose={onClose}
-      readiness={props.readiness.readiness}
-      readinessLoading={props.readiness.loading}
-      readinessError={props.readiness.error}
-      onRefreshReadiness={props.readiness.refresh}
-      onRefreshStudioProvider={props.onRefreshStudioProvider}
-      consented={props.cloudTransmission.consented}
-      onGrantConsent={props.cloudTransmission.grant}
-      onRevokeConsent={props.cloudTransmission.revoke}
-    />;
+    /*
+      它自带整套模态外壳，Suspense 只能包在外面；chunk 未到时 fallback
+      渲染在页面流里而不是模态里，本地加载一帧内完成，可以接受。
+    */
+    return <Suspense fallback={OVERLAY_LOADING}>
+      <ModelSettingsPanel
+        open
+        onClose={onClose}
+        readiness={props.readiness.readiness}
+        readinessLoading={props.readiness.loading}
+        readinessError={props.readiness.error}
+        onRefreshReadiness={props.readiness.refresh}
+        onRefreshStudioProvider={props.onRefreshStudioProvider}
+        consented={props.cloudTransmission.consented}
+        onGrantConsent={props.cloudTransmission.grant}
+        onRevokeConsent={props.cloudTransmission.revoke}
+      />
+    </Suspense>;
   }
 
   const width = WIDE_VIEWS.includes(view) ? 'wide' : 'default';
 
   return <OverlayHost view={view} onClose={onClose} width={width}>
+    <Suspense fallback={OVERLAY_LOADING}>
     {view === 'bible' && <BibleOverlay
       projectId={projectId}
       initialSectionId={props.bibleSection}
@@ -185,6 +217,7 @@ export function OverlayRouter(props: Props) {
       画一个点了没反应的界面比一句解释更糟。理由逐条写在 navDestinations.ts。
     */}
     {PENDING_VIEWS.includes(view) && <PendingDestination view={view} />}
+    </Suspense>
   </OverlayHost>;
 }
 

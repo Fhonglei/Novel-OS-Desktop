@@ -97,6 +97,31 @@ UNCAUGHT   none
 `focusMode:true`（两侧栏收成 0，Ctrl+Shift+F 切换）、
 `theme=light`（纸面 `#faf9f6` 是浅色档的正确取值）。
 
+### 代码分割的安装态验证（2026-08-26，P2）
+
+覆盖层改 React.lazy 前，交接文档要求先证明 **tauri.localhost 生产态下
+动态 import 能加载**。探针 `.tmp/p2-verify.mjs`（CDP 连真应用）实测：
+
+```
+TARGET     http://tauri.localhost/
+CHUNK      PASS 知识库 / Agent 中心 / 数据统计 / 模型配置   ← 四个 lazy chunk 真实点开
+TIMELINE   PASS（折叠区展开、显示新端点返回的 message 原文）
+CANDBAR    PASS 无任务时缺席（不放空壳，安装态复核）
+IMPORT_ERR none   CONSOLE clean
+```
+
+体积：主包 895.83 KB 单块 → `index` 452.21 KB + `react-vendor` 189.63 KB
++ 13 个覆盖层 chunk 按需（合计 ≈254 KB）。首屏 gzip 267 KB → 200 KB，
+500 KB 警告消除。
+
+探针里 SHELL 一项曾报 FAIL，是 WebView2 冷启动比 15s 超时慢的假阴性
+（后续步骤全过、事后查 `.shell` 存在）——与「装完截图白屏 ≠ 崩了」同一件事。
+
+顺带发现一个**后端既有现象**（非本轮改动引入）：`chapter_summarize`
+任务不写 `agent_runs`（最近一次 summarize job 名下 0 条记录，而 polish /
+continue 都有）。时间线对它如实显示「还没有产生任何模型调用」。
+要让总结任务也可回放，得查 summarizer 的调用为什么没进审计——另开任务做。
+
 | 屏 | 稿子行数 | 状态 |
 |---|---|---|
 | ~~工作区三栏 `placeWorkspace`~~ | 841 | 已完成（做法与别的屏不同，见下） |

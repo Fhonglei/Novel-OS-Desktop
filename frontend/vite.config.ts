@@ -35,6 +35,19 @@ export default defineConfig({
     // Tauri 打包的是本地文件，不需要 sourcemap 体积，但保留便于排错。
     sourcemap: true,
     target: 'chrome120',
+    // React 本体单独成 chunk。覆盖层已按需加载（OverlayRouter 的 lazy），
+    // 剩余主包 = 常驻工作区 + React；把 React 拆出去之后改业务代码不再
+    // 使整包失效，各 chunk 也都回到 500 KB 警告线以内。
+    // 这是 rolldown 版 vite 的写法（rolldownOptions.output.advancedChunks）。
+    rolldownOptions: {
+      output: {
+        advancedChunks: {
+          groups: [
+            { name: 'react-vendor', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+          ],
+        },
+      },
+    },
   },
 
   // Vite 缓存目录。默认在 node_modules/.vite，已随 node_modules 落在 D 盘。
