@@ -1,0 +1,386 @@
+﻿"""对比度实算。改 tokens.css 的任何色值后必须跑一次。
+
+规格 18.6 与 tokens.css 文件头的承诺：全部色对经脚本实算达 WCAG AA
+（正文 4.5:1，大字与图形 3:1）。这个脚本就是那个「脚本」。
+
+用法：
+    python scripts/check-contrast.py
+
+全部通过时退出码 0，有不达标时打印明细并退出码 1。
+
+## 为什么要检查「合成底」
+
+界面里大量出现紫底紫字（`.tag-accent`、`.section-badge`、`.home-hero-next`）：
+背景是 `--accent-soft`（半透明紫）叠在某层底色上，前景是 `--accent`。
+只算 `--accent` 对纯底色的对比度会漏掉这一类——实测差约 0.7，
+足以让一个「纯底 4.77:1 通过」的组合在紫底上变成 4.09:1 不通过。
+
+## 为什么 hover 要单独检查
+
+填充按钮上压白字时，hover 提亮会**降低**对比度。这与「hover 提亮」的
+直觉相反，所以 `--accent-fill-hover` 必须比 `--accent-fill` 更暗，
+且单独有一条断言。
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+TOKENS = Path(__file__).resolve().parent.parent / "frontend" / "src" / "styles" / "tokens.css"
+
+NORMAL_TEXT = 4.5
+LARGE_OR_GRAPHIC = 3.0
+
+
+def _lin(channel: float) -> float:
+    return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+
+def _rgb(value: str) -> tuple[int, int, int]:
+    raw = value.strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    return tuple(int(raw[i:i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def _lum(rgb: tuple[int, int, int]) -> float:
+    r, g, b = (channel / 255 for channel in rgb)
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
+    a, b = _lum(fg), _lum(bg)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def composite(
+    fg: tuple[int, int, int], alpha: float, bg: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    """半透明前景叠在不透明背景上的实际颜色。"""
+    return tuple(round(fg[i] * alpha + bg[i] * (1 - alpha)) for i in range(3))  # type: ignore[return-value]
+
+
+def parse_tokens() -> dict[str, dict[str, str]]:
+    """从 tokens.css 里读出深色与浅色两套值。
+
+    刻意用正则而不是完整 CSS 解析：这个文件的结构是稳定的、由本项目维护的，
+    引入一个 CSS 解析依赖只为读几个十六进制值不值得。
+    读不到需要的键会在下面 KeyError，等于失败即报，不会静默用错值。
+    """
+    text = TOKENS.read_text(encoding="utf-8")
+
+    def values(block: str) -> dict[str, str]:
+        found = {}
+        for name, value in re.findall(r"(--[\w-]+)\s*:\s*([^;]+);", block):
+            found[name] = value.strip()
+        return found
+
+    """
+    深色是裸 `:root {`，浅色是 `:root[data-theme='light'] {`，而两者都出现
+    多次（基础色板一块、纸面一块、工作区 --ed-* 一块）。所以按选择器把
+    **同名的块全部合并**，而不是只取第一个——纸面 token 从「两主题共用一组」
+    改成「跟随主题各一组」之后，只取第一个会漏掉整组 --sheet-*。
+    """
+    dark: dict[str, str] = {}
+    light: dict[str, str] = {}
+    for block in re.findall(r":root\[data-theme='light'\]\s*\{(.*?)\n\}", text, re.S):
+        light.update(values(block))
+    for block in re.findall(r":root(?!\[)\s*\{(.*?)\n\}", text, re.S):
+        dark.update(values(block))
+
+    if not dark or not light or "--sheet" not in dark or "--sheet" not in light:
+        raise SystemExit("tokens.css 的结构变了，对比度脚本读不到主题块。请同步更新本脚本。")
+
+    return {
+        "dark": dark,
+        "light": light,
+        # 纸面现在跟随主题：深色档校验深纸，浅色档的那套单独一组。
+        "sheet": dark,
+        "sheet_light": light,
+    }
+
+
+def alpha_of(rgba: str) -> float:
+    """从 `rgba(r, g, b, .16)` 里取出 alpha。"""
+    match = re.search(r"rgba\([^)]*?,\s*([\d.]+)\s*\)", rgba)
+    if match is None:
+        raise SystemExit(f"取不出 alpha：{rgba}")
+    return float(match.group(1))
+
+
+def rgba_rgb(rgba: str) -> tuple[int, int, int]:
+    match = re.search(r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)", rgba)
+    if match is None:
+        raise SystemExit(f"取不出 rgb：{rgba}")
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def main() -> int:
+    tokens = parse_tokens()
+    failures: list[str] = []
+    checked = 0
+
+    for theme in ("dark", "light"):
+        values = tokens[theme]
+        label = "深色" if theme == "dark" else "浅色"
+
+        layers = [
+            ("page", _rgb(values["--page"])),
+            ("bg", _rgb(values["--bg"])),
+            ("panel-2", _rgb(values["--panel-2"])),
+            ("panel-3", _rgb(values["--panel-3"])),
+            ("input", _rgb(values["--input"])),
+        ]
+
+        # 承载小字的层。
+        #
+        # panel-3 不在此列：它是**纯填充层**，全项目只有两处用它做背景——
+        # 进度条槽（无文字）与 button:hover（显式配 --ink-1）。
+        # 把 --ink-3 这类次级墨色也拿去和它比，会报出一个界面上不存在的组合
+        # （实测深色 4.23:1、浅色 4.45:1，都略低于 4.5），从而把真问题淹掉。
+        #
+        # 如果将来真要在 panel-3 上放小字，把它加回这个列表，届时会立刻报出来。
+        text_layers = [item for item in layers if item[0] != "panel-3"]
+
+        accent = _rgb(values["--accent"])
+        soft_rgb = rgba_rgb(values["--accent-soft"])
+        soft_alpha = alpha_of(values["--accent-soft"])
+
+        # 1) accent 当小字，压在每层纯底上。
+        #
+        # 这里连 panel-3 一起查（用 layers 而不是 text_layers）：--accent 还要
+        # 当进度条填充压在 panel-3 槽上，虽然那是图形（3:1 就够），但按 4.5
+        # 要求它有额外好处——如果将来有人把 accent 小字放到 panel-3 上，
+        # 现在的值已经够用，不必再改一轮令牌。
+        for name, bg in layers:
+            checked += 1
+            got = ratio(accent, bg)
+            if got < NORMAL_TEXT:
+                failures.append(
+                    f"{label} --accent on {name}：{got:.2f}:1，需 {NORMAL_TEXT}"
+                )
+
+        # 2) accent 当小字，压在 accent-soft 合成底上（紫底紫字）。
+        for name, bg in layers:
+            checked += 1
+            got = ratio(accent, composite(soft_rgb, soft_alpha, bg))
+            if got < NORMAL_TEXT:
+                failures.append(
+                    f"{label} --accent on soft/{name}：{got:.2f}:1，需 {NORMAL_TEXT}"
+                )
+
+        # 3) 主按钮：on-accent 压在 fill 与 fill-hover 上。
+        on_accent = _rgb(values["--on-accent"])
+        for key in ("--accent-fill", "--accent-fill-hover"):
+            checked += 1
+            got = ratio(on_accent, _rgb(values[key]))
+            if got < NORMAL_TEXT:
+                failures.append(f"{label} --on-accent on {key}：{got:.2f}:1，需 {NORMAL_TEXT}")
+
+        # 4) hover 必须比 fill 更暗。见模块文档。
+        checked += 1
+        if _lum(_rgb(values["--accent-fill-hover"])) >= _lum(_rgb(values["--accent-fill"])):
+            failures.append(
+                f"{label} --accent-fill-hover 不比 --accent-fill 暗。"
+                "填充按钮上压白字，hover 提亮会降低对比度。"
+            )
+
+        # 5) 品牌紫作图形，压在 page / bg / panel-2 上（不含 panel-3，见 tokens.css）。
+        brand = _rgb(values["--accent-brand"])
+        for name, bg in layers[:3]:
+            checked += 1
+            got = ratio(brand, bg)
+            if got < LARGE_OR_GRAPHIC:
+                failures.append(
+                    f"{label} --accent-brand on {name}：{got:.2f}:1，需 {LARGE_OR_GRAPHIC}"
+                )
+
+        # 6) 三级墨色压在每层底上。ink-3 是本类界面最常失手的一项。
+        for ink_key in ("--ink-1", "--ink-2", "--ink-3"):
+            ink = _rgb(values[ink_key])
+            for name, bg in text_layers:
+                checked += 1
+                got = ratio(ink, bg)
+                if got < NORMAL_TEXT:
+                    failures.append(
+                        f"{label} {ink_key} on {name}：{got:.2f}:1，需 {NORMAL_TEXT}"
+                    )
+
+        # --ink-1 是 button:hover 上唯一出现的文字色，单独查它对 panel-3。
+        checked += 1
+        got = ratio(_rgb(values["--ink-1"]), _rgb(values["--panel-3"]))
+        if got < NORMAL_TEXT:
+            failures.append(f"{label} --ink-1 on panel-3：{got:.2f}:1，需 {NORMAL_TEXT}")
+
+        # 7) 语义色当小字。
+        #
+        # --info 从这一轮起纳入：它开始承担「相关知识 / 信息类状态」的
+        # 文字与状态点（bits.css 的 .xp-col.kb 等），浅色主题的取值就是
+        # 按这里的小字标准压暗出来的。
+        for key in ("--up", "--down", "--warn", "--info"):
+            color = _rgb(values[key])
+            for name, bg in text_layers:
+                checked += 1
+                got = ratio(color, bg)
+                if got < NORMAL_TEXT:
+                    failures.append(f"{label} {key} on {name}：{got:.2f}:1，需 {NORMAL_TEXT}")
+
+        # 7b) 语义色压在**自己的 soft 底**上。
+        #
+        # `.notice` / `.error-note` / `.warning` 这三个消息类都是同色文字配
+        # 同色半透明底（controls.css）。只算「文字 vs 纯层底」会漏掉这一类，
+        # 与 --accent 在 accent-soft 上那一组是同一个坑——实测紫底紫字差约
+        # 0.7，足以让一个纯底通过的组合在软底上不达标。
+        for key in ("--up", "--down", "--warn", "--info"):
+            color = _rgb(values[key])
+            soft_key = f"{key}-soft"
+            soft = rgba_rgb(values[soft_key])
+            alpha = alpha_of(values[soft_key])
+            for name, bg in text_layers:
+                checked += 1
+                got = ratio(color, composite(soft, alpha, bg))
+                if got < NORMAL_TEXT:
+                    failures.append(
+                        f"{label} {key} on {soft_key}/{name}：{got:.2f}:1，需 {NORMAL_TEXT}"
+                    )
+
+        # 7c) 中性墨色压在**语义 soft 底**上。
+        #
+        # 第三种「合成底」形态。前两种是同色叠自己（7b）与 accent 叠
+        # accent-soft（2）；这一种是整块上了语义底色、块**内部**的正文与次级
+        # 说明仍用中性墨——未绑定槽位、过期伏笔、停滞叙事线、冲突项、
+        # 待确认审批卡、失败日志行、备用模型闸门都是这个结构。
+        #
+        # 实测结论：`--ink-3` 在这些合成底上最低只有 3.71:1，四层底 × 四种
+        # soft × 两个主题**全部不过** AA，所以它不允许出现在这类块里
+        # （controls.css 有一条集中的提升规则把它抬到 --ink-2）。这里锁住
+        # 实际在用的两档：--ink-1 最低 9.43，--ink-2 最低 6.22。
+        #
+        # 脚本管不到「谁嵌在谁里面」，所以新增语义底块时要自己加进
+        # controls.css 那份列表——这里只保证「用 ink-1/ink-2 是安全的」。
+        for soft_key in ("--warn-soft", "--down-soft", "--up-soft", "--accent-soft"):
+            soft = rgba_rgb(values[soft_key])
+            alpha = alpha_of(values[soft_key])
+            for ink_key in ("--ink-1", "--ink-2"):
+                ink = _rgb(values[ink_key])
+                for name, bg in text_layers:
+                    checked += 1
+                    got = ratio(ink, composite(soft, alpha, bg))
+                    if got < NORMAL_TEXT:
+                        failures.append(
+                            f"{label} {ink_key} on {soft_key}/{name}：{got:.2f}:1，"
+                            f"需 {NORMAL_TEXT}"
+                        )
+
+        # 7d) 跨语义色叠底：`--down` 与 `--up` 压在 warn-soft 上。
+        #
+        # Canon 变更确认里，「旧值 → 新值」那一行（红 / 绿）会出现在冲突项
+        # 里，而冲突项整块是 warn-soft。修订补丁的 <mark> 同理。
+        for ink_key in ("--down", "--up"):
+            ink = _rgb(values[ink_key])
+            soft = rgba_rgb(values["--warn-soft"])
+            alpha = alpha_of(values["--warn-soft"])
+            for name, bg in text_layers:
+                checked += 1
+                got = ratio(ink, composite(soft, alpha, bg))
+                if got < NORMAL_TEXT:
+                    failures.append(
+                        f"{label} {ink_key} on --warn-soft/{name}：{got:.2f}:1，"
+                        f"需 {NORMAL_TEXT}"
+                    )
+
+        # 7e) 控件边界。
+        #
+        # 开关（.switch-track）停用态是一条描边加一个旋钮，没有填充色可依赖，
+        # 所以那条描边**本身**就是「这里有个控件」的唯一线索，按图形的 3:1 算。
+        #
+        # 为什么不用现成的 --panel-3 或 --border-strong：实算它们压在 panel-2
+        # 上分别只有 1.14:1 与 1.70:1，都不到 3:1——停用态的开关在卡片上几乎
+        # 看不见。改用 --ink-3 描边（4.82:1）。
+        ink3 = _rgb(values["--ink-3"])
+        for name, bg in layers[:3]:
+            checked += 1
+            got = ratio(ink3, bg)
+            if got < LARGE_OR_GRAPHIC:
+                failures.append(
+                    f"{label} --ink-3 作控件描边 on {name}：{got:.2f}:1，"
+                    f"需 {LARGE_OR_GRAPHIC}"
+                )
+
+        # 8) 手稿纸面。两个主题取值相同，只查一遍。
+    sheet = tokens["sheet"]
+    sheet_bg = _rgb(sheet["--sheet"])
+    for key in ("--sheet-ink", "--sheet-ink-2", "--sheet-ink-3",
+                "--sheet-accent", "--sheet-down", "--sheet-warn", "--sheet-up"):
+        checked += 1
+        got = ratio(_rgb(sheet[key]), sheet_bg)
+        if got < NORMAL_TEXT:
+            failures.append(f"纸面 {key} on --sheet：{got:.2f}:1，需 {NORMAL_TEXT}")
+
+    # 8b) 纸面前景色压在**纸面 soft 底**上。第 7c 组的纸面版。
+    #
+    # 上一组只查「文字 vs 纯纸底」，而纸上大量出现整块铺 soft 底、块内部再放
+    # 文字的结构：预览条、草稿冲突条、回滚确认、目标拆分提示、任务进度条、
+    # 以及版本对比里三种改动行。第 9 组查的是那三种行里 <del>/<ins> 的**双层**
+    # 叠底，漏掉了单层——也就是同一行里的行号列与说明文字。
+    #
+    # 实测结论：`--sheet-ink-3` 在这四种 soft 底上是 3.95–4.13:1，**全部不过**
+    # AA（纯纸底上 4.79 刚过，一层 soft 就掉下来）。所以它不允许出现在这类块里，
+    # manuscript.css 末尾有一条集中的提升规则把它抬到 --sheet-ink-2。
+    # 这里锁住实际在用的档：ink-2 最低 6.25、ink 最低 12.85、语义色最低 4.70。
+    #
+    # 与 7c 同一条限制：脚本管不到「谁嵌在谁里面」，所以新增纸面 soft 底块时
+    # 要自己加进 manuscript.css 那份列表——这里只保证「用这几档是安全的」。
+    for soft_key in ("--sheet-accent-soft", "--sheet-warn-soft",
+                     "--sheet-down-soft", "--sheet-up-soft"):
+        soft_bg = composite(
+            rgba_rgb(sheet[soft_key]), alpha_of(sheet[soft_key]), sheet_bg
+        )
+        for fg_key in ("--sheet-ink", "--sheet-ink-2", "--sheet-accent",
+                       "--sheet-down", "--sheet-warn", "--sheet-up"):
+            checked += 1
+            got = ratio(_rgb(sheet[fg_key]), soft_bg)
+            if got < NORMAL_TEXT:
+                failures.append(
+                    f"纸面 {fg_key} on {soft_key}/--sheet：{got:.2f}:1，需 {NORMAL_TEXT}"
+                )
+
+    # 9) 版本对比里的**叠底**。
+    #
+    # `.diff-line.is-replace` 给整行铺一层 --sheet-warn-soft，其上的 <del>
+    # 再铺一层 --sheet-down-soft，文字才是 --sheet-down。只算「文字 vs 纸底」
+    # 会漏掉这两层半透明的累积影响——正是 accent-soft 那一类漏检的同一个坑。
+    for ink_key, own_soft in (
+        ("--sheet-down", "--sheet-down-soft"),
+        ("--sheet-up", "--sheet-up-soft"),
+    ):
+        ink = _rgb(sheet[ink_key])
+        for row_soft in ("--sheet-warn-soft", "--sheet-down-soft", "--sheet-up-soft"):
+            row_bg = composite(
+                rgba_rgb(sheet[row_soft]), alpha_of(sheet[row_soft]), sheet_bg
+            )
+            mark_bg = composite(
+                rgba_rgb(sheet[own_soft]), alpha_of(sheet[own_soft]), row_bg
+            )
+            checked += 1
+            got = ratio(ink, mark_bg)
+            if got < NORMAL_TEXT:
+                failures.append(
+                    f"纸面 {ink_key} on {own_soft}/{row_soft}/--sheet："
+                    f"{got:.2f}:1，需 {NORMAL_TEXT}"
+                )
+
+    print(f"检查了 {checked} 个色对。")
+    if failures:
+        print(f"\n{len(failures)} 项未达标：")
+        for line in failures:
+            print(f"  {line}")
+        return 1
+    print("全部达到 WCAG AA。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

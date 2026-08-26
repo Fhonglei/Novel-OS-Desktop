@@ -58,6 +58,19 @@ indexes/
 vendor/
 Novel-OS-Desktop-vendor/
 
+# ---------- AI 助手工作目录与本地配置（不入库） ----------
+# .claude/ 下有 worktrees（每个都是整份仓库副本，合计上百 MB）
+# 与 settings.local.json 本地配置，都是本机工作状态，不属于交付内容。
+.claude/
+.finesse/
+
+# 一次性真机验证探针（backend/.tmp_probe*.py 之类），用完即弃，不属于交付内容。
+.tmp_*
+
+# ---------- 测试与运行日志 ----------
+# 上面的 logs/ 只挡目录；散落在各目录的 *.log 由这条兜底。
+*.log
+
 # ---------- 编辑器与系统 ----------
 .vs/
 .vscode/
