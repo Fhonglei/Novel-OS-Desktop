@@ -1,0 +1,336 @@
+/**
+ * 导出 / 导入 / 还原点测试。
+ *
+ * ## 最重要的两条
+ *
+ * 1. **恢复还原点必须二次确认。** 它会用备份替换当前数据库，此后的改动
+ *    全部丢失。少一道确认，用户误点一次就没了几万字。
+ * 2. **导入必须先校验。** 直接导入也能跑，但用户点下去之前看不到包里
+ *    是什么；导入后要撤销就只能删项目。
+ *
+ * 这两条都是「点错一次就来不及」的操作，所以用测试钉住闸门本身，
+ * 而不只是钉住成功路径。
+ */
+
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ArchivePanel } from '@/features/archive/ArchivePanel';
+import {
+  createRestorePoint,
+  exportProject,
+  importArchive,
+  inspectArchive,
+  listRestorePoints,
+  restoreBackup,
+  verifyRestorePoint,
+} from '@/services/inspectorClient';
+
+vi.mock('@/services/inspectorClient', () => ({
+  exportProject: vi.fn(),
+  inspectArchive: vi.fn(),
+  importArchive: vi.fn(),
+  createRestorePoint: vi.fn(),
+  listRestorePoints: vi.fn(),
+  verifyRestorePoint: vi.fn(),
+  restoreBackup: vi.fn(),
+}));
+
+const mocked = {
+  exportProject: vi.mocked(exportProject),
+  inspectArchive: vi.mocked(inspectArchive),
+  importArchive: vi.mocked(importArchive),
+  createRestorePoint: vi.mocked(createRestorePoint),
+  listRestorePoints: vi.mocked(listRestorePoints),
+  verifyRestorePoint: vi.mocked(verifyRestorePoint),
+  restoreBackup: vi.mocked(restoreBackup),
+};
+
+beforeEach(() => {
+  for (const mock of Object.values(mocked)) mock.mockReset();
+  mocked.listRestorePoints.mockResolvedValue([]);
+});
+
+function restorePoint(overrides = {}) {
+  return {
+    backup_id: 'b1', created_at: '2026-08-19T10:00:00+00:00',
+    label: '改大纲之前', filename: 'novel-os-2026-08-19-b1.db',
+    bytes: 2_400_000, sha256: 'abc', integrity_check: 'ok',
+    ...overrides,
+  };
+}
+
+function renderPanel(projectId = 'p1') {
+  const onProjectsChanged = vi.fn();
+  const rendered = render(
+    <ArchivePanel projectId={projectId} onProjectsChanged={onProjectsChanged} />,
+  );
+  return { onProjectsChanged, ...rendered };
+}
+
+describe('导出', () => {
+  it('未选项目时导出按钮置灰并说明原因', async () => {
+    renderPanel('');
+    const button = screen.getByRole('button', { name: '导出' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('title')).toBe('请先在顶栏选择项目');
+  });
+
+  it('导出成功后显示路径与条目数，并可填入导入框', async () => {
+    mocked.exportProject.mockResolvedValue({
+      path: 'D:/Novel-OS-Desktop-Data/exports/novel-os-p1.zip',
+      archive_id: 'a1', bytes: 1_500_000,
+      table_counts: { chapters: 12, bible_assets: 48 }, content_digest: 'abc',
+    });
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: '导出' }));
+
+    /*
+     * 路径同时出现在状态提示与结果块里。结果块现在是设计稿的 `.kv` 行
+     * （标签与值分在两个元素里），所以按值本身断言而不是「文件：路径」
+     * 这种拼在一起的文案——后者依赖标签与值在同一个文本节点，
+     * 换成键值行就找不到了。
+     */
+    await waitFor(() => expect(
+      screen.getAllByText('D:/Novel-OS-Desktop-Data/exports/novel-os-p1.zip').length,
+    ).toBeGreaterThanOrEqual(1));
+    expect(screen.getByText(/章节 12 条/)).toBeTruthy();
+    // 大小要能看到：导出包多大决定用户是否愿意传给别人。
+    expect(screen.getByText('1.4 MB')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '填入导入框' }));
+    const input = screen.getByPlaceholderText('导出目录内的归档文件路径') as HTMLInputElement;
+    expect(input.value).toBe('D:/Novel-OS-Desktop-Data/exports/novel-os-p1.zip');
+  });
+});
+
+describe('导入', () => {
+  it('未校验时导入按钮置灰，并说明要先校验', () => {
+    renderPanel();
+    const button = screen.getByRole('button', { name: '导入' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('title')).toBe('请先校验导入包');
+  });
+
+  it('校验后显示包内清单，再允许导入', async () => {
+    mocked.inspectArchive.mockResolvedValue({
+      manifest: {
+        format: 'novel-os-project', format_version: 1,
+        created_at: '2026-08-18T09:00:00+00:00', app_version: '0.1.0',
+        project_id: 'old', project_title: '黑焰纪', archive_id: 'a1',
+        table_counts: { chapters: 30, bible_assets: 120 },
+        content_digest: 'abc', optional_entities: [], excluded_entities: {},
+      },
+      message: '导入包校验通过；导入时将创建新项目，不会覆盖既有项目。',
+    });
+    renderPanel();
+
+    fireEvent.change(screen.getByPlaceholderText('导出目录内的归档文件路径'), {
+      target: { value: 'D:/exports/x.zip' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+
+    await waitFor(() => expect(screen.getByText('《黑焰纪》')).toBeTruthy());
+    expect(screen.getByText(/章节 30 条/)).toBeTruthy();
+    expect(screen.getByText(/不会覆盖既有项目/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: '导入' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('导入成功后刷新项目列表', async () => {
+    mocked.inspectArchive.mockResolvedValue({
+      manifest: {
+        format: 'novel-os-project', format_version: 1,
+        created_at: '2026-08-18T09:00:00+00:00', app_version: '0.1.0',
+        project_id: 'old', project_title: '黑焰纪', archive_id: 'a1',
+        table_counts: {}, content_digest: 'abc',
+        optional_entities: [], excluded_entities: {},
+      },
+      message: '导入包校验通过。',
+    });
+    mocked.importArchive.mockResolvedValue({
+      project_id: 'new', title: '黑焰纪（副本）', imported_counts: { chapters: 30 },
+    });
+    const { onProjectsChanged } = renderPanel();
+
+    fireEvent.change(screen.getByPlaceholderText('导出目录内的归档文件路径'), {
+      target: { value: 'D:/exports/x.zip' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '导入' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '导入' }));
+
+    await waitFor(() => expect(onProjectsChanged).toHaveBeenCalled());
+    expect(screen.getByText('已导入《黑焰纪（副本）》。')).toBeTruthy();
+  });
+
+  it('改了路径要重新校验，不能沿用上一次的校验结果', async () => {
+    mocked.inspectArchive.mockResolvedValue({
+      manifest: {
+        format: 'novel-os-project', format_version: 1,
+        created_at: '2026-08-18T09:00:00+00:00', app_version: '0.1.0',
+        project_id: 'old', project_title: '黑焰纪', archive_id: 'a1',
+        table_counts: {}, content_digest: 'abc',
+        optional_entities: [], excluded_entities: {},
+      },
+      message: '导入包校验通过。',
+    });
+    renderPanel();
+    const input = screen.getByPlaceholderText('导出目录内的归档文件路径');
+
+    fireEvent.change(input, { target: { value: 'D:/exports/x.zip' } });
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: '导入' }) as HTMLButtonElement).disabled).toBe(false));
+
+    // 换成另一个文件后，上一次的校验结论对它不成立。
+    fireEvent.change(input, { target: { value: 'D:/exports/y.zip' } });
+    expect((screen.getByRole('button', { name: '导入' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('校验失败时显示后端的中文原因', async () => {
+    mocked.inspectArchive.mockRejectedValue(
+      new Error('调用后端接口失败：导入文件必须位于本地导出目录。'),
+    );
+    renderPanel();
+    fireEvent.change(screen.getByPlaceholderText('导出目录内的归档文件路径'), {
+      target: { value: 'C:/somewhere/x.zip' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+
+    /*
+     * 用 getAllByRole：回收站现在也在这一屏（设计稿第三节），它读不到数据时
+     * 自己也渲染一个 alert。收窄成 getByRole 会撞在「找到多个」上，
+     * 而那时失败信息指向查询写法，不是「这条中文原因在不在」。
+     */
+    await waitFor(() => expect(
+      screen.getAllByRole('alert').map(node => node.textContent).join(' '),
+    ).toContain('必须位于本地导出目录'));
+  });
+});
+
+describe('还原点', () => {
+  it('创建还原点后刷新列表', async () => {
+    mocked.createRestorePoint.mockResolvedValue(restorePoint());
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: '新建还原点' }));
+
+    await waitFor(() => expect(mocked.createRestorePoint).toHaveBeenCalledWith('p1', '手动还原点'));
+    expect(mocked.listRestorePoints).toHaveBeenCalledTimes(2);
+  });
+
+  it('列表显示标签、大小与校验状态', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    renderPanel();
+
+    await waitFor(() => expect(screen.getByText('改大纲之前')).toBeTruthy());
+    expect(screen.getByText(/2\.3 MB/)).toBeTruthy();
+    expect(screen.getByText('已校验')).toBeTruthy();
+  });
+
+  /**
+   * 这条是本文件最重要的断言。
+   *
+   * 点一次「恢复」只应该展开确认区，不能真的恢复。
+   */
+  it('点「恢复」不立即执行，只展开确认区', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    renderPanel();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '恢复' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }));
+
+    expect(mocked.restoreBackup).not.toHaveBeenCalled();
+    // 确认区必须写清后果，而不只是问「确定吗」。
+    expect(screen.getByText(/此后的改动都会丢失/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '确认恢复' })).toBeTruthy();
+  });
+
+  it('二次确认后才真的恢复，并刷新项目列表', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    mocked.restoreBackup.mockResolvedValue({ message: '还原点已恢复，应用服务已重新连接。' });
+    // 恢复前会先自动建一个当前状态的还原点（阶段 7）。
+    mocked.createRestorePoint.mockResolvedValue({
+      ...restorePoint(), backup_id: 'safety', label: '恢复前自动备份',
+    });
+    const { onProjectsChanged } = renderPanel();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '恢复' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
+
+    await waitFor(() => expect(mocked.restoreBackup).toHaveBeenCalledWith('b1'));
+    expect(onProjectsChanged).toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByText(/应用服务已重新连接/)).toBeTruthy());
+  });
+
+  it('恢复前先建一个当前状态的还原点，顺序不能反', async () => {
+    /*
+     * 「恢复错了想回来」是很常见的第二个动作，而恢复本身不可逆——
+     * 没有这一步就回不来。顺序也钉住：反过来的话恢复已经发生，
+     * 当前状态已经没了，再建的还原点是恢复后的状态。
+     */
+    const calls: string[] = [];
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    mocked.createRestorePoint.mockImplementation(async () => {
+      calls.push('createRestorePoint');
+      return { ...restorePoint(), backup_id: 'safety', label: '恢复前自动备份' };
+    });
+    mocked.restoreBackup.mockImplementation(async () => {
+      calls.push('restoreBackup');
+      return { message: '还原点已恢复。' };
+    });
+    renderPanel();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '恢复' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }));
+    /*
+     * 「包括 Canon」在两处各出现一次：列表下方的常驻说明，与点开恢复后的
+     * 确认区。两处都该有——前者让用户在决定「要不要建还原点」时就知道后果，
+     * 后者是不可逆操作前的最后一次告知。所以这里断言确认区那一处，
+     * 不用全局 getByText。
+     */
+    const confirm = document.querySelector('.restore-confirm');
+    expect(confirm).not.toBeNull();
+    expect(confirm?.textContent).toContain('包括 Canon');
+    fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
+
+    await waitFor(() => expect(calls).toEqual(['createRestorePoint', 'restoreBackup']));
+    // 并且要告诉用户那个自动备份叫什么，否则他不知道从哪回来。
+    await waitFor(() => expect(screen.getByText(/恢复前自动备份/)).toBeTruthy());
+  });
+
+  it('确认区可以取消，取消后不执行', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    renderPanel();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '恢复' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }));
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+
+    expect(mocked.restoreBackup).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '确认恢复' })).toBeNull();
+  });
+
+  it('校验按钮单独可用，不需要确认', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    mocked.verifyRestorePoint.mockResolvedValue({ backup_id: 'b1', integrity_check: 'ok' });
+    renderPanel();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '校验' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '校验' }));
+
+    await waitFor(() => expect(mocked.verifyRestorePoint).toHaveBeenCalledWith('b1'));
+  });
+
+  it('读取还原点列表失败时给出重试', async () => {
+    mocked.listRestorePoints.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    renderPanel();
+    // 同上：回收站也可能渲染 alert，所以取全部再拼起来找。
+    await waitFor(() => expect(
+      screen.getAllByRole('alert').map(node => node.textContent).join(' '),
+    ).toContain('HTTP 503'));
+    // 读不到列表时必须劝阻在这个状态下还原——无法确认要还原到哪一个。
+    expect(screen.getByText(/不要在这个状态下执行还原/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+});

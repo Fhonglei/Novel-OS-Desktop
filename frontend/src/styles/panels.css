@@ -1,0 +1,1690 @@
+/*
+ * 面板内部的通用件：审校意见、章节向导、Prompt 编辑器、归档面板等
+ * 覆盖层里复用的小结构。
+ *
+ * 这些界面本身不重做（本轮只把它们从中栏标签移进覆盖层），
+ * 但它们原先依赖的类名要在新令牌下继续可用。
+ */
+
+.panel-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+
+.panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+/* 审校意见一条。严重度靠形状加颜色双编码。 */
+.finding-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--s2);
+  border-left: 2px solid var(--border);
+  background: var(--panel-2);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  font-size: 11.5px;
+}
+
+.finding-item.is-blocker { border-left-color: var(--down); }
+.finding-item.is-major { border-left-color: var(--warn); }
+.finding-item.is-minor { border-left-color: var(--ink-3); }
+
+.finding-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+}
+
+.finding-quote {
+  padding: var(--s1) var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--input);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+/* 修订对照的旧文与新文标记。 */
+mark.mark-old {
+  background: var(--down-soft);
+  color: var(--ink-1);
+  text-decoration: line-through;
+}
+
+mark.mark-new {
+  background: var(--up-soft);
+  color: var(--ink-1);
+}
+
+/*
+ * 向导步骤条的外层容器。
+ *
+ * 这里原先还有一组 `.step-pill`（三个规则），但没有任何组件用它——
+ * 向导实际渲染的是 `.step-chip`，而那个类当时没有样式。也就是说样式表里
+ * 有一套完整的步骤条样式，屏幕上却是裸按钮。已删掉死样式，
+ * `.step-chip` 的实现在 overlay.css（向导只在覆盖层出现）。
+ */
+.step-rail {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2) 0;
+}
+
+/*
+ * 审校问题分组。向导步骤 6 与右坞审阅面板共用。
+ *
+ * 此前无定义：分组标题（severity）与问题条目一个字号一个颜色，
+ * 「严重」「中等」两组问题在屏幕上连不成层级。
+ */
+.finding-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  margin: var(--s2) 0;
+}
+
+.finding-group h4 {
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+
+.finding-row {
+  padding: 5px 9px;
+  border-left: 2px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-1);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/*
+ * 一条审校意见的内部结构（FindingItem）。
+ *
+ * 严重度**不靠颜色单独承载**：blocker / major / minor 各有中文标签
+ * （「阻塞」「重要」「次要」），颜色只是加速定位。这三档的区别决定用户先
+ * 处理哪一条——blocker 会挡住提交——所以灰度下也必须读得出来。
+ */
+.finding-row.severity-blocker { border-left-color: var(--down); }
+.finding-row.severity-major { border-left-color: var(--warn); }
+.finding-row.severity-minor { border-left-color: var(--ink-3); }
+
+.finding-severity {
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  background: var(--panel-3);
+  color: var(--ink-2);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.finding-severity.severity-blocker { background: var(--down-soft); color: var(--down); }
+.finding-severity.severity-major { background: var(--warn-soft); color: var(--warn); }
+
+/* ============================================================================
+ * 章节维度状态矩阵（J-a）
+ *
+ * ## 三种格子必须一眼分得出
+ *
+ * 有数字（查过、有问题）/ `·`（查过、没问题）/ `—` 灰（**没查过**）。
+ * 第三种少了或者看起来和第二种一样，界面就会把「没查」显示成「没问题」——
+ * 那是凭空捏造的结论。所以「没查过」除了换字符还压低不透明度并去掉边框，
+ * 两重编码。
+ *
+ * ## 为什么放在右坞底部而不是做成大面板
+ *
+ * 它是 findings 的索引，不是第二份意见列表。右坞 356px 宽，8 列 × 3 行的表格
+ * 挤得下的前提是格子只放数字——所以列名用两字中文、数字用等宽。
+ * ========================================================================= */
+
+.finding-matrix {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: var(--s2);
+  font-size: 11px;
+  table-layout: fixed;
+}
+
+.finding-matrix th,
+.finding-matrix td {
+  padding: 2px 1px;
+  text-align: center;
+}
+
+/* 表头的行列名靠 --ink-2：矩阵在 panel 底上，ink-3 在这里够但没必要压那么暗。 */
+.matrix-corner {
+  width: 2.6em;
+}
+
+.matrix-col {
+  color: var(--ink-2);
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* 整列没查过时列名也压暗，让「这一列没数据」在表头就看得出来。 */
+.matrix-col.is-unchecked {
+  color: var(--ink-3);
+  font-weight: 400;
+}
+
+.matrix-row-head {
+  color: var(--ink-2);
+  font-size: 10px;
+  font-weight: 500;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.matrix-row-head.severity-blocker { color: var(--down); }
+.matrix-row-head.severity-major { color: var(--warn); }
+
+.matrix-cell {
+  border: 1px solid var(--border);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 查过、没问题：安静的点。有边框——它是一个「有结论」的格子。 */
+.matrix-cell.is-clean {
+  color: var(--ink-3);
+}
+
+/*
+ * 没查过：去掉边框 + 压暗。
+ *
+ * 去边框是关键的那一半——有边框的空格看起来像「这里有个结论是零」，
+ * 没边框看起来像「这里没有格子」，后者才是实情。
+ */
+.matrix-cell.is-unchecked {
+  border-color: transparent;
+  color: var(--ink-3);
+  opacity: .55;
+}
+
+.matrix-count {
+  min-width: 100%;
+  min-height: 20px;
+  padding: 0 2px;
+  border-color: transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-1);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.matrix-count:hover:not(:disabled) { background: var(--panel-2); }
+
+.matrix-count.severity-blocker { color: var(--down); }
+.matrix-count.severity-major { color: var(--warn); }
+
+.matrix-count.is-picked {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 「平」标记。比数字小一档，它是限定语不是主信息。 */
+.matrix-kind {
+  display: block;
+  color: var(--ink-2);
+  font-size: 8.5px;
+  font-weight: 400;
+}
+
+/*
+ * 图例。三种格子看起来只差一个字符，不解释用户分不出来。
+ * 换行排列而不是一行挤三项：右坞 356px，三项一行会溢出。
+ */
+.matrix-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--s2);
+  margin-bottom: var(--s2);
+  color: var(--ink-2);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.matrix-legend .is-unchecked { opacity: .7; }
+
+.matrix-detail {
+  padding-top: var(--s2);
+  border-top: 1px solid var(--border);
+}
+
+.matrix-detail-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin-bottom: var(--s1);
+  color: var(--ink-1);
+  font-size: 11.5px;
+}
+
+.matrix-detail-head strong { flex: 1; }
+
+.finding-category {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.finding-desc {
+  margin-top: 2px;
+  color: var(--ink-1);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/*
+ * 依据与建议默认收起（见 FindingItem.tsx 文件头：七个面板同屏时全展开会把
+ * 右栏挤成一堵墙）。展开后缩进并压暗，与结论区分。
+ */
+.finding-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: var(--s1);
+  padding-left: var(--s2);
+  border-left: 1px solid var(--border);
+}
+
+.finding-evidence,
+.finding-suggestion {
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 建议是「可以怎么做」，比依据更该被读到。 */
+.finding-suggestion { color: var(--ink-1); }
+
+/*
+ * 任务元信息行。运行日志的任务列表与向导共用。
+ *
+ * 三段「标签 + 值」并排。值用 <b> 承载，所以由这里给它等宽数字——
+ * 任务 id 与状态在刷新时长度会变，不等宽会让整行左右跳动。
+ */
+.job-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3);
+  padding: 6px 10px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.job-line b {
+  color: var(--ink-1);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* 数据表。数字右对齐等宽，文本左对齐（product-ui.md §2）。 */
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.data-table th {
+  padding: var(--s1) var(--s2);
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.data-table td {
+  padding: 4px var(--s2);
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-2);
+}
+
+.data-table .num-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.data-table tbody tr:hover { background: var(--panel-2); }
+
+/* 折叠区。用于覆盖层里的次要分组，不用于左栏导航。 */
+.disclosure > summary {
+  padding: var(--s1) 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.disclosure > summary::marker { color: var(--ink-3); }
+
+/* 一行两列的键值对，用于详情展示。 */
+.kv {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 3px var(--s2);
+  font-size: 11.5px;
+}
+
+.kv dt { color: var(--ink-3); font-size: 10.5px; }
+.kv dd { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
+
+/* 云端传输告知这类必须显式同意的块。 */
+.consent-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--warn);
+  border-radius: var(--r);
+  background: var(--warn-soft);
+  font-size: 11.5px;
+}
+
+/*
+ * 界面操作日志条目（控制台覆盖层的「运行日志」分区）。
+ *
+ * ## 为什么要限定在 .console-log 里
+ *
+ * `.log-row` 这个类名有两个来源：这里的界面操作日志（时刻 · 级别 · 消息），
+ * 与 dock.css 里创作日志的时间线（时刻 · 状态符号 · Agent 与耗时）。
+ * 两者结构不同，而 panels.css 在 global.css 里排在 dock.css 之后——
+ * 同特异度下后者胜出，于是创作日志被套上了这里的三列栅格与等宽小字，
+ * 时间轴对齐全乱。这类冲突不会报错，只会让人以为「样式没写对」。
+ *
+ * 所以两边都限定到各自的容器：这里是 `.console-log`，那边是 `.log-list`。
+ */
+.console-log .log-row {
+  display: grid;
+  grid-template-columns: 62px 44px minmax(0, 1fr);
+  gap: var(--s2);
+  padding: 2px 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.console-log .log-time { color: var(--ink-3); }
+.console-log .log-level { color: var(--ink-3); }
+.console-log .log-row.is-warn .log-level { color: var(--warn); }
+.console-log .log-row.is-error .log-level { color: var(--down); }
+.console-log .log-message { color: var(--ink-2); overflow-wrap: anywhere; }
+
+/* ============================================================================
+ * 只读面板的外壳与内容（inspector）
+ *
+ * 七块面板（Findings / 三视角 / AI 味 / 伏笔 / 叙事线 / 上下文来源 /
+ * 故事健康）共用 `PanelShell`，右坞审阅模式与归档面板都靠它分块。
+ * 此前 `.inspector-block` 没有定义，于是标题、提示、列表全在同一个视觉
+ * 平面上流下来，读不出「这是一块」。
+ * ========================================================================= */
+
+.inspector-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s2) 0;
+}
+
+.inspector-block > h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+/* 面板与侧栏的小标题。分组靠它和间距，不靠边框。 */
+.pane-title,
+.rail-title {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .06em;
+}
+
+.rail-title { padding-top: var(--s1); }
+
+/*
+ * 计数类圆角标签。
+ *
+ * 与 `.tag` 的分工：`.tag` 是分类标记（「可自动修复」「redline」），
+ * 这个是**限定词**（「未运行」「降级运行」「截断 3」「不完整」）——
+ * 它修饰旁边那个数字的可信度，所以更小、更安静，但不能没有。
+ */
+.round-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------- 三视角审校 */
+
+.review-perspective {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s2) 0;
+  border-top: 1px solid var(--border);
+}
+
+.review-perspective:first-of-type { border-top: 0; }
+
+.review-perspective-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.review-perspective-label {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* ---------------------------------------------- 伏笔提醒 */
+
+.foreshadow-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.foreshadow-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+}
+
+/*
+ * 已过期的伏笔整条上警示色。
+ *
+ * 规格 24.3 把伏笔到期回收列为本产品差异点：它是**需要用户做决定**的事，
+ * 不是需要用户去翻的事。排在最前还不够，还要在一列里能被扫到。
+ */
+.foreshadow-list .is-overdue {
+  padding: var(--s2);
+  border-left: 2px solid var(--warn);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--warn-soft);
+}
+
+/* ---------------------------------------------- 叙事线停滞 */
+
+/* 停滞告警带建议动作，与「推进中」的普通条目分开（规格 12.3）。 */
+.stall-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: var(--s2);
+  padding: var(--s2);
+  border-left: 2px solid var(--warn);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--warn-soft);
+}
+
+/* ---------------------------------------------- 上下文来源 */
+
+/*
+ * 十类来源逐行列出，含计数为 0 的。
+ *
+ * 四列：类目 · 段数 · token · 截断标记。定宽让数字列对齐——这一屏的用途
+ * 是回答「为什么这次上下文只有 8000 token」，对不齐就没法比。
+ */
+.source-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.source-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 52px 68px auto;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 2px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+
+.source-list li:last-child { border-bottom: 0; }
+
+/*
+ * 未注入的那几行压暗但**不隐藏**：用户要能看出「语义检索这次没启用」，
+ * 而不是以为这一类不存在。
+ */
+.source-list .is-absent { opacity: .55; }
+
+.source-label {
+  min-width: 0;
+  color: var(--ink-2);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.source-count,
+.source-tokens {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* ---------------------------------------------- 故事健康 */
+
+/* 待处理项在计数网格之前：它们是待办，网格是背景资料。 */
+.attention-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s2);
+  border-left: 2px solid var(--accent);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: var(--s2);
+  margin: 0;
+}
+
+.health-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.health-grid dt {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.health-grid dd {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.metric-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.metric-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: 2px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.metric-list li:last-child { border-bottom: 0; }
+
+/* ============================================================================
+ * Canon 变更确认
+ *
+ * 这一屏此前十六个类名全部没有样式：待写入的事实变更、冲突、闭环任务三块
+ * 平铺成一片文字，勾选框和「旧值 → 新值」混在一起。而这是本产品唯一的
+ * Canon 写入口（原则 11），看不清就等于让用户盲签。
+ * ========================================================================= */
+
+.canon-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+/*
+ * 「草稿不是事实」的说明块（最高原则 13）。
+ *
+ * 用强调色而非警示色：它不是警告，是这一屏的前提。放在最上面常驻，
+ * 因为「正文写好了 ≠ 设定变了」是用户最容易搞错的一件事。
+ */
+.canon-gate-note {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r);
+  background: var(--accent-soft);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.canon-gate-note b { color: var(--accent); }
+
+/* 计数条：提议数 / 已选数 / 未处理冲突数 / 草稿指纹。 */
+.canon-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s4);
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 未处理冲突用警示色：它是「等你处理」，不是一个中性统计量。 */
+.canon-bulk-warn { color: var(--warn); font-weight: 600; }
+
+/* 草稿指纹等宽——它是要比对的标识符。 */
+.canon-bulk-hash {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.canon-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+/* ------------------------------------------------ 提案卡 */
+
+.canon-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+/*
+ * 有冲突的提案不可勾选（后端也不会提交它）。
+ *
+ * 用警示色而不是只把复选框置灰：置灰的复选框看起来像「已经处理过」，
+ * 而这一条是**还没解决的冲突**，需要用户去标记「有意为之」才动得了。
+ */
+.canon-card.is-conflict { border-color: var(--warn-line); }
+.canon-card.is-conflict .canon-card-h { background: var(--warn-soft); }
+
+.canon-card-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: 7px var(--s3);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.canon-check {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: var(--s2);
+  min-width: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+}
+
+.canon-check input { flex: none; margin: 2px 0 0; }
+
+.canon-who { font-weight: 600; overflow-wrap: anywhere; }
+
+.canon-kind, .canon-status {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+/*
+ * 四种 Canon 状态的配色。
+ *
+ * 待确认走强调色（=等你处理），已确认走中性绿，已拒绝走中性灰。
+ * 刻意不给「已确认」用醒目色：它是已完成项，抢视线只会盖住待办的那些。
+ */
+.canon-status.is-candidate,
+.canon-status.is-proposed {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.canon-status.is-confirmed,
+.canon-status.is-applied { color: var(--up); }
+
+.canon-status.is-rejected { color: var(--ink-3); text-decoration: line-through; }
+
+.canon-conflict-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.canon-card-b {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+}
+
+/*
+ * 修改前 / 修改后并排。
+ *
+ * 用户要判断的就是「这个变更对不对」，而那个判断需要同时看到两个值。
+ * 此前它们挤在一行里用箭头连接，长值一换行就分不清哪个是旧的。
+ */
+.canon-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s2);
+}
+
+@media (max-width: 720px) {
+  .canon-pair { grid-template-columns: 1fr; }
+}
+
+.canon-col { min-width: 0; }
+
+.canon-col-label {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--ink-3);
+  font-size: 10px;
+  letter-spacing: .03em;
+}
+
+/*
+ * 值块的三重编码：颜色 + 左侧色条 + 上面那句「修改前 / 修改后」的文字标签。
+ * 只靠红绿两种颜色在灰度与色盲下完全读不出（product-ui.md §9）。
+ */
+.canon-val {
+  padding: 6px var(--s2);
+  border-left: 2px solid var(--border);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--panel-2);
+  font-size: 11.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.canon-val.is-before {
+  border-left-color: var(--down);
+  color: var(--ink-2);
+}
+
+.canon-val.is-after {
+  border-left-color: var(--up);
+  color: var(--ink-1);
+}
+
+.canon-why {
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.canon-resolved { color: var(--ink-3); }
+
+.canon-src {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+/* 冲突项的处理出口。摆在卡片底部，与内容之间有分隔线。 */
+.canon-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+/* ------------------------------------------------ 底栏与分节 */
+
+/*
+ * 写入路径与提交按钮同一行：点之前就能看到「会发生什么」。
+ * 被挡住的原因也在这里，不藏进 tooltip——tooltip 在触屏上根本出不来。
+ */
+.canon-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--border);
+}
+
+.canon-foot-path {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.canon-foot-blocked {
+  flex: 1;
+  min-width: 200px;
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.canon-foot .btn-primary { margin-left: auto; }
+
+.canon-conflicts,
+.canon-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--border);
+}
+
+.canon-conflicts h3,
+.canon-tasks h3 {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.conflict-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: var(--s2);
+  border-left: 2px solid var(--warn);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--warn-soft);
+  font-size: 11.5px;
+}
+
+.conflict-row > div { flex: 1; min-width: 0; }
+.conflict-row strong { color: var(--ink-1); font-size: 12px; }
+
+/* --------------------------------- 提交后闭环任务 */
+
+.task-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.task-row:last-child { border-bottom: 0; }
+
+/*
+ * 任务状态。四态各自的下一步动作不同，所以颜色也分开：
+ * failed 要重试，pending 等触发，completed 已经结束。
+ *
+ * 状态类名由 `task-${task.status}` 拼出，静态分析取不到完整名字
+ * （样式覆盖守卫把它归为 dynamic），所以这几个变体在这里显式列全。
+ */
+.task-status {
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  background: var(--panel-3);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.task-status.task-failed { background: var(--down-soft); color: var(--down); }
+.task-status.task-pending { background: var(--warn-soft); color: var(--warn); }
+.task-status.task-completed { background: var(--up-soft); color: var(--up); }
+
+/* 失败原因铺满整行，不挤在状态标签后面。 */
+.task-error {
+  flex: 1 0 100%;
+  color: var(--down);
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* ============================================================================
+ * 导出 / 导入 / 还原点（ArchivePanel）
+ * ========================================================================= */
+
+.archive-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.archive-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+/* 一次操作的结果（导出到哪、包里有什么）。给底色，与说明文字区分。 */
+.archive-result {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  font-size: 11.5px;
+}
+
+.backup-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.backup-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+.backup-head {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+}
+
+/*
+ * 恢复还原点的二次确认。
+ *
+ * 整块红并把警告排在按钮**之前**：这是这一屏唯一不可逆的操作，
+ * 会用备份整体替换当前数据库。不用 window.confirm——那个弹窗会把
+ * 「这个还原点是什么时候的、多大、校验过没有」挡在后面。
+ */
+.restore-confirm {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--down);
+  border-radius: var(--r-sm);
+  background: var(--down-soft);
+}
+
+/* ============================================================================
+ * Phase 8 的修订补丁与蒸馏结果
+ * ========================================================================= */
+
+.patch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  margin-top: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  font-size: 11.5px;
+}
+
+.patch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.patch-head strong { color: var(--ink-1); font-size: 11.5px; }
+
+/*
+ * 原文与替换文本。
+ *
+ * 两个 `<mark>` 必须长得不一样，而且不能只靠颜色：这里是「删掉这段、
+ * 换成那段」的唯一呈现，读错方向就等于确认了一个反向的修改。
+ * 与版本对比、Canon 变更用同一套删除线 / 下划线编码。
+ */
+.patch mark {
+  background: var(--down-soft);
+  color: var(--ink-1);
+  text-decoration: line-through;
+}
+
+.patch mark.replacement {
+  background: var(--up-soft);
+  text-decoration: underline;
+}
+
+/* StyleProfile 蒸馏结果。统计值，不是评价。 */
+.result {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: var(--s2);
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  font-size: 11.5px;
+}
+
+.result strong { color: var(--ink-1); }
+
+/* ============================================================================
+ * 修订记录（交接文档阶段 4a，mockup #scrPatches）
+ *
+ * 两栏而不是三栏：mockup 右栏是 Canon 状态与 Findings 汇总，而那两块的数据
+ * 分别属于 Canon 确认页与审阅坞——在这里再画一份会出现两个口径。
+ * 需要看 Canon 状态就去 Canon 确认页，那里是唯一的写入口。
+ * ========================================================================= */
+
+.rv-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 240px) minmax(0, 1fr);
+  gap: var(--s4);
+  min-height: 0;
+}
+
+@media (max-width: 900px) {
+  .rv-wrap { grid-template-columns: 1fr; }
+}
+
+.rv-left {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  min-width: 0;
+}
+
+.rv-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+
+.rv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rv-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  width: 100%;
+  padding: 6px var(--s2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.rv-item:hover { background: var(--panel-2); }
+
+.rv-item.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+/*
+ * 状态点。颜色是次要线索——主要线索是它右边那行「AI 建议 · 待你决定」。
+ * 待决定的走强调色（=等你处理），其余走灰调，与全局的 --needs / --auto 分工一致。
+ */
+.rv-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--auto);
+}
+
+.rv-dot.is-pending { background: var(--needs); }
+.rv-dot.is-applied { background: var(--up); }
+.rv-dot.is-rejected { background: var(--ink-3); }
+.rv-dot.is-stale { background: var(--warn); }
+
+.rv-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: 11.5px;
+}
+
+.rv-item-text b { color: var(--ink-1); font-weight: 600; }
+
+/* Finding id 常驻显示：一条修订必定对应一条审校意见。等宽好比对。 */
+.rv-item-finding {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+
+.rv-item-text time {
+  color: var(--ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rv-mid { min-width: 0; }
+
+.rv-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+.rv-detail-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.rv-detail-h h3 {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.rv-status {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  color: var(--ink-2);
+  font-size: 10px;
+}
+
+.rv-status.is-pending {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rv-status.is-applied { color: var(--up); }
+.rv-status.is-rejected { color: var(--ink-3); }
+.rv-status.is-stale { border-color: var(--warn-line); color: var(--warn); }
+
+/*
+ * 「无 Canon 变更」是四种 Canon 措辞之一。
+ * 刻意做成中性灰而非绿色：它不是「成功」，是「这件事不涉及 Canon」。
+ */
+.rv-canon-none {
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px dashed var(--border);
+  border-radius: var(--r-sm);
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+/* 针对的审校意见。用强调色边框——它是这条修订存在的理由。 */
+.rv-finding {
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r);
+  background: var(--accent-soft);
+}
+
+.rv-finding h4 {
+  margin: 0 0 5px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.rv-finding p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.rv-kv {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+  margin-top: 6px;
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.rv-kv strong { color: var(--ink-2); font-weight: 500; overflow-wrap: anywhere; }
+
+/* ------------------------------------------------ 补丁 diff（三重编码） */
+
+/*
+ * 颜色 + 符号 + 文字标签。三个都要有：
+ * 只靠红绿在灰度打印与色觉障碍下完全读不出，只靠符号在小字号下容易漏看，
+ * 只靠文字标签则扫读时慢。三重叠加后任何一条通道失效都还剩两条。
+ */
+.dv {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.dv-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: 7px var(--s3);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--ink-1);
+  font-size: 11.5px;
+}
+
+.dv-loc {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dv-l {
+  display: grid;
+  grid-template-columns: 16px 34px minmax(0, 1fr);
+  gap: var(--s2);
+  align-items: baseline;
+  padding: 7px var(--s3);
+  border-bottom: 1px solid var(--border);
+}
+
+.dv-l:last-child { border-bottom: 0; }
+
+.dv-sign {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.dv-kind {
+  color: var(--ink-3);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.dv-tx {
+  color: var(--ink-1);
+  font-size: 12px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+
+.dv-l.is-del { background: var(--down-soft); }
+.dv-l.is-del .dv-sign, .dv-l.is-del .dv-kind { color: var(--down); }
+/* del 元素默认带删除线，这里保留它——那是第四条通道，语义标签本身。 */
+.dv-l.is-del .dv-tx { color: var(--ink-2); text-decoration: line-through; }
+
+.dv-l.is-add { background: var(--up-soft); }
+.dv-l.is-add .dv-sign, .dv-l.is-add .dv-kind { color: var(--up); }
+.dv-l.is-add .dv-tx { text-decoration: underline; }
+
+.dv-l.is-ctx { background: transparent; }
+
+.dv-f {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.dv-f-note {
+  flex: 1;
+  min-width: 160px;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+/*
+ * 「两件事要分开看」的说明块。
+ *
+ * 不能省：用户点完「应用」之后若以为设定也跟着变了，会在后面几十章里
+ * 按错误的设定继续写，而那时已经很难查了。
+ */
+.rv-note {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border-left: 2px solid var(--accent);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.75;
+}
+
+.rv-note b { color: var(--ink-1); }
+
+/* ============================================================================
+ * 文风档案（交接文档阶段 7，mockup #scrStyle）
+ * ========================================================================= */
+
+.style-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+/*
+ * 样本来源规矩。不可收起——它是这一页唯一真正重要的约束，
+ * 而它的后果（文风自我强化，越写越像 AI）要几十章之后才显现。
+ */
+.style-rule {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r);
+  background: var(--warn-soft);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.style-rule b { color: var(--warn); }
+
+.style-facts,
+.style-distill {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+
+.style-facts-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.style-facts-h h4,
+.style-distill h4 {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.style-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+}
+
+/*
+ * 每行「指标 · 值 · 一句解释」。
+ * 解释不能省：`show_vs_tell: 0.62` 单独摆着，用户没法判断这个数是高了还是低了。
+ */
+.style-row {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: var(--s2);
+  align-items: baseline;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.style-row:last-child { border-bottom: 0; }
+
+.style-row dt {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.style-row dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  margin: 0;
+}
+
+.style-row dd b {
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.style-row-note {
+  color: var(--ink-3);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.style-distill textarea {
+  width: 100%;
+  font-family: var(--prose-sans);
+  font-size: 12px;
+  line-height: 1.8;
+  resize: vertical;
+}
+
+/* ============================================================================
+ * Prompt 编辑器（交接文档阶段 7，规格第 28 章）
+ * ========================================================================= */
+
+.prompts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+/* 「新建版本不是原地改」的说明。用强调色：它是这一页的操作前提。 */
+.prompts-rule {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r);
+  background: var(--accent-soft);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.prompts-rule b { color: var(--accent); }
+
+.prompts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+
+.prompts-versions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+
+.prompts-version {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+/* 当前版本与「正在看的版本」是两件事，各有各的标记。 */
+.prompts-version.is-current { border-color: var(--accent-line); color: var(--accent); }
+.prompts-version.is-open { background: var(--accent-soft); color: var(--ink-1); }
+
+.prompts textarea {
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.7;
+  resize: vertical;
+}
+
+.prompts-check {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+.prompts-check h4 {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.prompts-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/*
+ * 五段各一行。在与不在用符号加颜色双编码——只靠颜色的话
+ * 灰度下看不出哪一段缺了。
+ */
+.prompts-sections li {
+  display: grid;
+  grid-template-columns: 14px 78px minmax(0, 1fr);
+  gap: var(--s2);
+  align-items: baseline;
+  font-size: 11px;
+}
+
+.prompts-section-mark {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  text-align: center;
+}
+
+.prompts-sections li.is-present .prompts-section-mark { color: var(--up); }
+.prompts-sections li.is-missing .prompts-section-mark { color: var(--warn); }
+
+.prompts-section-name {
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.prompts-sections li.is-missing .prompts-section-name { color: var(--warn); }
+
+.prompts-section-why {
+  color: var(--ink-3);
+  line-height: 1.55;
+}
+
+/*
+ * 硬编码告警（规格 28.5）。
+ * 用错误色而非警示色：Key 进 Prompt 会被发给上游，这是安全问题不是风格问题。
+ */
+.prompts-forbidden {
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--down);
+  border-radius: var(--r);
+  background: var(--down-soft);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.prompts-forbidden strong { color: var(--down); }
+
+.prompts-forbidden ul {
+  margin: var(--s1) 0 0;
+  padding-left: var(--s4);
+}
+
+.prompts-forbidden b { color: var(--ink-1); }
+
+.prompts-save {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--s2);
+}

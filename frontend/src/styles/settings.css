@@ -1,0 +1,1611 @@
+/*
+ * 模型设置。
+ *
+ * ## 为什么从七步向导改成两栏常驻页
+ *
+ * Provider 管理是会反复回来改一个字段的常驻页面，不是一次性流程。
+ * 没人愿意为改一个模型走完 1 到 7。workflow-ui.md §1 也写明：
+ * 七步向导是设计失败而不是周全，超过 4–5 步就该收成单页分节。
+ *
+ * 左边 Provider 列表，右边选中项的模型与连接测试。
+ * 槽位绑定单独成页——「连接账号」和「给角色分配模型」是两件事。
+ *
+ * ## 本轮补齐了整块外壳
+ *
+ * 改版前这一屏渲染的 `settings-backdrop` / `settings-panel` /
+ * `settings-header` / `settings-scroll` / `settings-actionbar` 在样式表里
+ * **一个都不存在**：它自称 `role="dialog" aria-modal="true"`，屏幕上却是
+ * 一叠贴着页面左上角的流式 div，背后的手稿仍然可见可点。同批缺失的还有
+ * 每一页共用的 `section-card` 那一组（七个页面的分段卡）与 `form-grid`
+ * （三处表单的两列栅格）。
+ *
+ * 同时删掉了一批已经没有组件在用的死样式：`.settings-shell` /
+ * `.settings-nav` / `.settings-body` / `.settings-section` 是分页改版前的
+ * 两栏骨架，`.url-preview` / `.slot-bulk` / `.slot-row` / `.model-identity` /
+ * `.row-remove` / `.check-mark` 各自对应一个已经改掉的结构。留着它们的坏处
+ * 不只是体积：读样式表的人会以为屏幕上有这些东西。
+ */
+
+/* ------------------------------------------------ 模态外壳 */
+
+/*
+ * 模型设置是**全屏模态**，不是页面里的一段。
+ *
+ * 它自己带 `role="dialog" aria-modal="true"`（所以 OverlayRouter 刻意不把它
+ * 套进 OverlayHost，避免两层嵌套的 aria-modal 被读出两个对话框）。既然声明
+ * 了 modal，就必须真的挡住背后的手稿——否则辅助技术说「这是模态」而视觉上
+ * 用户还能看到并点到下面的正文，两种通道给出的信息互相矛盾。
+ */
+/*
+ * 模型配置是**整页**，与其余覆盖层同一形态（设计稿 `.screen`）。
+ *
+ * 之前是 1180px 居中面板。设计稿这一页要放：左八项导航 + 就绪自检条 +
+ * 三张模型卡横排 + 嵌入模型流程图，1180px 里三张卡挤成三条。
+ * 顶栏保留可见——覆盖层是「换一块工作区」，不是「弹出一个东西」。
+ */
+.settings-backdrop {
+  position: fixed;
+  inset: var(--nav-h) 0 0;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  background: var(--ac-bg);
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--ac-bg);
+  overflow: hidden;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s3);
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-title {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* 滚动只发生在这一层：头部与底部动作条必须钉住，否则「完成」会滚出屏幕。 */
+.settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.settings-column {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  min-width: 0;
+  padding: var(--s4);
+}
+
+/*
+ * 表单列限宽：字段拉到 1400px 就填不动了，眼睛丢失标签与输入的关联。
+ * 但表格类内容（调用统计的按 Agent 表）需要宽度，所以限的是内容区的
+ * 最大宽度而不是每张卡——卡自己在这个宽度内铺满。
+ */
+.settings-wide { max-width: 860px; }
+
+.settings-actionbar {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s3);
+  border-top: 1px solid var(--border);
+}
+
+/* ------------------------------------------------ 分段卡 */
+
+/*
+ * 每一页由若干 `section-card` 组成。七个页面共用这一组。
+ *
+ * 做成卡片而不是平铺加标题：一页上有「模型列表」「添加模型」「连接测试」
+ * 三段时，没有边界的话读不出某个输入框属于哪一段——而那正好是上一轮
+ * 503 故障的一半来源（用户以为在配 A，实际改的是 B）。
+ */
+.section-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+}
+
+/* 标题占满一行，说明文字另起一行铺满整宽。 */
+.section-head h3 { flex: 1; min-width: 0; }
+.section-head .section-desc { flex: 0 0 100%; }
+
+/*
+ * 步骤序号。配置检查那张卡用 ✓ 代替数字。
+ *
+ * 紫底紫字，用 --accent 而不是 --accent-brand：soft 底合成后 --accent-brand
+ * 连图形阈值都不到（见 tokens.css）。
+ */
+.section-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.section-desc {
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.section-desc code {
+  padding: 0 3px;
+  border-radius: var(--r-sm);
+  background: var(--input);
+  color: var(--ink-2);
+  font-size: 10.5px;
+}
+
+.section-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  min-width: 0;
+}
+
+/*
+ * 两列表单栅格。三处在用（Provider、模型、CraftReference）。
+ *
+ * `auto-fit` 而不是写死两列：窄窗口下自动落到一列，字段不会挤成
+ * 输进去看不全的窄条。跨列的行由组件用 `grid-column: 1 / -1` 指定。
+ */
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--s2) var(--s3);
+  align-items: end;
+}
+
+.form-grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+/* ------------------------------------------------ Provider 列表 */
+
+.provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+/*
+ * 「当前操作对象 / 选中并操作」是同一控件的两个状态——卡片高亮就够了，
+ * 不需要两个控件。
+ */
+.provider-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.provider-card.is-selected { border-color: var(--accent); }
+
+.provider-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--s2);
+}
+
+.provider-ident {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.provider-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+/*
+ * Base URL 用等宽字并整串显示，不省略中间。
+ *
+ * 「两边都带 /v1 会拼出 /v1/v1/messages」是本项目最高频的误诊来源
+ * （规格 25.1.1）。截断这一串等于把唯一的线索藏起来。
+ */
+.provider-url {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.provider-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+
+/*
+ * 凭据与测试结果的事实行。三段并排，`<b>` 承载值。
+ *
+ * 这里给的是**值**而不是「已配置」：用户要能不点开就核对尾四位、
+ * 启用了几个模型、最近一次测试是什么时候。
+ */
+.provider-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1) var(--s4);
+  padding-top: var(--s1);
+  border-top: 1px solid var(--border);
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.provider-facts b {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* provider_type 是枚举值，等宽显示，与显示名区分开。 */
+.tag-mono {
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/* ------------------------------------------------ 模型行 */
+
+/*
+ * 一个 Key 挂多个模型，每个独立启停。
+ * 两列：左边身份（显示名 + 标签 + wire ID），右边开关与删除。
+ */
+.model-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2) 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.model-row:last-child { border-bottom: 0; }
+
+/*
+ * 停用的模型压暗但完整可读。
+ *
+ * 不隐藏也不折叠：停用的模型不参与绑定与解析，用户需要看得见它还在，
+ * 否则会以为自己删过了，然后再加一条重复的。
+ */
+.model-row.is-off { opacity: .6; }
+
+.model-row-main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.model-row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+  color: var(--ink-1);
+  font-size: 12px;
+}
+
+.model-row-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--s2);
+}
+
+/*
+ * wire ID 用等宽字，它是发给上游的标识符。
+ * 不截断：这一串要逐字符和服务商文档比对。
+ */
+.model-wire {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+/* 「列表选取」是正常情况，给中性绿；「手填 ID」走 .tag-warn。 */
+.tag-ok {
+  border-color: transparent;
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+/* ------------------------------------------------ 启停开关 */
+
+/*
+ * 真的 `<input type="checkbox">` 加一条轨道。
+ *
+ * 复选框本体不能 `display:none`——那会让它从 tab 序列里消失，键盘用户
+ * 再也无法启停模型（规格 18.6 焦点可见与键盘可达）。所以用绝对定位加
+ * 零透明度盖在轨道上：仍可聚焦、仍能被读屏读出 `aria-label`，
+ * 焦点环画在轨道上。
+ */
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+.switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+/*
+ * 轨道的轮廓用 --ink-3 描边，不用 --panel-3 填充也不用 --border-strong。
+ *
+ * 实算：--panel-3 压在 --panel-2 上只有 1.14:1，--border-strong 合成后
+ * 1.70:1，两者都低于图形与控件边界的 3:1 阈值——也就是说停用态的开关在卡片
+ * 上几乎看不见，用户找不到这个控件在哪。--ink-3 描边是 4.82:1。
+ */
+.switch-track {
+  position: relative;
+  display: block;
+  width: 28px;
+  height: 16px;
+  border: 1px solid var(--ink-3);
+  border-radius: 8px;
+  background: transparent;
+  transition: background .12s ease-out, border-color .12s ease-out;
+}
+
+/* 旋钮。位移用 transform，不动 left——见 controls.css 的同一条约定。 */
+.switch-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  transition: transform .12s ease-out, background .12s ease-out;
+}
+
+.switch input:checked + .switch-track {
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
+}
+
+.switch input:checked + .switch-track::after {
+  transform: translateX(12px);
+  background: var(--on-accent);
+}
+
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.switch input:disabled + .switch-track { opacity: .45; }
+
+/* ------------------------------------------------ 手动填 wire ID */
+
+/*
+ * 拉不到列表时的手动通道。
+ *
+ * 单独一块并压暗：它是**退路**而不是推荐路径。手打这一串是上一轮 503
+ * 故障的根因（用户把显示名填进了 ID 位置），所以视觉上要低于选择器，
+ * 但不能藏起来——有些中转站不实现 /v1/models，藏起来就等于那个 Provider
+ * 用不了。
+ */
+.manual-lane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s2);
+  border-left: 2px solid var(--border);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--bg);
+}
+
+.manual-lane label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+}
+
+/* ------------------------------------------------ 连接测试结果 */
+
+/*
+ * 结果要给 HTTP 状态码、错误类型、协议、路径、中文原因。
+ * 「请求发出去了」不等于「配置正确」，所以必须把实际请求的 URL 摊开。
+ */
+.test-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  font-size: 11.5px;
+}
+
+.test-result.is-ok { border-color: var(--up); }
+
+/*
+ * 失败态的类名是 `is-bad`（两处组件都这么渲染），不是 `is-fail`。
+ * 原先样式表里写的是 `.test-result.is-fail`，于是失败结果和成功结果
+ * 边框一模一样——测试失败时屏幕上唯一的区别只有那个 ✕ 字符。
+ */
+.test-result.is-bad { border-color: var(--down); }
+
+/* 结论行：符号 + 一句话 + 错误类型 + 耗时。 */
+.test-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.test-result.is-ok .test-verdict { color: var(--up); }
+.test-result.is-bad .test-verdict { color: var(--down); }
+
+.test-reason {
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* 这几项是排障时逐条要核对的，所以定宽两列铺开，不写成一段话。 */
+.test-facts {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 3px var(--s2);
+  margin: 0;
+}
+
+.test-facts dt { color: var(--ink-3); font-size: 10.5px; }
+
+.test-facts dd {
+  margin: 0;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+/* 上游给的错误分类。等宽 + 红，与「耗时」那种中性标签区分。 */
+.tag-bad {
+  border-color: transparent;
+  background: var(--down-soft);
+  color: var(--down);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/* ------------------------------------------------ 槽位绑定矩阵 */
+
+/*
+ * 九个槽位 × 三十个 Agent。
+ *
+ * 九行槽位是主结构，每行直接给结论（绑了什么、几个 Agent 继承、几个被
+ * 覆盖）；Agent 明细默认折叠。理由见 BindingMatrix.tsx 文件头。
+ *
+ * 这一整块此前没有任何样式：十八个类名全部落空，于是九个槽位在屏幕上是
+ * 一串换行的文字加下拉框，读不出「一行 = 一个槽位」，更读不出哪一行缺绑定。
+ */
+.matrix {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.slot-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}
+
+/*
+ * 未绑定必需槽位：整行给警示底与左色条。
+ *
+ * 不是静默失败，也不是回退到内置模型（规格 3.2、18.5）——这一行必须能在
+ * 九行里被一眼扫到，因为它挡住了功能。
+ */
+.slot-group.is-unbound {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+/* 可选槽位留空是降级而不是错误，所以只压暗，不上警示色。 */
+.slot-group.is-optional-empty { opacity: .8; }
+
+.slot-line {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(0, 1.4fr) auto;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.slot-ident {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.slot-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* 槽位标识符是英文枚举值，等宽显示便于和配置文档比对。 */
+.slot-key {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.slot-bound {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.slot-bound-value {
+  color: var(--ink-1);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+/* 「未绑定」三个字必须和一个真的模型名长得不一样。 */
+.slot-bound-value.is-empty { color: var(--warn); }
+
+.slot-agent-count {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.slot-tail {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--s1);
+}
+
+.slot-tail select { max-width: 180px; }
+
+/* 可选槽位留空时的降级说明。不能静默降级（规格 3.2）。 */
+.slot-note {
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* --------------------------------- 槽位下的 Agent 明细 */
+
+.agent-rows {
+  display: flex;
+  flex-direction: column;
+  padding-left: var(--s3);
+  border-left: 1px solid var(--border);
+}
+
+.agent-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 1fr) minmax(0, 1.6fr) auto;
+  align-items: center;
+  gap: var(--s2);
+  padding: 4px 0;
+}
+
+.agent-row + .agent-row { border-top: 1px solid var(--border); }
+
+/* 报错的那一行要把说明铺满整宽，不挤在第三列里。 */
+.agent-row .warning { grid-column: 1 / -1; }
+
+.agent-ident {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.agent-name {
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.agent-key {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/*
+ * 当前解析结果。`<b>` 里是 wire model ID——那一串才是真正发给上游的东西，
+ * 所以给它等宽字。
+ */
+.agent-resolved {
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.agent-resolved b {
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.agent-row select { max-width: 160px; }
+
+/* ------------------------------------------------ 检查卡 */
+
+/*
+ * 提交前检查。每一行要给出**值**而不是「已填写」——
+ * 「✓ 已填写」没有价值，「✓ 3 个模型已启用」能让用户不回滚就校对。
+ */
+.check-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+/* 有阻断项时整张卡上红边：这张卡的结论决定功能解不解锁。 */
+.check-card.is-blocked { border-color: var(--down); }
+
+.check-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.check-row {
+  display: grid;
+  grid-template-columns: 14px minmax(88px, auto) minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.check-row:last-child { border-bottom: 0; }
+
+/*
+ * 三态的类名是 `check-pass` / `check-block` / `check-advice`
+ * （ConfigCheck.tsx 的 ROW_CLASS），不是 `is-pass` 那一套；符号那一格的
+ * 类名是 `check-icon`，不是 `check-mark`。原先样式表里写的是后者，
+ * 于是通过、阻断、建议三种行在屏幕上颜色完全相同——而「建议不挡功能、
+ * 阻断挡功能」正是这张卡要传达的唯一区别。
+ */
+.check-row .check-icon { text-align: center; }
+
+.check-pass .check-icon { color: var(--up); }
+.check-block .check-icon { color: var(--down); }
+.check-advice .check-icon { color: var(--warn); }
+
+.check-label {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+.check-value {
+  min-width: 0;
+  color: var(--ink-3);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.check-block .check-value { color: var(--ink-2); }
+
+/* ------------------------------------------------ 推荐配置模板 */
+
+/*
+ * 预览表里的三种小字。
+ *
+ * 「依据」「保留意见」「为什么归这一档」三者语义不同，所以字色分三级：
+ * 依据是事实（ink-2）、保留意见是需要注意的事（warn）、分档理由是背景说明
+ * （ink-3）。三者可能同格出现，靠 display:block 各占一行——挤在一行里
+ * 读起来像一句话，而它们是三件事。
+ */
+.tpl-evidence,
+.tpl-caveat,
+.tpl-why {
+  display: block;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.tpl-evidence {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 保留意见不是错误：模板仍然给了建议，只是这一条没有依据。 */
+.tpl-caveat { color: var(--warn); }
+
+.tpl-why { color: var(--ink-3); }
+
+/* 留空的行要看得出是刻意留空，不是渲染失败。 */
+.tpl-skip {
+  color: var(--warn);
+  font-size: 11px;
+}
+
+/* ------------------------------------------------ 模型选择器 */
+
+/*
+ * 从上游真实返回的列表里选 wire model ID。
+ * 存在理由见 components/ModelPicker.tsx 文件头（手打 ID 是 503 的根因）。
+ */
+.model-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+/* 搜索框与「获取模型列表」按钮同一行，按钮底对齐输入框。 */
+.picker-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--s2);
+}
+
+.picker-input-row label {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+}
+
+/*
+ * 选项列表。限高可滚：中转站常返回上百个模型 ID，不限高会把下面的
+ * 表单顶到屏幕外。
+ */
+.picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 220px;
+  padding: var(--s1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input);
+  overflow-y: auto;
+}
+
+.picker-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 3px var(--s2);
+  border-color: transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.picker-option.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* wire ID 是这一行的主体，等宽显示；它就是要被逐字符核对的那一串。 */
+.picker-wire {
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.picker-option.is-selected .picker-wire { color: var(--accent); }
+
+.picker-meta {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+/*
+ * 四种空态各自一句话（还没拉 / 拉了是空的 / 拉失败 / 搜不到）。
+ * 与 `.empty` 分开：这四句要解释**为什么**，所以不居中、按段落读。
+ */
+.picker-empty {
+  padding: var(--s2);
+  border: 1px dashed var(--border);
+  border-radius: var(--r-sm);
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ============================================================================
+ * 记忆系统（MemorySection）
+ *
+ * 结论行在最前且给足对比度：用户来这一页只想知道一件事——
+ * 语义检索现在到底能不能用。
+ * ========================================================================= */
+
+.memory-verdict {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin: 0 0 var(--s3);
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.memory-verdict.is-ready { background: var(--up-soft); }
+
+.memory-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3) 0;
+  border-top: 1px solid var(--border);
+}
+
+.memory-block:first-of-type { border-top: none; padding-top: 0; }
+
+.memory-block-title {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.memory-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2) var(--s5);
+  margin: 0;
+}
+
+.memory-facts > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.memory-facts dt {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.memory-facts dd {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.memory-facts dd .hint { font-size: 12px; }
+
+/* wire ID 与路径用等宽：它们是要逐字符和服务商文档比对的东西。 */
+.memory-wire {
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.memory-failed { color: var(--down); }
+
+.memory-knowledge {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--s1) var(--s4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.memory-knowledge li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.memory-knowledge-label {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.memory-knowledge-count {
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------- 模型中心（图 2） */
+
+/*
+ * 左栏菜单 + 内容区。
+ *
+ * 改版前这一屏是单列纵向滚动的八个编号分段：Provider、模型、槽位、Agent
+ * 全在一条线上，用户看不出先做哪一步、现在缺什么。现在按七项菜单分页，
+ * 左栏常驻 Provider 选择——它是模型管理与 API 管理两页共同的轴。
+ */
+/*
+ * 左导航 210px（设计稿 `.ov-split`），整页高度铺满。
+ * `align-items: stretch` 而不是 start：整页之后左导航要一直拉到底，
+ * 否则内容短的页面下面会露出一块背景，看起来像没画完。
+ */
+.mc-layout {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr);
+  gap: 0;
+  align-items: stretch;
+  min-height: 0;
+}
+
+.mc-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  align-self: stretch;
+  padding: 12px 10px;
+  border-right: 1px solid var(--ac-line);
+  background: var(--ac-panel);
+  overflow: auto;
+}
+
+.mc-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  list-style: none;
+}
+
+.mc-menu-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.mc-menu-item:hover:not(:disabled) { background: var(--panel-2); }
+
+.mc-menu-item.is-active {
+  background: var(--accent-soft);
+}
+
+.mc-menu-label {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.mc-menu-item.is-active .mc-menu-label { color: var(--accent); }
+
+/* 未实现的项标出来但仍可点——点开会说明为什么还没做。 */
+.mc-menu-tag {
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 9.5px;
+  font-weight: 400;
+}
+
+.mc-menu-hint {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.mc-rail-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--border);
+}
+
+.mc-rail-title {
+  color: var(--ink-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .06em;
+}
+
+.mc-rail-empty {
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.mc-rail-note {
+  color: var(--ink-3);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.mc-provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  list-style: none;
+}
+
+.mc-provider-list button {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  width: 100%;
+  min-height: 24px;
+  padding: 3px 6px;
+  border-color: transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.mc-provider-list button:hover:not(:disabled) { background: var(--panel-2); }
+
+.mc-provider-list button.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.mc-provider-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * 「0 个模型」要能看出来。只显示名字的话，用户会以为这个 Provider 已经可用，
+ * 而实际它下面还没有任何模型条目。
+ */
+.mc-provider-count {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mc-provider-count.has-no-model { color: var(--warn); }
+
+.mc-provider-off {
+  flex: 0 0 auto;
+  color: var(--warn);
+  font-size: 9.5px;
+}
+
+/* 左栏底部用量。三项横排，数字等宽。 */
+.mc-usage {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s1);
+  margin: 0;
+}
+
+.mc-usage > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mc-usage dt {
+  color: var(--ink-3);
+  font-size: 9.5px;
+}
+
+.mc-usage dd {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* 金额偏低时常驻标记，不靠 hover——用户不会去 hover 一个他不知道有问题的数字。 */
+.mc-usage-partial {
+  margin-left: 3px;
+  color: var(--warn);
+  font-size: 9px;
+  font-weight: 400;
+}
+
+/* --------------------------------------------------- 调用统计页 */
+
+.mc-usage-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: var(--s2);
+  margin: 0;
+}
+
+.mc-usage-totals > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+.mc-usage-totals dt {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.mc-usage-totals dd {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.mc-usage-table { margin-top: var(--s2); }
+
+.mc-table-caption {
+  padding-bottom: var(--s1);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+}
+
+/* 槽位名是英文标识符，等宽显示便于比对配置。 */
+.mc-slot-cell {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+/* --------------------------------------------------- 备用策略页 */
+
+/*
+ * 「这里不会自动切换」这句话常驻，不折叠。
+ *
+ * 用户看到「备用策略」这个词，默认理解就是自动的；不说清楚，他会以为配好
+ * 之后失败会自己兜住，于是把一次真实的失败当成已经处理了。
+ */
+.fb-notice { line-height: 1.6; }
+
+.fb-slot-picker {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.fb-slot-picker select { flex: 1; min-width: 0; }
+
+.fb-primary {
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+/* 主模型未绑定时用警示色：此时候选无从谈起。 */
+.fb-unbound { color: var(--warn); }
+
+.fb-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  list-style: none;
+}
+
+.fb-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+/* 停用的候选压暗但仍完整可读——悄悄少一个选项会让用户以为自己没登记过。 */
+.fb-item.is-disabled-model { opacity: .7; }
+
+/* 优先级序号。定宽等宽，让多条的 wire ID 左边缘对齐。 */
+.fb-rank {
+  flex: 0 0 auto;
+  min-width: 1.4em;
+  color: var(--accent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-align: center;
+}
+
+.fb-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.fb-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.fb-off-tag { color: var(--warn); }
+
+.fb-note {
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.fb-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 1px;
+}
+
+.fb-actions .btn-icon {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.fb-actions .btn-icon:hover:not(:disabled) {
+  background: var(--panel-3);
+  color: var(--ink-1);
+}
+
+.fb-add {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--s2);
+}
+
+.fb-add label {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+/* ============================================================================
+ * 通用设置（GeneralSettingsPanel）。九分类，左导航 + 右宽内容区。
+ *
+ * 与模型中心那一套刻意共用视觉语言：同样的 rail、同样的行式布局。
+ * 用户在两处之间切换时不该感到是两个软件。
+ * ========================================================================== */
+
+.settings-split {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  min-height: 0;
+  height: 100%;
+}
+
+.settings-rail {
+  border-right: 1px solid var(--border);
+  background: var(--panel-2);
+  padding: var(--s2);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-rail button {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  height: 30px;
+  padding: 0 var(--s2);
+  border: 0;
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-rail button:hover { background: var(--panel-3); color: var(--ink-1); }
+
+.settings-rail button.is-active {
+  background: var(--accent-soft);
+  color: var(--ink-1);
+  font-weight: 600;
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+/* 未接入的分页在菜单上就标出来，不用点进去才知道。 */
+.settings-rail .tag { margin-left: auto; font-size: 9.5px; }
+
+.settings-body { overflow: auto; min-width: 0; padding: var(--s4) var(--s5) var(--s6); }
+
+/*
+ * 设置行。左边说明、右边控件；`stack` 变体把控件挪到下一行——
+ * 单选组横排会把说明挤没。
+ */
+.setting-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s5);
+  padding: var(--s3) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.setting-row:last-child { border-bottom: 0; }
+.setting-row.stack { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
+
+/* 置灰整行：控件本身仍要 disabled，这里只管观感。 */
+.setting-row.is-off { opacity: .55; }
+
+.setting-label { color: var(--ink-1); font-size: 12.5px; }
+
+.setting-desc {
+  margin: var(--s1) 0 0;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.control-row { display: flex; align-items: center; gap: var(--s2); }
+.control-num { width: 78px; text-align: right; font-family: var(--mono); }
+
+.radio-col { display: flex; flex-direction: column; gap: var(--s2); }
+
+.radio-opt {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  color: var(--ink-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.radio-opt input { accent-color: var(--accent-fill); width: 13px; height: 13px; margin: 0; flex: none; }
+.radio-opt input:checked + span { color: var(--ink-1); }
+/* 单选项里的补充说明跟在标签后面，不换行占一整行。 */
+.radio-opt .setting-desc { margin: 0; }
+
+.key-list { display: flex; flex-direction: column; gap: 1px; margin-bottom: var(--s3); }
+
+.key-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s4);
+  padding: var(--s2);
+  border-radius: var(--r);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.key-row:hover { background: var(--panel-2); }
+
+kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 7px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font: 10.5px var(--mono);
+}
+
+@media (max-width: 820px) {
+  .settings-split { grid-template-columns: 1fr; grid-auto-rows: min-content; }
+  .settings-rail { border-right: 0; border-bottom: 1px solid var(--border); flex-direction: row; flex-wrap: wrap; }
+  .settings-rail button { width: auto; }
+  .setting-row { grid-template-columns: minmax(0, 1fr); gap: var(--s2); }
+}
+
+/* ============================================================================
+ * 绑定矩阵的解析优先级说明与三级来源标记（交接文档阶段 5）
+ * ========================================================================= */
+
+/*
+ * 四级解析顺序常驻在矩阵顶部。
+ *
+ * 「改了槽位却没生效」是这一屏最常见的困惑，原因几乎总是有更高一级压着。
+ * 把顺序摆出来，用户自己就能看出该去哪一级改。
+ */
+.matrix-priority {
+  margin: 0 0 var(--s2);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r);
+  background: var(--accent-soft);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.matrix-priority b { color: var(--accent); }
+
+/* 四级链条用等宽：它是一个有顺序的序列，等宽让箭头对齐成一条线。 */
+.matrix-priority-chain {
+  display: block;
+  margin: 4px 0;
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+/*
+ * 三级来源标记。
+ *
+ * 临时指定用警示色——它是最容易被忘掉的一级，而且只对当前任务有效；
+ * 单独绑定用强调色（=有人动过手）；继承槽位用中性灰（=默认状态）。
+ * 三档的区别决定用户去哪一级改，所以不能只靠一句话里的括号。
+ */
+.agent-resolved-by {
+  margin-left: var(--s1);
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.agent-resolved-by.is-run_override {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.agent-resolved-by.is-agent_binding {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.agent-resolved-by.is-capability_slot { color: var(--ink-3); }
+
+/* 解析不出模型＝阻断。用错误色，并且这句话本身说明后果。 */
+.agent-blocked {
+  color: var(--down);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+/*
+ * 模型卡上的「谁在用它」。
+ *
+ * 删模型前必须能看到这个数：删掉一个还绑着三个槽位的模型，那三个槽位会变成
+ * 未绑定、相关功能立刻阻断，而用户在点删除的那一刻完全看不到这个后果。
+ */
+.model-usage {
+  display: block;
+  margin-top: 2px;
+  color: var(--warn);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+/* 没人用它的时候是中性信息，不该染成警示色。 */
+.model-usage.is-idle { color: var(--ink-3); }

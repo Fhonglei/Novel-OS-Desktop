@@ -42,6 +42,22 @@ function buildUrl(conn: SidecarConnection, path: string): string {
   return `http://${conn.host}:${conn.port}${normalized}`;
 }
 
+function formatApiError(body: ApiErrorBody | null): string | null {
+  if (body?.message) return body.message;
+  if (typeof body?.detail === 'string') return body.detail;
+  if (body?.detail && !Array.isArray(body.detail) && body.detail.message) return body.detail.message;
+  if (Array.isArray(body?.detail)) {
+    const messages = body.detail
+      .map(item => {
+        const location = item.loc?.filter(part => part !== 'body').join('.') ?? '';
+        return location && item.msg ? `${location}：${item.msg}` : item.msg ?? '';
+      })
+      .filter(Boolean);
+    if (messages.length > 0) return messages.join('；');
+  }
+  return null;
+}
+
 /**
  * 调用 sidecar 接口。自动附带启动令牌。
  *
@@ -57,7 +73,19 @@ export async function callSidecar<T>(
 
   const headers = new Headers(init.headers);
   headers.set(TOKEN_HEADER, conn.token);
-  if (init.body !== undefined && !headers.has('Content-Type')) {
+  /*
+   * FormData 必须由浏览器自己写 Content-Type。
+   *
+   * 它的值形如 `multipart/form-data; boundary=----WebKitFormBoundaryXXXX`，
+   * 那个 boundary 是浏览器随机生成的、只有它自己知道。我们抢先写成
+   * `application/json` 的话，请求体是 multipart 而头声明是 JSON，
+   * 后端按 JSON 解析 multipart 正文，报的是一个与真实原因毫无关系的
+   * 422 校验错误。
+   *
+   * 所以这里只对非 FormData 的 body 补 JSON 头。知识库导入走的就是这条。
+   */
+  const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  if (init.body !== undefined && !isFormData && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
@@ -68,9 +96,7 @@ export async function callSidecar<T>(
     let detail = `HTTP ${response.status}`;
     try {
       const body = (await response.json()) as ApiErrorBody;
-      if (body?.message) {
-        detail = body.message;
-      }
+      detail = formatApiError(body) ?? detail;
     } catch {
       // 响应体不是 JSON 时保留状态码信息，不要吞掉错误。
     }
@@ -78,6 +104,22 @@ export async function callSidecar<T>(
   }
 
   return (await response.json()) as T;
+}
+
+export async function callSidecarStream(path: string, signal?: AbortSignal): Promise<Response> {
+  const conn = await connectToSidecar();
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const headers = new Headers({ [TOKEN_HEADER]: conn.token });
+  const init: RequestInit = { headers };
+  if (signal) init.signal = signal;
+  const response = await fetch(`http://${conn.host}:${conn.port}${normalized}`, init);
+  if (!response.ok) {
+    throw new Error(`流式请求 ${path} 失败：HTTP ${response.status}`);
+  }
+  if (!response.body) {
+    throw new Error(`流式请求 ${path} 未返回响应流。`);
+  }
+  return response;
 }
 
 /** 健康检查（规格 26.1）。 */

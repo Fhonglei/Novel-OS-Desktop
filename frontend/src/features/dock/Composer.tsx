@@ -1,0 +1,200 @@
+/**
+ * 输入区。
+ *
+ * ## 三个改动
+ *
+ * 1. 四个引用按钮改成 @ 提及。引用出现在它在句子里该出现的位置。
+ * 2. 「临时切换模型」移出引用区：它是配置不是引用，做成会话头部的模型芯片。
+ * 3. 停止与发送合并为一个按钮：空闲是发送，运行中变停止。常驻占位，
+ *    不进菜单，不靠 hover——30 个 Agent 按 token 计费，停止必须永远可见。
+ *
+ * 意图选择器是对**这一条消息**的声明，不是对整个会话的模式声明。
+ * 这是「合并对话模式与创作模式」的落点：区别在 AI 返回了什么，
+ * 不在用户事先选了哪个模式。
+ */
+
+import { useEffect, useRef, useState } from 'react';
+
+import {
+  buildMentionCandidates, filterMentions, findMentionQuery, type MentionCandidate,
+} from '@/features/dock/mentions';
+import type { ChapterContextResponse } from '@/features/chapter/chapterContextTypes';
+
+/** 这一条消息想要什么。 */
+export type SendIntent = 'answer' | 'prose';
+
+interface Props {
+  context: ChapterContextResponse | null;
+  hasSelection: boolean;
+  /** 运行中：按钮变停止。 */
+  running: boolean;
+  /** 不可发送的中文原因。有值则发送禁用并把原因挂在 title 上。 */
+  blockedReason: string;
+  /**
+   * 发送。返回「这条消息是否已经交给后端」。
+   *
+   * 必须有这个返回值：`false` 时输入框保留原内容。原先这里的签名是
+   * `=> void`，`submit()` 调完立刻清空输入框——而调用方是
+   * `onSend={(...) => void submit(...)}`，同步返回，清空发生在网络请求
+   * 有结果之前。于是发送失败时用户看到一句红字加一个**空的输入框**，
+   * 刚打的话没了，只能凭记忆重打。
+   *
+   * 写作软件里最不能原谅的事就是弄丢用户刚写的字，所以这条通路上
+   * 「清空」必须由「已送达」触发，不能由「已提交」触发。
+   */
+  onSend: (content: string, tags: string[], intent: SendIntent) => Promise<boolean>;
+  onStop: () => void;
+  /** 外部塞进来的内容（选中即问）。 */
+  seed: { content: string; tags: string[] } | null;
+  onSeedConsumed: () => void;
+}
+
+export function Composer({
+  context, hasSelection, running, blockedReason, onSend, onStop, seed, onSeedConsumed,
+}: Props) {
+  const [content, setContent] = useState('');
+  const [tags, setTags] = useState<string[]>([]);
+  const [intent, setIntent] = useState<SendIntent>('answer');
+  const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string } | null>(null);
+  const [cursor, setCursor] = useState(0);
+  const areaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  /**
+   * 选中即问塞进来的内容：直接进输入框与标签，用户还能改一改再发。
+   *
+   * 必须在 effect 里做。渲染期间调 setState 会立刻再触发一次渲染，
+   * 而 seed 还没被消费掉，于是无限循环。
+   */
+  useEffect(() => {
+    if (seed === null) return;
+    setContent(seed.content);
+    setTags(seed.tags);
+    onSeedConsumed();
+    areaRef.current?.focus();
+  }, [seed, onSeedConsumed]);
+
+  const candidates = buildMentionCandidates({ context, hasSelection });
+  const matched = mentionQuery === null ? [] : filterMentions(candidates, mentionQuery.query);
+
+  function insertMention(item: MentionCandidate) {
+    if (mentionQuery === null) return;
+    const area = areaRef.current;
+    const caret = area?.selectionStart ?? content.length;
+    // 把 @片段 替换成标签名，标签本身进 tags——发给后端的是 tag，
+    // 显示给用户的是名字。
+    const next = `${content.slice(0, mentionQuery.start)}@${item.label} ${content.slice(caret)}`;
+    setContent(next);
+    setTags(current => (current.includes(item.tag) ? current : [...current, item.tag]));
+    setMentionQuery(null);
+    setCursor(0);
+  }
+
+  function handleChange(value: string, caret: number) {
+    setContent(value);
+    setMentionQuery(findMentionQuery(value, caret));
+    setCursor(0);
+  }
+
+  async function submit() {
+    const trimmed = content.trim();
+    if (trimmed === '' || blockedReason !== '') return;
+    // 提及面板收掉可以立刻做，它和「送没送到」无关。
+    setMentionQuery(null);
+    const sent = await onSend(trimmed, tags, intent);
+    // 只有真送出去了才清空。失败时原内容留着，用户改一改就能重发。
+    if (!sent) return;
+    setContent('');
+    setTags([]);
+  }
+
+  return <div className="composer" style={{ position: 'relative' }}>
+    {mentionQuery !== null && matched.length > 0 && <div className="mention-picker" role="listbox">
+      {matched.map((item, index) => <button
+        key={`${item.kind}-${item.tag}`}
+        type="button"
+        role="option"
+        aria-selected={index === cursor}
+        className={`mention-option ${index === cursor ? 'is-cursor' : ''}`}
+        onMouseEnter={() => setCursor(index)}
+        onClick={() => insertMention(item)}
+      >
+        <span className="mention-kind">{item.kindLabel}</span>
+        <span>{item.label}</span>
+      </button>)}
+    </div>}
+
+    {tags.length > 0 && <div className="context-bar" style={{ border: 0, padding: 0 }}>
+      {tags.map(tag => {
+        const found = candidates.find(item => item.tag === tag);
+        return <span className="mention-chip" key={tag}>
+          {found?.label ?? tag}
+          <button
+            type="button"
+            aria-label={`移除引用 ${found?.label ?? tag}`}
+            onClick={() => setTags(current => current.filter(item => item !== tag))}
+          >×</button>
+        </span>;
+      })}
+    </div>}
+
+    <textarea
+      ref={areaRef}
+      value={content}
+      aria-label="输入消息"
+      placeholder="说你想让编辑部做什么。"
+      onChange={event => handleChange(event.target.value, event.target.selectionStart)}
+      onKeyDown={event => {
+        if (mentionQuery !== null && matched.length > 0) {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            setCursor(current => Math.min(matched.length - 1, current + 1));
+            return;
+          }
+          if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            setCursor(current => Math.max(0, current - 1));
+            return;
+          }
+          if (event.key === 'Enter' || event.key === 'Tab') {
+            event.preventDefault();
+            const item = matched[cursor];
+            if (item !== undefined) insertMention(item);
+            return;
+          }
+          if (event.key === 'Escape') { event.preventDefault(); setMentionQuery(null); return; }
+        }
+        // Ctrl+Enter 发送。裸 Enter 留给换行——这里要写多行的话。
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+          event.preventDefault();
+          void submit();
+        }
+      }}
+    />
+
+    <div className="composer-row">
+      <select
+        className="intent-select"
+        aria-label="这条消息想要什么"
+        value={intent}
+        onChange={event => setIntent(event.target.value as SendIntent)}
+      >
+        <option value="answer">回答</option>
+        <option value="prose">写正文</option>
+      </select>
+
+      {/* 空闲是发送，运行中变停止。同一个位置，同一个按钮。 */}
+      {running
+        ? <button type="button" className="btn-danger send-button" onClick={onStop}>停止</button>
+        : <button
+            type="button"
+            className="btn-primary send-button"
+            disabled={content.trim() === '' || blockedReason !== ''}
+            title={blockedReason || undefined}
+            onClick={() => void submit()}
+          >发送</button>}
+    </div>
+
+    <p className="composer-hint">输入 @ 引用角色、章节或选区。Ctrl+Enter 发送。</p>
+    {blockedReason !== '' && <p className="helper is-error">{blockedReason}</p>}
+  </div>;
+}

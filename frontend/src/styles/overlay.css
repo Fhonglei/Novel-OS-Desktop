@@ -1,0 +1,1026 @@
+/*
+ * 覆盖层与命令面板。
+ *
+ * 改版前中栏 9 个标签里有 6 个是配置与参考面，与编辑器平级。
+ * 向导是「进去、走完、出来」的东西；参考面是偶尔查一次的东西。
+ * 两类都不该常驻占一个与手稿同级的标签位——所以都进覆盖层。
+ */
+
+/*
+ * 覆盖层是**整页**，不是居中小对话框（设计稿 `.screen{position:fixed;
+ * inset:58px 0 0}`）。
+ *
+ * 之前做成 980px 居中面板，于是 Agent 中心那种「左分组树 + 中工作流 +
+ * 右详情」的三栏被压进一个窄框里，只能退化成一列堆叠的文字。设计稿给
+ * 这些屏的信息量本来就要整页才放得下。
+ *
+ * 顶栏留在上面不被盖住：覆盖层是「换一块工作区」，不是「弹出一个东西」，
+ * 用户在里面仍然要能看见项目、状态与导航。
+ */
+.overlay-backdrop {
+  position: fixed;
+  inset: var(--nav-h) 0 0;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  background: var(--ac-bg);
+}
+
+.overlay-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--ac-bg);
+  overflow: hidden;
+}
+
+/*
+ * 窄屏（settings 那种表单为主的）仍然限宽居中：一行输入框拉到 1800px
+ * 会让眼睛在标签与控件之间跑很远。整页的是信息密集型那几屏。
+ */
+.overlay-panel.is-narrow > .overlay-body > * {
+  max-width: 720px;
+  margin-inline: auto;
+}
+
+/* 设计稿 `.ov-h`：46px 高、独立底色、左图标右动作。 */
+.overlay-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: 46px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--ac-line);
+  background: var(--ac-head);
+}
+
+.overlay-head h2 {
+  flex: none;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+/* 标题与上下文之间的竖分隔线（设计稿 `.ov-h .bar`）。 */
+.overlay-head .head-bar {
+  width: 1px;
+  height: 15px;
+  background: var(--ac-line);
+}
+
+.overlay-head .head-work { color: var(--ink-2); font-size: 12px; }
+.overlay-head .head-spacer { margin-left: auto; }
+
+.overlay-body {
+  flex: 1;
+  min-height: 0;
+  padding: var(--s3);
+  overflow-y: auto;
+}
+
+/*
+ * 三栏覆盖层（设计稿 `.ov-split.three`）：左分组导航、中主区、右详情。
+ * 用它的屏自己在 body 上加 `is-split`——不是所有覆盖层都需要三栏。
+ */
+.overlay-body.is-split {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr);
+  padding: 0;
+  overflow: hidden;
+}
+
+.overlay-body.is-split.has-aside {
+  grid-template-columns: 210px minmax(0, 1fr) 330px;
+  /* 第二行是横跨三栏的状态条（设计稿 `.ov-status`）。 */
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+/* 底部状态条：总数与阻断数常驻，不必滚到底才看得到。 */
+.ov-status {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: 0 16px;
+  height: 34px;
+  border-top: 1px solid var(--ac-line);
+  background: var(--ac-head);
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.ov-status-spacer { flex: 1; }
+.ov-status .dot { margin-right: 5px; }
+
+.ov-nav {
+  border-right: 1px solid var(--ac-line);
+  background: var(--ac-panel);
+  padding: 12px 10px;
+  overflow: auto;
+}
+
+.ov-nav h4 {
+  margin: 16px 10px 6px;
+  color: var(--ink-3);
+  font-size: 10px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.ov-nav h4:first-child { margin-top: 0; }
+
+.ov-nav-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+}
+
+.ov-nav-item:hover { background: var(--ac-hover); color: var(--ink-1); }
+
+.ov-nav-item.is-active {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 var(--accent);
+  color: var(--ink-1);
+  font-weight: 600;
+}
+
+.ov-nav-item .count { margin-left: auto; color: var(--ink-3); font-size: 11px; }
+
+.ov-main { min-width: 0; padding: 18px 22px 26px; overflow: auto; }
+
+.ov-aside {
+  border-left: 1px solid var(--ac-line);
+  background: var(--ac-panel);
+  padding: 14px 16px;
+  overflow: auto;
+}
+
+/* 主区里的分节标题：文字后面拖一条到底的细线（设计稿 `.sec-h:after`）。 */
+.ov-sec { margin-bottom: 22px; }
+.ov-sec:last-child { margin-bottom: 0; }
+
+.ov-sec-h {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.ov-sec-h::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--ac-line);
+}
+
+/* 覆盖层底部动作条。主操作在右，只允许一个主操作。 */
+.overlay-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s3);
+  border-top: 1px solid var(--border);
+}
+
+.overlay-foot .foot-spacer { flex: 1; }
+
+/* ------------------------------------------------- 命令面板 */
+
+/*
+ * Ctrl+K。改版前那 6 个中栏标签移到这里——它们是「偶尔要去一次的地方」，
+ * 命令面板正是为这种东西存在的。
+ */
+.palette-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-palette);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12vh;
+  background: rgba(10, 8, 6, .45);
+}
+
+:root[data-theme='light'] .palette-backdrop {
+  background: rgba(30, 24, 18, .22);
+}
+
+.palette {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 520px;
+  max-height: 60vh;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.palette input {
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  min-height: 38px;
+  padding: 0 var(--s3);
+  font-size: 13px;
+}
+
+.palette input:focus-visible { box-shadow: none; }
+
+.palette-list {
+  flex: 1;
+  min-height: 0;
+  padding: var(--s1);
+  overflow-y: auto;
+}
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: 5px var(--s2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+}
+
+.palette-item:hover, .palette-item.is-cursor {
+  background: var(--accent-soft);
+  color: var(--ink-1);
+}
+
+.palette-item .item-group {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.palette-item .item-key { margin-left: auto; }
+
+/* ------------------------------------------------- 设定覆盖层 */
+
+/*
+ * 八类设定的覆盖层，三栏：类目 / 列表 / 详情（交接文档阶段 2）。
+ *
+ * 不是九个手风琴：展开「角色」时不该把别的类目顶掉。
+ * 详情单独一栏而不是列表里原地展开——原地展开会把列表推得很长，
+ * 而右边那块地方本来就是空的。
+ */
+.bible-overlay {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr) minmax(0, 300px);
+  min-height: 0;
+  height: 100%;
+}
+
+/* 窄窗口下详情栏挤掉列表，所以先收掉它——列表比详情更常用。 */
+@media (max-width: 1100px) {
+  .bible-overlay { grid-template-columns: 148px minmax(0, 1fr); }
+  .bible-side { display: none; }
+}
+
+.bible-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: var(--s2);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+/* 「共 N 条设定」加待确认徽标。数字等宽，切分类时不跳动。 */
+.bible-nav-total {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  margin: 0 0 var(--s2);
+  padding: 0 var(--s1);
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bible-nav-item {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  width: 100%;
+  min-height: 26px;
+  padding: 3px var(--s2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+}
+
+.bible-nav-item:hover { background: var(--panel-2); }
+
+.bible-nav-item.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.bible-nav-label { flex: 1; min-width: 0; }
+
+.bible-nav-count {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 待确认件数用警示色，与总数分开显示。
+ *
+ * 它是**待办件数**，和「有多少条正式设定」是两件事。合成一个总数之后
+ * 用户就看不出「有东西等我确认」——而候选设定被当成既有事实去写后续章节，
+ * 是最高原则 17 专门要防的那种缺陷。
+ */
+.bible-nav-pending {
+  flex: none;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.bible-nav-foot {
+  margin: auto 0 0;
+  padding: var(--s2) var(--s1) 0;
+  border-top: 1px solid var(--border);
+  color: var(--ink-3);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.bible-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: var(--s3);
+  overflow: hidden;
+}
+
+/* 对照卡固定在顶部，列表自己滚动——不然每次滚列表都要先划过对照卡。 */
+.bible-list-body {
+  flex: 1;
+  min-height: 0;
+  margin-top: var(--s3);
+  overflow-y: auto;
+}
+
+.bible-side {
+  min-height: 0;
+  padding: var(--s3);
+  border-left: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.asset-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.asset-row:last-child { border-bottom: 0; }
+
+.asset-name { flex: 1; min-width: 0; color: var(--ink-1); }
+
+/* ------------------------------------------------- 上下文透明度 */
+
+/*
+ * 「你引用的」与「实际注入的」两段并列。最值钱的是那行截断告警：
+ * 用户看见 @标签在，就以为整章都进去了，实际可能只截进去一部分。
+ */
+.context-report {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+.context-report-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.manifest-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 3px 0;
+  font-size: 11.5px;
+}
+
+.manifest-order {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.manifest-label { min-width: 0; color: var(--ink-2); }
+
+.manifest-row.is-excluded .manifest-label { color: var(--ink-3); }
+
+/*
+ * 被裁剪的那几条。
+ *
+ * 与「没进上下文的」区分开：excluded 是压根没命中，truncated 是命中了
+ * 却因为预算被丢——后者是规格 11.4 点名要求可见的那一类，所以给警示色
+ * 和一个剪刀图形，不跟着 excluded 一起压暗。
+ */
+.manifest-row.is-truncated .manifest-label { color: var(--ink-2); }
+.manifest-row.is-truncated .manifest-order { color: var(--warn); }
+.manifest-row.is-truncated .manifest-amount { color: var(--warn); }
+
+/* ------------------------------------------------ 上下文概览四格 */
+
+/*
+ * 四格概览。用户扫一眼要能回答「这次完整吗、丢了多少」——
+ * 而这两个问题此前要在一长串来源清单里自己数。
+ */
+.cx-sum {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--s2);
+}
+
+.cx-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+/* 只有「状态」与「被裁剪」两格带语义色：其余两格是中性统计量。 */
+.cx-cell.is-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+}
+
+.cx-cell.is-ok { border-color: var(--border); }
+
+.cx-cell-label {
+  color: var(--ink-3);
+  font-size: 10px;
+  letter-spacing: .04em;
+}
+
+.cx-cell-value {
+  color: var(--ink-1);
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cx-cell.is-warn .cx-cell-value { color: var(--warn); }
+.cx-cell.is-ok .cx-cell-value { color: var(--up); }
+
+/* 「被裁剪 0」那一格不该显示成绿色的大字——它是中性的。 */
+.cx-cell.is-ok .cx-cell-value.tabular { color: var(--ink-1); }
+
+.cx-cell-note {
+  color: var(--ink-3);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+/*
+ * 预算占用条。
+ *
+ * 只在有上限时渲染：没有分母的进度条是假信息。发生裁剪时转警示色——
+ * 那一刻这条的含义从「用了多少」变成「已经顶到天花板」。
+ */
+.cx-budget-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+
+.cx-budget-bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.cx-budget-bar span.is-warn { background: var(--warn); }
+
+.manifest-amount {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 截断告警。比前面所有信息都值钱，所以给它 --warn 和一个图形。 */
+.truncation-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--warn);
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11.5px;
+}
+
+/* 预算来源。让用户能回答「为什么这次上下文只有 8000 token」。 */
+.budget-note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  font-size: 11.5px;
+}
+
+.budget-source {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+/* --------------------------------------------------- 章节生成向导 */
+
+/*
+ * 向导此前**整体没有样式**：它渲染的 18 个类名里有 12 个在任何样式表中都
+ * 不存在，于是七步流程在屏幕上是一叠默认流式排版的按钮和段落，看不出
+ * 「现在在第几步」「这一步是一个独立区块」。
+ *
+ * 放在 overlay.css 是因为向导只在覆盖层出现（OverlayRouter 里唯一入口）。
+ * 其中被别处共用的几个（.step-rail / .finding-group / .job-line）在
+ * panels.css，共享工具类（.actions / .empty / .notice 三态）在
+ * controls.css 与 bits.css。
+ */
+.wizard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+/*
+ * 步骤条按「准备 / 生成 / 收尾」三段分组。
+ *
+ * 分组只是呈现，步骤编号仍与规格一致（七步）。一排七个等权按钮读不出
+ * 任何结构——这是分组存在的理由，见 ChapterWizard.tsx 文件头。
+ */
+.rail-phase {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.rail-phase-name {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  white-space: nowrap;
+}
+
+.rail-steps {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+}
+
+/* 段之间的分隔。纯装饰，aria-hidden。 */
+.rail-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+}
+
+/*
+ * 步骤芯片。三态必须一眼分得开：当前 / 已完成 / 还不可达。
+ *
+ * 已完成态显示 ✓ 而不是数字，当前态保留数字——用户需要知道自己在第几步，
+ * 而已完成的那几步是几号并不重要。
+ */
+.step-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 芯片里的序号徽标。定宽，否则 ✓ 与数字宽度不同会让芯片跳动。 */
+.step-chip .n {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--panel-3);
+  color: var(--ink-2);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.step-chip.is-current {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.step-chip.is-current .n {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.step-chip.is-done {
+  border-color: transparent;
+  color: var(--ink-2);
+}
+
+.step-chip.is-done .n {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/*
+ * 不可达的步骤。
+ *
+ * 只压透明度不隐藏：用户要能看到「后面还有几步」。原因由 title 属性给出
+ * （「前一步还没完成」），置灰而不说原因是这类界面最不该有的东西。
+ */
+.step-chip:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+/*
+ * 每一步的内容区。做成卡片，让「这一步」有边界。
+ *
+ * 改版前它和步骤条、状态行、提示文字全在同一个视觉平面上，
+ * 读不出哪些内容属于当前这一步。
+ */
+.step-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+.step-panel-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.step-panel-head h3 {
+  color: var(--ink-1);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* 步骤里的输入框跟着卡片走，不要撑满到卡片边缘之外。 */
+.step-panel label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.step-panel textarea {
+  resize: vertical;
+}
+
+/*
+ * 原样显示后端返回的任务对象。
+ *
+ * 这里刻意不美化——它是用来核对的（步骤 3 的说明文字就这么写）。
+ * 但必须限高并可滚：一个 Job 对象展开有几十行，不限高会把下面的
+ * 「下一步」按钮顶到屏幕外。
+ */
+.job-output {
+  max-height: 260px;
+  padding: var(--s2);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  /* JSON 不折行，靠横向滚动——折行会让缩进结构读不出来。 */
+  white-space: pre;
+  tab-size: 2;
+}
+
+/* --------------------------------------------------- 草稿候选（抽卡） */
+
+/*
+ * 三卡并排。改版前这里是一串 radio，屏幕上没有任何一个字来自那些稿子，
+ * 用户只能靠序号盲选。理由详见 features/wizard/CandidateCards.tsx 文件头。
+ *
+ * 用 auto-fit 而不是写死三列：候选数量由用户在生成时选，可能是 2 也可能是 4；
+ * 窄屏时自动换行，不会挤成没法读的窄条。
+ */
+.candidate-deck {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--s3);
+  margin: var(--s3) 0;
+}
+
+.candidate-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+.candidate-card.is-selected { border-color: var(--accent); }
+
+/* 失效的稿子压暗但仍可读——用户可能想知道它写了什么才决定下一步。 */
+.candidate-card.is-stale { opacity: .72; }
+
+.candidate-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2);
+  border-bottom: 1px solid var(--border);
+}
+
+.candidate-ordinal {
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.candidate-badge {
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  font-size: 10.5px;
+}
+
+.candidate-badge.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.candidate-badge.is-stale {
+  background: var(--warn-soft);
+  color: var(--warn);
+  cursor: help;
+}
+
+.candidate-words {
+  flex: 1;
+  color: var(--ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/*
+ * 正文区。固定高度各自滚——三稿各几千字，靠「展开全文」逐个展开就没法
+ * 并排比，而并排比正是这个功能存在的意义。
+ *
+ * 用正文字体而不是界面字体：用户在判断「哪一稿读起来更好」，
+ * 换一套字体会改变这个判断。
+ */
+.candidate-body {
+  max-height: 320px;
+  padding: var(--s2);
+  overflow-y: auto;
+  color: var(--ink-1);
+  font-family: var(--prose-font, serif);
+  font-size: 13px;
+  line-height: 1.8;
+}
+
+.candidate-body p { text-indent: 2em; }
+
+/* 键盘可达：正文区可聚焦滚动，焦点要看得见（规格 18.6）。 */
+.candidate-body:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.candidate-empty {
+  color: var(--ink-3);
+  font-size: 11.5px;
+  text-indent: 0;
+}
+
+.candidate-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s2);
+  border-top: 1px solid var(--border);
+}
+
+.candidate-meta {
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * 换稿确认。说清「会丢掉多少条审校问题」——后端换稿时会把 findings 清空，
+ * 用户以为「换一稿看看」无代价的话，会白扔掉刚跑完的一轮审校。
+ */
+.candidate-confirm {
+  margin: 0 var(--s2) var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--warn);
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+}
+
+.candidate-confirm p {
+  margin-bottom: var(--s2);
+  color: var(--ink-1);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.candidate-confirm-actions { display: flex; gap: var(--s2); }
+
+/* --------------------------------------------------- 备用模型确认闸门 */
+
+/*
+ * 主模型调用失败时出现在向导步骤 5 里。
+ *
+ * 用警示色而不是错误色的整块红：这不是「出错了」的通知，而是一个**待做的
+ * 决定**。整块红会让用户先紧张再读字，而这里最需要他读的是错误原文——
+ * 那段文字往往是区分「配置错了」与「上游临时故障」的唯一线索。
+ */
+.gate-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin-top: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--warn);
+  border-radius: var(--r);
+  background: var(--warn-soft);
+}
+
+.gate-head h4 {
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.gate-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: var(--s2);
+  margin: 0;
+}
+
+.gate-facts > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.gate-facts dt {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.gate-facts dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.gate-node {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/*
+ * 上游错误原文。不折叠、不截断。
+ *
+ * 「配置错了」与「上游临时故障」在界面上表现相同，而这段文字往往是唯一能
+ * 区分两者的线索。藏起来就会让一个配置错误被当成临时故障反复重试。
+ */
+.gate-error {
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.gate-error-type {
+  margin-right: var(--s1);
+  color: var(--down);
+  font-family: var(--mono);
+}
+
+.gate-message {
+  color: var(--ink-1);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.gate-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.gate-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  cursor: pointer;
+}
+
+.gate-option.is-picked { border-color: var(--accent); }
+
+.gate-option-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.gate-option-meta {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.gate-option-note {
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+}

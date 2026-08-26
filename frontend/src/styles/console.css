@@ -1,0 +1,164 @@
+/*
+ * 控制台：后台任务、token 用量，以及底部控制台外壳。
+ *
+ * 这三块此前一共十八个类名没有样式。后果最重的是用量分区：它渲染的是
+ * `<dl>` 与 `<ul>`，没有栅格时「输入 / 输出 / 合计 / 费用」四组数字纵向
+ * 排成一条，token 数与金额左右不对齐——而这一屏唯一的用途就是比大小。
+ *
+ * ## 为什么单独一个文件
+ *
+ * `panels.css` 已经承载了审校、Canon、归档、Phase 8 四块面板件。控制台的
+ * 三块与它们没有共用件，混进去只会让那个文件继续变成第二个「什么都在里面」
+ * 的样式表——那正是 global.css 分层要避免的东西。
+ */
+
+/* ============================================================================
+ * 后台任务（JobsTab）
+ * ========================================================================= */
+
+.jobs-tab {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.job-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+/*
+ * 任务类型是内部标识符（`chapter_generation` 这类），等宽显示。
+ * 不翻译成中文：它要和后端日志里的字符串对得上，翻译会让排障时对不上号。
+ */
+.job-type {
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+/*
+ * 暂停 / 继续 / 取消三个按钮推到行尾。
+ *
+ * 不藏进右键菜单，也不 hover 才出现：一个只能看不能停的任务列表，在任务
+ * 跑飞时用户唯一的选择变成杀进程，而那会丢掉 checkpoint。
+ */
+.job-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: var(--s1);
+  margin-left: auto;
+}
+
+/* 错误详情铺满整行，不挤在按钮旁边。 */
+.job-list .op-error { flex: 1 0 100%; overflow-wrap: anywhere; }
+
+/* ============================================================================
+ * token 用量（UsageTab）
+ * ========================================================================= */
+
+.usage-tab {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+/*
+ * 总计。数字等宽右对齐不是审美问题：这一屏的用途是比大小
+ * （product-ui.md §2）。
+ */
+.usage-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
+  gap: var(--s2);
+  margin: 0;
+}
+
+.usage-totals > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+.usage-totals dt {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.usage-totals dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/*
+ * 分组明细（按 Agent / 按天 / 最近调用）。
+ *
+ * 一行多段，段与段之间靠间距；token 与金额两列定宽右对齐，让多行之间
+ * 能竖着比。剩下的元信息（槽位、耗时、时间）走 `.chapter-meta` 的灰调。
+ */
+.usage-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.usage-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+
+.usage-list li:last-child { border-bottom: 0; }
+
+/* Agent id 与日期是这一行的主键，占据剩余宽度。 */
+.usage-agent {
+  flex: 1;
+  min-width: 92px;
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.usage-tokens,
+.usage-cost {
+  flex: none;
+  color: var(--ink-1);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.usage-tokens { min-width: 88px; }
+.usage-cost { min-width: 56px; }
+
+/* ============================================================================
+ * 界面操作日志（ConsoleOverlay 的「运行日志」分区）
+ *
+ * 这个类名不只是装饰：`.log-row` 创作日志（LogDock）也在用，两者结构不同，
+ * 所以样式表按容器区分——这里是 `.console-log`（panels.css 里的三列等宽），
+ * 那边是 `.log-list`（dock.css 里的时间线）。
+ * ========================================================================= */
+
+.console-log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}

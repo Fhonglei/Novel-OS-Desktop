@@ -1,0 +1,522 @@
+/**
+ * 右栏审校面板、左栏设定分类、控制台用量与归档的类型。
+ *
+ * 字段与后端 DTO 逐项对齐（`backend/schemas/inspector.py`、`schemas/bible.py`、
+ * `schemas/jobs.py`、`schemas/project_archive.py`）。这里不做重命名或驼峰转换：
+ * 两边字段名一致，排查问题时能直接用同一个名字在前后端搜。
+ *
+ * ## 为什么每个响应都带 message
+ *
+ * 这批面板最容易出的错不是取不到数，而是取到 0 条却让用户以为坏了。
+ * 后端为每个空态给了一句中文说明，前端直接显示，不要自己拼
+ * 「暂无数据」——那句话丢掉了「为什么没有」。
+ */
+
+// ========================================================================
+// 审校意见
+// ========================================================================
+
+export type FindingSeverity = 'blocker' | 'major' | 'minor';
+
+export interface Finding {
+  finding_id: string;
+  job_id: string;
+  chapter_id: string | null;
+  source_agent: string;
+  category: string;
+  severity: FindingSeverity;
+  finding_kind: string;
+  /** 可能为 null：不是所有意见都能定位到具体文字。 */
+  span_start: number | null;
+  span_end: number | null;
+  description: string;
+  evidence: string | null;
+  suggestion: string | null;
+  auto_fixable: boolean;
+  resolved: boolean;
+  revision_round: number;
+  created_at: string;
+}
+
+export interface FindingsByChapter {
+  chapter_id: string;
+  items: Finding[];
+  by_severity: Record<string, number>;
+  by_category: Record<string, number>;
+  /** 区分「审校过没问题」与「还没审校过」。 */
+  has_any_run: boolean;
+  message: string;
+}
+
+/** 矩阵里的一格：某严重度 × 某类别。 */
+export interface FindingMatrixCell {
+  severity: string;
+  category: string;
+  count: number;
+  /**
+   * `finding_kind` 与 severity 完全正交（规格增补文档 4.3），所以拆开给。
+   *
+   * `flat` 是「没错但完不成叙事功能」，`defect` 是「有错」——要用户做的事不一样。
+   * 而 8.3 的「连续两轮 blocker 未下降」只统计 defect 类。
+   */
+  defect_count: number;
+  flat_count: number;
+  finding_ids: string[];
+}
+
+/**
+ * 一个类别这一章有没有被查过。
+ *
+ * 计数为 0 有两种含义：「查过、没问题」与「根本没查」。只看数字会把后者显示成
+ * 前者——那是凭空捏造的结论。`checked` 就是用来分开这两件事的。
+ */
+export interface FindingCategoryStatus {
+  category: string;
+  checked: boolean;
+  /** 没查过的原因，直接显示。checked 为真时是 null。 */
+  reason: string | null;
+}
+
+/** 章节维度状态矩阵。刻意不含任何分数（规格 17.2）。 */
+export interface ChapterFindingMatrix {
+  chapter_id: string;
+  /** 只含非空格子；空格由前端按 severities × categories 补全。 */
+  cells: FindingMatrixCell[];
+  severities: string[];
+  categories: string[];
+  category_status: FindingCategoryStatus[];
+  has_any_run: boolean;
+  message: string;
+}
+
+export interface ReviewPerspective {
+  agent_id: string;
+  label: string;
+  has_run: boolean;
+  items: Finding[];
+}
+
+export interface ThreePerspectiveReview {
+  chapter_id: string;
+  perspectives: ReviewPerspective[];
+  message: string;
+}
+
+export interface AiStyleFindings {
+  chapter_id: string;
+  items: Finding[];
+  auto_fixable_count: number;
+  /** false 表示 ai_style_detection 槽位未绑定，当前是降级状态。 */
+  slot_bound: boolean;
+  message: string;
+}
+
+// ========================================================================
+// 伏笔
+// ========================================================================
+
+export interface ForeshadowReminder {
+  asset_id: string;
+  name: string;
+  summary: string | null;
+  state: string;
+  hint_description: string | null;
+  payoff_description: string | null;
+  planted_in_chapter: number | null;
+  expected_payoff_chapter: number | null;
+  is_visible_to_reader: boolean;
+  status: string;
+  /** 距到期还有几章；负数表示已过期；null 表示没设预期回收章。 */
+  chapters_until_due: number | null;
+  is_overdue: boolean;
+}
+
+export interface ForeshadowReminders {
+  project_id: string;
+  current_chapter: number;
+  lookahead: number;
+  items: ForeshadowReminder[];
+  overdue_count: number;
+  message: string;
+}
+
+// ========================================================================
+// 叙事线
+// ========================================================================
+
+export interface NarrativeLineStallAlert {
+  line_asset_id: string;
+  title: string;
+  last_active_chapter: number | null;
+  current_chapter: number;
+  stall_threshold: number;
+  inactive_chapters: number;
+  state: string;
+  message: string;
+  suggested_action: string;
+}
+
+export interface NarrativeLineHealthReport {
+  project_id: string;
+  current_chapter: number;
+  alerts: NarrativeLineStallAlert[];
+  message: string;
+}
+
+// ========================================================================
+// 故事健康
+// ========================================================================
+
+export interface ChapterMetric {
+  chapter_number: number;
+  title: string;
+  word_count: number;
+  scene_count: number | null;
+  has_hook: boolean | null;
+  sentence_len_variance: number | null;
+  paragraph_len_variance: number | null;
+  idiom_density: number | null;
+  repeated_pattern_count: number | null;
+  vocabulary_richness: number | null;
+  style_deviation: number | null;
+  computed_at: string | null;
+}
+
+export interface StoryHealthReport {
+  project_id: string;
+  /** 恒为 false：这些数字是数出来的，不是模型评的。 */
+  is_model_generated: boolean;
+  open_conflicts: number;
+  open_blocker_conflicts: number;
+  committed_chapters: number;
+  total_chapters: number;
+  committed_words: number;
+  active_assertions: number;
+  pending_proposals: number;
+  unresolved_findings: Record<string, number>;
+  stalled_line_count: number;
+  overdue_foreshadow_count: number;
+  recent_metrics: ChapterMetric[];
+  attention_items: string[];
+  message: string;
+}
+
+// ========================================================================
+// 上下文来源
+// ========================================================================
+
+export interface ContextPacketSummary {
+  packet_id: string;
+  project_id: string;
+  chapter_id: string | null;
+  job_id: string | null;
+  total_tokens: number;
+  budget_limit: number | null;
+  section_count: number;
+  truncated_count: number;
+  content_hash: string;
+  builder_version: string;
+  built_at: string;
+}
+
+export interface SourceTypeBreakdown {
+  source_type: string;
+  label: string;
+  order: number;
+  section_count: number;
+  token_count: number;
+  truncated_count: number;
+  /** 这一类不允许被预算裁剪（规格 11.2）。 */
+  untrimmable: boolean;
+}
+
+// ========================================================================
+// token 用量
+// ========================================================================
+
+export interface UsageByAgent {
+  agent_id: string;
+  capability_slot: string;
+  model_name: string | null;
+  run_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cost: number;
+  failed_runs: number;
+  avg_latency_ms: number;
+  last_run_at: string | null;
+}
+
+export interface UsageByDay {
+  day: string;
+  run_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost: number;
+}
+
+export interface UsageRun {
+  run_id: string;
+  job_id: string | null;
+  project_id: string | null;
+  agent_id: string;
+  node_name: string | null;
+  capability_slot: string;
+  provider: string;
+  model_name: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  cost: number;
+  latency_ms: number | null;
+  status: string;
+  error_type: string | null;
+  error_detail: string | null;
+  retry_count: number;
+  created_at: string;
+}
+
+export interface UsageSummary {
+  project_id: string | null;
+  run_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  cost: number;
+  retry_count: number;
+  failed_runs: number;
+  runs_without_cost: number;
+  /** true 表示金额被低估：有调用没配价格。必须显示出来。 */
+  cost_is_partial: boolean;
+  first_run_at: string | null;
+  last_run_at: string | null;
+  by_agent: UsageByAgent[];
+  by_day: UsageByDay[];
+  recent_runs: UsageRun[];
+  message: string;
+}
+
+// ========================================================================
+// 创作日志
+// ========================================================================
+
+/**
+ * `agent_runs.status` 的四态（迁移 002 的 CHECK 约束）。
+ *
+ * 设计稿上创作日志那一列全是绿对勾，实际有四种。`schema_error` 与
+ * `model_error` 对用户意味着完全不同的下一步：前者是模型回了东西但不合契约
+ * （重试或改 prompt），后者是调用本身失败（看网络与配置）。
+ */
+export type RunStatus = 'ok' | 'schema_error' | 'model_error' | 'blocked';
+
+/**
+ * 创作日志的一条。
+ *
+ * 字段照抄后端 `schemas/inspector.py` 的 `ActivityLogEntry`。**没有**
+ * 「发现 1 条可回收伏笔」这类结论字段：那出自 Agent 的结构化输出，
+ * 而列表接口不返回它（规格 19.3）。
+ */
+export interface ActivityLogEntry {
+  run_id: string;
+  job_id: string;
+  job_type: string | null;
+  agent_id: string;
+  /** Agent 中文名。取不到时后端已回落为 agent_id，前端不必再判空。 */
+  agent_name: string;
+  agent_group: string | null;
+  agent_group_label: string | null;
+  node_name: string | null;
+  capability_slot: string;
+  /** 实际发给上游的 wire model ID。 */
+  model_name: string;
+  provider: string;
+  status: RunStatus | string;
+  status_label: string;
+  succeeded: boolean;
+  latency_ms: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  cost: number;
+  retry_count: number;
+  error_type: string | null;
+  error_detail: string | null;
+  created_at: string;
+}
+
+export interface ActivityLog {
+  chapter_id: string;
+  entries: ActivityLogEntry[];
+  /** 各状态的**总**条数，不受 limit 影响。筛选器上的数字用它。 */
+  counts_by_status: Record<string, number>;
+  total_count: number;
+  /** 列表被截断了。不显示的话用户会以为这就是全部。 */
+  truncated: boolean;
+  message: string;
+}
+
+// ========================================================================
+// 后台任务
+// ========================================================================
+
+export type JobStatus =
+  | 'pending' | 'running' | 'paused' | 'awaiting_user'
+  | 'completed' | 'failed' | 'cancelled';
+
+export interface JobView {
+  job_id: string;
+  project_id: string;
+  chapter_id: string | null;
+  job_type: string;
+  status: JobStatus;
+  current_node: string | null;
+  thread_id: string;
+  progress_note: string | null;
+  error_type: string | null;
+  error_detail: string | null;
+  tokens_used: number;
+  cost_used: number;
+  revision_round: number;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface JobListResponse {
+  items: JobView[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+// ========================================================================
+// 设定资产（左栏分类）
+// ========================================================================
+
+export type AssetStatus = 'canon' | 'plan' | 'candidate';
+
+export interface AssetView {
+  asset_id: string;
+  project_id: string;
+  asset_type: string;
+  name: string;
+  summary: string | null;
+  payload: Record<string, unknown>;
+  status: AssetStatus;
+  lifecycle: string;
+  proposed_by_agent: string | null;
+  proposed_in_run: string | null;
+  canon_since_chapter: number | null;
+  tags: string[];
+  created_at: string | null;
+  updated_at: string | null;
+  allowed_transitions: AssetStatus[];
+  /** 是否会进入生成上下文（规格 10.1 表格第 4 列）。 */
+  affects_generation: boolean;
+}
+
+/**
+ * 一类资产的三层计数（后端 `AssetTypeSummary`）。
+ *
+ * 设定页左栏的八个分类徽标用它。三层分开给而不是给一个总数：
+ * `candidate_count` 是待办件数，它和「已有多少条正式设定」是两件事，
+ * 合成一个数字之后用户就看不出「有东西等我确认」（最高原则 17）。
+ */
+export interface AssetTypeSummary {
+  asset_type: string;
+  label: string;
+  canon_count: number;
+  plan_count: number;
+  candidate_count: number;
+}
+
+/** 一条设定的变更历史（后端 `AssetHistoryEntry`）。设定详情的「出处」用它。 */
+export interface AssetHistoryEntry {
+  history_id: string;
+  change_type: 'create' | 'update' | 'status_change' | 'delete';
+  old_status: AssetStatus | null;
+  new_status: AssetStatus | null;
+  changed_by: 'user' | 'state_manager' | 'import';
+  reason: string | null;
+  chapter_id: string | null;
+  changed_at: string;
+  payload_changed: boolean;
+}
+
+export interface OutlineProjection {
+  outline_id?: string;
+  level: string;
+  status: string;
+  title?: string | null;
+  summary?: string | null;
+  chapter_from?: number | null;
+  chapter_to?: number | null;
+  [key: string]: unknown;
+}
+
+export interface OutlineQueryResponse {
+  project_id: string;
+  outlines: OutlineProjection[];
+  by_level: Record<string, OutlineProjection[]>;
+  message: string;
+}
+
+// ========================================================================
+// 导出 / 导入 / 还原点
+// ========================================================================
+
+export interface ProjectExportResult {
+  /** 导出文件的绝对路径。导入时必须原样回传（后端只接受导出目录内的路径）。 */
+  path: string;
+  archive_id: string;
+  bytes: number;
+  table_counts: Record<string, number>;
+  content_digest: string;
+}
+
+export interface ArchiveManifest {
+  format: string;
+  format_version: number;
+  created_at: string;
+  app_version: string;
+  project_id: string;
+  project_title: string;
+  archive_id: string;
+  table_counts: Record<string, number>;
+  content_digest: string;
+  optional_entities: string[];
+  excluded_entities: Record<string, string>;
+}
+
+export interface InspectArchiveResult {
+  manifest: ArchiveManifest;
+  message: string;
+}
+
+export interface ProjectImportResult {
+  project_id: string;
+  title: string;
+  imported_counts: Record<string, number>;
+}
+
+export interface RestorePoint {
+  backup_id: string;
+  created_at: string;
+  label: string;
+  filename: string;
+  bytes: number;
+  sha256: string;
+  integrity_check: string;
+}
+
+export interface RestoreResult {
+  message: string;
+  [key: string]: unknown;
+}
+
+export interface VerifyResult {
+  backup_id?: string;
+  integrity_check?: string;
+  [key: string]: unknown;
+}

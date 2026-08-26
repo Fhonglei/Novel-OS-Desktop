@@ -1,0 +1,508 @@
+/**
+ * AI 坞测试。
+ *
+ * ## 本文件为什么必须存在（自 StudioWorkspace.test.tsx 迁入）
+ *
+ * 「未经用户确认不得执行操作」（最高原则 12、17：对话与头脑风暴不能自动污染
+ * 小说记忆）此前只写在 `features/studio/StudioWorkspace.test.tsx`。那个组件
+ * 已经不在生产 UI 里——它的位置由 AI 坞接替——于是这条最不能松的门禁变成了
+ * 假绿灯：断言一直通过，但它守的路径没人走，而真正在跑的那条**一条断言都没有**
+ * （删除前 `features/dock/` 下只有 EditorialDock 与 LogDock 两个测试文件）。
+ *
+ * 同批迁过来的还有：发送失败后不吞输入、读取历史失败要说中文原因、
+ * 建会话与删会话失败各自的提示。
+ *
+ * ## 门禁的形态变了，被守的东西没变
+ *
+ * StudioWorkspace 是两个按钮：先点「确认」，再点「执行」（确认前执行禁用）。
+ * AI 坞合成一个「批准并继续」——用户点一次，客户端顺序调 confirmAction 再
+ * executeAction。所以不能照抄「执行按钮是禁用的」那条断言，要改成守住等价的
+ * 三件事：
+ *
+ *   1. 有待确认操作卡时，**渲染本身不会执行任何东西**；
+ *   2. 批准时 confirmAction 一定在 executeAction 之前发生；
+ *   3. 拒绝走 rejectAction，且绝不触发 executeAction。
+ *
+ * 第 2 条用调用顺序断言而不是「两个都被调过」：顺序颠倒时后端会先执行再记录
+ * 确认，那正是这条原则要挡住的东西，而「都调过」验不出来。
+ */
+
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { AiDock } from '@/features/dock/AiDock';
+import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
+import {
+  confirmAction, createSession, deleteSession, executeAction,
+  listMessages, listSessions, rejectAction, sendMessage,
+} from '@/services/chatClient';
+import { chapterContextStub } from '@/test/chapterContextFixture';
+import type { ChatMessage } from '@/types/chat';
+import type { ProviderType, ReadinessReport } from '@/types/models';
+
+vi.mock('@/services/chatClient', () => ({
+  confirmAction: vi.fn(async () => ({ ok: true })),
+  createSession: vi.fn(),
+  deleteSession: vi.fn(async () => ({ ok: true })),
+  executeAction: vi.fn(async () => ({ status: 'completed', error: null })),
+  listMessages: vi.fn(async () => []),
+  listSessions: vi.fn(async () => [
+    { session_id: 's1', project_id: 'p1', mode: 'chat', created_at: '2026-08-21T10:00:00' },
+  ]),
+  rejectAction: vi.fn(async () => ({ ok: true })),
+  sendMessage: vi.fn(),
+}));
+
+vi.mock('@/services/chapterContextClient', () => ({
+  fetchChapterContext: vi.fn(async () => chapterContextStub()),
+}));
+
+const READY: ReadinessReport = {
+  ready: true, unbound_required_slots: [], unbound_optional_slots: [],
+  blocked_features: [], degraded_features: [], provider_issues: [],
+};
+
+const SENT = {
+  message_id: 'm1', intent: 'casual_chat', confidence: 1, content: '',
+  cards: [], needs_clarification: false, clarifying_question: null,
+};
+
+/** 一条带待确认操作卡的 assistant 消息。 */
+const WITH_CARD: ChatMessage[] = [
+  { message_id: 'u1', role: 'user', content: '把这条设定存下来', cards: [] },
+  {
+    message_id: 'm1', role: 'assistant', content: '好，我拟了一条。',
+    cards: [{ card_type: 'save_as_plan', title: '保存方案', note: '写入计划层', request_id: 'request-1' }],
+  },
+];
+
+/** 门禁用例要改 readiness / consented / providerType，所以这三项可覆写。 */
+function renderDock(overrides: {
+  readiness?: ReadinessReport | null;
+  consented?: boolean;
+  providerType?: ProviderType | null;
+} = {}) {
+  return render(
+    <ChapterContextProvider chapterId="chapter-1" onChapterIdChange={vi.fn()}>
+      <AiDock
+        projectId="p1"
+        readiness={overrides.readiness === undefined ? READY : overrides.readiness}
+        consented={overrides.consented ?? true}
+        providerType={overrides.providerType === undefined ? 'local' : overrides.providerType}
+        hasSelection={false}
+        seed={null}
+        onSeedConsumed={vi.fn()}
+        onPendingCountChange={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenContext={vi.fn()}
+      />
+    </ChapterContextProvider>,
+  );
+}
+
+/**
+ * 选中会话列表里那一条。会话是异步来的，要等它出现。
+ *
+ * 按时间戳匹配而不是按「会话」二字：坞头部那个「新建会话」按钮也含这两个字，
+ * 用 /会话/ 会点到它，于是走进 createSession 那条分支，测的就不是这里要测的
+ * 东西了（实测症状是 sessions 里混进一个 undefined 然后整棵树崩）。
+ */
+async function openSession(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole('button', { name: /08-21T10:00/ }));
+}
+
+async function send(user: ReturnType<typeof userEvent.setup>, content: string) {
+  await user.type(screen.getByLabelText('输入消息'), content);
+  await user.click(screen.getByRole('button', { name: '发送' }));
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(listMessages).mockResolvedValue([]);
+  vi.mocked(sendMessage).mockResolvedValue(SENT);
+  /*
+   * createSession 也给一个完整对象，即使这几条用例都不该走到它。
+   *
+   * 让它返回 undefined 的代价是：真走到了那条分支时，症状是 sessions 里混进
+   * 一个 undefined 然后整棵树在渲染期崩掉——报错指向 AiDock 内部某一行，
+   * 而真正的原因在测试的选择器上。给个真值，走错分支时失败信息会指向
+   * 「断言不成立」而不是「组件炸了」。
+   */
+  vi.mocked(createSession).mockResolvedValue({
+    session_id: 's-new', project_id: 'p1', mode: 'chat', created_at: '2026-08-21T11:00:00',
+  } as never);
+  vi.mocked(confirmAction).mockResolvedValue({ ok: true } as never);
+  vi.mocked(executeAction).mockResolvedValue(
+    { status: 'completed', error: null } as never,
+  );
+  vi.mocked(rejectAction).mockResolvedValue({ ok: true } as never);
+  vi.mocked(deleteSession).mockResolvedValue({ ok: true } as never);
+  vi.mocked(listSessions).mockResolvedValue([
+    { session_id: 's1', project_id: 'p1', mode: 'chat', created_at: '2026-08-21T10:00:00' },
+  ] as never);
+});
+
+describe('未经确认不得执行操作（原则 12、17）', () => {
+  it('渲染出待确认操作卡本身不执行任何东西', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue(WITH_CARD as never);
+    renderDock();
+    await openSession(user);
+
+    // 先确认卡真的画出来了，否则下面那条「没有执行」等于空转。
+    await waitFor(() => expect(screen.getByText('保存方案')).toBeTruthy());
+    /*
+     * 「等你拍板」当前渲染两次：RunStep 的步骤头一次，ProposalCard 的卡头
+     * 一次。用 getAllByText 是为了让这条断言只回答「待确认标记在不在」，
+     * 不去锁重复次数——那是布局问题，值不值得留两个标记应该由看到界面的人
+     * 决定，不该由这里一个 getByText 顺手判死。
+     */
+    expect(screen.getAllByText('等你拍板').length).toBeGreaterThan(0);
+
+    expect(executeAction).not.toHaveBeenCalled();
+    expect(confirmAction).not.toHaveBeenCalled();
+  });
+
+  it('批准时 confirmAction 一定发生在 executeAction 之前', async () => {
+    const user = userEvent.setup();
+    const order: string[] = [];
+    vi.mocked(confirmAction).mockImplementation(async () => {
+      order.push('confirm');
+      return { ok: true } as never;
+    });
+    vi.mocked(executeAction).mockImplementation(async () => {
+      order.push('execute');
+      return { status: 'completed', error: null } as never;
+    });
+    vi.mocked(listMessages).mockResolvedValue(WITH_CARD as never);
+    renderDock();
+    await openSession(user);
+    await waitFor(() => expect(screen.getByText('保存方案')).toBeTruthy());
+
+    await user.click(screen.getByRole('button', { name: '批准并继续' }));
+
+    /*
+     * 顺序断言，不是「两个都调过」。
+     *
+     * 颠倒过来的话后端会先执行再记录确认——写入已经发生了，确认只是事后
+     * 补一笔。那正是这条原则要挡住的东西，而「都调过」验不出来。
+     */
+    await waitFor(() => expect(order).toEqual(['confirm', 'execute']));
+    expect(confirmAction).toHaveBeenCalledWith('request-1');
+    expect(executeAction).toHaveBeenCalledWith('request-1');
+  });
+
+  it('拒绝走 rejectAction，绝不触发 executeAction', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue(WITH_CARD as never);
+    renderDock();
+    await openSession(user);
+    await waitFor(() => expect(screen.getByText('保存方案')).toBeTruthy());
+
+    await user.click(screen.getByRole('button', { name: '拒绝' }));
+
+    await waitFor(() => expect(rejectAction).toHaveBeenCalledWith('request-1'));
+    expect(executeAction).not.toHaveBeenCalled();
+    expect(confirmAction).not.toHaveBeenCalled();
+    expect(screen.getByText('已拒绝该操作。')).toBeTruthy();
+  });
+
+  it('执行失败时说出后端给的原因，不显示成已执行', async () => {
+    const user = userEvent.setup();
+    vi.mocked(executeAction).mockResolvedValue(
+      { status: 'failed', error: '写入被红线规则拦下。' } as never,
+    );
+    vi.mocked(listMessages).mockResolvedValue(WITH_CARD as never);
+    renderDock();
+    await openSession(user);
+    await waitFor(() => expect(screen.getByText('保存方案')).toBeTruthy());
+
+    await user.click(screen.getByRole('button', { name: '批准并继续' }));
+
+    expect(await screen.findByText('写入被红线规则拦下。')).toBeTruthy();
+    expect(screen.queryByText('操作已执行。')).toBeNull();
+  });
+});
+
+/**
+ * 失败路径的四条。同样自 StudioWorkspace.test.tsx 迁入。
+ *
+ * 第一条在迁移时**红了**，查出的是生产路径上的真实缺陷：`Composer.submit()`
+ * 调完 `onSend` 立刻清空输入框，而 `onSend` 当时的签名是 `=> void`，
+ * 同步返回——清空发生在网络请求有结果之前。于是发送失败时用户看到一句红字
+ * 加一个空的输入框，刚打的话没了。已把 `onSend` 改成返回
+ * `Promise<boolean>`，清空由「已送达」触发。
+ */
+describe('失败路径不吞信息', () => {
+  it('发送失败后输入内容留在框里，并显示中文原因', async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendMessage).mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    renderDock();
+    await openSession(user);
+
+    await send(user, '这句话不能丢');
+
+    expect(await screen.findByText('调用后端接口失败：HTTP 503')).toBeTruthy();
+    // 断言落在输入框的值上，不是「有没有报错」——报错时把字弄丢了也会通过。
+    expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).value)
+      .toBe('这句话不能丢');
+  });
+
+  it('发送成功后才清空输入框', async () => {
+    const user = userEvent.setup();
+    renderDock();
+    await openSession(user);
+
+    await send(user, '正常发送');
+
+    await waitFor(() => expect(
+      (screen.getByLabelText('输入消息') as HTMLTextAreaElement).value,
+    ).toBe(''));
+    expect(sendMessage).toHaveBeenCalled();
+  });
+
+  it('后端反问时仍清空输入框：那条消息已经送达', async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendMessage).mockResolvedValue({
+      ...SENT, needs_clarification: true, clarifying_question: '你指的是哪一章？',
+    });
+    renderDock();
+    await openSession(user);
+
+    await send(user, '改一下那段');
+
+    expect(await screen.findByText('你指的是哪一章？')).toBeTruthy();
+    /*
+     * 这一条守的是「清空」的判据不能退化成「有没有出错」。
+     *
+     * 反问不是失败：消息已经进了后端，它要的是下一句回答。此时把原文留在
+     * 框里，用户要么重发一遍同样的话，要么得先手动清掉才能回答——两种都比
+     * 清空更糟。反过来，若有人把这里改成「凡是没走到 succeeded 就保留」，
+     * 这条会红。
+     */
+    expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.getByText(/不会自动执行任何操作卡/)).toBeTruthy();
+  });
+
+  it('读取历史失败时说中文原因，不伪造成空会话', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockRejectedValue(new Error('读取会话消息失败。'));
+    renderDock();
+    await openSession(user);
+
+    expect(await screen.findByText('读取会话消息失败。')).toBeTruthy();
+  });
+
+  it('建会话失败时显示中文原因', async () => {
+    const user = userEvent.setup();
+    vi.mocked(createSession).mockRejectedValue(new Error('创建会话失败：后端不可用'));
+    renderDock();
+
+    await user.click(screen.getByRole('button', { name: '新建会话' }));
+
+    expect(await screen.findByText('创建会话失败：后端不可用')).toBeTruthy();
+  });
+
+  it('删会话失败时保留会话并显示中文原因', async () => {
+    const user = userEvent.setup();
+    // 删除是破坏性动作，走 window.confirm。这里直接放行，测的是失败之后。
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.mocked(deleteSession).mockRejectedValue(new Error('删除会话失败：后端不可用'));
+    renderDock();
+    await openSession(user);
+
+    await user.click(screen.getByLabelText('更多操作'));
+    await user.click(screen.getByRole('button', { name: '删除这个会话' }));
+
+    expect(await screen.findByText('删除会话失败：后端不可用')).toBeTruthy();
+    // 会话没被删掉，列表里那一条还在。
+    expect(screen.getByRole('button', { name: /08-21T10:00/ })).toBeTruthy();
+    confirmSpy.mockRestore();
+  });
+});
+
+/**
+ * 回复不得重复渲染。
+ *
+ * ## 这条守的是一个真发生过的缺陷
+ *
+ * `docs/final-product-audit.md` 的 P0-1：AI Studio 每条回复与每张操作卡在界面上
+ * 各显示两次，操作卡出现两个相同 `request_id` 的按钮。根因是后端
+ * `GET /api/chat/sessions/{id}/stream` 是对**已持久化**的最后一条 assistant 消息
+ * 的重放，而前端先 `listMessages()` 取到了它，又追加一个流式气泡把同样内容累加一遍。
+ *
+ * 修复口径是「以服务端持久化历史为唯一来源」：`submit()` 拿到结果后必须
+ * `setMessages(await listMessages(...))` **整体替换**，不能 append。
+ *
+ * ## 为什么要单独一条断言
+ *
+ * 那次修复的守卫断言写在 `features/studio/StudioWorkspace.test.tsx` 里，而那个
+ * 组件已被 AI 坞取代、文件随之删除——修复思路在重构中保住了，**守卫却没跟过来**。
+ * 于是这个缺陷现在没有任何测试拦着：谁在 `submit()` 里把 setMessages 改成
+ * `current => [...current, ...]`，界面立刻回到「每条回复显示两遍」，而全套测试照绿。
+ *
+ * ## 为什么显式数 1，不用 getByText
+ *
+ * `getByText` 在命中多个时抛的是「找到多个元素」，读起来像选择器写错了；
+ * 而这里多出来的那一个正是产品缺陷本身。显式断言 `length === 1` 能让失败信息
+ * 直接指向真因。
+ */
+describe('回复不重复渲染（审计 P0-1 回归守卫）', () => {
+  it('带操作卡的回复：卡与「批准并继续」各只出现一次', async () => {
+    const user = userEvent.setup();
+    /*
+     * 关键设定：sendMessage 成功后，listMessages 返回的历史里**已经含**那条
+     * assistant 回复（真实后端就是这样——回复先落库，再被读回来）。
+     * 所以正确实现是整体替换；一旦改成 append，同一条就会渲染两次。
+     */
+    vi.mocked(listMessages).mockResolvedValue(WITH_CARD as never);
+    renderDock();
+    await openSession(user);
+    await waitFor(() => expect(screen.getByText('保存方案')).toBeTruthy());
+
+    await send(user, '把这条设定存下来');
+
+    /*
+     * 卡标题与卡体各一次。注意带卡的消息**不渲染** message.content——
+     * 卡体取自 `card.note ?? message.content`（AiDock.tsx:359），
+     * 所以这里断言的是 note 而不是那句「好，我拟了一条。」。
+     */
+    await waitFor(() => expect(screen.getAllByText('保存方案')).toHaveLength(1));
+    expect(screen.getAllByText('写入计划层')).toHaveLength(1);
+    /*
+     * 「批准并继续」只出现一次。这一条比卡体那条更要紧：重复的卡意味着两个
+     * 携带相同 request_id 的按钮，用户点第二个会对同一个提案再执行一次。
+     */
+    expect(screen.getAllByRole('button', { name: '批准并继续' })).toHaveLength(1);
+    // 用户那条也不该被复制。
+    expect(screen.getAllByText('把这条设定存下来')).toHaveLength(1);
+  });
+
+  it('无卡的纯文本回复：正文只出现一次', async () => {
+    const user = userEvent.setup();
+    /* 没有卡时走 AiDock.tsx:377 那条分支，正文才会被渲染出来。 */
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u9', role: 'user', content: '这一章节奏如何', cards: [] },
+      { message_id: 'm9', role: 'assistant', content: '前半段偏慢，建议把冲突提前。', cards: [] },
+    ] as never);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '这一章节奏如何');
+
+    await waitFor(() => {
+      expect(screen.getAllByText('前半段偏慢，建议把冲突提前。')).toHaveLength(1);
+    });
+    expect(screen.getAllByText('这一章节奏如何')).toHaveLength(1);
+  });
+});
+
+/**
+ * 未就绪门禁（规格 18.5、3.2；交付纪律「不得静默失败或回退到任何内置模型」）。
+ *
+ * ## 为什么补这一组
+ *
+ * AI 坞是**主要**的 AI 入口——它的门禁是全项目最常被触发的那一道。而在这组
+ * 之前，本文件所有用例都用 `READY`：门禁代码一行都没被执行过。向导、手稿
+ * 工具栏、Phase8、首页各自都有门禁断言，唯独走量最大的这条没有。
+ *
+ * ## 断言落在「有没有产生调用」上，不落在「按钮禁没禁用」上
+ *
+ * 禁用态只是三层里最外面一层（另两层是 `Composer.submit()` 的早退与
+ * `AiDock.submit()` 的最后一道判断）。只断言 `disabled` 的话，谁把禁用条件
+ * 写错、但另两层还在，测试会红——而产品没坏；反过来，谁把 CSS 层的禁用留着
+ * 却拆掉逻辑层，测试照绿——而产品坏了。所以每条都补一句
+ * `expect(sendMessage).not.toHaveBeenCalled()`。
+ *
+ * `createSession` 那句断言钉的是 `AiDock.submit()` 里的**顺序**：门禁判断
+ * 必须在建会话之前。原先反了，被拦下时不发请求但会话已经建出来了，
+ * 用户在未绑定槽位状态下每按一次发送，库里多一条空会话。
+ */
+describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
+  const NOT_READY: ReadinessReport = {
+    ready: false,
+    unbound_required_slots: ['creative_longform', 'review_reasoning'],
+    unbound_optional_slots: [],
+    blocked_features: [], degraded_features: [], provider_issues: [],
+  };
+
+  /** 用户能碰到的三个发起点全试一遍：起手示例、发送按钮、Ctrl+Enter。 */
+  async function tryEveryEntry(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole('button', { name: '帮我想这一章的冲突' }));
+    await user.type(screen.getByLabelText('输入消息'), '硬发一句');
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    await user.keyboard('{Control>}{Enter}{/Control}');
+  }
+
+  it('未绑定必需槽位：说出缺哪些槽位，三个发起点都发不出去', async () => {
+    const user = userEvent.setup();
+    renderDock({ readiness: NOT_READY });
+
+    /*
+     * 文案要指名缺什么，不能只说「未就绪」——用户得知道去配哪一项。
+     *
+     * 用 getAllByText 是因为原因当前渲染两处：起手区一次、输入区一次。同
+     * 本文件「等你拍板」那条的理由——这条断言只回答「说没说清缺什么」，
+     * 留几处提示是布局决定，不该由这里顺手判死。
+     */
+    expect(screen.getAllByText(/需要先绑定必需槽位：creative_longform、review_reasoning/).length)
+      .toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: '帮我想这一章的冲突' })
+      .hasAttribute('disabled')).toBe(true);
+
+    await tryEveryEntry(user);
+
+    expect(sendMessage).not.toHaveBeenCalled();
+    // 顺序守卫：被拦下时连空会话都不该建出来。
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it('readiness 还没读到时按未就绪处理，不乐观放行', async () => {
+    const user = userEvent.setup();
+    renderDock({ readiness: null });
+
+    /*
+     * `null` 是「还没读到」，不是「就绪」。这里若写成乐观放行，UI 在读取
+     * readiness 的那一小段窗口里是可发送的，用户手快就绕过了门禁。
+     */
+    expect(screen.getAllByText(/需要先绑定必需槽位：未读取/).length).toBeGreaterThan(0);
+
+    await tryEveryEntry(user);
+
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it('云端模型未同意传输告知：拦下并说明是同意问题，不谎报成未绑定', async () => {
+    const user = userEvent.setup();
+    renderDock({ providerType: 'anthropic', consented: false });
+
+    // 两种拦截原因的文案必须可区分：一个去绑槽位，一个去点同意，动作不同。
+    expect(screen.getAllByText('请先在设置中同意云端传输告知。').length).toBeGreaterThan(0);
+    expect(screen.queryByText(/需要先绑定必需槽位/)).toBeNull();
+
+    await tryEveryEntry(user);
+
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it('本地模型不要求同意云端告知：未同意也照常发送', async () => {
+    const user = userEvent.setup();
+    renderDock({ providerType: 'local', consented: false });
+    await openSession(user);
+
+    /*
+     * 这条是反向守卫，防的是「把门禁写宽一点更安全」。
+     *
+     * 本地模型不出网，要求用户为它同意「云端传输告知」是无意义的阻拦——
+     * 而这种阻拦一旦上线，表现是本地部署的用户完全用不了 AI 功能，
+     * 且提示文案还在说一件与他无关的事。
+     */
+    await send(user, '本地模型应当能发');
+
+    await waitFor(() => expect(sendMessage).toHaveBeenCalled());
+    expect(screen.queryByText('请先在设置中同意云端传输告知。')).toBeNull();
+  });
+});

@@ -30,6 +30,10 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": {
+      "../../.build/sidecar/dist/novel-os-sidecar.exe": "sidecar/novel-os-sidecar.exe",
+      "../../.build/sidecar/dist/sidecar-manifest.json": "sidecar/sidecar-manifest.json"
+    },
     "icon": ["icons/icon.ico"]
   }
 }

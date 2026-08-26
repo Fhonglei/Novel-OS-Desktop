@@ -1,0 +1,468 @@
+/*
+ * 首页驾驶舱（设计稿 ui-mockup-redesign.html #placeHome，871-903 行的版式）。
+ *
+ * 设计稿 token → 项目 token 的映射：surface→--bg、line→--border、text→--ink-1、
+ * muted→--ink-2、faint→--ink-3、purple→--accent。指标四格（.metric 一族）不在
+ * 本文件——stats.css 已从同一份设计稿移植，两屏共用一套，别写第二份。
+ *
+ * 列宽全部用 minmax(0, …) 而不是裸 1fr / auto：裸值的最小宽度是内容的
+ * min-content，一行长任务名就能把整页顶得比视口宽，而 base.css 的
+ * overflow-x: clip 会把超出部分静默切掉（首页主按钮曾这样消失过）。
+ */
+
+/* 首页这个顶层位置的骨架：顶栏一行 + 内容占满剩余。 */
+.home-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+  background: var(--page);
+}
+
+.home-page {
+  height: 100%;
+  padding: var(--s6) var(--s6) 32px;
+  overflow-y: auto;
+  background: var(--page);
+}
+
+/* 内容列限宽居中：驾驶舱是读的页面，不是铺满的工作台。 */
+.home-in {
+  max-width: 1120px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+
+/* ---------------- 头部 ---------------- */
+
+.home-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s4);
+}
+
+.home-eyebrow {
+  margin: 0 0 7px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+
+.home-title {
+  margin: 0 0 5px;
+  font-size: 24px;
+  line-height: 1.2;
+  letter-spacing: -.025em;
+  font-weight: 700;
+}
+
+.home-sub {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.home-head-actions {
+  display: flex;
+  flex: none;
+  gap: var(--s2);
+  padding-top: var(--s4);
+}
+
+/* 「下一步：第 N 章」提示条。 */
+.home-next {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+}
+
+/* ---------------- 主区两栏 ---------------- */
+
+.home-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(260px, .8fr);
+  gap: var(--s4);
+  align-items: start;
+}
+
+/* 窄窗口降为单列，两块都保持完整可读。 */
+@media (max-width: 980px) {
+  .home-main { grid-template-columns: minmax(0, 1fr); }
+}
+
+.home-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.home-panel-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 44px;
+  padding: 0 var(--s4);
+  border-bottom: 1px solid var(--border);
+}
+
+.home-panel-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.home-panel-aside {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.home-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding: var(--s4);
+}
+
+.home-copy {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.home-copy .is-down { color: var(--down); }
+
+/* ---------------- 当前项目卡 ---------------- */
+
+.home-cover-row {
+  display: flex;
+  gap: var(--s4);
+  align-items: flex-start;
+}
+
+/*
+ * 封面是字符排版。配色写死而不用主题 token：它扮演的是一张书封插图，
+ * 在深浅两套主题下都应该长一个样，跟着主题翻转反而怪。
+ */
+.home-cover {
+  position: relative;
+  flex: none;
+  width: 70px;
+  height: 94px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: linear-gradient(150deg, #202d4b, #33205b 58%, #7c4a56);
+  box-shadow: 0 7px 18px rgba(0, 0, 0, .22);
+}
+
+.home-cover::after {
+  content: '';
+  position: absolute;
+  inset: 10px;
+  border: 1px solid rgba(255, 255, 255, .36);
+  border-radius: 3px;
+}
+
+.home-cover-label {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  right: 10px;
+  color: #fff;
+  font: 700 11px/1.2 var(--prose-serif, serif);
+}
+
+.home-book {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  min-width: 0;
+}
+
+.home-book-title {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.home-book-tags,
+.home-book-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+
+.home-book-flags:empty { display: none; }
+
+.home-quick {
+  display: flex;
+  gap: var(--s2);
+  margin-top: var(--s1);
+}
+
+.home-quick .btn-primary { flex: 1; justify-content: center; }
+.home-quick > button:not(.btn-primary) { flex: 1; justify-content: center; }
+
+/* ---------------- 进度条 ---------------- */
+
+.home-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+}
+
+.home-progress-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+
+/* 填充用 --accent 而不是 --accent-brand：品牌紫在 panel-3 上不足图形 AA。 */
+.home-progress-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+}
+
+.home-progress-label {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- 待你处理 ---------------- */
+
+.home-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/*
+ * 任务行统一暗底（设计稿 .task：surface-2 底、透明描边、hover 才出描边）。
+ * 「等你处理」与「机器在跑」的区分**只在图标颜色**上：紫=待处理、黄=警告、
+ * 灰=自动、绿=完成。此前给 is-needs 行整行铺强调色底，一列七行全是大紫块，
+ * 视线反而没有落点——设计稿刻意没这么做。
+ */
+.home-task-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: 10px 11px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.home-task-row:hover {
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.home-task-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* 图标格。needs 用强调色底、auto 用灰调（tokens 的 --needs / --auto 分工）。 */
+.home-task-ico {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.home-task-ico.is-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.home-task-ico.is-auto {
+  border-color: var(--border);
+  background: var(--panel-2);
+  color: var(--auto);
+}
+
+.home-task-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
+}
+
+.home-task-main b {
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-task-main span {
+  color: var(--ink-3);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-task-act {
+  flex: none;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/*
+ * is-needs 不再有整行视觉差异：区分职责已完全交给图标色（上面那段注释）。
+ * 类名保留——它是「这行等用户动手」的语义标记，测试与读屏靠它。
+ */
+
+/* ---------------- 首次启动的槽位表 ---------------- */
+
+.home-slot-table {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+.home-slot-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) 92px minmax(0, 1fr);
+  gap: var(--s3);
+  align-items: center;
+  padding: var(--s2) var(--s3);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.home-slot-row:last-child { border-bottom: 0; }
+
+.home-slot-name {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.home-slot-name b {
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.home-slot-slug {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.home-slot-state {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.home-slot-state.is-err { color: var(--down); }
+.home-slot-state.is-wait { color: var(--warn); }
+
+.home-slot-impact {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* ---------------- 其它项目 ---------------- */
+
+.home-project-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.home-project-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: var(--s2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.home-project-row:hover {
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.home-project-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/*
+ * `flex: 0 1 auto` 而不是 `flex: none`：有空间时是自然宽度，空间不够时才
+ * 截断。`flex: none` 遇到长书名会把整行连同网格一起顶宽，被顶出去的部分
+ * 会被 overflow-x: clip 静默切掉。
+ */
+.home-project-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* min-width: 0 是省略号截断的前提，理由见 .home-task-main。 */
+.home-project-meta {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}

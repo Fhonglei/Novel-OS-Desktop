@@ -1,4 +1,6 @@
-import { defineConfig } from 'vite';
+import { fileURLToPath, URL } from 'node:url';
+
+import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 
 /**
@@ -8,6 +10,13 @@ import react from '@vitejs/plugin-react';
  */
 export default defineConfig({
   plugins: [react()],
+
+  // 与 tsconfig.json 的 @/* -> src/* 保持一致；应用原本已经依赖该别名。
+  resolve: {
+    alias: {
+      '@': fileURLToPath(new URL('./src', import.meta.url)),
+    },
+  },
 
   // Tauri 开发时通过这个端口加载前端。固定端口是 Tauri 的要求
   // （tauri.conf.json 的 devUrl 必须与之一致），与规格 19.2 要求
@@ -32,4 +41,9 @@ export default defineConfig({
   cacheDir: 'node_modules/.vite',
 
   clearScreen: false,
+
+  test: {
+    environment: 'jsdom',
+    setupFiles: ['./src/test/setup.ts'],
+  },
 });

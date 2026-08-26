@@ -1,0 +1,830 @@
+/*
+ * 左栏。
+ *
+ * ## 为什么从九个平级手风琴改成两层
+ *
+ * 改版前左栏是九个同级折叠面板抢同一块空间：展开「角色」时卷章树自动收起，
+ * 查一个角色就丢失了「我在第几卷第几章」的坐标。那九项本质是数据库表目录，
+ * 不是导航。
+ *
+ * 现在：卷章树常驻占满侧栏主体，八类设定收成底部一排入口，点开是覆盖层。
+ * 「小说浏览器」这个标题也去掉了——浏览器是文件管理器的词，这些是设定不是文件。
+ */
+
+.tree-pane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.tree-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 0 var(--s2) var(--s2);
+}
+
+.tree-head-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.tree-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 0 var(--s1);
+  overflow-y: auto;
+}
+
+/* ------------------------------------------------------- 卷 */
+
+.volume-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  padding: 3px var(--s2) 3px var(--s1);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+}
+
+.volume-row:hover { background: var(--panel-2); }
+
+.volume-caret {
+  flex: none;
+  width: 14px;
+  color: var(--ink-3);
+  font-size: 9px;
+  text-align: center;
+}
+
+/* ============================================================================
+ * 章节区间分组（K-2）
+ *
+ * 「第 1-10 章」这一层比卷轻、比章重——它是导航中继，不是内容。所以标题不加粗、
+ * 用次级墨色，缩进落在卷与章之间。
+ *
+ * 只在真的有多组时才出现（见 VolumeTree 的 `ranges.length <= 1` 分支），
+ * 所以不必为「只有一组」的情形做样式。
+ * ========================================================================= */
+
+.chapter-ranges { list-style: none; }
+
+/* 相邻区间之间留一点气：不留的话三个区间标题会挤成一片文字。 */
+.chapter-range + .chapter-range { margin-top: 3px; }
+
+.chapter-range-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.chapter-range-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chapter-range-count {
+  color: var(--ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.volume-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+/*
+ * 卷行尾的 +。hover 才出现，避免常驻占位——改版前每个卷下面挂着
+ * 一个输入框加一个「新建章节」按钮，两行常驻。
+ */
+.row-add {
+  flex: none;
+  width: 18px;
+  min-height: 18px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13px;
+  opacity: 0;
+}
+
+.volume-row:hover .row-add,
+.row-add:focus-visible { opacity: 1; }
+
+/* ============================================================================
+ * 章节回收站（K-3）
+ *
+ * ## 删除按钮默认隐形
+ *
+ * 与 `.row-add` 同一套：常驻的话，一部两百章的小说左栏就有两百个随时可能误点的
+ * 删除入口。`:focus-within` 不可省——只有 hover 的话键盘用户永远点不到。
+ *
+ * 用 `--ink-3` 而不是红色：这是软删除，可撤销，视觉权重不该等于「危险操作」。
+ * 真删那条路才该刺眼。
+ * ========================================================================= */
+
+.chapter-recycle {
+  flex: none;
+  width: 18px;
+  min-height: 18px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 12px;
+  opacity: 0;
+}
+
+li:hover > .chapter-recycle,
+.chapter-recycle:focus-visible { opacity: 1; }
+
+.chapter-recycle:hover:not(:disabled) {
+  background: var(--down-soft);
+  color: var(--down);
+}
+
+/*
+ * 回收站折叠区。放左栏最底、默认收起——它是「出问题时才去的地方」。
+ * <details> 的原生折叠够用，不必自己做一套状态。
+ */
+.recycle-strip > summary {
+  padding: var(--s1) var(--s2);
+  color: var(--ink-2);
+  font-size: 11px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.recycle-strip > summary::before { content: '⌫ '; }
+.recycle-strip > summary:hover { color: var(--ink-1); }
+
+.recycle-bin {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s2);
+}
+
+.recycle-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  list-style: none;
+}
+
+.recycle-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: var(--s1) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.recycle-item-main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.recycle-item-name {
+  color: var(--ink-1);
+  font-size: 11.5px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.recycle-item-meta {
+  color: var(--ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 删除原因用次级墨色而不是三级：几天后判断该不该恢复时，这句话是唯一线索。 */
+.recycle-item-reason {
+  color: var(--ink-2);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+/* ------------------------------------------------------- 章 */
+
+.chapter-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  width: 100%;
+  padding: 3px var(--s2) 3px 22px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+}
+
+.chapter-row:hover { background: var(--panel-2); }
+
+/*
+ * 编辑中的那一章必须有明确标记，不能只靠高亮——预览时高亮也在动。
+ * 所以：编辑中 = 实心背景 + 左侧强调色竖条；预览中 = 斜体 + 虚框。
+ */
+.chapter-row.is-active {
+  background: var(--accent-soft);
+  color: var(--ink-1);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.chapter-row.is-preview {
+  font-style: italic;
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.chapter-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chapter-meta {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------ 内联新建 */
+
+/*
+ * 内联新建一行，直接改名，回车确认 Esc 取消。
+ * 像文件管理器新建文件夹，不是「输入框 + 提交按钮」那一套。
+ */
+.inline-new {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 2px var(--s2) 2px var(--s1);
+}
+
+.inline-new input {
+  flex: 1;
+  min-width: 0;
+  min-height: 22px;
+  font-size: 12px;
+}
+
+.inline-new.is-chapter { padding-left: 22px; }
+
+/* ------------------------------------------------ 资料层入口 */
+
+/*
+ * 设定按三组进同一棵树（设计稿左栏：世界观 / 人物 / 剧情 与「章节」并列）。
+ *
+ * 此前是一排等宽按钮：八个词平铺，看不出「地点」与「叙事线」不是一类，
+ * 也没有层级可收起。现在与卷章树同构——左栏只有一种「树」的读法。
+ */
+.tree-group { display: flex; flex-direction: column; }
+
+.tree-group-h {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 6px var(--s2);
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.tree-group-h:hover { background: var(--panel-2); color: var(--ink-1); }
+.tree-group-h .chev { color: var(--ink-3); font-size: 9px; }
+.tree-group-name { flex: 1; min-width: 0; }
+
+.tree-kids { display: flex; flex-direction: column; }
+
+.tree-child {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: var(--s2);
+  padding: 5px var(--s2) 5px 26px;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.tree-child:hover { background: var(--panel-2); color: var(--ink-1); }
+
+.tree-child .nm {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-count {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 伏笔过期必须刺眼：它是需要用户做决定的事，不是需要用户去翻的事
+ * （规格 24.3 把伏笔到期回收与叙事线停滞列为本产品差异点）。
+ */
+.tree-count.is-overdue { color: var(--warn); font-weight: 700; }
+.tree-child.has-overdue .nm { color: var(--warn); font-weight: 600; }
+.tree-child.has-pending .nm { color: var(--accent); }
+
+/* 红线降级为标记：一行可点的「N 条生效中」，内容管理在设置里。 */
+.redline-mark {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  width: 100%;
+  padding: 4px var(--s2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+  text-align: left;
+}
+
+.redline-mark:hover { background: var(--panel-2); color: var(--ink-2); }
+
+/* ------------------------------------------------ 本章相关 */
+
+/*
+ * 「本章出场角色 / 本章伏笔 / 本章大纲 / 适用红线」。
+ * 这一块跟着当前章变，是章节联动的左栏落点。
+ */
+.chapter-context {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s2);
+  border-top: 1px solid var(--border);
+}
+
+.chapter-context-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.chapter-context-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+
+.chapter-context-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.tree-empty, .tree-error {
+  padding: var(--s2);
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.tree-error { color: var(--down); }
+
+/* ============================================================================
+ * 设定列表（AssetList / OutlineList）
+ *
+ * 左栏分类与设定覆盖层共用。此前整块没有样式：条目、分层标签、摘要全在
+ * 同一个平面上，`canon` / `plan` / `candidate` 三层完全看不出区别——
+ * 而那个区别决定用户会不会把 Agent 提的候选设定当成既有事实去写后续章节
+ * （最高原则 17）。
+ * ========================================================================= */
+
+.asset-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  min-width: 0;
+}
+
+/* 「共 N 条」加待确认计数。待确认是待办，所以那个数走 .tag-accent。 */
+.asset-count {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+ * 人物按角色定位分组（K-1）
+ *
+ * 只有人物这一类分组，其余七类没有 role_type。组标题做得轻——它是分隔线上的
+ * 一个词，不是又一层可点的导航；这一栏已经有「分类 → 条目 → 详情」三层了。
+ * ========================================================================= */
+
+.asset-group + .asset-group { margin-top: var(--s2); }
+
+.asset-group-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 2px 0 1px;
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-2);
+  font-size: 10px;
+  letter-spacing: .04em;
+}
+
+.asset-group-count {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 角色定位选择器。展开某个角色后才出现，所以可以横排五个按钮。
+ *
+ * 用分段按钮而不是 <select>：五个取值全部可见时用户能一眼看出「还有反派这一
+ * 档」，而下拉框要点开才知道有什么。左栏 216px 放得下五个两字按钮。
+ */
+.role-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  margin-top: var(--s2);
+  padding-top: var(--s2);
+  border-top: 1px solid var(--border);
+}
+
+.role-picker-label {
+  color: var(--ink-2);
+  font-size: 10px;
+  letter-spacing: .04em;
+}
+
+.role-picker-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.role-picker-options button.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.asset-items {
+  display: flex;
+  flex-direction: column;
+}
+
+.asset-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  width: 100%;
+  padding: 3px var(--s2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+}
+
+.asset-item:hover { background: var(--panel-2); }
+
+/*
+ * 分层标签常驻显示，不放进 title。
+ *
+ * 三层的含义完全不同：`canon` 是已确认事实，`plan` 是计划，`candidate` 是
+ * 「Agent 提的，等你确认」。待确认那一层给强调色——它是待办事项，
+ * 不是资料（规格 10.1）。
+ *
+ * 类名由 `asset-status-${item.status}` 拼出，静态分析取不到完整名字，
+ * 所以三个变体在这里显式列全。
+ */
+.asset-status {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  background: var(--panel-3);
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.asset-status-candidate {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.asset-status-plan { background: var(--warn-soft); color: var(--warn); }
+
+/* 展开后的明细。缩进并靠左线归属到上面那一条。 */
+.asset-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 var(--s2) var(--s2);
+  padding-left: var(--s2);
+  border-left: 1px solid var(--border);
+}
+
+.asset-summary {
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.asset-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+/* --------------------------------------------- 大纲三级 */
+
+/*
+ * 大纲不套资产列表：它有卷纲 / 近纲 / 单章纲三级，而层次正是大纲最主要的
+ * 信息（「这是卷级目标」和「这是第 12 章要写什么」不是一回事）。
+ */
+.outline-level {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: var(--s2);
+}
+
+.outline-level-title {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+
+/* 条目名与章节区间一行，区间靠右——多条并列时区间列能对齐扫读。 */
+.outline-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+  min-width: 0;
+  padding: 2px var(--s2);
+  font-size: 12px;
+}
+
+/* ============================================================================
+ * 设定详情右栏（交接文档阶段 2，mockup #scrBible 的 .ov-side）
+ *
+ * 分组的层级刻意做得浅：整栏已经是「分类 → 条目 → 详情」的第三层，
+ * 组标题再做成可点的导航就是第四层，用户会以为点进去还有一屏。
+ * 所以只有需要按需拉取的两组（相关知识、出处）是可折叠的按钮，
+ * 其余组是静态标题。
+ * ========================================================================= */
+
+.bb-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  min-width: 0;
+}
+
+.bb-hero { min-width: 0; }
+
+.bb-hero-top {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  min-width: 0;
+}
+
+/* 名字首字当头像。无图片管线，CJK 首字比英文缩写好认。 */
+.bb-av {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-lg);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.bb-hero-text { min-width: 0; flex: 1; }
+
+.bb-hero-text h3 {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* 类型与 asset_id：出问题时用户要能把 id 报出来，所以用等宽并允许换行。 */
+.bb-hero-meta {
+  margin: 2px 0 0;
+  color: var(--ink-3);
+  font: 10px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.bb-hero-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+  margin-top: 5px;
+}
+
+/*
+ * 待确认提案的提示块。用警示色而非错误色：提案不是故障，是待办。
+ * 这里刻意不给「直接接受」按钮——写入 Canon 必须经 Canon 确认那道闸门
+ * （最高原则 11、12），在详情里放一个接受按钮就是绕开它。
+ */
+.bb-pending {
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r);
+  background: var(--warn-soft);
+}
+
+.bb-pending p {
+  margin: 0 0 var(--s2);
+  color: var(--warn);
+  font-size: 11.5px;
+  line-height: 1.7;
+}
+
+.bb-pending p:last-child { margin-bottom: 0; }
+
+/* ------------------------------------------------ 分组外壳 */
+
+.dgrp {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.dgrp-h {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  margin: 0;
+  padding: 7px var(--s3);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .03em;
+  text-align: left;
+}
+
+/* 可折叠的那两组才有指针与 hover——静态标题不该看起来能点。 */
+.dgrp-h.is-fold { cursor: pointer; }
+.dgrp-h.is-fold:hover { background: var(--panel-3); color: var(--ink-1); }
+
+.chev {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: 8px;
+}
+
+.dgrp-b { padding: var(--s2) var(--s3); }
+
+.bb-prose {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.8;
+}
+
+/* ------------------------------------------------ 字段表 */
+
+/*
+ * 标签窄、值宽的两列。标签列固定宽度让多行字段的值左边缘对齐，
+ * 否则「修为」「说话风格」两行的值起点不同，扫读时要重新找。
+ */
+.bb-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+}
+
+.bb-f {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  gap: var(--s2);
+  align-items: baseline;
+}
+
+.bb-f dt {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.bb-f dd {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 11.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------ 关系 */
+
+.bb-rels {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bb-rel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1) var(--s2);
+  font-size: 11.5px;
+}
+
+.bb-rel-who { color: var(--ink-1); }
+.bb-rel-type { color: var(--accent); font-size: 10.5px; }
+.bb-rel-state { color: var(--ink-3); font-size: 10.5px; }
+
+/* ------------------------------------------------ 出处 */
+
+.bb-srcs {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.bb-src {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  gap: var(--s2);
+  align-items: baseline;
+  font-size: 11px;
+}
+
+.bb-src-when {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.bb-src-what {
+  color: var(--ink-2);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}

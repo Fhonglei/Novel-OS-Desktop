@@ -1,0 +1,503 @@
+/**
+ * Canon 确认（交接文档阶段 3，mockup `#ovCanon`）。
+ *
+ * ## 这一屏守的是全项目最重要的一道闸门
+ *
+ * ```
+ * Agent 提案 → 用户确认 → State Manager → Canon
+ * ```
+ *
+ * 最高原则 11：State Manager 是唯一 Canon 写入口。
+ * 最高原则 12：Agent 只能输出提案，不能直接改 Canon。
+ * 最高原则 13：草稿不是事实——正文写好了不等于设定变了。
+ *
+ * **前端绕过这条不会被任何测试自动拦住**（架构守卫测的是 `backend/agents/`
+ * 不许碰数据库，管不到前端），所以这个文件配了一组专门的守卫测试，
+ * 钉住「冲突项默认不勾选」「blocker 未处理不能提交」。
+ *
+ * ## Canon 状态只用四种措辞
+ *
+ * 待确认 / 已确认 / 已拒绝 / 无 Canon 变更。
+ *
+ * 禁用「已保存」「已同步」「已生效」——它们绕开了 Canon 这个概念，会让用户
+ * 以为「点了保存就写进去了」。唯一例外是草稿的自动保存（「已保存到 v3」），
+ * 那与 Canon 无关。
+ *
+ * ## 为什么冲突项是禁用而不是隐藏
+ *
+ * 隐藏会让「有一条冲突需要你处理」这个信息消失，用户提交完以为全写进去了。
+ * 所以冲突项照常显示、默认不勾、复选框禁用，并把处理它的三个出口摆在卡片上
+ * （规格 18.4：冲突项默认不勾选，必须显式处理）。
+ */
+
+import { useMemo, useState } from 'react';
+
+import { StateBlock } from '@/components/StateBlock';
+import {
+  commitChapter,
+  fetchPostcommitTasks,
+  markConflictIntentional,
+  prepareCommit,
+  retryPostcommitTask,
+  runPostcommitTasks,
+} from '@/services/phase9Client';
+import type {
+  CanonChangeProposal,
+  ConflictView,
+  PostcommitTaskView,
+  PrepareCommitResponse,
+} from '@/types/phase9';
+
+/**
+ * 四种 `kind` 的中文名。
+ *
+ * 用户看到的不能是 `truth_event`——那是库里的表名。但也不能笼统写成「变更」：
+ * 「人物状态」和「事实断言」在回溯时的含义不同，混成一个词就没法按类型排查。
+ */
+const KIND_LABEL: Record<CanonChangeProposal['kind'], string> = {
+  asset: '设定',
+  truth_event: '事实事件',
+  fact_assertion: '事实断言',
+  memory_patch: '记忆补丁',
+};
+
+/**
+ * 五种 `status` 的中文名。
+ *
+ * 只用交接文档定的四种措辞：`candidate` / `proposed` 都是「待确认」——
+ * 它们的区别是内部流程阶段，对用户是同一件事：还没写进 Canon。
+ */
+const STATUS_LABEL: Record<CanonChangeProposal['status'], string> = {
+  candidate: '待确认',
+  proposed: '待确认',
+  confirmed: '已确认',
+  rejected: '已拒绝',
+  applied: '已确认',
+};
+
+/** 三种严重度的中文名。blocker 是硬闸门，必须与另两种区分。 */
+const SEVERITY_LABEL: Record<ConflictView['severity'], string> = {
+  blocker: '阻断',
+  major: '重要',
+  minor: '次要',
+};
+
+/** 冲突处理结果的中文名。 */
+const RESOLUTION_LABEL: Record<ConflictView['resolution'], string> = {
+  open: '未处理',
+  intentional: '有意为之',
+  fixed: '已修正',
+  ignored: '已忽略',
+};
+
+interface CanonConfirmPanelProps {
+  chapterId: string;
+  disabled: boolean;
+  onBusyChange: (busy: boolean) => void;
+  onNotice: (message: string | null) => void;
+  onError: (message: string | null) => void;
+  /**
+   * 「修改本章正文」的出口：关掉覆盖层回到手稿。
+   *
+   * 不传就不渲染那个按钮——画一个点了没反应的按钮比不画更糟（规格 18.5）。
+   */
+  onEditDraft?: (() => void) | undefined;
+}
+
+export function CanonConfirmPanel({
+  chapterId, disabled, onBusyChange, onNotice, onError, onEditDraft,
+}: CanonConfirmPanelProps) {
+  const [prepared, setPrepared] = useState<PrepareCommitResponse | null>(null);
+  const [tasks, setTasks] = useState<PostcommitTaskView[]>([]);
+  // 未完成计数由后端给出，不从 tasks 推断：列表可能被过滤，
+  // 自己数会把「看不到 pending」误显示成「闭环已完成」。
+  const [pendingCount, setPendingCount] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [loadedChapterId, setLoadedChapterId] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+
+  /**
+   * 可勾选的提案。
+   *
+   * 两个条件都不能少：`status === 'candidate'` 排掉已确认与已拒绝的，
+   * `!conflict_id` 排掉冲突项。后端**也可能**把冲突项标成
+   * `selected_by_default: true`——那时以这里为准，不跟着错。
+   */
+  const selectable = useMemo(
+    () => (prepared?.proposals ?? []).filter(item => item.status === 'candidate' && !item.conflict_id),
+    [prepared],
+  );
+
+  /** blocker 级冲突是硬闸门：后端 `commit_service` 直接拒绝提交。 */
+  const blockerCount = prepared?.blocker_count ?? 0;
+  const openConflicts = (prepared?.conflicts ?? []).filter(item => item.resolution === 'open');
+
+  async function run(action: () => Promise<void>) {
+    onBusyChange(true);
+    onError(null);
+    setFailed(null);
+    try {
+      await action();
+    } catch (error) {
+      const message = messageOf(error);
+      onError(message);
+      setFailed(message);
+    } finally {
+      onBusyChange(false);
+    }
+  }
+
+  async function load() {
+    if (!chapterId.trim()) { onError('请先在左栏选中一章，再读取确认清单。'); return; }
+    setLoading(true);
+    await run(async () => {
+      const [next, taskResponse] = await Promise.all([
+        prepareCommit(chapterId), fetchPostcommitTasks(chapterId),
+      ]);
+      setPrepared(next);
+      setTasks(taskResponse.items);
+      setPendingCount(taskResponse.pending_count);
+      setLoadedChapterId(chapterId);
+      setSelected(new Set(next.proposals
+        .filter(item => item.selected_by_default && item.status === 'candidate' && !item.conflict_id)
+        .map(item => item.proposal_id)));
+      onNotice(next.message ?? 'Canon 变更清单已加载。');
+    });
+    setLoading(false);
+  }
+
+  function toggle(proposal: CanonChangeProposal) {
+    if (proposal.status !== 'candidate' || proposal.conflict_id) return;
+    setSelected(current => {
+      const next = new Set(current);
+      if (next.has(proposal.proposal_id)) next.delete(proposal.proposal_id);
+      else next.add(proposal.proposal_id);
+      return next;
+    });
+  }
+
+  function selectAll() { setSelected(new Set(selectable.map(item => item.proposal_id))); }
+  function clearSelection() { setSelected(new Set()); }
+
+  async function submit() {
+    if (!prepared || loadedChapterId !== chapterId) {
+      onError('请先重新读取当前章节的确认清单。');
+      return;
+    }
+    if (!window.confirm(
+      `确认把勾选的 ${selected.size} 项写入 Canon？写入经 State Manager 执行，冲突项不会被提交。`,
+    )) return;
+    await run(async () => {
+      const result = await commitChapter(chapterId, prepared.draft_hash, [...selected]);
+      onNotice(result.message
+        ?? `已确认写入 Canon，并排入 ${result.postcommit_tasks_scheduled} 项后处理任务。`);
+      await load();
+    });
+  }
+
+  async function intentional(conflict: ConflictView) {
+    const reason = window.prompt(
+      '为什么这处矛盾是有意安排的？这句话会记进变更历史，几十章后要靠它回溯。',
+    );
+    if (!reason?.trim()) return;
+    await run(async () => {
+      await markConflictIntentional(conflict.conflict_id, reason);
+      onNotice('冲突已标记为有意为之，正在重新读取确认清单。');
+      await load();
+    });
+  }
+
+  async function runPending() {
+    await run(async () => {
+      const result = await runPostcommitTasks(chapterId, 10);
+      const response = await fetchPostcommitTasks(chapterId);
+      setTasks(response.items);
+      setPendingCount(response.pending_count);
+      onNotice(result.message);
+    });
+  }
+
+  async function retry(task: PostcommitTaskView) {
+    await run(async () => {
+      await retryPostcommitTask(task.task_id);
+      const response = await fetchPostcommitTasks(chapterId);
+      setTasks(response.items);
+      setPendingCount(response.pending_count);
+      onNotice(`任务「${task.task_type}」已重新排队。`);
+    });
+  }
+
+  /** 提交被挡住的原因。返回 null 表示可以提交。 */
+  const blockedReason = ((): string | null => {
+    if (prepared === null) return '还没有读取确认清单。';
+    if (loadedChapterId !== chapterId) return '清单是别的章节的，请重新读取。';
+    if (!prepared.awaiting_explicit_commit) {
+      return '本章还没通过人审闸门，不能提交 Canon。请先在生成流程里完成人审。';
+    }
+    if (blockerCount > 0) {
+      return `有 ${blockerCount} 条阻断级冲突未处理。必须先逐条处理（改正文或标记为有意为之）才能提交。`;
+    }
+    if (selected.size === 0) return '还没有勾选任何变更。';
+    return null;
+  })();
+
+  return <div className="canon-panel">
+    {/* 闸门说明常驻顶部：这是「草稿不是事实」这条原则唯一出现在界面上的地方。 */}
+    <p className="canon-gate-note">
+      <b>草稿不是事实。</b>
+      正文已经写好，但设定还没变。只有你在这里确认的项才会经 State Manager 写入 Canon。
+      冲突项默认不勾选。
+    </p>
+
+    <div className="actions">
+      <button type="button" onClick={() => void load()} disabled={disabled}>
+        {prepared === null ? '读取确认清单' : '重新读取'}
+      </button>
+      <button type="button" onClick={selectAll} disabled={disabled || selectable.length === 0}>
+        全选无冲突项
+      </button>
+      <button type="button" onClick={clearSelection} disabled={disabled || selected.size === 0}>
+        取消全选
+      </button>
+    </div>
+
+    {loading && prepared === null
+      ? <StateBlock type="loading" title="正在读取本章的 Canon 变更清单……" />
+      : failed !== null && prepared === null
+        ? <StateBlock
+            type="error"
+            title="读取确认清单失败"
+            description={`${failed} Canon 没有被改动——读取失败不会写入任何东西。`}
+            nextStep="重试通常就能恢复。若一直失败，看一眼后端是否还在运行。"
+            action={<button type="button" onClick={() => void load()}>重试</button>}
+          />
+        : prepared === null
+          ? <StateBlock
+              type="empty"
+              title="还没有读取确认清单"
+              description="Canon 变更是按章节准备的，所以要先读取当前章节的清单。"
+              nextStep="点上面的「读取确认清单」，这里会列出本章待写入的事实变更与冲突。"
+            />
+          : <>
+            <div className="canon-bulk">
+              <span>Agent 提议 {prepared.proposals.length} 项</span>
+              <span>已选 {selected.size} 项</span>
+              {openConflicts.length > 0 && <span className="canon-bulk-warn">
+                {openConflicts.length} 项冲突未处理
+              </span>}
+              <span className="canon-bulk-hash" title="草稿指纹，提交时用它确认正文没变">
+                草稿 {prepared.draft_hash.slice(0, 12)}
+              </span>
+            </div>
+
+            {prepared.proposals.length === 0
+              ? <StateBlock
+                  type="empty"
+                  title="无 Canon 变更"
+                  description={prepared.message
+                    ?? '本章没有待确认的事实变更。事实提案由审校与提交后闭环流程产出。'}
+                  nextStep="可以只提交正文——那不会改动任何设定。"
+                />
+              : <div className="canon-list">
+                  {prepared.proposals.map(proposal => <CanonChangeCard
+                    key={proposal.proposal_id}
+                    proposal={proposal}
+                    conflict={prepared.conflicts.find(
+                      item => item.conflict_id === proposal.conflict_id) ?? null}
+                    checked={selected.has(proposal.proposal_id)}
+                    onToggle={() => toggle(proposal)}
+                    onIntentional={conflict => void intentional(conflict)}
+                    onEditDraft={onEditDraft}
+                    disabled={disabled}
+                  />)}
+                </div>}
+
+            {/*
+              没有对应提案的冲突也要列出来：它同样是「等你处理」的事，
+              而且 blocker 级的会挡住整章提交。
+            */}
+            {(() => {
+              const orphan = prepared.conflicts.filter(
+                conflict => !prepared.proposals.some(p => p.conflict_id === conflict.conflict_id));
+              if (orphan.length === 0) return null;
+              return <section className="canon-conflicts">
+                <h3>其余待处理冲突</h3>
+                {orphan.map(conflict => <ConflictCard
+                  key={conflict.conflict_id}
+                  conflict={conflict}
+                  onIntentional={() => void intentional(conflict)}
+                  onEditDraft={onEditDraft}
+                  disabled={disabled}
+                />)}
+              </section>;
+            })()}
+
+            {/* 写入路径与提交按钮。路径写在按钮旁边，点之前就能看到会发生什么。 */}
+            <div className="canon-foot">
+              <span className="canon-foot-path">
+                写入路径：Agent 提案 → 你确认 → State Manager → Canon
+              </span>
+              {blockedReason !== null && <span className="canon-foot-blocked">{blockedReason}</span>}
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => void submit()}
+                disabled={disabled || blockedReason !== null}
+                title={blockedReason ?? undefined}
+              >
+                确认写入 Canon（{selected.size} 项）
+              </button>
+            </div>
+
+            <section className="canon-tasks">
+              <h3>提交后闭环任务</h3>
+              {tasks.length === 0
+                ? <p className="empty">尚无任务记录。闭环任务在提交 Canon 之后才会产生。</p>
+                : <>
+                  <p className="hint">
+                    尚有 {pendingCount} 项未完成（pending 或 failed）。
+                    闭环不会在后台自动运行，请显式触发执行或逐项重试。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void runPending()}
+                    disabled={disabled || pendingCount === 0}
+                  >执行一批后处理（最多 10 项）</button>
+                  {tasks.map(task => <div className="task-row" key={task.task_id}>
+                    <span>{task.task_type}</span>
+                    <span className={`task-status task-${task.status}`}>{task.status}</span>
+                    <span>尝试 {task.attempt_count}</span>
+                    {task.last_error && <span className="task-error">{task.last_error}</span>}
+                    {task.status === 'failed' && <button
+                      type="button"
+                      onClick={() => void retry(task)}
+                      disabled={disabled}
+                    >重试</button>}
+                  </div>)}
+                </>}
+            </section>
+          </>}
+  </div>;
+}
+
+/**
+ * 一条提案卡。
+ *
+ * 修改前 / 修改后并排是这一屏的核心：用户要判断的就是「这个变更对不对」，
+ * 而那个判断需要同时看到两个值。此前它们挤在一行里用箭头连接，长值一换行
+ * 就分不清哪个是旧的。
+ */
+function CanonChangeCard({
+  proposal, conflict, checked, onToggle, onIntentional, onEditDraft, disabled,
+}: {
+  proposal: CanonChangeProposal;
+  conflict: ConflictView | null;
+  checked: boolean;
+  onToggle: () => void;
+  onIntentional: (conflict: ConflictView) => void;
+  onEditDraft?: (() => void) | undefined;
+  disabled: boolean;
+}) {
+  const conflicted = Boolean(proposal.conflict_id);
+  const label = `${proposal.entity_label ?? KIND_LABEL[proposal.kind]} · ${proposal.attribute ?? '变更'}`;
+
+  return <article className={`canon-card${conflicted ? ' is-conflict' : ''}`}>
+    <div className="canon-card-h">
+      <label className="canon-check">
+        <input
+          type="checkbox"
+          checked={checked}
+          /* 冲突项与已决项都不可勾。禁用而非隐藏——见文件头说明。 */
+          disabled={disabled || conflicted || proposal.status !== 'candidate'}
+          onChange={onToggle}
+        />
+        <span className="canon-who">{label}</span>
+      </label>
+      <span className="canon-kind">{KIND_LABEL[proposal.kind]}</span>
+      <span className={`canon-status is-${proposal.status}`}>
+        {STATUS_LABEL[proposal.status]}
+      </span>
+      {conflicted && <span className="canon-conflict-tag">
+        冲突{conflict !== null ? ` · ${SEVERITY_LABEL[conflict.severity]}` : ''}
+      </span>}
+    </div>
+
+    <div className="canon-card-b">
+      <div className="canon-pair">
+        <div className="canon-col">
+          {/* 冲突项的「修改前」其实是 Canon 现值，措辞要区分开。 */}
+          <span className="canon-col-label">{conflicted ? 'Canon 现值' : '修改前'}</span>
+          <div className="canon-val is-before">{proposal.old_value ?? '（原本没有值）'}</div>
+        </div>
+        <div className="canon-col">
+          <span className="canon-col-label">{conflicted ? '本章要写入' : '修改后'}</span>
+          <div className="canon-val is-after">{proposal.new_value ?? '（清空）'}</div>
+        </div>
+      </div>
+
+      {conflict !== null && <div className="canon-why">
+        <span className="canon-col-label">冲突说明</span>
+        {conflict.description}
+        {conflict.resolution !== 'open' && <span className="canon-resolved">
+          （已处理：{RESOLUTION_LABEL[conflict.resolution]}
+          {conflict.resolution_reason !== null ? ` · ${conflict.resolution_reason}` : ''}）
+        </span>}
+      </div>}
+
+      <p className="canon-src">
+        来源：{proposal.source ?? '未提供'}
+      </p>
+    </div>
+
+    {/*
+      冲突项的三个出口（规格 18.4）。「查看」需要跳章节，暂无入口就不画；
+      剩下两个是真能做的：标记为有意为之走后端，改正文回手稿。
+    */}
+    {conflict !== null && conflict.resolution === 'open' && <div className="canon-acts">
+      <button type="button" onClick={() => onIntentional(conflict)} disabled={disabled}>
+        标记为有意为之
+      </button>
+      {onEditDraft !== undefined && <button type="button" onClick={onEditDraft} disabled={disabled}>
+        修改本章正文
+      </button>}
+    </div>}
+  </article>;
+}
+
+/** 没有对应提案的孤立冲突。结构与提案卡一致，少了前后值那一对。 */
+function ConflictCard({
+  conflict, onIntentional, onEditDraft, disabled,
+}: {
+  conflict: ConflictView;
+  onIntentional: () => void;
+  onEditDraft?: (() => void) | undefined;
+  disabled: boolean;
+}) {
+  return <article className="canon-card is-conflict">
+    <div className="canon-card-h">
+      <span className="canon-who">{conflict.conflict_type}</span>
+      <span className="canon-conflict-tag">冲突 · {SEVERITY_LABEL[conflict.severity]}</span>
+      <span className="canon-status">{RESOLUTION_LABEL[conflict.resolution]}</span>
+    </div>
+    <div className="canon-card-b">
+      <div className="canon-why">
+        <span className="canon-col-label">冲突说明</span>
+        {conflict.description}
+      </div>
+      {conflict.resolution_reason !== null && <p className="canon-src">
+        处理原因：{conflict.resolution_reason}
+      </p>}
+    </div>
+    {conflict.resolution === 'open' && <div className="canon-acts">
+      <button type="button" onClick={onIntentional} disabled={disabled}>标记为有意为之</button>
+      {onEditDraft !== undefined && <button type="button" onClick={onEditDraft} disabled={disabled}>
+        修改本章正文
+      </button>}
+    </div>}
+  </article>;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : '请求失败，请查看后端日志。';
+}

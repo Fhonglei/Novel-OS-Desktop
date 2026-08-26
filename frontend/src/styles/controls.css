@@ -1,0 +1,330 @@
+/*
+ * 控件。八个状态一次定义，全界面复用（product-ui.md §5）：
+ * 默认 / hover / focus-visible / active / disabled / loading / empty / error。
+ *
+ * 「一个意图一个变体」是硬规矩：主操作只有 .btn-primary，破坏性只有
+ * .btn-danger，其余全是默认按钮。同一个动作在两处长得不一样，
+ * 用户就得重新学一遍。
+ */
+
+button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .12s ease-out, border-color .12s ease-out, color .12s ease-out;
+}
+
+button:hover:not(:disabled) {
+  background: var(--panel-3);
+  color: var(--ink-1);
+}
+
+button:active:not(:disabled) {
+  /* 按下要有位移反馈，但只动 transform（不动 top/height）。 */
+  transform: translateY(.5px);
+}
+
+button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+/*
+ * 主按钮用 --accent-fill 而不是 --accent：--accent 是为「紫底紫字」提亮过的
+ * 浅紫，当填充配白字对比度不够；而品牌紫本色配白字也只有 4.35:1，同样不过
+ * 正文 AA。--accent-fill 是 #7854f5，白字 4.79:1。
+ * 理由与实算值见 tokens.css 文件头，复算跑 scripts/check-contrast.py。
+ */
+.btn-primary {
+  border-color: transparent;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+/* hover 往暗走而不是往亮走：按钮上压白字，提亮会让对比度不过 AA。 */
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-fill-hover);
+  color: var(--on-accent);
+}
+
+.btn-danger {
+  border-color: var(--down-soft);
+  background: var(--down-soft);
+  color: var(--down);
+}
+
+.btn-danger:hover:not(:disabled) {
+  border-color: var(--down);
+  background: var(--down-soft);
+  color: var(--down);
+}
+
+/* 图标按钮。安静、无边框，用于折叠、关闭、更多这类次要动作。 */
+.btn-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+}
+
+.btn-quiet:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--ink-1);
+}
+
+.btn-icon {
+  justify-content: center;
+  width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.btn-icon:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--ink-1);
+}
+
+.btn-icon.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+input, select, textarea {
+  min-height: 26px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input);
+  color: var(--ink-1);
+  font-family: inherit;
+  font-size: 12px;
+  transition: border-color .12s ease-out, box-shadow .12s ease-out;
+}
+
+input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  /* 焦点环用柔和色调，不用浏览器默认那圈实线。 */
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+input:disabled, select:disabled, textarea:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+input[aria-invalid='true'], textarea[aria-invalid='true'] {
+  border-color: var(--down);
+}
+
+::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
+}
+
+label {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.field > span, .field-label {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+}
+
+/* 字段下的说明。必须讲后果，不许重复标签名（workflow-ui §2）。 */
+.helper {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.helper.is-error {
+  color: var(--down);
+}
+
+.hint {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.op-error {
+  color: var(--down);
+  font-size: 11.5px;
+}
+
+/*
+ * 消息三态。
+ *
+ * 这三个类名此前在 60 多处被使用，而**样式表里根本没有定义**——它们一直
+ * 靠继承在显示，于是「这是提示」「这是错误」「这是拦截原因」三种消息在
+ * 屏幕上长得完全一样，只能靠读文字来分辨。
+ *
+ * 与 .hint / .helper 的分工：那两个是「附在控件旁边的说明文字」，
+ * 不带底色；这三个是「一次操作的结果或前置条件」，需要能被一眼扫到，
+ * 所以给底色与左侧色条。
+ *
+ * 色不单独承载状态（product-ui.md §9）：三者的**位置与文案**已经区分了
+ * 语义，底色只是加速定位。灰度下仍靠左色条的深浅可分。
+ */
+.notice,
+.error-note,
+.warning,
+.success-note {
+  padding: 6px 10px;
+  border-left: 2px solid transparent;
+  border-radius: var(--r-sm);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* 操作成功或中性说明。 */
+.notice {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/*
+ * 操作成功。
+ *
+ * 与 `.notice` 分开是因为语义不同：`.notice` 是「正在做」或中性说明，
+ * 这个是「做完了」。两者共用紫色会让「正在读取模型配置…」和
+ * 「Provider 已添加」看起来是同一类事件。
+ */
+.success-note {
+  border-left-color: var(--up);
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+/* 操作失败。 */
+.error-note {
+  border-left-color: var(--down);
+  background: var(--down-soft);
+  color: var(--down);
+}
+
+/* 还不能做某件事，以及为什么。置灰而不说原因是这类界面最不该有的东西。 */
+.warning {
+  border-left-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/*
+ * 按钮行。
+ *
+ * 同样此前无定义（21 处使用）。不换行的话，五个按钮在窄覆盖层里会溢出，
+ * 最右边那个（向导步骤 5 是「重跑节点」）直接看不见。
+ */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+/*
+ * 动作条里的弹性占位，把后面的按钮推到右边。
+ *
+ * 此前无定义，于是「完成」这个主操作贴在说明文字后面，而不是在动作条
+ * 右端——一屏上只允许一个主操作，它的位置必须固定，用户才不用每次去找。
+ */
+.spacer { flex: 1; }
+
+/* ============================================================================
+ * 语义色底块里的次级文字：--ink-3 要升一档到 --ink-2
+ *
+ * ## 实算原因
+ *
+ * `--ink-3` 是「深色面上的小灰字」这一档，值就压在 AA 线附近（纯底最低
+ * 5.40:1）。语义 soft 底会把它再拉下来一截——实测最低 3.71:1（深色
+ * warn-soft 叠 input），四层底、四种 soft、两个主题**全部不过** AA。
+ *
+ * 这与 `--accent` 在 accent-soft 上、语义色在自己 soft 上（对比度脚本第 2
+ * 与 7b 组）是同一个坑的第三种形态：只算「文字 vs 纯层底」看不出来。
+ * `--ink-2` 在同样位置最低 6.22:1，`--ink-1` 最低 9.43:1，都安全。
+ *
+ * ## 为什么集中写在这里而不是各自就近改
+ *
+ * 这些块散在四个样式表里（未绑定槽位、过期伏笔、停滞叙事线、冲突项、
+ * 失败日志行、备用模型闸门），而规则只有一条。就近改的话下一个人加第七个
+ * soft 底块时不会知道有这条约束，于是又出现一处 3.71:1。
+ *
+ * 对比度脚本第 7c 组锁住 ink-1 / ink-2 在这些合成底上达标。**脚本管不到
+ * 「谁嵌在谁里面」**，所以新增 soft 底块时要自己把它加进下面的列表。
+ */
+/*
+ * 用 :is() 交叉两组，而不是把组合写开。
+ *
+ * 刻意不用 CSS 嵌套（`&`）：项目里没有别处用它，也没有配 PostCSS 或
+ * Lightning CSS 做降级，而 jsdom 测试根本不解析 CSS——真在某个 WebView 上
+ * 失效，没有任何一条断言会红。:is() 的支持面比嵌套宽得多。
+ *
+ * 注意 :is() 的特异度取参数里最高的那个，这里是 `.canon-card.is-conflict`
+ * 两个类。所以这条规则会盖过单类的 `.hint { color: var(--ink-3) }`，
+ * 符合预期。
+ */
+:is(
+  .slot-group.is-unbound,
+  .foreshadow-list .is-overdue,
+  .stall-alert,
+  .conflict-row,
+  /* 冲突提案卡的卡头铺 warn-soft（panels.css）。 */
+  .canon-card.is-conflict .canon-card-h,
+  .log-list .log-row.is-failed,
+  .gate-card,
+  /* 知识库里失败的切块整行铺 down-soft（knowledge.css）。 */
+  .kb-chunk.is-failed
+) :is(
+  .hint, .chapter-meta, .slot-key, .slot-agent-count, .agent-key, .agent-resolved,
+  .canon-src, .log-clock, .log-node, .log-meta, .log-retry,
+  .gate-node, .source-count, .source-tokens,
+  .kb-chunk-seq
+) {
+  color: var(--ink-2);
+}
+
+/* <dt> 不是类名，单独一条。 */
+.gate-card .gate-facts dt { color: var(--ink-2); }
+
+/*
+ * 小号按钮。面板里的「刷新」「重试」这类次要动作用它（9 处使用）。
+ *
+ * 此前也无定义，于是「重试」和主操作一样大——一个错误提示旁边的次要
+ * 按钮，视觉权重不该等于用户真正要点的东西。
+ */
+.btn-sm {
+  min-height: 22px;
+  padding: 2px 8px;
+  font-size: 11px;
+}

@@ -1,0 +1,91 @@
+  // components/CanonConfirmPanel.tsx
+  'canon-change', 'canon-check', 'canon-conflict', 'canon-diff', 'canon-list',
+  'canon-meta', 'canon-panel', 'canon-source', 'conflict-row', 'conflicts', 'new-value',
+  'old-value', 'task-error', 'task-row', 'task-status', 'tasks',
+
+  // components/ModelPicker.tsx
+  'model-picker', 'picker-empty', 'picker-list', 'picker-meta', 'picker-option',
+  'picker-wire',
+
+  // features/archive/ArchivePanel.tsx
+  'archive-actions', 'archive-panel', 'archive-result', 'backup-head', 'backup-list',
+  'restore-confirm',
+
+  // features/browser/AssetList.tsx
+  'asset-count', 'asset-detail', 'asset-item', 'asset-status', 'asset-tags',
+
+  // features/browser/OutlineList.tsx
+  'outline-level', 'outline-level-title',
+
+  // features/console/JobsTab.tsx
+  'job-actions', 'job-list', 'job-type', 'jobs-tab',
+
+  // features/console/UsageTab.tsx
+  'usage-agent', 'usage-cost', 'usage-list', 'usage-tab', 'usage-tokens', 'usage-totals',
+
+  // features/editor/ProseEditor.tsx
+  'is-dirty', 'is-saved', 'is-saving', 'prose-editor', 'prose-foot', 'prose-note',
+  'prose-page', 'prose-sheet', 'prose-status', 'prose-toolbar', 'save-state',
+  'word-count',
+
+  // features/inspector/FindingItem.tsx
+  'finding-category', 'finding-desc', 'finding-detail', 'finding-evidence', 'finding-severity',
+  'finding-suggestion',
+
+  // features/inspector/ReviewPanels.tsx
+  'review-perspective', 'review-perspective-head', 'review-perspective-label',
+
+  // features/inspector/StatusPanels.tsx
+  'attention-list', 'foreshadow-head', 'foreshadow-list', 'health-grid', 'is-absent',
+  'is-overdue', 'metric-list', 'source-count', 'source-label', 'source-list',
+  'source-tokens', 'stall-alert',
+
+  // features/phase8/Phase8Workspace.tsx
+  'patch', 'patch-head', 'replacement', 'result',
+
+  // features/settings/BindingMatrix.tsx
+  'agent-ident', 'agent-key', 'agent-name', 'agent-resolved', 'agent-row', 'agent-rows',
+  'is-empty', 'is-optional-empty', 'matrix', 'slot-agent-count', 'slot-bound',
+  'slot-bound-value', 'slot-group', 'slot-ident', 'slot-key', 'slot-line', 'slot-note',
+  'slot-tail',
+
+  // features/settings/ConfigCheck.tsx
+  'check-icon', 'check-label', 'check-list', 'check-value', 'is-blocked',
+
+  // features/settings/ModelSection.tsx
+  'is-off', 'manual-lane', 'model-row-actions', 'model-row-main', 'model-row-title',
+  'model-rows', 'switch', 'switch-track', 'tag-ok',
+
+  // features/settings/ModelSettingsPanel.tsx
+  'settings-actionbar', 'settings-backdrop', 'settings-column', 'settings-header',
+  'settings-panel', 'settings-scroll', 'settings-title', 'settings-wide',
+
+  // features/settings/ProviderSection.tsx
+  'provider-actions', 'provider-facts', 'provider-ident', 'provider-list', 'provider-name',
+  'provider-top', 'provider-url', 'tag-mono',
+
+  // features/studio/StudioWorkspace.tsx
+  'action-card', 'approval-actions', 'approval-basis', 'approval-title', 'approval-what',
+  'message-flow', 'mode-switch', 'ref-actions', 'studio', 'studio-grid', 'studio-head',
+  'tag-row',
+
+  // layouts/BottomConsole.tsx
+  'bottom-console', 'console-bar', 'console-body', 'console-log', 'console-operation',
+  'console-tabs', 'console-toggle', 'op-running',
+
+  // layouts/CenterWorkspace.tsx
+  'center-body', 'view-tabs',
+
+  // layouts/LeftSidebar.tsx
+  'browser-list', 'chapter-item', 'chapter-list', 'volume-list', 'volume-title',
+  'volume-tree',
+
+  // layouts/RightInspector.tsx
+  'inspector-section',
+
+  // （多处共用）
+  'active', 'asset-items', 'asset-list', 'asset-summary', 'browser-caret', 'browser-item',
+  'btn-sm', 'form-grid', 'inspector-block', 'is-bad', 'outline-row', 'pane-title',
+  'picker-input-row', 'rail-title', 'round-tag', 'section-badge', 'section-body',
+  'section-card', 'section-desc', 'section-head', 'spacer', 'success-note', 'tag-bad',
+  'test-facts', 'test-reason', 'test-verdict',

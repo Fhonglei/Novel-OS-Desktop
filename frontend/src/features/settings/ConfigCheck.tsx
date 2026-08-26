@@ -1,0 +1,139 @@
+/**
+ * 配置检查卡。
+ *
+ * ## 为什么每行都要给实际值
+ *
+ * 「✓ 已配置」这种行是没有价值的：用户还得滚回去逐个确认自己填了什么。
+ * 「✓ 正文生成与精修 → claude-opus-5」才让他能就地校对。
+ * 这也是这张卡能替代「点了提交才知道缺什么」的原因。
+ *
+ * 三种状态严格区分：
+ *   通过（--up） / 阻断（--down，挡住功能） / 建议（--warn，不挡）。
+ * 建议和阻断混成一种颜色，用户很快会学会两种都忽略。
+ */
+
+import type { CapabilitySlot, CapabilityBinding, ModelConfig, ProviderView, ReadinessReport } from '@/types/models';
+import { SLOT_LABELS, SLOT_ORDER, isOptionalSlot } from '@/features/settings/slots';
+import { resolveReadiness } from '@/features/settings/readinessState';
+
+type RowKind = 'pass' | 'block' | 'advice';
+
+interface CheckRow {
+  kind: RowKind;
+  label: string;
+  value: string;
+}
+
+const ICON: Record<RowKind, string> = { pass: '✓', block: '✕', advice: '!' };
+const ROW_CLASS: Record<RowKind, string> = {
+  pass: 'check-pass', block: 'check-block', advice: 'check-advice',
+};
+
+interface ConfigCheckProps {
+  readiness: ReadinessReport | null;
+  readinessLoading: boolean;
+  readinessError: string | null;
+  providers: ProviderView[];
+  models: ModelConfig[];
+  bindings: Map<CapabilitySlot, CapabilityBinding>;
+}
+
+export function ConfigCheck({
+  readiness, readinessLoading, readinessError, providers, models, bindings,
+}: ConfigCheckProps) {
+  const state = resolveReadiness(readiness, readinessLoading, readinessError);
+  const rows: CheckRow[] = [];
+
+  // 1. Provider 与凭据。
+  const withKey = providers.filter(provider => provider.has_api_key);
+  rows.push(providers.length === 0
+    ? { kind: 'block', label: 'Provider', value: '还没有添加任何 Provider' }
+    : withKey.length === 0
+      ? { kind: 'block', label: 'Provider', value: `${providers.length} 个 Provider，但都没有配置 API Key` }
+      : { kind: 'pass', label: 'Provider', value: `${providers.length} 个，其中 ${withKey.length} 个已配置 Key` });
+
+  // 2. 模型配置。手填的 wire ID 单独点出来——本轮故障就出在这里。
+  const enabledModels = models.filter(model => model.enabled);
+  const manual = enabledModels.filter(model => model.discovered_from === 'manual');
+  rows.push(enabledModels.length === 0
+    ? { kind: 'block', label: '模型配置', value: '没有已启用的模型配置' }
+    : { kind: 'pass', label: '模型配置', value: `${enabledModels.length} 个已启用，共 ${models.length} 个` });
+  if (manual.length > 0) {
+    rows.push({
+      kind: 'advice',
+      label: '手填 wire ID',
+      value: `${manual.length} 个模型的 ID 是手填的（${manual.map(model => model.wire_model_id).join('、')}）。`
+        + '手填容易把显示名填进 ID 位置，上游会返回找不到渠道。建议改从「获取模型列表」里选。',
+    });
+  }
+
+  // 3. 连接测试。「请求发出去了」不等于「配置正确」，所以这里看的是真实测试结果。
+  const tested = providers.filter(provider => provider.last_test_success !== null);
+  const failed = providers.filter(provider => provider.last_test_success === false);
+  rows.push(providers.length === 0
+    ? { kind: 'block', label: '连接测试', value: '还没有可测试的 Provider' }
+    : tested.length === 0
+      ? { kind: 'advice', label: '连接测试', value: '所有 Provider 都还没做过连接测试，可用性未经验证' }
+      : failed.length > 0
+        ? { kind: 'block', label: '连接测试', value: `${failed.map(item => item.display_name).join('、')} 最近一次测试失败` }
+        : { kind: 'pass', label: '连接测试', value: `${tested.length} 个 Provider 最近一次测试均成功` });
+
+  // 4. 九个槽位逐条。必需槽位未绑定是阻断，可选槽位未绑定只是降级。
+  for (const slot of SLOT_ORDER) {
+    const binding = bindings.get(slot);
+    const bound = binding?.model_config_id
+      ? models.find(model => model.model_config_id === binding.model_config_id)
+      : undefined;
+    const optional = isOptionalSlot(slot);
+    if (bound) {
+      rows.push({
+        kind: 'pass',
+        label: SLOT_LABELS[slot],
+        value: `${bound.display_name ?? bound.wire_model_id}（${bound.wire_model_id}）`,
+      });
+    } else {
+      rows.push({
+        kind: optional ? 'advice' : 'block',
+        label: SLOT_LABELS[slot],
+        value: optional ? '未绑定，该功能降级运行' : '未绑定，相关功能会被阻断',
+      });
+    }
+  }
+
+  const blockers = rows.filter(row => row.kind === 'block').length;
+  const advices = rows.filter(row => row.kind === 'advice').length;
+
+  return <div className={`check-card ${blockers > 0 ? 'is-blocked' : 'is-ready'}`}>
+    <div className="section-head">
+      <span className="section-badge">✓</span>
+      <h3>配置检查</h3>
+      <div className="actions">
+        <span className={`status-chip ${state.chipClass}`}>{state.label}</span>
+      </div>
+      <p className="section-desc">
+        {/* 五态里的失败与无数据要单独说清，不能混成「未绑定 0 个」。 */}
+        {state.phase === 'loading' ? '正在读取就绪状态。'
+          : state.phase === 'failed' ? `读取就绪状态失败：${readinessError}。这是后端连接问题，不是模型配置问题。`
+          : state.phase === 'unknown' ? '还没有拿到就绪状态，下面的槽位判断仅基于本地已读数据。'
+          : blockers > 0 ? `发现 ${blockers} 项阻断${advices > 0 ? `、${advices} 项建议` : ''}。阻断项清空后功能才会解锁。`
+          : advices > 0 ? `没有阻断项，另有 ${advices} 项建议。` : '全部检查通过。'}
+      </p>
+    </div>
+
+    <ul className="check-list">
+      {rows.map(row => <li className={`check-row ${ROW_CLASS[row.kind]}`} key={`${row.label}-${row.value}`}>
+        <span className="check-icon" aria-hidden="true">{ICON[row.kind]}</span>
+        <span className="check-label">{row.label}</span>
+        <span className="check-value">{row.value}</span>
+        <span className="tag">{row.kind === 'pass' ? '通过' : row.kind === 'block' ? '阻断' : '建议'}</span>
+      </li>)}
+    </ul>
+
+    {readiness && (readiness.blocked_features.length > 0 || readiness.degraded_features.length > 0
+      || readiness.provider_issues.length > 0) && <div className="section-body">
+      {readiness.blocked_features.map(item => <p className="error-note" key={item}>被阻断的功能：{item}</p>)}
+      {readiness.degraded_features.map(item => <p className="warning" key={item}>降级运行：{item}</p>)}
+      {readiness.provider_issues.map(item => <p className="warning" key={item}>Provider 问题：{item}</p>)}
+    </div>}
+  </div>;
+}

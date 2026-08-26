@@ -1,0 +1,55 @@
+/*
+ * 设计稿令牌别名层。
+ *
+ * ## 为什么要有这一层
+ *
+ * `docs` 里那份 `ui-mockup-redesign.html` 是视觉的唯一权威。此前的做法是
+ * **照着它手写近似值**——读一条 `.status-pill{...}` 再用本项目的令牌拼一个
+ * 差不多的出来。结果是每一处都差一点，累积起来就是「照着做了但不像」。
+ *
+ * 这一层换了做法：把设计稿自己用的变量名在这里定义成本项目令牌的别名，
+ * 于是设计稿的 CSS 规则可以**原样搬过来**，一个字都不用改。
+ * 想知道某个值为什么是这个数，去看设计稿，不用在两套命名之间换算。
+ *
+ * ## 只做别名，不做发明
+ *
+ * 每一条都指向 tokens.css 里已有的值，或者直接写设计稿的字面量。
+ * 不在这里引入任何设计稿里没有的颜色——那正是「偏离设计稿」的起点。
+ *
+ * 唯一的例外是几个小字色：设计稿的 `--muted` / `--faint` 压在深底上
+ * 不到 WCAG AA，本项目按对比度实算提亮过（每处偏移在 tokens.css 里
+ * 都带实测数字）。这里指向提亮后的值，不指字面量——无障碍不能退让，
+ * 而这个偏差肉眼几乎看不出来。
+ */
+
+:root {
+  /* ---- 基底四层。设计稿：#131416 / #1a1c20 / #202329 / #272a31 ---- */
+  --surface: var(--bg);
+  --surface-2: var(--panel-2);
+  --surface-3: var(--panel-3);
+
+  /* ---- 线 ---- */
+  --line: var(--border);
+  --line-soft: var(--ed-line);
+
+  /* ---- 文字。muted / faint 用提亮后的值，理由见文件头 ---- */
+  --text: var(--ink-1);
+  --muted: var(--ink-2);
+  --faint: var(--ink-3);
+
+  /* ---- 品牌紫。设计稿 --purple:#9277ff、--purple-2:#6d55d8 ---- */
+  --purple: var(--accent);
+  --purple-2: var(--accent-fill);
+  --purple-soft: var(--accent-soft);
+
+  /* ---- 语义色 ---- */
+  --green: var(--up);
+  --amber: var(--warn);
+  --red: var(--down);
+  --cyan: var(--info);
+
+  /* ---- 其它 ---- */
+  --radius: var(--r-lg);
+  --ui: var(--ui-font);
+  --serif: var(--prose-serif);
+}

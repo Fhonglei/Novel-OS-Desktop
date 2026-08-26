@@ -1,0 +1,476 @@
+/*
+ * 小零件：徽标、状态点、骨架屏、空态、卡片。
+ *
+ * 状态一律不靠颜色单独承载（product-ui.md §9）：每个状态徽标都带
+ * 一个形状不同的符号，色盲用户与灰度打印下仍可区分。
+ */
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tag-accent {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.tag-warn {
+  border-color: transparent;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.tag-down {
+  border-color: transparent;
+  background: var(--down-soft);
+  color: var(--down);
+  font-weight: 600;
+}
+
+.tag-up {
+  border-color: transparent;
+  background: var(--up-soft);
+  color: var(--up);
+}
+
+/*
+ * 状态点。颜色是次要线索，主要线索是它旁边那句话。
+ * 顶栏把四个 chip 压成一个点加一句话，就靠这个。
+ */
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+
+.dot-ready { background: var(--up); }
+.dot-warn { background: var(--warn); }
+.dot-error { background: var(--down); }
+.dot-busy { background: var(--accent); }
+
+/*
+ * liveness 呼吸。全页只允许这一处连续动画，且只在真有任务运行时出现
+ * （ai-console §10）。只动 opacity。
+ */
+.dot-busy.is-live {
+  animation: breathe 1.6s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 冻结在中间透明度。旁边的耗时计数仍在走，状态依然读得出来。 */
+  .dot-busy.is-live { animation: none; opacity: .65; }
+}
+
+/* 状态灯。顶栏详情浮层与设置面板共用。 */
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.status-chip::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.status-ready { color: var(--up); }
+.status-connecting { color: var(--accent); }
+.status-error { color: var(--down); }
+.status-idle { color: var(--ink-3); }
+
+/*
+ * 卡片。要么发丝边框要么无边框加阴影，绝不用硬灰线
+ * （product-ui.md §0.1：那一条线就是廉价感的来源）。
+ */
+.card {
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow);
+}
+
+/*
+ * 骨架屏。加载态用骨架而不是转圈：它占住最终高度，不产生布局跳动。
+ * 切章时七八个面板依次闪空白，是这个界面最主要的卡顿观感来源。
+ */
+.skeleton {
+  border-radius: var(--r-sm);
+  background: linear-gradient(90deg, var(--panel-2) 25%, var(--panel-3) 50%, var(--panel-2) 75%);
+  background-size: 200% 100%;
+  animation: skeleton-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes skeleton-slide {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; background: var(--panel-2); }
+}
+
+.skeleton-line {
+  height: 9px;
+  margin-bottom: 6px;
+}
+
+.skeleton-line:last-child { width: 60%; margin-bottom: 0; }
+
+/*
+ * 一句话空态。
+ *
+ * 与下面的 `.empty-state` 分工：那个是三段式（缺什么 + 为什么 + 动作），
+ * 用在「这一屏还没东西」的主区域；这个用在列表或子区块里，只说一句
+ * 「这里还没有内容」。
+ *
+ * 此前 21 处使用而样式表里没有定义，于是它和正文一个颜色一个字号——
+ * 「列表是空的」这句话看起来像一条正常的列表项。
+ */
+.empty {
+  padding: var(--s3) 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  text-align: center;
+}
+
+/*
+ * 空态。规矩是「缺什么 + 为什么 + 下一步做什么」，且下一步必须是
+ * 可点的动作而不是让用户去看另一个面板（product-ui.md §5）。
+ */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s4) var(--s3);
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.empty-state strong {
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.empty-state .empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin-top: var(--s1);
+}
+
+/* 中性徽标：无图片管线，空态的视觉承载由它来做。 */
+.empty-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+/* 分组小标题。侧栏靠间距和这一行分组，不靠边框。 */
+.group-label {
+  padding: 0 var(--s2);
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+/*
+ * ── 四态状态块（StateBlock 组件的样式承载）──
+ *
+ * 自 mockup 的 .state-box / .state-mini 下沉（交接文档阶段 1）。
+ * 类名与 mockup 有两点刻意不同：
+ *   1. 子件加 state- 前缀（.state-why 而非 .why）——.detail / .acts 这类
+ *      裸名一旦定义，别的组件误用同名 className 时样式守卫就查不到了
+ *      （守卫只回答「有没有定义」，见 styleCoverage.test.ts 的 .log-row 教训）。
+ *   2. 修饰用 is- 前缀（.is-err 而非 .err），与全项目分段控件一致。
+ *
+ * 与上面 .empty-state 的分工：那是改造前各屏在用的三段式空态，暂不动；
+ * 新改造的屏一律用这套四态件，改造完成后再统一清理旧件。
+ */
+.state-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s3);
+  min-height: 260px;
+  padding: 36px var(--s5);
+  text-align: center;
+}
+
+/* 小尺寸变体：坞与卡片内部。 */
+.state-mini {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 26px var(--s4);
+  text-align: center;
+}
+
+/* 图标底座。React 侧没有 SVG 雪碧图，字符承载（.empty-mark 的先例）。 */
+.state-ico {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font-size: 18px;
+}
+
+/* 黄=降级/待配置（不是坏了），红=真错误。区分靠图标与文字，色是辅助。 */
+.state-ico.is-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.state-ico.is-err {
+  border-color: var(--down-line);
+  background: var(--down-soft);
+  color: var(--down);
+}
+
+.state-mini .state-ico {
+  width: 34px;
+  height: 34px;
+  font-size: 15px;
+}
+
+.state-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink-1);
+}
+
+.state-mini .state-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+/* 为什么是这个状态。错误态要在这里说清数据有没有丢。 */
+.state-why {
+  margin: 0;
+  max-width: 44ch;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.state-mini .state-why {
+  max-width: 34ch;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+/* 下一步可以做什么。 */
+.state-next {
+  margin: 0;
+  max-width: 44ch;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.state-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  justify-content: center;
+  margin-top: 2px;
+}
+
+/* 技术详情（请求行、时间戳）。左对齐 mono，与叙述文案区分开。 */
+.state-detail {
+  margin-top: var(--s1);
+  max-width: 52ch;
+  padding: 9px var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font: 10.5px/1.6 var(--mono);
+  text-align: left;
+  word-break: break-all;
+}
+
+/* 加载提示行：转圈 + 一句话。骨架行负责占住高度，这一行负责说明在等什么。 */
+.load-hint {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: var(--s3) 14px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.spin {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin-turn .8s linear infinite;
+}
+
+@keyframes spin-turn {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* 冻结成静态圆环。load-hint 的文字仍在，状态读得出来。 */
+  .spin { animation: none; }
+}
+
+/* 加载态的骨架行组：宽度错落模拟真实文本，复用 .skeleton 的动画与降级。 */
+.state-loading {
+  align-self: stretch;
+  padding: var(--s2) var(--s4);
+}
+
+.state-loading .skeleton-line { height: 11px; }
+.state-loading .skeleton-line:nth-child(1) { width: 72%; }
+.state-loading .skeleton-line:nth-child(2) { width: 56%; }
+.state-loading .skeleton-line:nth-child(3) { width: 64%; }
+
+/*
+ * ── 概念对照卡（.xp 族，自 mockup 下沉）──
+ *
+ * 「设定 ≠ 知识库」这类概念说明用。阶段 2 设定页、阶段 6 知识库都要它。
+ * 只用既有令牌与卡片语言，不引新视觉。
+ */
+.xp {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg);
+}
+
+/*
+ * 折叠头。是 <button>，所以要清掉按钮默认的边框与居中对齐——
+ * 不清的话它在两个主题下都会带一圈系统边框，看起来像输入框。
+ */
+.xp-h {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: 9px var(--s3);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+
+.xp-h:hover { background: var(--panel-3); }
+
+/* 头部右侧推挤件（徽标、折叠钮靠右）。 */
+.xp-spacer { margin-left: auto; }
+
+.xp-b { padding: 11px var(--s3); }
+
+/* 两栏对照：设定 vs 知识库。 */
+.xp-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 11px;
+}
+
+.xp-col {
+  padding: 9px 10px;
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+/* 紫=Canon（设定），青=资料（知识库）。2px 图形线，两主题均 ≥3:1。 */
+.xp-col.is-canon { border-left: 2px solid var(--accent); }
+.xp-col.is-kb { border-left: 2px solid var(--info); }
+
+.xp-col h5 {
+  margin: 0 0 5px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ink-1);
+}
+
+.xp-col p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 10.5px;
+  line-height: 1.65;
+}
+
+/*
+ * 例子行：比正文再淡一档。
+ *
+ * 选择器带 .xp-col 是为了压过上面 `.xp-col p { margin: 0 }`——
+ * 那条是 (0,1,1)，光写 `.xp-eg` 是 (0,1,0)，margin-top 会被吃掉。
+ * 交接文档 7.2 记着同一类坑：:where() 不提权，要提权就得写具体。
+ */
+.xp-col .xp-eg,
+.xp-eg {
+  margin-top: 6px;
+  color: var(--ink-3);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+/* 卡片底部的动作行：按钮加一句说明，说明会换行所以允许折行。 */
+.xp-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin-top: 11px;
+}

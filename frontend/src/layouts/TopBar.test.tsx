@@ -1,0 +1,484 @@
+/**
+ * 顶栏模型状态与项目/章节切换测试。
+ *
+ * 存在原因：安装态实测发现后端不可达时，顶栏显示
+ * 「模型未就绪 · 未绑定 0 个必需槽位」——readiness 为 null 被
+ * `?? 0` 当成了「0 个未绑定」。文案自相矛盾，且把后端连接问题
+ * 误导成模型配置问题。这里锁住三种情况各自的文案互不相同。
+ *
+ * ## 契约变了三处，意图一条没变
+ *
+ * 1. 新增必填 `activeModelName`：模型名常驻可见，取不到时显示「未绑定模型」。
+ * 2. 四个状态灯压成一个 `.status-summary` 按钮（点 + 一句话），
+ *    原来的 `.status-chip` 移进状态详情浮层，断言前要先点开。
+ * 3. 项目与章节选择器移进「切换项目与章节」浮层，断言前要先点开。
+ *
+ * 「先点开浮层」不是把断言放宽：控件仍然存在、仍然可达、文案仍然逐字锁住，
+ * 只是从常驻改成一次点击可达。反过来说，浮层里取不到这些控件同样会红。
+ */
+
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+
+import type { NovelTreeController } from '@/hooks/useNovelTree';
+import { TopBar } from '@/layouts/TopBar';
+import { chapterStub, novelTreeStub, projectStub, volumeStub } from '@/test/novelTreeFixture';
+import type { ReadinessReport } from '@/types/models';
+import type { OperationState, Theme } from '@/types/ui';
+import type { SidecarStatus } from '@/stores/sidecarStore';
+
+const operation: OperationState = {
+  status: 'idle',
+  label: null,
+  error: null,
+  notice: null,
+  cancellable: false,
+};
+const theme: Theme = 'dark';
+
+function report(overrides: Partial<ReadinessReport> = {}): ReadinessReport {
+  return {
+    ready: false,
+    unbound_required_slots: [],
+    unbound_optional_slots: [],
+    blocked_features: [],
+    degraded_features: [],
+    provider_issues: [],
+    ...overrides,
+  };
+}
+
+function renderTopBar(options: {
+  readiness?: ReadinessReport | null;
+  readinessLoading?: boolean;
+  readinessError?: string | null;
+  sidecarStatus?: SidecarStatus;
+  projectId?: string;
+  chapterId?: string;
+  activeModelName?: string | null;
+  onProjectIdChange?: (value: string) => void;
+  onChapterIdChange?: (value: string) => void;
+  novelTree?: Partial<NovelTreeController>;
+} = {}) {
+  const {
+    readiness = null,
+    readinessLoading = false,
+    readinessError = null,
+    sidecarStatus = 'ready',
+    projectId = '',
+    chapterId = '',
+    activeModelName = null,
+    onProjectIdChange = vi.fn(),
+    onChapterIdChange = vi.fn(),
+  } = options;
+  const onNavigate = vi.fn();
+  const novelTree = novelTreeStub(options.novelTree);
+  const rendered = render(<TopBar
+    projectId={projectId}
+    chapterId={chapterId}
+    onProjectIdChange={onProjectIdChange}
+    onChapterIdChange={onChapterIdChange}
+    sidecarStatus={sidecarStatus}
+    sidecarVersion="0.1.0"
+    sidecarError={null}
+    onRecheck={vi.fn()}
+    readiness={readiness}
+    readinessLoading={readinessLoading}
+    readinessError={readinessError}
+    onOpenSettings={vi.fn()}
+    operation={operation}
+    theme={theme}
+    onToggleTheme={vi.fn()}
+    activeModelName={activeModelName}
+    novelTree={novelTree}
+    onGoHome={vi.fn()}
+    navCurrent="write"
+    onNavigate={onNavigate}
+    onOpenPalette={vi.fn()}
+    onOpenCanon={vi.fn()}
+  />);
+  return { ...rendered, novelTree, onProjectIdChange, onChapterIdChange, onNavigate };
+}
+
+/**
+ * 后端状态胶囊的文本。它常驻可见，是用户不点任何东西就能看到的那一句。
+ *
+ * 选择器从 `.status-summary` 换成第一枚 `.status-pill`：顶栏改成设计稿的
+ * 胶囊组之后，后端状态是这一组里的第一枚，原来那个类名已经不存在。
+ */
+function summaryText(container: HTMLElement): string {
+  const node = container.querySelector('.status-pill');
+  if (!node) {
+    throw new Error('未找到后端状态胶囊。');
+  }
+  return node.textContent ?? '';
+}
+
+/**
+ * 点开状态详情浮层。
+ *
+ * 按 class 选而不是按可访问名：摘要按钮的文本本身就是被测对象
+ * （随后端与模型状态变化），拿它当选择器会让每条用例的选择器都不同。
+ */
+async function openStatusDetail(
+  user: ReturnType<typeof userEvent.setup>,
+  container: HTMLElement,
+): Promise<void> {
+  // 后端状态是胶囊组里的第一枚，点它展开详情浮层。
+  const trigger = container.querySelector('.status-pill');
+  if (!trigger) {
+    throw new Error('未找到后端状态胶囊。');
+  }
+  await user.click(trigger);
+}
+
+/** 点开项目与章节切换浮层。 */
+async function openPicker(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+  await user.click(screen.getByLabelText('切换项目与章节'));
+}
+
+/** 取模型状态灯的文本，避免与后端连接状态灯混淆。 */
+function readinessChipText(container: HTMLElement): string {
+  const chips = Array.from(container.querySelectorAll('.status-chip'));
+  const chip = chips.find(node => (node.textContent ?? '').includes('模型'));
+  if (!chip) {
+    throw new Error('未找到模型状态灯。');
+  }
+  return chip.textContent ?? '';
+}
+
+function readinessChipClasses(container: HTMLElement): string {
+  const chips = Array.from(container.querySelectorAll('.status-chip'));
+  const chip = chips.find(node => (node.textContent ?? '').includes('模型'));
+  if (!chip) {
+    throw new Error('未找到模型状态灯。');
+  }
+  return chip.className;
+}
+
+describe('TopBar 模型状态文案', () => {
+  it('readiness 请求失败时说明无法获取模型状态，不谎报未绑定数量', async () => {
+    const user = userEvent.setup();
+    const { container } = renderTopBar({
+      readiness: null,
+      readinessError: '调用后端接口 /api/readiness 失败：HTTP 401',
+      sidecarStatus: 'error',
+    });
+    await openStatusDetail(user, container);
+    const text = readinessChipText(container);
+    expect(text).toContain('无法获取模型状态');
+    // 回归锁：绝不能再出现「未绑定 0 个」。
+    expect(text).not.toContain('未绑定 0 个');
+    expect(text).not.toContain('模型未就绪');
+    expect(readinessChipClasses(container)).toContain('status-error');
+  });
+
+  it('readiness 请求失败时把后端原始错误挂在 title 上供排查', async () => {
+    const user = userEvent.setup();
+    const { container } = renderTopBar({
+      readiness: null,
+      readinessError: '调用后端接口 /api/readiness 失败：HTTP 401',
+    });
+    await openStatusDetail(user, container);
+    const chips = Array.from(container.querySelectorAll('.status-chip'));
+    const chip = chips.find(node => (node.textContent ?? '').includes('模型'));
+    expect(chip?.getAttribute('title')).toBe('调用后端接口 /api/readiness 失败：HTTP 401');
+  });
+
+  it('readiness 为空且无错误时显示状态未知，与「已就绪」「未绑定」都不同', async () => {
+    const user = userEvent.setup();
+    const { container } = renderTopBar({ readiness: null, readinessError: null });
+    await openStatusDetail(user, container);
+    const text = readinessChipText(container);
+    expect(text).toContain('模型状态未知');
+    expect(text).not.toContain('未绑定 0 个');
+    expect(text).not.toContain('模型已就绪');
+    expect(readinessChipClasses(container)).toContain('status-error');
+  });
+
+  it('readiness 返回 N 个未绑定槽位时报出真实数量', async () => {
+    const user = userEvent.setup();
+    const { container } = renderTopBar({
+      readiness: report({
+        unbound_required_slots: [
+          'continuity_check',
+          'conversation_reasoning',
+          'creative_longform',
+          'extraction_structured',
+          'planning_reasoning',
+          'review_reasoning',
+          'setting_structuring',
+        ],
+        blocked_features: ['章节正文生成、润色、重写、修订'],
+      }),
+    });
+    await openStatusDetail(user, container);
+    expect(readinessChipText(container)).toContain('模型未就绪 · 未绑定 7 个必需槽位');
+    expect(readinessChipClasses(container)).toContain('status-connecting');
+  });
+
+  it('readiness 就绪时显示已就绪', async () => {
+    const user = userEvent.setup();
+    const { container } = renderTopBar({ readiness: report({ ready: true }) });
+    await openStatusDetail(user, container);
+    expect(readinessChipText(container)).toContain('模型已就绪');
+    expect(readinessChipClasses(container)).toContain('status-ready');
+  });
+
+  it('加载中优先于其他状态', async () => {
+    const user = userEvent.setup();
+    const { container } = renderTopBar({ readiness: null, readinessLoading: true });
+    await openStatusDetail(user, container);
+    expect(readinessChipText(container)).toContain('模型状态检查中…');
+  });
+
+  it('后端连接失败时顶栏同时给出后端与模型两条互不矛盾的状态', async () => {
+    const user = userEvent.setup();
+    const { container } = renderTopBar({
+      readiness: null,
+      readinessError: '调用后端接口 /api/readiness 失败：HTTP 401',
+      sidecarStatus: 'error',
+    });
+    // 常驻摘要先说后端：后端不通时模型状态本身就取不到，先让用户去修那个。
+    expect(summaryText(container)).toContain('后端连接失败');
+
+    await openStatusDetail(user, container);
+    const chips = Array.from(container.querySelectorAll('.status-chip')).map(
+      node => node.textContent ?? '',
+    );
+    expect(chips.some(text => text.includes('后端连接失败'))).toBe(true);
+    expect(readinessChipText(container)).toContain('无法获取模型状态');
+    // 两条状态不矛盾的具体含义：模型那条不能报出一个编造的数量。
+    expect(chips.every(text => !text.includes('未绑定 0 个'))).toBe(true);
+  });
+
+  it('状态详情未点开时不常驻四个状态灯，但摘要一句话恒可见', () => {
+    const { container } = renderTopBar({ readiness: report({ ready: true }) });
+    expect(container.querySelectorAll('.status-chip').length).toBe(0);
+    expect(summaryText(container).trim()).not.toBe('');
+  });
+});
+
+/**
+ * 常驻模型名。
+ *
+ * 改版前用户完全不知道在跟哪个模型说话。模型名决定输出质量与花费，
+ * 是这一屏最该常驻的一条元信息。
+ */
+describe('顶栏常驻模型胶囊', () => {
+  /** 取模型胶囊。它是胶囊组里含「主创模型」的那一枚。 */
+  function modelPill(container: HTMLElement): Element {
+    const found = Array.from(container.querySelectorAll('.status-pill')).find(
+      node => (node.textContent ?? '').includes('主创模型'),
+    );
+    if (!found) throw new Error('未找到模型胶囊。');
+    return found;
+  }
+
+  it('有模型时标为已绑定，wire ID 原文挂在 title 上', () => {
+    /*
+     * 设计稿的模型胶囊是「角色 + 状态」两行（`<b>主创模型</b><small>已绑定</small>`），
+     * 不把 wire model id 当主文案——那是一串给机器看的字符串，而用户在顶栏
+     * 想知道的是「主创这个位置有没有模型」。
+     *
+     * 但 id 本身不能丢：它决定输出质量与花费，排查时要用。所以放 title，
+     * 悬停即见。这是在遵守设计稿的前提下保住那条信息，不是把它删掉。
+     */
+    const { container } = renderTopBar({ activeModelName: 'some-wire-model-id' });
+    const pill = modelPill(container);
+    expect(pill.textContent).toContain('已绑定');
+    expect(pill.getAttribute('title')).toBe('some-wire-model-id');
+  });
+
+  it('取不到模型时标为未绑定，不编一个模型名出来', () => {
+    const { container } = renderTopBar({ activeModelName: null });
+    const pill = modelPill(container);
+    expect(pill.textContent).toContain('未绑定');
+    // 编一个名字出来会让用户照着它去排查，那是把人引向错误的方向。
+    expect(pill.getAttribute('title')).toBe('尚未绑定模型，或模型状态未取到');
+  });
+});
+
+/**
+ * 项目选择器与卷/章切换器。
+ *
+ * 存在原因：这两处原先是裸 input，placeholder 直接写 `project_id` / `chapter_id`，
+ * 要求用户手输内部 UUID。那不是简化，是把本该由选择器提供的 ID 甩给用户猜。
+ */
+describe('顶栏项目选择器', () => {
+  it('不再有要求手输 UUID 的裸输入框', async () => {
+    const user = userEvent.setup();
+    renderTopBar();
+    // 回归锁：placeholder 写内部字段名的输入框必须消失。收起时与展开时都不能有。
+    expect(screen.queryByPlaceholderText('project_id')).toBeNull();
+    expect(screen.queryByPlaceholderText('chapter_id')).toBeNull();
+
+    await openPicker(user);
+    expect(screen.queryByPlaceholderText('project_id')).toBeNull();
+    expect(screen.queryByPlaceholderText('chapter_id')).toBeNull();
+    expect(screen.getByLabelText('选择项目').tagName).toBe('SELECT');
+    expect(screen.getByLabelText('选择章节').tagName).toBe('SELECT');
+  });
+
+  it('列出项目标题而不是 UUID', async () => {
+    const user = userEvent.setup();
+    renderTopBar({
+      novelTree: {
+        projects: [
+          projectStub({ project_id: 'aaaaaaaa-1111-2222-3333-444444444444', title: '长夜将至' }),
+          projectStub({ project_id: 'bbbbbbbb-1111-2222-3333-444444444444', title: '第二部' }),
+        ],
+      },
+    });
+    await openPicker(user);
+    expect(screen.getByRole('option', { name: '长夜将至' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: '第二部' })).toBeTruthy();
+    expect(screen.queryByText(/aaaaaaaa-1111/)).toBeNull();
+  });
+
+  it('加载中、失败、无项目三种状态文案互不相同', async () => {
+    const user = userEvent.setup();
+
+    const { unmount: unmountLoading } = renderTopBar({ novelTree: { projectsLoading: true } });
+    await openPicker(user);
+    expect(screen.getByRole('option', { name: '正在读取项目…' })).toBeTruthy();
+    unmountLoading();
+
+    const { unmount: unmountError } = renderTopBar({
+      novelTree: { projectsError: '调用后端接口 /api/projects 失败：HTTP 401' },
+    });
+    await openPicker(user);
+    expect(screen.getByRole('option', { name: '项目列表读取失败' })).toBeTruthy();
+    // 失败必须可见，不能只挂在 title 上等用户 hover。
+    expect(screen.getByRole('alert').textContent).toContain('HTTP 401');
+    unmountError();
+
+    renderTopBar({ novelTree: { projects: [] } });
+    await openPicker(user);
+    expect(screen.getByRole('option', { name: '还没有项目，请新建' })).toBeTruthy();
+  });
+
+  it('选择项目时把 project_id 交出去，并清空上一个项目的章节选择', async () => {
+    const user = userEvent.setup();
+    const { onProjectIdChange, onChapterIdChange } = renderTopBar({
+      chapterId: 'chapter-of-old-project',
+      novelTree: { projects: [projectStub({ project_id: 'p9', title: '新项目' })] },
+    });
+
+    await openPicker(user);
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'p9');
+
+    expect(onProjectIdChange).toHaveBeenCalledWith('p9');
+    // 不清空的话手稿会继续读上一个项目的章节正文，比置灰更糟。
+    expect(onChapterIdChange).toHaveBeenCalledWith('');
+  });
+
+  it('新建项目：输入标题后提交，成功则收起输入框', async () => {
+    const user = userEvent.setup();
+    const { novelTree } = renderTopBar({ novelTree: { projects: [] } });
+
+    await openPicker(user);
+    await user.click(screen.getByRole('button', { name: '新建项目' }));
+    await user.type(screen.getByLabelText('新项目标题'), '长夜将至');
+    await user.click(screen.getByRole('button', { name: '创建' }));
+
+    expect(novelTree.addProject).toHaveBeenCalledWith('长夜将至');
+    expect(screen.queryByLabelText('新项目标题')).toBeNull();
+  });
+
+  it('新建项目失败时保留用户已输入的标题，不让他重打一遍', async () => {
+    const user = userEvent.setup();
+    renderTopBar({
+      novelTree: { projects: [], addProject: vi.fn(async () => false) },
+    });
+
+    await openPicker(user);
+    await user.click(screen.getByRole('button', { name: '新建项目' }));
+    await user.type(screen.getByLabelText('新项目标题'), '长夜将至');
+    await user.click(screen.getByRole('button', { name: '创建' }));
+
+    expect((screen.getByLabelText('新项目标题') as HTMLInputElement).value).toBe('长夜将至');
+  });
+
+  it('标题为空时创建按钮禁用', async () => {
+    const user = userEvent.setup();
+    renderTopBar({ novelTree: { projects: [] } });
+    await openPicker(user);
+    await user.click(screen.getByRole('button', { name: '新建项目' }));
+    expect((screen.getByRole('button', { name: '创建' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('创建失败的中文错误显示在顶栏', async () => {
+    const user = userEvent.setup();
+    renderTopBar({
+      novelTree: { createError: '调用后端接口 /api/projects 失败：HTTP 400' },
+    });
+    await openPicker(user);
+    expect(screen.getByRole('alert').textContent).toContain('HTTP 400');
+  });
+});
+
+describe('顶栏卷/章切换器', () => {
+  const tree = [
+    volumeStub({ volume_id: 'v1', volume_number: 1, title: '开篇' }, [
+      chapterStub({ chapter_id: 'c1', chapter_number: 1, title: '起风了' }),
+    ]),
+    volumeStub({ volume_id: 'v2', volume_number: 2, title: '风暴' }, [
+      chapterStub({ chapter_id: 'c3', chapter_number: 3, title: '暗流' }),
+    ]),
+  ];
+
+  it('未选项目时章节切换器禁用并提示先选项目', async () => {
+    const user = userEvent.setup();
+    renderTopBar({ projectId: '' });
+    await openPicker(user);
+    const select = screen.getByLabelText('选择章节') as HTMLSelectElement;
+    expect(select.disabled).toBe(true);
+    expect(screen.getByRole('option', { name: '请先选择项目' })).toBeTruthy();
+  });
+
+  it('按卷分组列出章节', async () => {
+    const user = userEvent.setup();
+    renderTopBar({ projectId: 'p1', novelTree: { tree } });
+    await openPicker(user);
+    expect(screen.getByRole('option', { name: /第 1 章 起风了/ })).toBeTruthy();
+    expect(screen.getByRole('option', { name: /第 3 章 暗流/ })).toBeTruthy();
+    const groups = Array.from(
+      (screen.getByLabelText('选择章节') as HTMLSelectElement).querySelectorAll('optgroup'),
+    );
+    expect(groups.map(node => node.label)).toEqual(['第 1 卷 开篇', '第 2 卷 风暴']);
+  });
+
+  it('切换章节时把 chapter_id 交出去', async () => {
+    const user = userEvent.setup();
+    const { onChapterIdChange } = renderTopBar({ projectId: 'p1', novelTree: { tree } });
+    await openPicker(user);
+    await user.selectOptions(screen.getByLabelText('选择章节'), 'c3');
+    expect(onChapterIdChange).toHaveBeenCalledWith('c3');
+  });
+
+  it('显示当前所在的卷与章，而不是 UUID', () => {
+    // 这一条不需要点开浮层：身份区常驻，用户随时看得到自己在哪一章。
+    renderTopBar({ projectId: 'p1', chapterId: 'c3', novelTree: { tree } });
+    expect(screen.getByText('第 2 卷 · 第 3 章 暗流')).toBeTruthy();
+  });
+
+  it('卷章读取失败时说明失败，不显示成「没有卷」', async () => {
+    const user = userEvent.setup();
+    renderTopBar({
+      projectId: 'p1',
+      novelTree: { treeError: '调用后端接口失败：HTTP 500' },
+    });
+    await openPicker(user);
+    expect(screen.getByRole('option', { name: '卷章读取失败' })).toBeTruthy();
+    expect(screen.queryByRole('option', { name: '本项目还没有卷' })).toBeNull();
+  });
+
+  it('项目确实没有卷时才提示没有卷', async () => {
+    const user = userEvent.setup();
+    renderTopBar({ projectId: 'p1', novelTree: { tree: [] } });
+    await openPicker(user);
+    expect(screen.getByRole('option', { name: '本项目还没有卷' })).toBeTruthy();
+  });
+});

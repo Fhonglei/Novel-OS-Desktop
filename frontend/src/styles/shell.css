@@ -1,0 +1,447 @@
+/*
+ * 外壳布局。
+ *
+ * ## 三条不可动摇的原则
+ *
+ * 1. 手稿永久占据中栏，最宽、最亮，永不被标签替换。改版前中栏有 9 个
+ *    标签页，其中只有 3 个是工作区；点开「Prompt 编辑器」写作区就没了。
+ * 2. AI 从标签变成右侧可召唤的坞，可折叠成图标条，记住宽度。
+ * 3. 最常用的区域不能最窄：手稿 > AI 坞 > 卷章树。
+ *
+ * ## 视觉层级
+ *
+ * 手稿面是最亮最暖的一层（它是纸），侧栏往后退——背景比纸暗、去掉边框、
+ * 用间距分组，控制台降成一条状态线。改版前四个区用同一种边框色与背景，
+ * 屏幕上有四十多个 1px 矩形，四块区域视觉权重完全相同。
+ */
+
+/*
+ * 工作区整体比首页更暗一档（设计稿 `.shell{background:var(--ed-bg)}`）。
+ * 这是设计稿刻意的空间区分：驾驶舱是「看」，工作区是「写」。
+ */
+.shell {
+  display: grid;
+  grid-template-rows: var(--nav-h) minmax(0, 1fr) var(--status-h);
+  height: 100%;
+  background: var(--ed-bg);
+}
+
+/*
+ * 五列：左栏 · 分隔条 · 手稿 · 分隔条 · AI 坞。
+ * 列位置固定写死，不靠自动流水线——侧栏折叠时条件渲染会让后面的区域错位。
+ * 折叠时该列宽度变 0，但列本身还在。
+ */
+.shell-main {
+  display: grid;
+  grid-template-columns:
+    var(--left-width) auto minmax(0, 1fr) auto var(--right-width);
+  /* minmax(0,…) 之外还要 min-height:0，否则内部滚动区会把整页顶高。 */
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 专注模式：只留纸。两侧与状态线整体收掉，不是隐藏内容而是不占位。 */
+.shell.is-focus {
+  grid-template-rows: 0 minmax(0, 1fr) 0;
+}
+
+.shell.is-focus .top-bar,
+.shell.is-focus .status-line {
+  display: none;
+}
+
+.shell.is-focus .shell-main {
+  grid-template-columns: 0 0 minmax(0, 1fr) 0 0;
+}
+
+.shell.is-focus .side-pane,
+.shell.is-focus .pane-divider {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- 侧栏 */
+
+/*
+ * 侧栏往后退：背景比纸暗、没有外边框、内部靠间距分组。
+ * 只在朝向手稿的那一侧留一条发丝线，用来交代「这里是边界」。
+ */
+.side-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  /* 设计稿 `.ed-tree` / `.ed-dock` 用同一档更暗底。 */
+  background: var(--ed-tree);
+  overflow: hidden;
+}
+
+.side-pane.is-collapsed {
+  /* 折叠后不是 0 宽：留一条图标带，用来召唤回来。 */
+  overflow: visible;
+}
+
+.left-pane { border-right: 1px solid var(--border); }
+.right-pane { border-left: 1px solid var(--border); }
+
+.side-pane-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: var(--s2);
+  padding: var(--s2) 0;
+  overflow: hidden;
+}
+
+/* 折叠态的竖向图标带。 */
+.rail-strip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s1);
+  width: 32px;
+  padding: var(--s2) 0;
+  background: var(--ed-tree);
+}
+
+.left-pane.is-collapsed { border-right: 1px solid var(--border); }
+.right-pane.is-collapsed { border-left: 1px solid var(--border); }
+
+/* ------------------------------------------------------------ 分隔条 */
+
+.pane-divider {
+  width: 5px;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  transition: background .12s ease-out;
+}
+
+.pane-divider:hover,
+.pane-divider:focus-visible {
+  background: var(--accent-line);
+}
+
+.pane-divider:focus-visible {
+  outline-offset: -1px;
+}
+
+/* ------------------------------------------------------------ 中栏 */
+
+/*
+ * 手稿区。桌面比纸暗，纸浮在上面。
+ * 这里只负责「桌面」，纸本身在 manuscript.css。
+ */
+.center-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--ed-bg);
+  overflow: hidden;
+}
+
+/* ------------------------------------------------------------ 顶栏 */
+
+/*
+ * 顶栏。改版前这里有四个状态 chip 加一个「重新检查」按钮加版本号，
+ * 五个东西争同一块地方。现在压成：左边身份，右边一个状态点加一句话。
+ * 详情与「重新检查」进浮层。内部版本号不上主界面。
+ */
+/* 数值取自设计稿 `.topbar`：padding 0 18px、gap 22px、底色 #090d14。 */
+.top-bar {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--ed-line);
+  background: #090d14;
+  z-index: var(--z-nav);
+}
+
+/* 品牌标（设计稿 `.brand` / `.brand-mark`）。同时是回驾驶舱的入口。 */
+.brand {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--ink-1);
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: #6750d9;
+  box-shadow: 0 0 18px rgba(112, 82, 232, .32);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.brand-name {
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+
+/* 项目选择器（设计稿 `.proj-btn`）。 */
+.proj-btn {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--ink-1);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.proj-btn:hover { background: var(--panel-3); }
+.proj-btn .chev { color: var(--ink-3); font-size: 9px; }
+
+.top-bar-chapter {
+  color: var(--ink-3);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------------------------------------------------------- 主导航 */
+
+/*
+ * 六个顶层去处（信息架构见 layouts/navDestinations.ts）。
+ *
+ * 做成安静的文字按钮而不是带底色的标签条：它在顶栏里与项目名、状态点、
+ * 模型芯片共处一行，任何一块加底色都会把那一行变成四块争注意力的色带。
+ * 只有当前项给底色——「我在哪」是这一组唯一需要被看见的信息。
+ */
+.nav-rail {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 1px;
+  min-width: 0;
+  overflow-x: auto;
+  /* 顶栏只有 40px 高，横向滚动条会吃掉一半。用户拖不动也没关系：
+     六项在任何合理窗口宽度下都排得开，这条只是兜底不让它撑破布局。 */
+  scrollbar-width: none;
+}
+
+/*
+ * 设计稿 `.top-nav .tab`：42px 高、底部 2px 内阴影当下划线。
+ * 不用底色块——顶栏里已经有六个状态胶囊，导航再加底色会让整行变成色带。
+ */
+.nav-item {
+  flex: 0 0 auto;
+  gap: 3px;
+  height: 42px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: inset 0 -2px transparent;
+  color: #a9b2c1;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.nav-item:hover:not(:disabled) { color: var(--ink-1); }
+
+.nav-item.is-active {
+  box-shadow: inset 0 -2px var(--accent-brand);
+  color: #f1f3f7;
+  font-weight: 600;
+}
+
+/*
+ * 未实现的项仍然可点，所以不压透明度——压了就和禁用长得一样，
+ * 而它点开是有内容的（一段说明为什么还没有的文字）。
+ * 区别只靠那个「未做」标记。
+ */
+.nav-tag {
+  padding: 0 3px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 9px;
+  font-weight: 400;
+}
+
+.top-bar-spacer { flex: 1; }
+
+/* 设计稿 `.top-actions`：靠右一组，不参与伸缩。 */
+.top-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/*
+ * 状态胶囊（设计稿 `.status-pill`）。
+ *
+ * 圆角 999px 是这一族的识别特征：顶栏里方角的是按钮、圆角的是状态。
+ * 两行版（`b` + `small`）用于「角色 + 状态」这种一句话说不完的项。
+ */
+.status-pill {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid #202a38;
+  border-radius: 999px;
+  background: #0c111a;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.status-pill b { color: var(--ink-1); font-size: 11px; font-weight: 600; }
+.status-pill small { display: block; color: #727e90; font-size: 9px; margin-top: 2px; }
+.status-pill:hover { border-color: var(--border-strong); }
+
+/* 后端断了：整枚胶囊转红，因为此时别的数字都不可信。 */
+.status-pill.is-down { border-color: var(--down-line, rgba(238,124,136,.4)); color: var(--down); }
+
+/* 未绑定必需槽位：琥珀色，它是「还没配好」不是「坏了」。 */
+.status-pill.is-warn { border-color: var(--warn-line); color: var(--warn); }
+.status-pill.is-warn b { color: var(--warn); }
+
+/* Canon 待确认：唯一需要用户拍板的一项，用强调色（设计稿 `.alert`）。 */
+.status-pill.is-alert {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.pill-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  font-size: 10px;
+}
+
+/* 用量两枚：等宽数字，扫读时要能比大小（设计稿 `.usage`）。 */
+.status-pill.is-usage {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.status-pill.is-usage b {
+  color: var(--ink-1);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 金额被低估时的星号。不靠 hover——那是账单数字，误读代价大。 */
+.pill-warn { color: var(--warn); font-weight: 700; }
+
+/* 状态摘要按钮：一个点 + 一句话。点开是详情浮层。 */
+.status-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.status-summary:hover:not(:disabled) { background: var(--panel-2); }
+
+/*
+ * 模型名常驻可见。改版前用户完全不知道在跟哪个模型说话。
+ * 等宽字：模型 ID 是标识符，不是散文。
+ */
+.model-chip {
+  font-family: var(--mono);
+  font-size: 11px;
+  max-width: 200px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 详情浮层。挂在顶栏下方，不是模态框——它不阻塞任何操作。 */
+.status-popover {
+  position: absolute;
+  top: calc(var(--nav-h) + 2px);
+  right: var(--s3);
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  width: 320px;
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.status-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+/* ------------------------------------------------------- 底部状态线 */
+
+/*
+ * 状态线。改版前这里是一整块可展开的控制台（默认展开，四个页签，
+ * 常显「尚无运行日志」）。它降级成一条线：写作时真正要反复确认的是
+ * 字数与保存时间，其余进浮层。
+ */
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  padding: 0 var(--s3);
+  border-top: 1px solid var(--border);
+  background: var(--ed-head);
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.status-line-spacer { flex: 1; }
+
+.status-line button {
+  min-height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+/* 待处理徽标：不为 0 时醒目可点，为 0 时不渲染。 */
+.status-line .needs-badge {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}

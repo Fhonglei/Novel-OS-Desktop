@@ -5,16 +5,21 @@
   "type": "module",
   "description": "Novel OS Desktop 前端。Tauri + React + TypeScript。",
   "//": "版本号已于 2026-08-13 在 npm 实测存在。规格 9.10 要求精确锁定，不用 ^ 或 ~。",
+  "//codemirror": "规格 25.1 的编辑器选型是 CodeMirror 6 或 Tiptap，取前者。理由见 src/features/manuscript/ProseSurface.tsx 文件头：本项目的正文是纯文本，RevisionPatch 的 start_offset/end_offset 是字符偏移量，CM6 的文档模型与之一一对应；Tiptap 的 ProseMirror 位置要额外换算，换算漂移会让标红落在错误的字上。只装 state/view/commands 三个包，不装 language（中文正文无语法高亮）。",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"
   },
   "dependencies": {
+    "@codemirror/commands": "6.11.0",
+    "@codemirror/state": "6.7.1",
+    "@codemirror/view": "6.43.9",
     "@tauri-apps/api": "2.11.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
@@ -22,11 +27,15 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.11.4",
+    "@testing-library/react": "16.3.2",
+    "@testing-library/user-event": "14.6.4",
     "@types/node": "26.2.0",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.4",
     "@vitejs/plugin-react": "6.0.5",
+    "jsdom": "30.0.1",
     "typescript": "5.9.3",
-    "vite": "8.2.1"
+    "vite": "8.2.1",
+    "vitest": "4.1.10"
   }
 }

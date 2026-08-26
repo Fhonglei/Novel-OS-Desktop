@@ -1,0 +1,118 @@
+/*
+ * 复位与排版基线。
+ *
+ * 固定字阶（product-ui.md §8）：11.5 / 12 / 13 / 14 / 16px。窗口变窄时
+ * 改列数不改字号——工作台用户在固定尺寸屏幕上，改字号会让表格失去对齐。
+ * 所以这里没有 clamp()。
+ */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  /* clip 而不是 hidden：hidden 会造出一个滚动容器，
+     静默废掉所有 sticky 后代（mobile-floor M1）。 */
+  overflow-x: clip;
+}
+
+body {
+  background: var(--page);
+  color: var(--ink-2);
+  font-family: var(--ui-font);
+  font-size: 13px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  height: 100%;
+}
+
+h1, h2, h3, h4 {
+  margin: 0;
+  color: var(--ink-1);
+  font-weight: 600;
+  text-wrap: balance;
+  /* 长中文标题在窄栏里必须能断开，否则撑破栅格（mobile-floor M4）。 */
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+h1 { font-size: 16px; }
+h2 { font-size: 14px; }
+h3 { font-size: 13px; }
+h4 { font-size: 12px; }
+
+p { margin: 0; }
+ul, ol { margin: 0; padding: 0; list-style: none; }
+
+/* 数字一律等宽对齐：字数、token、耗时、金额扫读时要能比大小。 */
+.num, .tabular {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.01em;
+}
+
+code, kbd, pre, .mono {
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+/*
+ * 焦点可见是硬要求（规格 18.6）。不允许任何地方 outline:none 抹掉它。
+ * 用 :focus-visible 而不是 :focus：鼠标点击不该画焦点环。
+ */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: var(--r-sm);
+}
+
+/* 滚动条按主题上色，默认那条亮灰在深色下像一道裂缝。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--panel-3) transparent;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--ink-1);
+}
+
+/*
+ * 动效基线：只有反馈级过渡。
+ * prefers-reduced-motion 是强制项，装饰性动效也不例外。
+ */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
+
+/* 只给屏幕阅读器的文字。用于给纯图标控件补可读名称。 */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px
+  ;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

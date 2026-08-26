@@ -1,0 +1,111 @@
+/**
+ * 上下文契约的前端类型（ctx-2）。
+ *
+ * 与后端 `schemas/context.py` 一一对应。字段名不能改：后端 `_DTO` 设了
+ * `extra="forbid"`，写错一个名字不会静默忽略，但反过来前端漏掉一个字段
+ * 会让「为什么这条没进上下文」永远显示不出来。
+ */
+
+/** 未注入或被截断的六种原因。每一种都要有对应中文文案。 */
+export type ExcludedReason =
+  | 'budget_exceeded'
+  | 'max_tokens_per_entry'
+  | 'disabled'
+  | 'not_configured'
+  | 'no_data'
+  | 'deferred_phase'
+  | 'disabled_by_user';
+
+/**
+ * 原因的中文文案。
+ *
+ * 每条都要说清「发生了什么」和「可以怎么做」（规格 23.1），
+ * 不能只把枚举值翻译成中文。
+ */
+export const EXCLUDED_REASON_TEXT: Record<ExcludedReason, string> = {
+  budget_exceeded: '超出本次预算，被裁掉了。想让它进去就提高该槽位的上下文预算，或减少引用。',
+  max_tokens_per_entry: '超过这条自身的 token 上限。改这条记录的 max_tokens 才会全进。',
+  disabled: '这条被禁用了，所以没注入。',
+  not_configured: '相关槽位还没绑定模型，这类内容当前不参与组装。',
+  no_data: '项目里没有这类数据。如果你确认写过，可能是摘要任务没跑或失败了。',
+  deferred_phase: '这块功能还没做，本次不参与组装。',
+  disabled_by_user: '你关掉了这一类，所以没注入。',
+};
+
+/** 预算是哪一级定的。 */
+export type BudgetSource = 'explicit' | 'capability_slot' | 'model_window' | 'fallback';
+
+export const BUDGET_SOURCE_TEXT: Record<BudgetSource, string> = {
+  explicit: '本次调用直接指定',
+  capability_slot: '按能力槽位的上下文预算',
+  model_window: '从模型上下文窗口推算',
+  fallback: '没有任何配置依据，用了保守兜底值',
+};
+
+export interface BudgetPlan {
+  budget_limit: number;
+  source: BudgetSource;
+  capability_slot: string | null;
+  model_context_window: number | null;
+  /** 后端给的中文说明，直接显示，不要在前端重写一份。 */
+  note: string;
+}
+
+export interface TruncatedSource {
+  source_type: string;
+  source_id: string | null;
+  label: string | null;
+  reason: ExcludedReason;
+  dropped_tokens: number;
+  /** true 表示整条丢弃，false 表示只截了尾部、仍有部分注入。 */
+  dropped_entirely: boolean;
+}
+
+export interface SourceManifestEntry {
+  source_type: string;
+  source_id: string | null;
+  label: string | null;
+  status: 'canon' | 'plan' | null;
+  original_tokens: number;
+  injected: boolean;
+  section_index: number | null;
+  excluded_reason: ExcludedReason | null;
+}
+
+export interface ContextSection {
+  source_type: string;
+  source_id: string | null;
+  content: string;
+  token_count: number;
+  status: 'canon' | 'plan';
+  group_priority: number;
+  /** 被尾部截断过。UI 要能告诉用户「这段不完整」。 */
+  truncated: boolean;
+}
+
+export interface ContextPacketDetail {
+  packet_id: string;
+  project_id: string;
+  chapter_id: string | null;
+  sections: ContextSection[];
+  truncated_sources: TruncatedSource[];
+  source_manifest: SourceManifestEntry[];
+  total_tokens: number;
+  budget_limit: number | null;
+  budget_plan: BudgetPlan | null;
+  builder_version: string;
+  built_at: string;
+  [key: string]: unknown;
+}
+
+/** 按来源类型的用量分解。十类全给，含数量为 0 的。 */
+export interface SourceTypeBreakdownEntry {
+  source_type: string;
+  label: string;
+  order: number;
+  entry_count: number;
+  token_count: number;
+  truncated_count: number;
+  /** 这一类不允许被预算裁剪（规格 11.2）。 */
+  untrimmable: boolean;
+}

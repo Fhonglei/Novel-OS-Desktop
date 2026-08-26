@@ -1,0 +1,1222 @@
+/*
+ * 手稿区。
+ *
+ * ## 它是一张纸，不是一个输入框
+ *
+ * 改版前这里是个带边框的 textarea，上面挂着字体/字号/行距/单页宽度
+ * 四个常驻控件，下面一个绿色「保存草稿」按钮。四个控件是一个项目设一次的
+ * 偏好，常驻等于永久占位；手动保存按钮持续制造焦虑，且它是全屏最显眼的
+ * 彩色元素之一。
+ *
+ * 现在：纸浮在略深的桌面上，去边框，柔和投影，宽度 690px
+ * （16px 中文下一行约 36 字；760px 近 45 字偏宽，33–40 字最舒服）。
+ * 排版控件收进浮层，保存改成自动。
+ */
+
+.manuscript {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  /* 桌面色。纸比它亮，纵深从这里来。 */
+  background: var(--bg);
+}
+
+.manuscript-scroll {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 100%;
+  padding: var(--s5) var(--s4) var(--s6);
+}
+
+/*
+ * 纸。全区最亮的一层。
+ * 上下留足内边距——正文贴着纸边会让它变回输入框。
+ */
+.sheet {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: var(--prose-page-width);
+  min-height: 100%;
+  padding: 40px 52px 44px;
+  border: 1px solid var(--sheet-edge);
+  border-radius: var(--r-lg);
+  background: var(--sheet);
+  box-shadow: var(--shadow-sheet);
+  color: var(--sheet-ink);
+}
+
+/* 预览态：纸面顶部一条浅色提示条，正文只读。 */
+.sheet.is-preview {
+  border-color: var(--accent-line);
+}
+
+.sheet-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin: -20px -20px var(--s4);
+  padding: 6px 12px;
+  border-radius: var(--r-sm);
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+  font-size: 11.5px;
+}
+
+.sheet-preview-bar button {
+  min-height: 22px;
+  border-color: var(--sheet-accent);
+  background: transparent;
+  color: var(--sheet-accent);
+  font-size: 11px;
+}
+
+.sheet-preview-bar button:hover:not(:disabled) {
+  background: var(--sheet-accent);
+  color: var(--sheet);
+}
+
+/*
+ * 服务端草稿已变、本地又有未保存内容。
+ *
+ * 用警示色而不是错误色：这不是出错，是一个必须由用户来做的选择——
+ * 自动重载会吞掉他没存住的字，不重载则下次自动保存会覆盖服务端的改动。
+ */
+.sheet-stale-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+  padding: 6px 10px;
+  border: 1px solid var(--sheet-warn);
+  border-radius: var(--r-sm);
+  background: var(--sheet-warn-soft);
+  color: var(--sheet-ink);
+  font-size: 11.5px;
+}
+
+.sheet-stale-bar span { flex: 1; line-height: 1.5; }
+
+.sheet-stale-bar button {
+  min-height: 22px;
+  flex: 0 0 auto;
+  border-color: var(--sheet-warn);
+  background: transparent;
+  color: var(--sheet-warn);
+  font-size: 11px;
+}
+
+.sheet-stale-bar button:hover:not(:disabled) {
+  background: var(--sheet-warn);
+  color: var(--sheet);
+}
+
+/* 回滚成功之类的说明。与 .op-error 分开——这些不是错误。 */
+.sheet-notice {
+  margin-bottom: var(--s3);
+  padding: 5px 9px;
+  border-radius: var(--r-sm);
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* --------------------------------------------------- 章节身份 */
+
+/*
+ * 章节身份内联在纸上：小字标卷章号，下面是可编辑的标题（它本身就是 H1）。
+ * 改版前标题只在顶栏出现，纸上没有任何身份线索。
+ */
+.sheet-eyebrow {
+  color: var(--sheet-ink-3);
+  font-size: 11.5px;
+  letter-spacing: .02em;
+}
+
+/*
+ * 章节信息条（设计稿 `.chapter-meta`）。只显示真有数据源的项：
+ * 当前字数。设计稿还画了「预计字数 / 预计时长」，后端没有这两个数据源，
+ * 编一个出来会被当成计划值去对照。
+ */
+.sheet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+  margin: 0 0 var(--s4);
+  color: var(--sheet-ink-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-meta-flag {
+  padding: 0 6px;
+  border-radius: var(--r-sm);
+  background: var(--sheet-warn-soft);
+  color: var(--sheet-warn);
+  font-weight: 600;
+}
+
+.sheet-title {
+  width: 100%;
+  margin: var(--s1) 0 var(--s2);
+  padding: 2px 0;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--sheet-ink);
+  font-family: var(--prose-font);
+  font-size: 23px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.sheet-title:hover:not(:disabled) {
+  border-bottom-color: var(--sheet-edge);
+}
+
+.sheet-title:focus-visible {
+  outline: none;
+  border-bottom-color: var(--sheet-accent);
+  box-shadow: none;
+}
+
+.sheet-title::placeholder { color: var(--sheet-ink-3); }
+
+/* --------------------------------------------------- 正文 */
+
+/*
+ * 正文。宋体，首行缩进 2em。
+ * 缩进与段间距只选一个——两个都要会让段落之间出现双重分隔。
+ *
+ * 承载正文的从 textarea 换成了 CodeMirror 6（见 ProseSurface.tsx）。
+ * 字体字号行距仍走同一组 CSS 变量，由 CM6 的 theme 转发到 .cm-scroller，
+ * 所以这里只负责盒子尺寸。
+ */
+.prose-surface {
+  display: flex;
+  flex: 1;
+  min-height: 420px;
+  width: 100%;
+}
+
+.prose-surface .cm-editor { width: 100%; }
+
+/*
+ * AI 改过、等用户确认的区间（图 1 第 5 行「血红」那种标红）。
+ *
+ * 底色 + 下边框两条线索一起给：只用颜色的话色觉障碍用户读不出来，
+ * 而正文里不能用删除线（那会和 diff 视图里「删除」的含义撞车）。
+ */
+.cm-ai-pending {
+  border-bottom: 1.5px solid var(--sheet-down);
+  background: var(--sheet-down-soft);
+  color: var(--sheet-down);
+}
+
+/* 已应用的补丁：留痕但不抢眼，它已经是正文的一部分了。 */
+.cm-ai-applied {
+  background: var(--sheet-accent-soft);
+}
+
+/*
+ * 专注模式下当前段落之外略微压暗。
+ * 只改颜色不改布局：压暗整块正文、把插入点所在行留亮暂未实现——
+ * 换成 CM6 之后这件事变得可做（.cm-activeLine 能拿到当前行），
+ * 但它属于排版偏好范畴，与本轮的版本与标红无关，先不动。
+ */
+.shell.is-focus .sheet {
+  max-width: calc(var(--prose-page-width) + 40px);
+  box-shadow: none;
+}
+
+/* --------------------------------------------------- 章节目标清单 */
+
+/*
+ * 图 1 把它放在正文上方。默认收起：纸是用来写字的，这块东西不该常占地方。
+ * 折叠态只留一行标题与「3/4」进度——那是用户不展开就想知道的唯一信息。
+ */
+.goal-block {
+  margin-bottom: var(--s3);
+  border: 1px solid var(--sheet-edge);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+}
+
+.goal-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  min-height: 26px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--sheet-ink-2);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.goal-toggle:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.goal-progress {
+  margin-left: auto;
+  color: var(--sheet-accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.goal-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: 0 8px 8px;
+}
+
+/* 有条目时自由文本退成次要信息：两块都当主角会让人不知道该看哪个。 */
+.goal-text {
+  color: var(--sheet-ink-3);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.goal-split {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.goal-split button {
+  flex: 0 0 auto;
+  min-height: 22px;
+  border-color: var(--sheet-accent);
+  background: transparent;
+  color: var(--sheet-accent);
+  font-size: 11px;
+}
+
+.goal-list {
+  display: flex;
+  flex-direction: column;
+  list-style: none;
+}
+
+.goal-item {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  min-height: 24px;
+  padding: 2px 0;
+}
+
+.goal-item-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--sheet-ink);
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: text;
+}
+
+/*
+ * 勾掉的条目：删除线 + 压暗。
+ * 两重编码——只压暗的话，浅色纸面上「已完成」与「次要文字」看起来一样。
+ */
+.goal-item.is-done .goal-item-text {
+  color: var(--sheet-ink-3);
+  text-decoration: line-through;
+}
+
+.goal-edit {
+  flex: 1;
+  min-width: 0;
+  min-height: 22px;
+  padding: 1px 4px;
+  border: 1px solid var(--sheet-accent);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+  color: var(--sheet-ink);
+  font-family: var(--prose-font);
+  font-size: 12px;
+}
+
+/*
+ * 行内动作。默认隐形，hover 或键盘聚焦时出现——四条目标 × 四个按钮
+ * 常驻就是十六个图标，正文旁边不该有那么多东西。
+ *
+ * `:focus-within` 不可省：只有 hover 的话键盘用户永远看不见这些按钮。
+ */
+.goal-item-actions {
+  display: flex;
+  gap: 1px;
+  opacity: 0;
+}
+
+.goal-item:hover .goal-item-actions,
+.goal-item:focus-within .goal-item-actions {
+  opacity: 1;
+}
+
+.goal-item-actions .btn-icon {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--sheet-ink-3);
+  font-size: 11px;
+}
+
+.goal-item-actions .btn-icon:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.goal-empty {
+  color: var(--sheet-ink-3);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.goal-add {
+  display: flex;
+  gap: var(--s2);
+}
+
+.goal-add input {
+  flex: 1;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 1px solid var(--sheet-edge);
+  border-radius: var(--r-sm);
+  background: var(--sheet);
+  color: var(--sheet-ink);
+  font-family: var(--prose-font);
+  font-size: 12px;
+}
+
+.goal-add input:focus-visible {
+  outline: none;
+  border-color: var(--sheet-accent);
+}
+
+.goal-add button {
+  flex: 0 0 auto;
+  min-height: 24px;
+  border-color: var(--sheet-edge);
+  background: transparent;
+  color: var(--sheet-ink-2);
+  font-size: 11px;
+}
+
+.goal-add button:hover:not(:disabled) {
+  border-color: var(--sheet-accent);
+  color: var(--sheet-accent);
+}
+
+/* --------------------------------------------------- 纸顶工具行 */
+
+/*
+ * 版本、撤销重做、行号。
+ *
+ * 只放与「这份文档本身」有关的控件。AI 续写/扩写/润色那一排在 AI 坞与
+ * 章节向导里——同一个动作有两条触发路径，用户就得先判断该点哪个。
+ */
+.sheet-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  margin-bottom: var(--s3);
+  padding-bottom: var(--s2);
+  border-bottom: 1px solid var(--sheet-edge);
+}
+
+.sheet-toolbar button {
+  min-height: 22px;
+  padding: 2px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--sheet-ink-2);
+  font-size: 11.5px;
+}
+
+.sheet-toolbar button:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.sheet-toolbar button[aria-pressed='true'] {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.sheet-toolbar .mark-jump {
+  border-color: var(--sheet-down);
+  color: var(--sheet-down);
+}
+
+.sheet-toolbar .mark-jump:hover:not(:disabled) {
+  background: var(--sheet-down-soft);
+  color: var(--sheet-down);
+}
+
+.sheet-toolbar .mark-drift {
+  color: var(--sheet-warn);
+  font-size: 11.5px;
+  cursor: help;
+}
+
+/* --------------------------------------------------- 版本下拉 */
+
+.version-menu {
+  margin-bottom: var(--s3);
+  padding: var(--s2);
+  border: 1px solid var(--sheet-edge);
+  border-radius: var(--r);
+  background: var(--sheet);
+  box-shadow: var(--shadow-lg);
+}
+
+.version-menu .helper { color: var(--sheet-ink-3); }
+
+.version-menu-error {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 260px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.version-list > li { display: flex; flex-direction: column; }
+
+.version-row { display: flex; align-items: center; gap: var(--s1); }
+
+.version-row > button:first-child { flex: 1; }
+
+/*
+ * 回滚按钮。不做成主色：它是覆盖编辑器内容的动作，
+ * 视觉上不该比「比对」更吸引点击。
+ */
+.version-restore {
+  flex: 0 0 auto;
+  min-height: 22px;
+  padding: 2px 8px;
+  border-color: var(--sheet-edge);
+  background: transparent;
+  color: var(--sheet-ink-2);
+  font-size: 11px;
+}
+
+.version-restore:hover:not(:disabled) {
+  border-color: var(--sheet-warn);
+  color: var(--sheet-warn);
+}
+
+/*
+ * 内联确认。不用 window.confirm：它在 Tauri 里阻塞整个 webview，
+ * 而且排不出「回滚前的内容会被留成一条版本」这句话——正是这句话
+ * 决定用户敢不敢点。
+ */
+.version-confirm {
+  margin: var(--s1) 0 var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--sheet-warn);
+  border-radius: var(--r-sm);
+  background: var(--sheet-warn-soft);
+}
+
+.version-confirm p {
+  margin-bottom: var(--s2);
+  color: var(--sheet-ink);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.version-confirm-actions { display: flex; gap: var(--s2); }
+
+.version-confirm-actions .btn-primary {
+  background: var(--sheet-accent);
+  color: var(--sheet);
+}
+
+.version-confirm-actions button:not(.btn-primary) {
+  border-color: var(--sheet-edge);
+  background: transparent;
+  color: var(--sheet-ink-2);
+}
+
+.version-list button {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 6px;
+  border-color: transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--sheet-ink);
+  font-size: 12px;
+  text-align: left;
+}
+
+.version-list button:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.version-tag {
+  min-width: 2.2em;
+  color: var(--sheet-accent);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.version-source { color: var(--sheet-ink-2); }
+
+.version-meta {
+  flex: 1;
+  color: var(--sheet-ink-3);
+  font-size: 11.5px;
+  text-align: right;
+}
+
+.version-detail {
+  padding: 0 6px 4px 3.2em;
+  color: var(--sheet-ink-3);
+  font-size: 11px;
+}
+
+/* --------------------------------------------------- 版本对比 */
+
+/*
+ * 行内合并式。左右分栏在中文正文上不可用：每栏宽度减半后一行十几个字，
+ * 视线要在两栏之间横跳才能拼出改了哪几个字。
+ */
+.diff-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--s2);
+  min-height: 420px;
+}
+
+.diff-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding-bottom: var(--s2);
+  border-bottom: 1px solid var(--sheet-edge);
+}
+
+.diff-bar button {
+  min-height: 22px;
+  padding: 2px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--sheet-ink-2);
+  font-size: 11.5px;
+}
+
+.diff-bar button:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.diff-title {
+  flex: 1;
+  color: var(--sheet-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diff-side-switch { display: flex; gap: 2px; }
+
+.diff-side-switch button[aria-pressed='true'] {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.diff-summary {
+  color: var(--sheet-ink-2);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.diff-summary .diff-words { color: var(--sheet-ink-3); }
+
+.diff-view .helper { color: var(--sheet-ink-3); font-size: 11.5px; }
+
+.diff-body {
+  display: flex;
+  flex-direction: column;
+  overflow-x: auto;
+}
+
+.diff-line {
+  /* 行号 ×2 · 改动标记 · 正文 · 备注。标记列固定宽，让文字标签成一竖列。 */
+  display: grid;
+  grid-template-columns: 2.4em 2.4em 3.4em minmax(0, 1fr) auto;
+  gap: var(--s2);
+  padding: 1px 0;
+}
+
+/*
+ * 改动标记：符号 + 文字标签（交接文档 4b 的三重编码里的两条，
+ * 第三条是行底色）。
+ *
+ * 竖排而不是横排：横排会占掉 5em 以上，中文正文一行本来就不宽。
+ * 「未改」也标——不标的话用户无法区分「这段没改」与「标记没渲染出来」。
+ */
+.diff-mark {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  color: var(--sheet-ink-3);
+  line-height: 1.2;
+  user-select: none;
+}
+
+.diff-mark-sign {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.diff-mark-text {
+  font-size: 8.5px;
+  letter-spacing: .02em;
+  white-space: nowrap;
+}
+
+/* 未改那一档压得更淡：它是背景，不是信息。 */
+.diff-mark.is-equal { opacity: .55; }
+.diff-mark.is-insert { color: var(--sheet-up); }
+.diff-mark.is-delete { color: var(--sheet-down); }
+.diff-mark.is-replace { color: var(--sheet-warn); }
+
+.diff-gutter {
+  color: var(--sheet-ink-3);
+  font-size: 10.5px;
+  /* 等宽数字对齐即可，不引等宽字体——项目其余数字列同一做法。 */
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+
+.diff-text {
+  font-family: var(--prose-font);
+  font-size: var(--prose-font-size);
+  line-height: var(--prose-line-height);
+  text-indent: 2em;
+  /* 正文里可能有连续空格，diff 要如实显示——后端也刻意不做规整。 */
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 整行底色标出改动位置，让人能滚着扫。 */
+.diff-line.is-insert { background: var(--sheet-up-soft); }
+.diff-line.is-delete { background: var(--sheet-down-soft); }
+.diff-line.is-replace { background: var(--sheet-warn-soft); }
+
+/*
+ * 逐字标记。用 <del>/<ins> 语义标签，读屏软件能说出「删除」「插入」；
+ * 删除线与下划线是第二条线索，不只靠颜色。
+ */
+.diff-text del {
+  background: var(--sheet-down-soft);
+  color: var(--sheet-down);
+  text-decoration: line-through;
+}
+
+.diff-text ins {
+  background: var(--sheet-up-soft);
+  color: var(--sheet-up);
+  text-decoration: underline;
+}
+
+.diff-note {
+  align-self: center;
+  color: var(--sheet-warn);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.diff-fold {
+  margin: var(--s1) 0;
+  border-color: transparent;
+  border-radius: var(--r-sm);
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+  font-size: 11px;
+}
+
+/* --------------------------------------------------- 纸内空态 */
+
+/*
+ * 空态放进纸里且给动作。
+ * 改版前写「请先在左栏卷章树选择一章」——那是让用户去看另一个面板。
+ */
+.sheet-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s3);
+  text-align: center;
+}
+
+.sheet-empty strong {
+  color: var(--sheet-ink);
+  font-family: var(--prose-font);
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.sheet-empty p {
+  max-width: 320px;
+  color: var(--sheet-ink-3);
+  font-size: 12px;
+}
+
+.sheet-empty .empty-actions {
+  display: flex;
+  gap: var(--s2);
+}
+
+.sheet-empty .empty-actions .btn-primary {
+  background: var(--sheet-accent);
+  color: var(--sheet);
+}
+
+.sheet-empty .empty-actions button:not(.btn-primary) {
+  border-color: var(--sheet-edge);
+  background: transparent;
+  color: var(--sheet-ink-2);
+}
+
+/* --------------------------------------------------- 纸底导航 */
+
+/*
+ * 上一章 / 下一章。写完一章直接往下走，不用回左栏找。
+ */
+.sheet-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  margin-top: var(--s5);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--sheet-edge);
+}
+
+.sheet-nav button {
+  border-color: transparent;
+  background: transparent;
+  color: var(--sheet-ink-3);
+  font-size: 11.5px;
+}
+
+.sheet-nav button:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+/* --------------------------------------------------- 选中即问 */
+
+/*
+ * 选中正文后浮出的操作条。锚定在选区附近，不是固定在角落。
+ */
+.selection-bar {
+  position: absolute;
+  z-index: var(--z-dock);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.selection-bar button {
+  min-height: 22px;
+  padding: 2px 7px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 11.5px;
+}
+
+/*
+ * 「问一句」与前三个之间的分隔。
+ *
+ * 不是装饰：前三个（改写/扩写/润色）走 AI 命令层，产出待确认的补丁；
+ * 「问一句」走对话通路，不改正文。两类通路不同，视觉上要能看出来，
+ * 否则用户会以为「问一句」也会动他的稿子。
+ */
+.selection-bar-sep {
+  width: 1px;
+  align-self: stretch;
+  margin: 2px 3px;
+  background: var(--border);
+}
+
+/* ============================================================================
+ * AI 工具栏（纸顶）
+ *
+ * ## 三类命令视觉上分组
+ *
+ * 三类的形态完全不同（见 features/manuscript/aiCommands.ts 那张表）：
+ * `job` 类要等几十秒并产出待确认补丁，`insert` 类是本地即时插入，
+ * `panel` 类只是打开面板。混在一排等权按钮里，用户会以为点「插入设定」
+ * 也要等模型。
+ * ========================================================================= */
+
+.ai-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s3);
+  margin-bottom: var(--s3);
+  padding-bottom: var(--s2);
+  border-bottom: 1px solid var(--sheet-edge);
+}
+
+.ai-tool-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 分组标签。小、安静，只承担「这几个是一类」。 */
+.ai-tool-label {
+  margin-right: var(--s1);
+  color: var(--sheet-ink-3);
+  font-size: 10px;
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
+
+/*
+ * 工具按钮用纸面令牌，不用界面令牌：这一行在纸上，跟着纸的色系走。
+ * 与 .sheet-toolbar 同一套外观——它们在同一张纸的同一个区域。
+ */
+.ai-tool {
+  min-height: 22px;
+  padding: 2px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--sheet-ink-2);
+  font-size: 11.5px;
+}
+
+.ai-tool:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+/*
+ * 受阻的命令（续写 / 总结，卡在 jobs.job_type 的 CHECK 约束上）。
+ *
+ * 不压透明度到禁用那么低：它**仍然可点**，点开是一段说明。压得和禁用一样
+ * 会让用户不去点它，于是永远看不到那段说明——而「为什么还没有」正是这里
+ * 唯一能给的东西。
+ */
+.ai-tool.is-blocked {
+  color: var(--sheet-ink-3);
+}
+
+.ai-tool.is-blocked:hover {
+  background: var(--sheet-warn-soft);
+  color: var(--sheet-warn);
+}
+
+.ai-tool-tag {
+  margin-left: 3px;
+  padding: 0 3px;
+  border-radius: var(--r-sm);
+  background: var(--sheet-warn-soft);
+  color: var(--sheet-warn);
+  font-size: 9px;
+}
+
+/* 受阻说明就地展开，铺满整行。不弹窗——弹窗会挡住它解释的那个按钮。 */
+.ai-tool-why {
+  flex: 1 0 100%;
+  margin-top: var(--s1);
+}
+
+/* --------------------------------------------------- 任务进度条 */
+
+/*
+ * 一次 AI 命令的进度、取消与结果（规格 18.6：耗时操作必须有进度、可取消、
+ * 有错误提示）。
+ */
+.ai-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--sheet-accent-soft);
+  font-size: 11.5px;
+}
+
+.ai-run-note {
+  flex: 1;
+  min-width: 0;
+  color: var(--sheet-ink);
+  line-height: 1.5;
+}
+
+/*
+ * 失败原文不折叠不截断：「配置错了」与「上游临时故障」在界面上表现相同，
+ * 而这段文字往往是唯一能区分两者的线索。
+ */
+.ai-run-error {
+  flex: 1;
+  min-width: 0;
+  color: var(--sheet-down);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------------------------- 总结结果 */
+
+/*
+ * 一次总结的结果，就地展开在纸上。
+ *
+ * 不做成覆盖层：它是一段读完就走的文字，不需要「进去、走完、出来」那种重量。
+ * 也不放右坞——用户是在纸上点的总结，结果出现在别的面板里会让他去找。
+ */
+.ai-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+  padding: var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--sheet-accent-soft);
+}
+
+.ai-summary-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.ai-summary-title {
+  flex: 1;
+  color: var(--sheet-accent);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ai-summary-text {
+  color: var(--sheet-ink);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+/* 要点用正文字体：它们是小说内容的摘录，不是界面文案。 */
+.ai-summary-points {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding-left: 1.4em;
+  color: var(--sheet-ink);
+  font-family: var(--prose-font);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/*
+ * 「不会被保存」这句话必须看得见。
+ *
+ * 用 ink-2 而不是 ink-3：这一块铺了 accent-soft，而 ink-3 压在纸面 soft 底上
+ * 只有 4.13:1 不过 AA（对比度脚本第 8b 组锁住这条）。见本文件末尾那条集中的
+ * 提升规则——这里直接用对的那一档，不依赖它。
+ */
+.ai-summary-note {
+  color: var(--sheet-ink-2);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* ============================================================================
+ * 插入设定 / 插入伏笔的选择器
+ *
+ * 这不是 AI 命令：本地操作、不调模型、不产生任务、不需要 diff 确认。
+ * 所以做成一个就地浮层而不是覆盖层——它不该有「进去、走完、出来」那种重量。
+ * ========================================================================= */
+
+.insert-picker {
+  position: absolute;
+  z-index: var(--z-dock);
+  top: var(--s6);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  width: min(360px, 90%);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.insert-picker-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.insert-picker-title {
+  flex: 1;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.insert-picker-kinds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.insert-picker-kinds button.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 限高可滚：一个项目可能有几十个人物，不限高会把浮层顶出屏幕。 */
+.insert-picker-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.insert-picker-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 4px var(--s2);
+  border-color: transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.insert-picker-item:hover { background: var(--panel-2); }
+
+.insert-picker-name {
+  color: var(--ink-1);
+  font-size: 12px;
+}
+
+/* 摘要单行截断：它只是帮用户认出是哪一条，不是要在这里读完。 */
+.insert-picker-summary {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* --------------------------------------------------- 排版浮层 */
+
+.type-popover {
+  position: absolute;
+  top: var(--s2);
+  right: var(--s3);
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  width: 244px;
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+}
+
+.type-popover .field {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.type-popover input, .type-popover select { width: 108px; }
+
+/* ============================================================================
+ * 纸面 soft 底块里不许用 --sheet-ink-3
+ *
+ * 这是 controls.css 那条 `:is()` 提升规则的纸面版，理由完全相同。
+ *
+ * `--sheet-ink-3` 压在纯纸底上是 4.79:1，刚过 AA；一旦整块铺了一层纸面
+ * soft 底，它掉到 **3.95–4.13:1**，四种 soft 底全部不过（对比度脚本第 8b 组
+ * 锁住这个结论）。ink-2 在同样位置最低 6.25:1，安全。
+ *
+ * ## 这里修的两处都是存量缺陷，不是新加的
+ *
+ * - `.diff-gutter`：行号列用 ink-3，而它所在的 `.diff-line.is-{insert,delete,
+ *   replace}` 三种改动行各铺一层 soft 底。也就是说**只有改动行的行号看不清**，
+ *   未改动行的反而正常——最容易被漏掉的形态。
+ *   这里不按行的类型分开写，整列统一抬到 ink-2：同一列出现深浅两种墨色，
+ *   看起来像渲染错误，而不像「这一行改过」。
+ * - `.version-meta`：hover 时父按钮铺 accent-soft 并把自己的字改成 accent，
+ *   但这个 span 有自己的 `color` 声明，**不继承**父元素 hover 后的颜色，
+ *   于是停在 ink-3 上 → 4.13:1。这类「父元素换色、子元素没跟上」的漏检，
+ *   只看单条规则是发现不了的。
+ *
+ * ## 为什么集中写在这里
+ *
+ * 与 controls.css 同一条理由：规则只有一条，而适用它的块会越来越多。就近改
+ * 的话，下一个人往纸上加第三个 soft 底块时不会知道有这条约束。
+ * 对比度脚本**管不到「谁嵌在谁里面」**，所以新增纸面 soft 底块时要自己把它
+ * 加进下面的列表。
+ * ========================================================================= */
+:is(
+  .diff-line,
+  .version-list button:hover
+) :is(
+  .diff-gutter,
+  .version-meta
+) {
+  color: var(--sheet-ink-2);
+}

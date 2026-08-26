@@ -1,0 +1,872 @@
+/*
+ * 右侧 AI 坞。
+ *
+ * ## 为什么合并「对话模式 / 创作模式」
+ *
+ * 这两件事在实际使用中是连续的：聊清楚怎么写，然后让它写出来。
+ * 切模式意味着丢上下文或重复说一遍。区别在 AI 返回了什么，
+ * 不在用户事先选了哪个模式——所以做成发送按钮旁的意图选择器，
+ * 那是对**这一条消息**的声明，不是对整个会话的声明。
+ *
+ * ## 为什么 AI 必须与手稿同屏
+ *
+ * 「引用选区」在标签页里几乎不可用：切过来就看不到自己选了哪段。
+ * 三栏并置才让「选中即问」成立。
+ */
+
+.dock {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dock-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 0 var(--s2) var(--s2);
+}
+
+/* 两个模式：助手（运行流与对话）· 审阅（本章 Findings / Canon / 伏笔）。 */
+.dock-tabs {
+  display: flex;
+  flex: 1;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+.dock-tabs button {
+  flex: 1;
+  justify-content: center;
+  min-height: 22px;
+  border-color: transparent;
+  background: transparent;
+  font-size: 11.5px;
+}
+
+.dock-tabs button.is-active {
+  background: var(--bg);
+  color: var(--ink-1);
+  font-weight: 600;
+}
+
+.dock-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* ------------------------------------------------------ 运行流 */
+
+/*
+ * 运行流。一步一行，串在一条竖轨上；耗时是「慢」与「卡住」唯一的
+ * 区分线索，所以每行都要有（ai-console §2.A）。
+ */
+.run-stream {
+  flex: 1;
+  min-height: 0;
+  padding: 0 var(--s2);
+  overflow-y: auto;
+}
+
+.run-step {
+  position: relative;
+  padding: var(--s2) var(--s2) var(--s2) var(--s4);
+}
+
+/* 竖轨：让运行流读起来是一个过程，不是一串通知。 */
+.run-step::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 7px;
+  width: 1px;
+  background: var(--border);
+}
+
+.run-step:first-child::before { top: 12px; }
+.run-step:last-child::before { bottom: auto; height: 12px; }
+
+.step-dot {
+  position: absolute;
+  top: 12px;
+  left: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--auto);
+}
+
+.run-step.is-needs .step-dot { background: var(--needs); }
+.run-step.is-failed .step-dot { background: var(--down); }
+.run-step.is-warn .step-dot { background: var(--warn); }
+.run-step.is-user .step-dot { background: var(--ink-3); }
+
+.step-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+}
+
+.step-role {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+
+.step-duration {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.step-body {
+  margin-top: 3px;
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 消息气泡角落的章节标记：三天后回看不会搞不清在说哪一章。 */
+.step-chapter {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+/* 证据。展开后是原样载荷，不做美化——verbatim 才是它的价值。 */
+.step-evidence {
+  margin-top: var(--s2);
+}
+
+.step-evidence summary {
+  color: var(--ink-3);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.step-evidence pre {
+  max-height: 240px;
+  margin: var(--s1) 0 0;
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--input);
+  color: var(--ink-2);
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+/* -------------------------------------------------- 提案卡 */
+
+/*
+ * AI 输出不是气泡而是提案：接受后才落地。
+ * Canon 确认已是这个哲学（冲突项默认不勾选），正文用同一条规则。
+ */
+.proposal {
+  margin-top: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.proposal.is-pending {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.proposal-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2);
+}
+
+.proposal-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* 长输出折叠：两千字草稿塞进气泡不可读。 */
+.proposal-preview {
+  padding: 0 var(--s2) var(--s2);
+  color: var(--ink-2);
+  font-size: 12px;
+  /* 前三行 + 展开。 */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.proposal.is-open .proposal-preview {
+  display: block;
+  -webkit-line-clamp: none;
+  max-height: 320px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+/* 原文与建议并排。改写类提案必须 before/after，不能只给 after。 */
+.proposal-diff {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  background: var(--border);
+}
+
+.proposal-diff > div {
+  padding: var(--s2);
+  background: var(--bg);
+  font-size: 11.5px;
+}
+
+.proposal-diff .diff-label {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.proposal-diff .diff-old { color: var(--ink-3); }
+.proposal-diff .diff-new { color: var(--ink-1); }
+
+/* 逐段接受：每段自己一行动作。 */
+.proposal-segment {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: var(--s2);
+  border-top: 1px solid var(--border);
+}
+
+.proposal-segment p {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+}
+
+.proposal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+  padding: var(--s2);
+  border-top: 1px solid var(--border);
+}
+
+/* 审批依据。链接必须可点——没有依据链接的审批卡是让人信任陌生人。 */
+.proposal-basis {
+  padding: 0 var(--s2) var(--s2);
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+/* 那个「要花多少 / 影响多少条」的数字要排大。 */
+.proposal-impact {
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* -------------------------------------------------- 会话列表 */
+
+.session-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 148px;
+  padding: 0 var(--s2) var(--s2);
+  overflow-y: auto;
+}
+
+.session-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+  width: 100%;
+  padding: 3px var(--s2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.session-row:hover { background: var(--panel-2); }
+
+.session-row.is-active {
+  background: var(--panel-2);
+  color: var(--ink-1);
+  font-weight: 600;
+}
+
+.session-time {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* -------------------------------------------------- 起手示例 */
+
+/*
+ * 空态给可点击示例，不给产品说明。
+ * 改版前写「这里会按步骤显示编辑部做了什么」——那是在解释设计。
+ */
+.dock-starter {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s3);
+  padding: var(--s4);
+  text-align: center;
+}
+
+.starter-examples {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  width: 100%;
+}
+
+.starter-examples button {
+  justify-content: flex-start;
+  text-align: left;
+  font-size: 11.5px;
+}
+
+/* -------------------------------------------------- 上下文条 */
+
+/*
+ * 输入框上方常驻。切章时跟随，点锁定则钉住。
+ * 「你引用的」与「实际注入的」必须分开显示——只显示 @标签会给虚假
+ * 安全感：用户看见标签在，就以为整章都进去了。
+ */
+.context-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  flex-wrap: wrap;
+  padding: var(--s2);
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+}
+
+.context-bar-label {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.mention-chip button {
+  min-height: 14px;
+  width: 14px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
+.context-lock {
+  margin-left: auto;
+  min-height: 20px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+
+.context-lock.is-locked {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* -------------------------------------------------- 输入区 */
+
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  padding: var(--s2);
+  border-top: 1px solid var(--border);
+}
+
+.composer textarea {
+  min-height: 60px;
+  resize: vertical;
+  font-size: 12px;
+}
+
+.composer-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+}
+
+.composer-row .intent-select { width: 84px; }
+
+/* 停止与发送合并：空闲是发送，运行中变停止。常驻占位，不进菜单。 */
+.composer-row .send-button {
+  flex: 1;
+  justify-content: center;
+}
+
+.composer-hint {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+/* -------------------------------------------------- @ 提及面板 */
+
+.mention-picker {
+  position: absolute;
+  bottom: 100%;
+  left: var(--s2);
+  right: var(--s2);
+  z-index: var(--z-dock);
+  max-height: 220px;
+  margin-bottom: var(--s1);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+  overflow-y: auto;
+}
+
+.mention-option {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  width: 100%;
+  padding: 4px var(--s2);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11.5px;
+  text-align: left;
+}
+
+.mention-option:hover, .mention-option.is-cursor {
+  background: var(--accent-soft);
+  color: var(--ink-1);
+}
+
+.mention-kind {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+/* -------------------------------------------------- 回执 */
+
+/*
+ * 成本是收据不是统计：每张运行卡标这次花了多少，会话累计放坞顶部。
+ */
+.receipt {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+  padding: var(--s1) var(--s2);
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+ * AI 编辑部（EditorialDock）
+ *
+ * 没有进度条。全组唯一的动效是呼吸点，且只在真有 Agent 在跑时出现
+ * （ai-console §10：全页只允许一处连续动画）。
+ * 耗时用等宽数字，避免每 100ms 刷新时整行左右抖动。
+ * ========================================================================= */
+
+.editorial-dock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  min-height: 0;
+  padding: var(--s3);
+  overflow-y: auto;
+}
+
+.editorial-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.editorial-count {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.editorial-message {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.editorial-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.editorial-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.editorial-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.editorial-row-main {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: 4px var(--s2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.editorial-row-main:hover {
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.editorial-row-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* min-width: 0 是省略号截断的前提，理由见 home.css 的 .home-task-label。 */
+.editorial-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 运行中的那一行要够响，其余保持灰调（--needs / --auto 分工）。 */
+.editorial-row.is-running .editorial-row-name {
+  color: var(--ink-1);
+  font-weight: 600;
+}
+
+.editorial-row.is-unbound .editorial-row-name { color: var(--ink-3); }
+
+.editorial-row-state {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.editorial-row.is-failed .editorial-row-state { color: var(--down); }
+.editorial-row.is-running .editorial-row-state { color: var(--accent); }
+
+.editorial-clock {
+  flex: none;
+  color: var(--accent);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.editorial-clock.is-compact { font-size: 10.5px; }
+
+.editorial-row-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s2) var(--s2) var(--s3) 21px;
+}
+
+.editorial-duty {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.editorial-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: var(--s2);
+  margin: 0;
+}
+
+.editorial-facts > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.editorial-facts dt {
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.editorial-facts dd {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.editorial-wire {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.editorial-failed { color: var(--down); }
+
+/* -------------------------------------------------- 创作日志 */
+
+/*
+ * 本章的 AI 调用时间线。
+ *
+ * 与「token 用量」里那份「最近调用」的差别不只是过滤范围：那个是账单表格
+ * （对齐的数字列），这个是时间线（左侧一条时间轴，事件挂在上面）。
+ * 同一批数据，两种读法。
+ */
+.log-dock {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--s2);
+  min-height: 0;
+  padding: var(--s3);
+  overflow-y: auto;
+}
+
+.log-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.log-filters {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.log-filters button {
+  min-height: 22px;
+  padding: 2px 7px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-filters button:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--ink-1);
+}
+
+.log-filters button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.log-message {
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.log-hint {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  list-style: none;
+}
+
+/*
+ * 一条日志。
+ *
+ * 三列：时刻 · 状态符号 · 内容。时刻与符号定宽，让所有条目的内容左边缘
+ * 对齐成一条竖线——那条线就是时间轴，不必再画一根真的线。
+ *
+ * 限定在 `.log-list` 里：`.log-row` 这个类名控制台的界面操作日志也在用
+ * （panels.css），而那个文件在 global.css 里排在本文件之后，同特异度下
+ * 它胜出——不限定的话这条时间线会被套上控制台那套三列等宽栅格。
+ */
+.log-list .log-row {
+  display: grid;
+  grid-template-columns: 3.2em 1.2em minmax(0, 1fr);
+  gap: var(--s2);
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.log-list .log-row:last-child { border-bottom: none; }
+
+/* 失败的条目整行给一点底色，滚动时能扫出来。 */
+.log-list .log-row.is-failed { background: var(--down-soft); }
+
+.log-clock {
+  color: var(--ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/*
+ * 状态符号。形状 + 颜色双重编码（product-ui.md §9）：
+ * 灰度打印与色盲下靠形状仍可区分成功与失败。
+ */
+.log-glyph {
+  font-size: 11px;
+  text-align: center;
+}
+
+.log-glyph.is-ok { color: var(--up); }
+.log-glyph.is-failed { color: var(--down); }
+
+.log-main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.log-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+}
+
+.log-agent {
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* 失败原因跟在 Agent 名后面，不藏进折叠区。 */
+.log-status {
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  background: var(--down-soft);
+  color: var(--down);
+  font-size: 10.5px;
+}
+
+.log-node {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-meta .model-wire { word-break: break-all; }
+
+.log-retry { color: var(--warn); }
+
+/*
+ * 错误详情的展开开关。
+ *
+ * 上游错误文本可能很长，平铺会把时间线冲散；完全不给则用户无法排错。
+ * 所以默认折叠但一定可展开。
+ */
+.log-more {
+  align-self: flex-start;
+  min-height: 20px;
+  padding: 1px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 10.5px;
+}
+
+.log-more:hover:not(:disabled) {
+  background: transparent;
+  text-decoration: underline;
+}
+
+.log-error {
+  margin-top: 2px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.log-error-type {
+  margin-right: var(--s1);
+  color: var(--down);
+  font-family: var(--mono);
+}

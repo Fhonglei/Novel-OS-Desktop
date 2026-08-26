@@ -1,0 +1,471 @@
+/*
+ * 知识库（顶栏「知识库」）。
+ *
+ * ## 这一页的视觉重心是两句话，不是列表
+ *
+ * 用户来这里反复要回答的是「我导进来的东西，AI 现在能不能检索到」。所以
+ * 顶部那条边界说明（这里放外部资料、它不会成为设定）与结论行（语义检索
+ * 启用没启用）都常驻在列表之前，且比列表更重。列表是结果，那两句是前提。
+ *
+ * ## 三档索引状态用颜色 + 文字双编码
+ *
+ * `pending` / `indexed` / `failed` 三态的下一步动作完全不同（去绑模型 /
+ * 什么都不用做 / 可以重试）。所以每一档都带一句中文，颜色只是加速定位——
+ * 灰度与色盲下靠文字仍然分得开（product-ui.md §9）。
+ */
+
+.kb {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+/*
+ * 边界说明。
+ *
+ * 用强调色底而不是警示色：它不是「出错了」，是一条需要被读到的前提。
+ * 最高原则 17 要求外部资料不能自动进小说记忆，而用户导入参考小说时最容易
+ * 产生的误解正是「这些设定现在成了我的设定」——那句话必须在他看得见的
+ * 地方，不能只写在文档里。
+ */
+.kb-boundary {
+  padding: var(--s2) var(--s3);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--ink-1);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.kb-boundary strong { color: var(--accent); font-weight: 600; }
+
+/* 结论行。与记忆系统页的 .memory-verdict 同一套形状，因为回答的是同一类问题。 */
+.kb-verdict {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.kb-verdict.is-ready { background: var(--up-soft); }
+
+/* 解析阶段做了什么（去 BOM、统一 CRLF、按 GB18030 解码）。 */
+.kb-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s2) var(--s3);
+  border-left: 2px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ------------------------------------------------ 导入 */
+
+.kb-import {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--s2) var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+.kb-import .field { min-width: 130px; }
+
+/* 说明铺满整行，不挤在文件选择框旁边。 */
+.kb-import .hint { flex: 1 0 100%; }
+
+/*
+ * 文件选择框。
+ *
+ * 原生 `<input type="file">` 的按钮部分由浏览器画，只能通过
+ * ::file-selector-button 上色。不做成"假按钮 + 隐藏 input"：那要多一层
+ * 状态同步，而这里唯一的收益只是外观。
+ */
+.kb-import input[type='file'] {
+  min-width: 0;
+  padding: 3px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.kb-import input[type='file']::file-selector-button {
+  margin-right: var(--s2);
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-3);
+  color: var(--ink-1);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+/* ------------------------------------------------ 分类 + 资料 */
+
+.kb-body {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: var(--s3);
+  align-items: start;
+}
+
+.kb-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.kb-rail li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: 3px var(--s2);
+  border-radius: var(--r-sm);
+  font-size: 11.5px;
+}
+
+.kb-rail-label { color: var(--ink-2); }
+
+.kb-rail-count {
+  color: var(--ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  min-width: 0;
+}
+
+/* ------------------------------------------------ 一份资料 */
+
+.kb-doc {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+.kb-doc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+
+.kb-doc-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1);
+  min-width: 0;
+  color: var(--ink-1);
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.kb-doc-meta {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-doc-state {
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 三档状态各自带中文，颜色只是加速定位。 */
+.kb-state-ok { color: var(--up); }
+.kb-state-warn { color: var(--warn); }
+
+/* 删除确认。整块警示，且原因排在按钮之前。 */
+.kb-confirm {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--down);
+  border-radius: var(--r-sm);
+  background: var(--down-soft);
+}
+
+/* ------------------------------------------------ 切块明细 */
+
+/*
+ * 限高可滚：一份 20 万字的参考小说能切出几百块，不限高会把下面的资料
+ * 全顶出屏幕。
+ */
+.kb-chunks {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  padding-left: var(--s2);
+  border-left: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.kb-chunk {
+  display: grid;
+  grid-template-columns: 3.2em minmax(0, 1fr) 4.5em;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+
+.kb-chunk:last-child { border-bottom: 0; }
+
+/* 失败的块整行给底色，几百块里能扫出来。 */
+.kb-chunk.is-failed { background: var(--down-soft); }
+
+.kb-chunk-seq {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-chunk-size {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-chunk-state {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  text-align: right;
+}
+
+.kb-chunk.is-indexed .kb-chunk-state { color: var(--up); }
+.kb-chunk.is-failed .kb-chunk-state { color: var(--down); }
+
+/*
+ * 失败原因铺满整行且不截断。
+ *
+ * 上游 413（单条输入超过模型上限）就藏在这句里，它是判断「要调小切分」
+ * 还是「模型配置写错了」的唯一线索。截断等于把线索藏起来。
+ */
+.kb-chunk-error {
+  grid-column: 1 / -1;
+  color: var(--down);
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* ============================================================================
+ * 检索测试与三者关系（交接文档阶段 6，mockup #ovKbTest）
+ * ========================================================================= */
+
+.kb-test {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+
+.kb-test h4 {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.kb-test-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--s2);
+}
+
+/* 输入框吃满剩余宽度：查询词可能是一整句话。 */
+.kb-test-bar .field { flex: 1; min-width: 180px; }
+.kb-test-bar input { width: 100%; }
+
+.kb-test-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+/*
+ * 结论行。
+ *
+ * 三种结果各自的配色：命中走中性绿（链路通了），没开走警示黄（是降级不是故障），
+ * 跑通但零命中走中性灰——那不是坏消息，只是没找到。
+ */
+.kb-test-verdict {
+  margin: 0;
+  padding: var(--s2);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.7;
+}
+
+.kb-test-verdict.is-ok { border-left: 2px solid var(--up); }
+.kb-test-verdict.is-off { border-left: 2px solid var(--warn); }
+
+.kb-hits {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.kb-hit {
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+.kb-hit-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.kb-hit-type {
+  color: var(--info);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+/*
+ * 相关度。等宽数字——几条结果并排时要能纵向比较。
+ * 原始距离挂在 title 上：相关度是加工后的数，排查时要看原始事实。
+ */
+.kb-hit-score {
+  margin-left: auto;
+  color: var(--ink-2);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.kb-hit-snippet {
+  margin: 4px 0 3px;
+  color: var(--ink-1);
+  font-size: 11.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.kb-hit-id {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------ 三者关系 */
+
+/*
+ * 设定 / 知识库 / Embedding 三行。左侧色条区分三者，与设定页的
+ * 「设定 ≠ 知识库」对照卡同一套配色：紫=Canon，青=资料。
+ * Embedding 用中性灰——它是方式，不是内容。
+ */
+.kb-threeway {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin: 0;
+}
+
+.kb-threeway-row {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  gap: var(--s2);
+  align-items: baseline;
+  padding: 6px var(--s2);
+  border-left: 2px solid var(--border);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--panel-2);
+}
+
+.kb-threeway-row.is-canon { border-left-color: var(--accent); }
+.kb-threeway-row.is-kb { border-left-color: var(--info); }
+.kb-threeway-row.is-emb { border-left-color: var(--ink-3); }
+
+.kb-threeway-row dt {
+  color: var(--ink-1);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.kb-threeway-row dd {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+/*
+ * Embedding 服务说明。
+ *
+ * 文案里刻意不出现「长期记忆」：那会让人以为 Embedding 就是知识库，
+ * 于是「没绑 embedding」被理解成「AI 没有记忆」——而 Canon、标签检索、
+ * 全文检索都照常工作。
+ */
+.kb-embedding-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1) var(--s2);
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.kb-embedding-label {
+  color: var(--ink-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+
+.kb-embedding-note code {
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+/* 重建索引提示占整行：它是一句独立的告知，不该挤在模型名后面。 */
+.kb-embedding-note .hint { flex-basis: 100%; }

@@ -1,0 +1,507 @@
+/*
+ * Agent 中心（交接文档阶段 8，mockup #scrAgents）。
+ *
+ * 这一页是**只读**的静态定义视图。所以视觉上刻意做得平：没有主操作按钮，
+ * 没有强调色大块——用户来这里是查「谁负责什么、现在用哪个模型」，
+ * 不是来动手改的。唯一需要抢视线的是「解析不出模型」那几行，因为那是阻断项。
+ */
+
+.ac {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+/*
+ * 「这一页只读」的范围说明。
+ *
+ * 不省这一段：mockup 画了「配置」「单独运行」两个按钮，看起来这一页什么都能改。
+ * 说清边界之后用户就不会去找那个不存在的权限编辑入口。
+ */
+.ac-scope {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.ac-scope b { color: var(--ink-1); }
+
+.ac-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s4);
+  color: var(--ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 解析不出模型是阻断项，它是这一页唯一该抢视线的东西。 */
+.ac-summary-warn { color: var(--down); font-weight: 600; }
+
+/* ------------------------------------------------ AI 味检测三层 */
+
+.ac-aistyle {
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+
+/*
+ * 降级时用警示黄而非错误红。
+ * 这不是坏了，是可选槽位没绑——红色会让用户去排查一个不存在的故障。
+ */
+.ac-aistyle.is-degraded {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+}
+
+.ac-aistyle-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  margin-bottom: var(--s2);
+}
+
+.ac-aistyle-h h4 {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ac-aistyle-mode {
+  margin-left: auto;
+  color: var(--ink-2);
+  font-size: 10.5px;
+}
+
+.ac-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* 三层各一行。符号加颜色双编码，灰度下也看得出哪一层没启用。 */
+.ac-layers li {
+  display: grid;
+  grid-template-columns: 14px 52px minmax(0, 1fr);
+  gap: var(--s2);
+  align-items: baseline;
+  font-size: 11px;
+}
+
+.ac-layer-mark {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  text-align: center;
+}
+
+.ac-layers li.is-on .ac-layer-mark { color: var(--up); }
+.ac-layers li.is-off .ac-layer-mark { color: var(--warn); }
+
+.ac-layer-name { color: var(--ink-1); }
+.ac-layers li.is-off .ac-layer-name { color: var(--warn); }
+
+.ac-layer-note { color: var(--ink-3); line-height: 1.55; }
+
+.ac-aistyle-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin: var(--s2) 0 0;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.7;
+}
+
+.ac-aistyle-note b { color: var(--warn); }
+
+/* ------------------------------------------------ 两个独立折叠区 */
+
+/*
+ * 并排两个，各自独立开关。
+ *
+ * 不做互斥 Accordion：用户经常要同时看这两块——对照「这一步是谁在跑」
+ * 与「他把结果交给谁」。互斥的话每看一次就要关掉另一个。
+ */
+.ac-folds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--s2);
+}
+
+.ac-fold {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.ac-fold-h {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: 7px var(--s3);
+  border: 0;
+  background: var(--panel-2);
+  color: var(--ink-1);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ac-fold-h:hover { background: var(--panel-3); }
+
+.ac-fold-b {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border-top: 1px solid var(--border);
+}
+
+/* ------------------------------------------------ 分组与行 */
+
+.ac-group {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.ac-group-h {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  padding: 7px var(--s3);
+  border: 0;
+  background: var(--panel-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ac-group-h:hover { background: var(--panel-3); }
+
+.ac-group-name {
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* 组的英文 key 也显示：排查时要能对上库里的 agent_group 值。 */
+.ac-group-key {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
+.ac-group-count {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ac-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.ac-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--s2) var(--s3);
+  border-top: 1px solid var(--border);
+}
+
+/* 解析不出模型的那一行整行标出来：它是阻断项，不是一条普通记录。 */
+.ac-row.is-blocked { background: var(--down-soft); }
+
+.ac-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s2);
+}
+
+.ac-row-name {
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ac-row-key {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
+.ac-row-model {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.ac-row-model b {
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+/* 解析来源。与绑定矩阵同一套语义，但这里只读，所以做得更淡。 */
+.ac-row-by {
+  margin-left: var(--s2);
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+/* 温度在 Agent 级：同一模型在正文写手是 0.9、在连续性检查是 0.1。 */
+.ac-row-temp {
+  margin-left: var(--s2);
+  color: var(--ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ac-row-blocked { color: var(--down); }
+
+.ac-row-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+
+/* ==================================================== 三栏骨架（设计稿 #scrAgents） */
+
+/*
+ * 左栏分组树。设计稿把 Agent 按四组折叠，组内逐个可选——三十个 Agent
+ * 平铺成一列时，用户找不到「审校组里那个卡住的」是哪个。
+ */
+.ov-nav-head {
+  display: flex;
+  align-items: center;
+  padding: 0 8px 8px;
+  color: var(--ink-3);
+  font-size: 10px;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+
+.ov-nav-head .count { margin-left: auto; }
+
+.ag-group { margin-bottom: 2px; }
+
+.ag-group-h {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.ag-group-h:hover { background: var(--ac-hover); color: var(--ink-1); }
+.ag-group-h .chev { color: var(--ink-3); font-size: 9px; }
+.ag-group-name { flex: 1; min-width: 0; }
+.ag-group-h .count { color: var(--ink-3); font-size: 10.5px; font-weight: 400; }
+
+.ag-kids { display: flex; flex-direction: column; gap: 1px; }
+
+.ag-item { padding-left: 24px; font-size: 11.5px; }
+.ag-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 折叠状态下也要能看出组里有被阻断的，否则得逐组展开才知道。 */
+.ag-group-warn {
+  margin: 0 0 4px 24px;
+  color: var(--down);
+  font-size: 10.5px;
+}
+
+.ag-foot {
+  margin-top: 12px;
+  padding: 8px;
+  border-top: 1px solid var(--ac-line);
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+/* ---------------------------------------------------- 右栏详情 */
+
+.ag-detail { display: flex; flex-direction: column; gap: var(--s3); }
+
+.ag-detail-h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding-bottom: var(--s2);
+  border-bottom: 1px solid var(--ac-line);
+}
+
+.ag-detail-h h3 { margin: 0; font-size: 13px; font-weight: 650; }
+.ag-detail-h code { color: var(--ink-3); font-family: var(--mono); font-size: 10.5px; }
+
+.ag-detail-list { display: flex; flex-direction: column; gap: var(--s3); margin: 0; }
+.ag-detail-list > div { display: flex; flex-direction: column; gap: 3px; }
+
+.ag-detail-list dt {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.ag-detail-list dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.ag-detail-list dd code { color: var(--ink-3); font-family: var(--mono); font-size: 10.5px; }
+.ag-detail-list dd b { color: var(--ink-1); font-family: var(--mono); font-size: 11.5px; }
+
+.ac-blocked-text { color: var(--down); }
+
+/* ============================== 工作流与协作关系（设计稿 .flow / .lanes） */
+
+.ac-sec { margin-bottom: 22px; }
+
+/* 一张卡：头是可折叠的，体是内容。设计稿 `.flow`。 */
+.flow {
+  border: 1px solid var(--ac-line);
+  border-radius: 8px;
+  background: var(--ac-card);
+  overflow: hidden;
+}
+
+.flow-h {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--ac-line-soft);
+  background: none;
+  color: var(--ink-1);
+  text-align: left;
+}
+
+.flow-h:hover { background: var(--ac-hover); }
+
+.flow-h .lbl {
+  display: block;
+  color: var(--ink-3);
+  font-size: 10px;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+}
+
+.flow-h h4 { margin: 2px 0 0; font-size: 14px; font-weight: 650; }
+.flow-h .sp { margin-left: auto; }
+.flow-h .chev { color: var(--ink-3); font-size: 9px; }
+
+.fbody { padding: 12px; }
+
+/*
+ * 协作关系图：一组＝一条泳道，组内 Agent 平铺成节点。
+ * 用泳道而不是自由连线图：四组本来就是按创作流程串起来的顺序结构，
+ * 画成自由连线只会多出一堆交叉线而信息量不变。
+ */
+.ac-lanes { display: flex; flex-direction: column; gap: var(--s3); }
+
+.ac-lane {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: var(--s3);
+  align-items: start;
+}
+
+.ac-lane-label {
+  padding-top: 6px;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  text-align: right;
+}
+
+.ac-lane-items {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(146px, 1fr));
+  gap: var(--s2);
+}
+
+.ac-node {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--ac-line);
+  border-radius: 7px;
+  background: var(--ac-panel);
+  color: var(--ink-2);
+  text-align: left;
+}
+
+.ac-node:hover { border-color: var(--border-strong); background: var(--ac-hover); }
+.ac-node.is-active { border-color: var(--accent-line); background: var(--accent-soft); }
+.ac-node.is-blocked { border-color: var(--down-soft); }
+
+.ac-node b { color: var(--ink-1); font-size: 11.5px; font-weight: 600; }
+.ac-node code { color: var(--ink-3); font-family: var(--mono); font-size: 9.5px; }
+
+.ac-node-state {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 10px;
+}
+
+.ac-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+  margin-top: var(--s3);
+  padding-top: var(--s2);
+  border-top: 1px solid var(--ac-line-soft);
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.ac-legend span { display: flex; align-items: center; gap: 5px; }
+
+/* 中栏的 Agent 行现在可点（选中即在右栏看详情）。 */
+.ac-row.is-active { border-color: var(--accent-line); background: var(--accent-soft); }
+.ac-row { cursor: pointer; }

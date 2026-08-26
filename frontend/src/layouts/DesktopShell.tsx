@@ -1,0 +1,635 @@
+/**
+ * 桌面外壳。
+ *
+ * ## 布局
+ *
+ *   顶栏      项目 · 卷章 | 模型芯片 · 状态点一句话 · 设置
+ *   左栏      卷章树常驻 + 本章相关 + 设定入口一排        200px
+ *   中栏      手稿，永不被替换，最宽最亮                  1fr
+ *   右坞      AI 助手 / 审阅，可折叠成图标带              356px
+ *   状态线    本章字数 · 今日新增 · 已保存时间 · 入口       28px
+ *
+ * 三条不可动摇的原则见 shell.css 文件头。
+ */
+
+import { useCallback, useEffect, useState } from 'react';
+
+import { MkScope } from '@/components/MkScope';
+import { PaneDivider } from '@/components/PaneDivider';
+import { DEFAULT_PROSE, useProsePreferences } from '@/hooks/useProsePreferences';
+import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
+import { AiDock } from '@/features/dock/AiDock';
+import { ContextDock } from '@/features/dock/ContextDock';
+import { EditorialDock } from '@/features/dock/EditorialDock';
+import { LogDock } from '@/features/dock/LogDock';
+import { ReviewDock } from '@/features/dock/ReviewDock';
+import { ManuscriptPane, type ManuscriptSelection } from '@/features/manuscript/ManuscriptPane';
+import { OverlayRouter } from '@/layouts/OverlayRouter';
+import { CommandPalette, type Command } from '@/layouts/CommandPalette';
+import { LeftRail } from '@/layouts/LeftRail';
+import { navMetaOf, type NavDestination } from '@/layouts/navDestinations';
+import { StatusLine } from '@/layouts/StatusLine';
+import { TopBar } from '@/layouts/TopBar';
+import type { CloudTransmissionConsentController } from '@/hooks/useCloudTransmissionConsent';
+import type { LayoutController } from '@/hooks/usePersistentLayout';
+import type { NovelTreeController } from '@/hooks/useNovelTree';
+import type { OperationController } from '@/hooks/useOperation';
+import type { ReadinessController } from '@/hooks/useReadiness';
+import type { ThemeController } from '@/hooks/useTheme';
+import type { ProviderType, ReadinessReport } from '@/types/models';
+import type { SidecarStatus } from '@/stores/sidecarStore';
+import { OVERLAY_TITLES, type OverlayView } from '@/types/ui';
+
+interface DesktopShellProps {
+  projectId: string;
+  chapterId: string;
+  onProjectIdChange: (value: string) => void;
+  onChapterIdChange: (value: string) => void;
+  novelTree: NovelTreeController;
+  sidecarStatus: SidecarStatus;
+  sidecarVersion: string | null;
+  sidecarError: string | null;
+  onRecheck: () => void;
+  layout: LayoutController;
+  theme: ThemeController;
+  operation: OperationController;
+  readiness: ReadinessController;
+  overlay: OverlayView | null;
+  onOverlayChange: (view: OverlayView | null) => void;
+  cloudTransmission: CloudTransmissionConsentController;
+  studioProviderType: ProviderType | null;
+  onRefreshStudioProvider: () => Promise<void>;
+  /** 当前生效的模型 wire ID。取不到时为 null。 */
+  activeModelName: string | null;
+  /** 回驾驶舱。 */
+  onGoHome: () => void;
+  /**
+   * 外部请求弹出「新建项目」浮层。
+   *
+   * 驾驶舱的「新建项目」要先进工作区再弹浮层，跨了组件边界，
+   * 所以这个请求由 App 持有。壳内自己的入口（纸面空态）也走同一条通路，
+   * 不再各持一份 state——两份会出现「点了没反应」的分叉。
+   */
+  createProjectRequested: boolean;
+  onCreateProjectHandled: () => void;
+  /** 壳内入口（纸面空态）请求新建项目。 */
+  onRequestCreateProject: () => void;
+}
+
+/**
+ * 哪些覆盖层算「在某个导航项里」。
+ *
+ * 只列导航直接去得到的三处 + 模型配置。其余覆盖层（向导、Canon、设定、
+ * 上下文明细…）不在导航里——它们是「在当前这一章上做一件事」，起点是手稿。
+ * 开着它们时导航仍然高亮「创作」，因为用户确实还在工作台上。
+ */
+const NAV_BY_OVERLAY: Partial<Record<OverlayView, NavDestination>> = {
+  settings: 'models',
+  knowledge: 'knowledge',
+  agents: 'agents',
+  stats: 'stats',
+};
+
+/**
+ * AI 命令为什么现在不能用。null 表示可用。
+ *
+ * 与 AI 坞那条门禁同一份判据（`AiDock` 的 `blocked`），但**只看槽位不看云端
+ * 传输同意**：选区改写走的是 `/api/selection/*`，后端 `_assert_generation_ready`
+ * 已经把槽位这一关挡在前面，而云端传输同意那一关由后端在真正发请求前判断。
+ * 前端在这里重复一遍云端同意判断，会在「本地模型」场景下错误地禁用按钮。
+ */
+function aiBlockedReason(readiness: ReadinessReport | null): string | null {
+  if (readiness === null) return '还没读到模型就绪状态。请稍后重试。';
+  if (readiness.ready) return null;
+  const slots = readiness.unbound_required_slots;
+  if (slots.length === 0) return null;
+  return `需要先在「模型配置」里绑定这些能力槽位：${slots.join('、')}。`;
+}
+
+export function DesktopShell(props: DesktopShellProps) {
+  const { layout, theme, operation, novelTree } = props;
+  const {
+    leftCollapsed, rightCollapsed, leftWidth, rightWidth, dockMode, focusMode,
+  } = layout.layout;
+
+  /*
+   * 排版偏好放在这一层：手稿的字号浮层与设置页的「编辑器」页改的是同一份。
+   * 各自 useProsePreferences() 会各持一份 state，于是在设置里改完手稿不动。
+   */
+  const prose = useProsePreferences();
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [bibleSection, setBibleSection] = useState('characters');
+  const [selection, setSelection] = useState<ManuscriptSelection | null>(null);
+  const [dockSeed, setDockSeed] = useState<{ content: string; tags: string[] } | null>(null);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [createVolumeRequested, setCreateVolumeRequested] = useState(false);
+  const [createChapterRequested, setCreateChapterRequested] = useState<string | null>(null);
+  const [draftWords, setDraftWords] = useState(0);
+  /**
+   * 修订记录里确认 / 拒绝补丁的次数。
+   *
+   * 修订记录在覆盖层里，手稿在中栏，两者不是父子关系，所以这个信号由外壳持有。
+   * 用计数器而不是布尔量：连续确认两条补丁要能各触发一次重载。
+   */
+  const [patchesChangedAt, setPatchesChangedAt] = useState(0);
+  const [saveInfo, setSaveInfo] = useState<{
+    state: Parameters<typeof StatusLine>[0]['saveState'];
+    savedAt: string | null;
+    error: string | null;
+  }>({ state: 'clean', savedAt: null, error: null });
+
+  const openOverlay = props.onOverlayChange;
+
+  /**
+   * 主导航当前落在哪一项。
+   *
+   * 由覆盖层状态推出来，而不是另存一份 state：多存一份就会出现「顶栏高亮
+   * 知识库、屏幕上开着的是设定」这类分叉。没开覆盖层时落在「创作」——
+   * 手稿常驻中栏，那就是工作台本身。
+   */
+  const navCurrent: NavDestination = props.overlay === null
+    ? 'write'
+    : NAV_BY_OVERLAY[props.overlay] ?? 'write';
+
+  /**
+   * 点导航。
+   *
+   * 三种去处：回驾驶舱、打开某个覆盖层、以及「创作」——后者是关掉覆盖层
+   * 回到手稿，不是跳到另一个页面（shell.css 原则 1：中栏永不被替换）。
+   */
+  function navigate(id: NavDestination) {
+    const meta = navMetaOf(id);
+    if (id === 'home') { props.onGoHome(); return; }
+    if (id === 'write') { openOverlay(null); return; }
+    if (meta.overlay !== undefined) { openOverlay(meta.overlay); return; }
+    // 未实现的三项：它们自己就是 OverlayView，点开显示说明。
+    openOverlay(id as OverlayView);
+  }
+
+  /**
+   * 快捷键。
+   *
+   * Ctrl+K 命令面板 · Ctrl+J 开关 AI 坞 · Ctrl+\ 开关侧栏 ·
+   * Ctrl+Shift+F 专注模式。
+   *
+   * 只在没有覆盖层时响应布局类快捷键：覆盖层开着时按 Ctrl+\ 去收侧栏，
+   * 用户看不到效果，只会以为快捷键坏了。
+   */
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      const meta = event.ctrlKey || event.metaKey;
+      if (!meta) return;
+      const key = event.key.toLowerCase();
+      if (key === 'k') { event.preventDefault(); setPaletteOpen(current => !current); return; }
+      if (props.overlay !== null) return;
+      if (key === 'j') { event.preventDefault(); layout.toggleCollapsed('right'); return; }
+      if (key === '\\') { event.preventDefault(); layout.toggleCollapsed('left'); return; }
+      if (event.shiftKey && key === 'f') { event.preventDefault(); layout.toggleFocusMode(); }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [layout, props.overlay]);
+
+  const handleSelectionChange = useCallback((next: ManuscriptSelection | null) => {
+    setSelection(next);
+  }, []);
+
+  /**
+   * 纸面「新建章节」建到哪一卷下。
+   *
+   * 三条规则，按优先级：
+   *   1. 当前章节所属的卷——用户正在那一卷里写，下一章大概率也在那儿；
+   *   2. 没有当前章节但只有一卷，就是那一卷（也就是最后一卷），无歧义；
+   *   3. 没有当前章节且有多卷，返回 `''`——**不猜**。VolumeTree 收到空串只展开树，
+   *      让用户点自己想要的那一卷的 `+`。替他挑一卷，挑错了他得先发现章建错了
+   *      地方，再去挪，比多点一下贵得多。
+   *
+   * 零卷不在考虑范围：纸内空态那两个分支互斥，没有卷时给的是「新建第一卷」。
+   */
+  function resolveChapterTargetVolume(): string {
+    const tree = novelTree.tree;
+    const owning = tree.find(
+      entry => entry.chapters.some(item => item.chapter_id === props.chapterId),
+    );
+    if (owning !== undefined) return owning.volume.volume_id;
+    if (tree.length === 1) return tree[0]?.volume.volume_id ?? '';
+    return '';
+  }
+
+  /** 选中即问：把选区连同意图送进 AI 坞的输入框。 */
+  const askAboutSelection = useCallback((intent: string, target: ManuscriptSelection) => {
+    const prompts: Record<string, string> = {
+      rewrite: '改写这一段：',
+      continue: '照这个往下写：',
+      review: '评审这一段：',
+      ask: '关于这一段我想问：',
+    };
+    setDockSeed({
+      content: `${prompts[intent] ?? ''}@选区`,
+      tags: ['selection'],
+    });
+    // 坞折叠着的话要展开，否则用户点了「改写」什么也没发生。
+    if (rightCollapsed) layout.toggleCollapsed('right');
+    if (dockMode !== 'assistant') layout.setDockMode('assistant');
+    void target;
+  }, [dockMode, layout, rightCollapsed]);
+
+  const commands = buildCommands({
+    openOverlay,
+    toggleFocus: layout.toggleFocusMode,
+    toggleDock: () => layout.toggleCollapsed('right'),
+    toggleSidebar: () => layout.toggleCollapsed('left'),
+    hasProject: props.projectId !== '',
+  });
+
+  return <ChapterContextProvider
+    chapterId={props.chapterId}
+    onChapterIdChange={props.onChapterIdChange}
+  >
+    <div
+      className={`shell ${focusMode ? 'is-focus' : ''}`}
+      style={{
+        ['--left-width' as string]: leftCollapsed ? '32px' : `${leftWidth}px`,
+        ['--right-width' as string]: rightCollapsed ? '32px' : `${rightWidth}px`,
+      }}
+    >
+      <TopBar
+        projectId={props.projectId}
+        chapterId={props.chapterId}
+        onProjectIdChange={props.onProjectIdChange}
+        onChapterIdChange={props.onChapterIdChange}
+        novelTree={novelTree}
+        sidecarStatus={props.sidecarStatus}
+        sidecarVersion={props.sidecarVersion}
+        sidecarError={props.sidecarError}
+        onRecheck={props.onRecheck}
+        readiness={props.readiness.readiness}
+        readinessLoading={props.readiness.loading}
+        readinessError={props.readiness.error}
+        onOpenSettings={() => openOverlay('settings')}
+        operation={operation.operation}
+        theme={theme.theme}
+        onToggleTheme={theme.toggleTheme}
+        activeModelName={props.activeModelName}
+        createProjectRequested={props.createProjectRequested}
+        onCreateProjectHandled={props.onCreateProjectHandled}
+        onGoHome={props.onGoHome}
+        navCurrent={navCurrent}
+        onNavigate={navigate}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenCanon={() => openOverlay('canon')}
+      />
+
+      <div className="shell-main">
+        <aside
+          className={`side-pane left-pane ${leftCollapsed ? 'is-collapsed' : ''}`}
+          style={{ gridColumn: 1 }}
+        >
+          {leftCollapsed
+            ? <div className="rail-strip">
+                <button
+                  type="button"
+                  className="btn-icon"
+                  aria-expanded={false}
+                  aria-label="展开左栏卷章与设定"
+                  onClick={() => layout.toggleCollapsed('left')}
+                >›</button>
+              </div>
+            : <>
+                <div className="tree-head" style={{ padding: 'var(--s1) var(--s2) 0' }}>
+                  <span style={{ flex: 1 }} />
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    aria-expanded
+                    aria-label="折叠左栏卷章与设定"
+                    onClick={() => layout.toggleCollapsed('left')}
+                  >‹</button>
+                </div>
+                <LeftRail
+                  projectId={props.projectId}
+                  novelTree={novelTree}
+                  onOpenBible={id => { setBibleSection(id); openOverlay('bible'); }}
+                  onOpenRedlines={() => { setBibleSection('redlines'); openOverlay('bible'); }}
+                  createVolumeRequested={createVolumeRequested}
+                  onCreateVolumeHandled={() => setCreateVolumeRequested(false)}
+                  createChapterRequested={createChapterRequested}
+                  onCreateChapterHandled={() => setCreateChapterRequested(null)}
+                />
+              </>}
+        </aside>
+
+        {!leftCollapsed && <PaneDivider
+          pane="left" width={leftWidth} label="调整左栏宽度" gridColumn={2}
+          onResize={width => layout.setWidth('left', width)}
+          onNudge={direction => layout.nudgeWidth('left', direction)}
+        />}
+
+        <section className="center-pane" aria-label="手稿" style={{ gridColumn: 3 }}>
+          <ManuscriptPane
+            projectId={props.projectId}
+            prose={prose.preferences}
+            onProseChange={prose.setPreferences}
+            hasVolumes={novelTree.tree.length > 0}
+            /*
+              新建项目走顶栏浮层，不走左栏卷章树：项目还不存在时，
+              卷章树自己是空的（它在 !projectId 时只显示「先在顶栏选一个项目」），
+              把请求发给它等于发给一个不会渲染输入行的组件。
+            */
+            onCreateProject={props.onRequestCreateProject}
+            onCreateVolume={() => {
+              if (leftCollapsed) layout.toggleCollapsed('left');
+              setCreateVolumeRequested(true);
+            }}
+            /*
+              新建章节走章节通路，不再复用新建卷那条。原先两者接到同一个
+              setCreateVolumeRequested，于是点「新建章节」弹出的是「新卷标题」
+              输入框——干的是另一件事，比没反应更容易误导。
+            */
+            onCreateChapter={() => {
+              if (leftCollapsed) layout.toggleCollapsed('left');
+              setCreateChapterRequested(resolveChapterTargetVolume());
+            }}
+            onSelectionChange={handleSelectionChange}
+            onAskAboutSelection={askAboutSelection}
+            onWordsChange={setDraftWords}
+            onSaveStateChange={setSaveInfo}
+            patchesChangedAt={patchesChangedAt}
+            /*
+              必需槽位未绑定时，AI 工具栏的按钮要禁用并说明需要先配置
+              （规格 18.5、3.2：不静默失败，也不回退到任何内置模型）。
+              就绪状态由外壳持有，传下去而不是让手稿再读一份——读第二份会在
+              刷新时刻不同时显示两种就绪状态。
+            */
+            notReady={aiBlockedReason(props.readiness.readiness)}
+            /* 「AI 检查」打开右坞审阅，那是已有的审校通路，不是新东西。 */
+            onOpenReview={() => {
+              if (rightCollapsed) layout.toggleCollapsed('right');
+              layout.setDockMode('inspector');
+            }}
+          />
+        </section>
+
+        {!rightCollapsed && <PaneDivider
+          pane="right" width={rightWidth} label="调整右栏宽度" gridColumn={4}
+          onResize={width => layout.setWidth('right', width)}
+          onNudge={direction => layout.nudgeWidth('right', direction)}
+        />}
+
+        <aside
+          className={`side-pane right-pane ${rightCollapsed ? 'is-collapsed' : ''}`}
+          aria-label="AI 编辑部面板"
+          style={{ gridColumn: 5 }}
+        >
+          {rightCollapsed
+            ? <div className="rail-strip">
+                <button
+                  type="button"
+                  className="btn-icon"
+                  aria-expanded={false}
+                  aria-label="展开右栏 AI 编辑部面板"
+                  onClick={() => layout.toggleCollapsed('right')}
+                >‹</button>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  aria-label="展开 AI 助手"
+                  onClick={() => layout.setDockMode('assistant')}
+                >◇</button>
+                <button
+                  type="button"
+                  className={`btn-icon ${pendingCount > 0 ? 'is-active' : ''}`}
+                  aria-label={`展开审阅${pendingCount > 0 ? `，${pendingCount} 项等你确认` : ''}`}
+                  onClick={() => layout.setDockMode('inspector')}
+                >✓</button>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  aria-label="展开 AI 编辑部"
+                  onClick={() => layout.setDockMode('editorial')}
+                >⣿</button>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  aria-label="展开创作日志"
+                  onClick={() => layout.setDockMode('log')}
+                >⋮</button>
+              </div>
+            : <div className="side-pane-body">
+                <div className="dock-head" style={{ paddingBottom: 0 }}>
+                  {/*
+                    坞标签用设计稿的 `.dock-tabs`：激活态是顶部圆角的紫底
+                    加一条下边线（类名 `on`），不是本项目原来的 `is-active`。
+                    `mk` 是设计稿样式的作用域标记，见 styles/mockup.css。
+                  */}
+                  <MkScope><div className="dock-tabs" role="group" aria-label="坞模式">
+                    <button
+                      type="button"
+                      className={dockMode === 'assistant' ? 'on' : ''}
+                      aria-pressed={dockMode === 'assistant'}
+                      onClick={() => layout.setDockMode('assistant')}
+                    >助手</button>
+                    <button
+                      type="button"
+                      className={dockMode === 'inspector' ? 'on' : ''}
+                      aria-pressed={dockMode === 'inspector'}
+                      onClick={() => layout.setDockMode('inspector')}
+                    >审阅</button>
+                    <button
+                      type="button"
+                      className={dockMode === 'editorial' ? 'on' : ''}
+                      aria-pressed={dockMode === 'editorial'}
+                      onClick={() => layout.setDockMode('editorial')}
+                    >编辑部</button>
+                    {/*
+                      上下文态（设计稿第四个标签）。它回答写作时最常问的一句
+                      「这次生成 AI 到底读到了什么」——放在坞里是因为那是
+                      写作时唯一常驻可见的地方，而裁剪必须可见（规格 11.4）。
+                    */}
+                    <button
+                      type="button"
+                      className={dockMode === 'context' ? 'on' : ''}
+                      aria-pressed={dockMode === 'context'}
+                      onClick={() => layout.setDockMode('context')}
+                    >上下文</button>
+                    <button
+                      type="button"
+                      className={dockMode === 'log' ? 'on' : ''}
+                      aria-pressed={dockMode === 'log'}
+                      onClick={() => layout.setDockMode('log')}
+                    >日志</button>
+                  </div></MkScope>
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    aria-expanded
+                    aria-label="折叠右栏 AI 编辑部面板"
+                    onClick={() => layout.toggleCollapsed('right')}
+                  >›</button>
+                </div>
+
+                {dockMode === 'assistant' && <AiDock
+                  projectId={props.projectId}
+                  readiness={props.readiness.readiness}
+                  consented={props.cloudTransmission.consented}
+                  providerType={props.studioProviderType}
+                  hasSelection={selection !== null}
+                  seed={dockSeed}
+                  onSeedConsumed={() => setDockSeed(null)}
+                  onPendingCountChange={setPendingCount}
+                  onOpenSettings={() => openOverlay('settings')}
+                  onOpenContext={() => openOverlay('context')}
+                />}
+
+                {dockMode === 'inspector' && <ReviewDock
+                  projectId={props.projectId}
+                  onOpenCanon={() => openOverlay('canon')}
+                />}
+
+                {dockMode === 'editorial' && <EditorialDock
+                  projectId={props.projectId}
+                  onOpenSettings={() => openOverlay('settings')}
+                />}
+
+                {/*
+                  创作日志读的是「当前显示的那一章」，所以用 chapterId 而不是
+                  projectId。补丁确认会产生新的 run 记录，复用同一个信号重取。
+                */}
+                {dockMode === 'context' && <ContextDock
+                  chapterId={props.chapterId}
+                  onOpenReport={() => openOverlay('context')}
+                  onOpenModels={() => openOverlay('settings')}
+                />}
+
+                {dockMode === 'log' && <LogDock
+                  chapterId={props.chapterId}
+                  refreshKey={patchesChangedAt}
+                />}
+              </div>}
+        </aside>
+      </div>
+
+      <StatusLine
+        draftWords={draftWords}
+        todayDelta={null}
+        saveState={saveInfo.state}
+        savedAt={saveInfo.savedAt}
+        saveError={saveInfo.error}
+        operation={operation.operation}
+        pendingCount={pendingCount}
+        onOpenConsole={() => openOverlay('console')}
+        onOpenContext={() => openOverlay('context')}
+        onJumpToPending={() => {
+          if (rightCollapsed) layout.toggleCollapsed('right');
+          layout.setDockMode('assistant');
+        }}
+        onToggleFocus={layout.toggleFocusMode}
+      />
+
+      <OverlayRouter
+        view={props.overlay}
+        onClose={() => openOverlay(null)}
+        projectId={props.projectId}
+        bibleSection={bibleSection}
+        operation={operation}
+        readiness={props.readiness}
+        cloudTransmission={props.cloudTransmission}
+        onRefreshStudioProvider={props.onRefreshStudioProvider}
+        onProjectsChanged={() => void novelTree.reloadProjects()}
+        onPatchesChanged={() => setPatchesChangedAt(count => count + 1)}
+        theme={theme}
+        prose={prose.preferences}
+        onProseChange={patch => prose.setPreferences({ ...prose.preferences, ...patch })}
+        onResetProse={() => prose.setPreferences(DEFAULT_PROSE)}
+        /*
+          项目概况给设置的「数据」页。没选项目时传 null——
+          那时不该给出导出与删除入口，它们没有对象。
+        */
+        project={props.projectId === ''
+          ? null
+          : {
+            name: novelTree.projects.find(item => item.project_id === props.projectId)?.title
+              ?? props.projectId,
+            chapters: novelTree.tree.reduce((sum, vol) => sum + vol.chapters.length, 0),
+            totalChapters: 500,
+            words: draftWords,
+          }}
+        onOpenView={openOverlay}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        commands={commands}
+        onClose={() => setPaletteOpen(false)}
+      />
+    </div>
+  </ChapterContextProvider>;
+}
+
+/**
+ * 命令面板的命令表。
+ *
+ * 改版前中栏那 6 个非工作区标签全在这里。它们是「偶尔要去一次的地方」。
+ */
+function buildCommands(options: {
+  openOverlay: (view: OverlayView) => void;
+  toggleFocus: () => void;
+  toggleDock: () => void;
+  toggleSidebar: () => void;
+  hasProject: boolean;
+}): Command[] {
+  const { openOverlay, toggleFocus, toggleDock, toggleSidebar, hasProject } = options;
+
+  /**
+   * 需要项目的命令。
+   *
+   * `disabledReason` 在 tsconfig 的 `exactOptionalPropertyTypes` 下不能收
+   * `undefined`——「这个键不存在」与「这个键的值是 undefined」是两件事。
+   * 所以用条件展开而不是赋 undefined：可用时这个键根本不出现。
+   */
+  function needsProject(
+    id: string, group: string, view: OverlayView,
+  ): Command {
+    return {
+      id, group, label: OVERLAY_TITLES[view],
+      run: () => openOverlay(view),
+      ...(hasProject ? {} : { disabledReason: '先选一个项目' }),
+    };
+  }
+
+  return [
+    needsProject('wizard', '写作', 'wizard'),
+    needsProject('canon', '写作', 'canon'),
+    needsProject('bible', '写作', 'bible'),
+    needsProject('craft', '参考', 'craft'),
+    needsProject('style', '参考', 'style'),
+    needsProject('patches', '参考', 'patches'),
+    {
+      id: 'context', group: '参考', label: OVERLAY_TITLES.context,
+      run: () => openOverlay('context'),
+    },
+    {
+      id: 'prompts', group: '配置', label: OVERLAY_TITLES.prompts,
+      run: () => openOverlay('prompts'),
+    },
+    {
+      id: 'prefs', group: '配置', label: OVERLAY_TITLES.prefs,
+      run: () => openOverlay('prefs'),
+    },
+    {
+      id: 'settings', group: '配置', label: OVERLAY_TITLES.settings,
+      run: () => openOverlay('settings'),
+    },
+    {
+      id: 'archive', group: '配置', label: OVERLAY_TITLES.archive,
+      run: () => openOverlay('archive'),
+    },
+    {
+      id: 'console', group: '配置', label: OVERLAY_TITLES.console,
+      run: () => openOverlay('console'),
+    },
+    { id: 'focus', group: '界面', label: '专注模式', hint: 'Ctrl+Shift+F', run: toggleFocus },
+    { id: 'dock', group: '界面', label: '开关 AI 坞', hint: 'Ctrl+J', run: toggleDock },
+    { id: 'sidebar', group: '界面', label: '开关左栏', hint: 'Ctrl+\\', run: toggleSidebar },
+  ];
+}

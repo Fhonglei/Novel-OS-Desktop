@@ -1,0 +1,355 @@
+/**
+ * Canon 确认的守卫测试（交接文档阶段 3 要求新增）。
+ *
+ * ## 为什么这一屏需要专门的守卫
+ *
+ * 后端有架构守卫（`test_architecture_guards.py`）钉住「`backend/agents/`
+ * 不许碰数据库」，但那管不到前端。前端绕过 Canon 闸门不会被任何测试自动拦住，
+ * 而这一屏是本产品唯一的 Canon 写入口（最高原则 11）。
+ *
+ * 所以这里逐条钉住闸门本身：
+ *
+ * 1. 冲突项默认不勾选，且勾不上（规格 18.4）
+ * 2. 「全选」绝不把冲突项选进去
+ * 3. blocker 级冲突未处理时**不能提交**，且说明为什么
+ * 4. 人审闸门未通过时不能提交
+ * 5. 详情里没有任何绕过确认的「直接写入」按钮
+ * 6. Canon 状态只用四种措辞，不出现「已保存 / 已同步 / 已生效」
+ */
+
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { CanonConfirmPanel } from '@/components/CanonConfirmPanel';
+import type { CanonChangeProposal, ConflictView, PrepareCommitResponse } from '@/types/phase9';
+
+const prepareCommit = vi.fn();
+const fetchPostcommitTasks = vi.fn();
+const commitChapter = vi.fn();
+const markConflictIntentional = vi.fn();
+
+vi.mock('@/services/phase9Client', () => ({
+  prepareCommit: (...args: unknown[]) => prepareCommit(...args),
+  fetchPostcommitTasks: (...args: unknown[]) => fetchPostcommitTasks(...args),
+  commitChapter: (...args: unknown[]) => commitChapter(...args),
+  markConflictIntentional: (...args: unknown[]) => markConflictIntentional(...args),
+  retryPostcommitTask: vi.fn(),
+  runPostcommitTasks: vi.fn(),
+}));
+
+beforeEach(() => {
+  prepareCommit.mockReset();
+  fetchPostcommitTasks.mockReset();
+  commitChapter.mockReset();
+  markConflictIntentional.mockReset();
+  fetchPostcommitTasks.mockResolvedValue({ items: [], pending_count: 0, message: null });
+});
+
+function proposalStub(
+  overrides: Partial<CanonChangeProposal> & { proposal_id: string },
+): CanonChangeProposal {
+  return {
+    kind: 'asset',
+    project_id: 'project-1',
+    chapter_id: 'chapter-1',
+    source_id: `src-${overrides.proposal_id}`,
+    entity_label: '林烬',
+    attribute: '位置',
+    old_value: '青岚城',
+    new_value: '黑风谷',
+    source: '第 12 章',
+    conflict_id: null,
+    conflict_status: 'none',
+    status: 'candidate',
+    created_at: '2026-08-17T00:00:00Z',
+    selected_by_default: true,
+    ...overrides,
+  };
+}
+
+function conflictStub(overrides: Partial<ConflictView> & { conflict_id: string }): ConflictView {
+  return {
+    project_id: 'project-1',
+    chapter_id: 'chapter-1',
+    conflict_type: 'continuity',
+    severity: 'major',
+    description: '苏挽在第 9 章已离开黑风谷。',
+    resolution: 'open',
+    resolution_reason: null,
+    created_at: '2026-08-17T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function response(overrides: Partial<PrepareCommitResponse> = {}): PrepareCommitResponse {
+  return {
+    chapter_id: 'chapter-1',
+    project_id: 'project-1',
+    job_id: null,
+    draft_hash: 'a'.repeat(64),
+    chapter_status: 'draft',
+    awaiting_explicit_commit: true,
+    blocker_count: 0,
+    message: null,
+    proposals: [
+      proposalStub({ proposal_id: 'normal-default' }),
+      proposalStub({
+        proposal_id: 'conflict-default',
+        entity_label: '苏挽',
+        conflict_id: 'conflict-1',
+        conflict_status: 'open',
+        // 后端把冲突项标成默认选中时，前端必须以自己为准，不跟着错。
+        selected_by_default: true,
+      }),
+    ],
+    conflicts: [conflictStub({ conflict_id: 'conflict-1' })],
+    ...overrides,
+  };
+}
+
+function renderPanel(props: { onEditDraft?: () => void } = {}) {
+  return render(<CanonConfirmPanel
+    chapterId="chapter-1"
+    disabled={false}
+    onBusyChange={vi.fn()}
+    onNotice={vi.fn()}
+    onError={vi.fn()}
+    onEditDraft={props.onEditDraft}
+  />);
+}
+
+/** 读一遍清单，返回 user 句柄。 */
+async function load(prepared: PrepareCommitResponse = response()) {
+  prepareCommit.mockResolvedValue(prepared);
+  const user = userEvent.setup();
+  renderPanel();
+  await user.click(screen.getByRole('button', { name: '读取确认清单' }));
+  await waitFor(() => expect(screen.getByRole('checkbox', { name: /林烬/ })).toBeTruthy());
+  return user;
+}
+
+describe('冲突项必须显式处理（规格 18.4）', () => {
+  it('冲突项即使后端标为默认选中，也默认未勾选且不可勾', async () => {
+    await load();
+
+    const normal = screen.getByRole('checkbox', { name: /林烬/ }) as HTMLInputElement;
+    const conflict = screen.getByRole('checkbox', { name: /苏挽/ }) as HTMLInputElement;
+    expect(normal.checked).toBe(true);
+    expect(conflict.checked).toBe(false);
+    expect(conflict.disabled).toBe(true);
+  });
+
+  it('全选无冲突项绝不把冲突项选进去', async () => {
+    const user = await load();
+    await user.click(screen.getByRole('button', { name: '取消全选' }));
+    await user.click(screen.getByRole('button', { name: '全选无冲突项' }));
+
+    expect((screen.getByRole('checkbox', { name: /林烬/ }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /苏挽/ }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it('冲突项照常显示而不是被隐藏——隐藏会让「有冲突」这个信息消失', async () => {
+    await load();
+    expect(screen.getByText(/苏挽在第 9 章已离开黑风谷/)).toBeTruthy();
+    expect(screen.getByText(/1 项冲突未处理/)).toBeTruthy();
+  });
+
+  it('冲突项给出处理出口，且「标记为有意为之」要填原因', async () => {
+    const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('姬夜璃是秘密返回，后文交代');
+    markConflictIntentional.mockResolvedValue(conflictStub({
+      conflict_id: 'conflict-1', resolution: 'intentional',
+    }));
+    const user = await load();
+
+    await user.click(screen.getByRole('button', { name: '标记为有意为之' }));
+    expect(promptSpy).toHaveBeenCalled();
+    await waitFor(() => expect(markConflictIntentional)
+      .toHaveBeenCalledWith('conflict-1', '姬夜璃是秘密返回，后文交代'));
+    promptSpy.mockRestore();
+  });
+
+  it('原因留空则不提交标记——没有原因的 Canon 变更等于没留痕', async () => {
+    const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('   ');
+    const user = await load();
+
+    await user.click(screen.getByRole('button', { name: '标记为有意为之' }));
+    expect(markConflictIntentional).not.toHaveBeenCalled();
+    promptSpy.mockRestore();
+  });
+
+  it('已处理的冲突不再显示处理按钮，但仍写明处理方式', async () => {
+    await load(response({
+      conflicts: [conflictStub({
+        conflict_id: 'conflict-1', resolution: 'intentional', resolution_reason: '秘密返回',
+      })],
+    }));
+
+    expect(screen.queryByRole('button', { name: '标记为有意为之' })).toBeNull();
+    expect(screen.getByText(/有意为之/)).toBeTruthy();
+    expect(screen.getByText(/秘密返回/)).toBeTruthy();
+  });
+});
+
+describe('未处理不能提交', () => {
+  it('blocker 级冲突未处理时提交按钮禁用，并说明原因', async () => {
+    await load(response({
+      blocker_count: 1,
+      conflicts: [conflictStub({ conflict_id: 'conflict-1', severity: 'blocker' })],
+    }));
+
+    const submit = screen.getByRole('button', { name: /确认写入 Canon/ }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    // 置灰但不说为什么，等于让用户去猜（规格 18.5）。
+    expect(screen.getByText(/有 1 条阻断级冲突未处理/)).toBeTruthy();
+  });
+
+  it('人审闸门未通过时不能提交', async () => {
+    await load(response({ awaiting_explicit_commit: false }));
+
+    const submit = screen.getByRole('button', { name: /确认写入 Canon/ }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByText(/还没通过人审闸门/)).toBeTruthy();
+  });
+
+  it('没勾任何项时不能提交', async () => {
+    const user = await load();
+    await user.click(screen.getByRole('button', { name: '取消全选' }));
+
+    const submit = screen.getByRole('button', { name: /确认写入 Canon/ }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+  });
+
+  it('提交前必须二次确认，取消则不发请求', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const user = await load();
+
+    await user.click(screen.getByRole('button', { name: /确认写入 Canon/ }));
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(commitChapter).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
+  });
+
+  it('确认后只提交勾选的那些，冲突项的 id 不在请求里', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    commitChapter.mockResolvedValue({
+      chapter_id: 'chapter-1', word_count: 100, version_number: 2, assets_updated: 1,
+      truth_events_written: 0, fact_assertions_written: 0, assertions_closed: 0,
+      postcommit_tasks_scheduled: 2, idempotent: false, message: null,
+    });
+    const user = await load();
+
+    await user.click(screen.getByRole('button', { name: /确认写入 Canon/ }));
+    await waitFor(() => expect(commitChapter).toHaveBeenCalled());
+
+    const [, , ids] = commitChapter.mock.calls[0] as [string, string, string[]];
+    expect(ids).toEqual(['normal-default']);
+    expect(ids).not.toContain('conflict-default');
+    confirmSpy.mockRestore();
+  });
+});
+
+describe('闸门措辞', () => {
+  it('顶部常驻「草稿不是事实」，并写明写入要经 State Manager', async () => {
+    await load();
+    expect(screen.getByText(/草稿不是事实/)).toBeTruthy();
+    expect(screen.getByText(/经 State Manager 写入 Canon/)).toBeTruthy();
+    expect(screen.getByText(/Agent 提案 → 你确认 → State Manager → Canon/)).toBeTruthy();
+  });
+
+  it('Canon 状态只用四种措辞，不出现绕开 Canon 概念的说法', async () => {
+    const { container } = render(<CanonConfirmPanel
+      chapterId="chapter-1" disabled={false}
+      onBusyChange={vi.fn()} onNotice={vi.fn()} onError={vi.fn()}
+    />);
+    prepareCommit.mockResolvedValue(response({
+      proposals: [
+        proposalStub({ proposal_id: 'p1', status: 'candidate' }),
+        proposalStub({ proposal_id: 'p2', status: 'confirmed', entity_label: '甲' }),
+        proposalStub({ proposal_id: 'p3', status: 'rejected', entity_label: '乙' }),
+        proposalStub({ proposal_id: 'p4', status: 'applied', entity_label: '丙' }),
+        proposalStub({ proposal_id: 'p5', status: 'proposed', entity_label: '丁' }),
+      ],
+      conflicts: [],
+    }));
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: '读取确认清单' }));
+    await waitFor(() => expect(screen.getAllByText('待确认').length).toBeGreaterThan(0));
+
+    const text = container.textContent ?? '';
+    // 这三种说法会让用户以为「点了保存就写进去了」，绕开 Canon 这个概念。
+    expect(text).not.toContain('已同步');
+    expect(text).not.toContain('已生效');
+    expect(text).not.toMatch(/已保存(?!到 v)/);
+    // 四种允许的措辞。
+    expect(screen.getAllByText('待确认').length).toBe(2);   // candidate + proposed
+    expect(screen.getAllByText('已确认').length).toBe(2);   // confirmed + applied
+    expect(screen.getAllByText('已拒绝').length).toBe(1);
+  });
+
+  it('没有提案时说「无 Canon 变更」，不说「暂无数据」', async () => {
+    prepareCommit.mockResolvedValue(response({ proposals: [], conflicts: [] }));
+    const user = userEvent.setup();
+    renderPanel();
+
+    await user.click(screen.getByRole('button', { name: '读取确认清单' }));
+    expect(await screen.findByText('无 Canon 变更')).toBeTruthy();
+  });
+
+  it('已确认与已拒绝的提案不可再勾选', async () => {
+    prepareCommit.mockResolvedValue(response({
+      proposals: [
+        proposalStub({ proposal_id: 'p2', status: 'confirmed', entity_label: '甲' }),
+        proposalStub({ proposal_id: 'p3', status: 'rejected', entity_label: '乙' }),
+      ],
+      conflicts: [],
+    }));
+    const user = userEvent.setup();
+    renderPanel();
+    await user.click(screen.getByRole('button', { name: '读取确认清单' }));
+
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /甲/ })).toBeTruthy());
+    expect((screen.getByRole('checkbox', { name: /甲/ }) as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /乙/ }) as HTMLInputElement).disabled).toBe(true);
+  });
+});
+
+describe('没有绕过闸门的入口', () => {
+  it('界面里不存在「直接写入」这类跳过确认的按钮', async () => {
+    await load();
+    for (const name of [/^直接写入/, /^跳过确认/, /^全部接受$/, /^自动确认/]) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+  });
+
+  it('「修改本章正文」不传回调时不渲染，避免点了没反应', async () => {
+    await load();
+    expect(screen.queryByRole('button', { name: '修改本章正文' })).toBeNull();
+  });
+
+  it('传了回调则「修改本章正文」可用，点它回到手稿', async () => {
+    const onEditDraft = vi.fn();
+    prepareCommit.mockResolvedValue(response());
+    const user = userEvent.setup();
+    renderPanel({ onEditDraft });
+    await user.click(screen.getByRole('button', { name: '读取确认清单' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '修改本章正文' })).toBeTruthy());
+
+    await user.click(screen.getByRole('button', { name: '修改本章正文' }));
+    expect(onEditDraft).toHaveBeenCalled();
+  });
+});
+
+describe('读取失败要说清数据有没有丢', () => {
+  it('读取失败时明确 Canon 没被改动，并给重试', async () => {
+    prepareCommit.mockRejectedValue(new Error('HTTP 503'));
+    const user = userEvent.setup();
+    renderPanel();
+
+    await user.click(screen.getByRole('button', { name: '读取确认清单' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('HTTP 503');
+    expect(alert.textContent).toContain('Canon 没有被改动');
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+});

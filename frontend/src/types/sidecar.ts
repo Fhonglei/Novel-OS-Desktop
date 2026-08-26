@@ -6,21 +6,10 @@
 
 /** Rust 侧通过 Tauri command 返回的 sidecar 连接信息。 */
 export interface SidecarConnection {
-  /** 只会是 127.0.0.1（规格 19.2）。 */
   host: string;
-  /** 每次启动由系统分配的随机端口。 */
   port: number;
-  /**
-   * 本次启动的令牌。
-   *
-   * 注意：这是访问后端的凭据，但不是 API Key。规格 19.1 禁止前端持有
-   * 明文 API Key；启动令牌是本机进程间的握手凭据，只在内存中传递，
-   * 不落盘、不写日志、不出本机。
-   */
   token: string;
-  /** sidecar 进程 PID，便于排错。 */
   pid: number;
-  /** sidecar 版本号。 */
   version: string;
 }
 
@@ -32,6 +21,10 @@ export interface HealthResponse {
   started_at: string;
   uptime_seconds: number;
   data_dir: string;
+  database: {
+    status: string;
+    path: string;
+  };
   telemetry: {
     crewai_disabled: string | null;
     otel_sdk_disabled: string | null;
@@ -39,8 +32,13 @@ export interface HealthResponse {
   };
 }
 
-/** 后端返回的错误体（规格 23.1：面向用户的错误信息必须是中文）。 */
+/** 后端错误体。FastAPI 422 的 detail 可能是字段错误数组。 */
 export interface ApiErrorBody {
-  error: string;
-  message: string;
+  error?: string;
+  message?: string;
+  detail?: string | { error?: string; message?: string } | Array<{
+    loc?: Array<string | number>;
+    msg?: string;
+    type?: string;
+  }>;
 }

@@ -1,0 +1,298 @@
+/**
+ * 右栏七个面板的测试。
+ *
+ * ## 这里主要钉住「空态说的是不是实话」
+ *
+ * 七个面板的空列表都可能意味着两件相反的事。把「还没跑过」显示成
+ * 「没问题」会让用户直接提交一章没审过的正文；把「槽位没绑模型」显示成
+ * 「没有 AI 味问题」是在给出一个没有依据的结论。
+ *
+ * 所以每个面板都有一条断言对应它自己的那组混淆。
+ */
+
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  AiStylePanel,
+  FindingsPanel,
+  ReviewPanel,
+} from '@/features/inspector/ReviewPanels';
+import {
+  ContextSourcePanel,
+  ForeshadowPanel,
+  HealthPanel,
+  NarrativeLinePanel,
+} from '@/features/inspector/StatusPanels';
+import {
+  fetchAiStyleFindings,
+  fetchChapterFindings,
+  fetchForeshadowReminders,
+  fetchLatestContextSources,
+  fetchNarrativeLineStatus,
+  fetchStoryHealth,
+  fetchThreePerspectiveReview,
+} from '@/services/inspectorClient';
+import type { Finding } from '@/types/inspector';
+
+vi.mock('@/services/inspectorClient', () => ({
+  fetchChapterFindings: vi.fn(),
+  fetchThreePerspectiveReview: vi.fn(),
+  fetchAiStyleFindings: vi.fn(),
+  fetchForeshadowReminders: vi.fn(),
+  fetchNarrativeLineStatus: vi.fn(),
+  fetchLatestContextSources: vi.fn(),
+  fetchStoryHealth: vi.fn(),
+}));
+
+const mocks = {
+  findings: vi.mocked(fetchChapterFindings),
+  review: vi.mocked(fetchThreePerspectiveReview),
+  aiStyle: vi.mocked(fetchAiStyleFindings),
+  foreshadow: vi.mocked(fetchForeshadowReminders),
+  lines: vi.mocked(fetchNarrativeLineStatus),
+  context: vi.mocked(fetchLatestContextSources),
+  health: vi.mocked(fetchStoryHealth),
+};
+
+beforeEach(() => {
+  for (const mock of Object.values(mocks)) mock.mockReset();
+});
+
+function finding(overrides: Partial<Finding> = {}): Finding {
+  return {
+    finding_id: 'f1', job_id: 'j1', chapter_id: 'c1',
+    source_agent: 'reviewer_reader', category: 'logic', severity: 'major',
+    finding_kind: 'defect', span_start: null, span_end: null,
+    description: '这里的动机没有交代', evidence: null, suggestion: null,
+    auto_fixable: false, resolved: false, revision_round: 0,
+    created_at: '2026-08-19T10:00:00+00:00',
+    ...overrides,
+  };
+}
+
+describe('Findings 面板', () => {
+  it('未选章节时不发请求，并说明要先选章节', () => {
+    render(<FindingsPanel chapterId="" />);
+    expect(mocks.findings).not.toHaveBeenCalled();
+    expect(screen.getByText(/请先在左栏或顶栏选择章节/)).toBeTruthy();
+  });
+
+  it('直接显示后端给的说明，不自己拼「暂无数据」', async () => {
+    mocks.findings.mockResolvedValue({
+      chapter_id: 'c1', items: [], by_severity: {}, by_category: {},
+      has_any_run: false, message: '这一章还没有跑过审校，因此没有意见可显示。',
+    });
+    render(<FindingsPanel chapterId="c1" />);
+    await waitFor(() => expect(screen.getByText(/还没有跑过审校/)).toBeTruthy());
+    expect(screen.queryByText('暂无数据')).toBeNull();
+  });
+
+  it('有阻塞项时在标题上标出数量', async () => {
+    mocks.findings.mockResolvedValue({
+      chapter_id: 'c1',
+      items: [finding({ severity: 'blocker', description: '主角在两个地方同时出现' })],
+      by_severity: { blocker: 1, major: 0, minor: 0 }, by_category: { logic: 1 },
+      has_any_run: true, message: '共 1 条待处理意见，其中 1 条是必须处理的阻塞项。',
+    });
+    render(<FindingsPanel chapterId="c1" />);
+    await waitFor(() => expect(screen.getByText('1 阻塞')).toBeTruthy());
+    expect(screen.getByText('主角在两个地方同时出现')).toBeTruthy();
+  });
+
+  it('依据与建议默认收起，展开后才显示', async () => {
+    mocks.findings.mockResolvedValue({
+      chapter_id: 'c1',
+      items: [finding({ evidence: '第 3 段与第 12 段矛盾', suggestion: '删掉第 3 段的时间描写' })],
+      by_severity: { blocker: 0, major: 1, minor: 0 }, by_category: { logic: 1 },
+      has_any_run: true, message: '共 1 条待处理意见。',
+    });
+    render(<FindingsPanel chapterId="c1" />);
+    await waitFor(() => expect(screen.getByText('查看依据与建议')).toBeTruthy());
+    expect(screen.queryByText(/第 3 段与第 12 段矛盾/)).toBeNull();
+
+    fireEvent.click(screen.getByText('查看依据与建议'));
+    expect(screen.getByText(/第 3 段与第 12 段矛盾/)).toBeTruthy();
+    expect(screen.getByText(/删掉第 3 段的时间描写/)).toBeTruthy();
+  });
+
+  it('读取失败时给出重试按钮', async () => {
+    mocks.findings.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    render(<FindingsPanel chapterId="c1" />);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('HTTP 503'));
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+});
+
+describe('三视角审校面板', () => {
+  it('跑过但没意见显示「通过」，没跑过显示「未运行」', async () => {
+    mocks.review.mockResolvedValue({
+      chapter_id: 'c1',
+      perspectives: [
+        { agent_id: 'reviewer_reader', label: '读者视角', has_run: true, items: [] },
+        { agent_id: 'reviewer_professional', label: '专业视角', has_run: false, items: [] },
+        { agent_id: 'reviewer_editor', label: '编辑视角', has_run: false, items: [] },
+      ],
+      message: '已跑过 1 个视角，都没有提出待处理意见。',
+    });
+    render(<ReviewPanel chapterId="c1" />);
+
+    await waitFor(() => expect(screen.getByText('通过')).toBeTruthy());
+    // 两件相反的事必须显示成不同的话。
+    expect(screen.getAllByText('未运行')).toHaveLength(2);
+  });
+});
+
+describe('AI 味整改面板', () => {
+  it('槽位未绑定时显示降级，而不是「没有问题」', async () => {
+    mocks.aiStyle.mockResolvedValue({
+      chapter_id: 'c1', items: [], auto_fixable_count: 0, slot_bound: false,
+      message: 'AI 味检测槽位还没有绑定模型，当前按降级运行，不产出整改项。',
+    });
+    render(<AiStylePanel chapterId="c1" />);
+
+    await waitFor(() => expect(screen.getByText('降级运行')).toBeTruthy());
+    expect(screen.getByText(/还没有绑定模型/)).toBeTruthy();
+    expect(screen.queryByText(/没有发现 AI 味问题/)).toBeNull();
+  });
+
+  it('可自动修复的条目带标记', async () => {
+    mocks.aiStyle.mockResolvedValue({
+      chapter_id: 'c1',
+      items: [finding({ category: 'ai_style', auto_fixable: true, description: '「不禁」出现了 7 次' })],
+      auto_fixable_count: 1, slot_bound: true,
+      message: '共 1 条 AI 味整改项，其中 1 条可自动修复。',
+    });
+    render(<AiStylePanel chapterId="c1" />);
+    await waitFor(() => expect(screen.getByText('可自动修复')).toBeTruthy());
+    expect(screen.getByText('AI 味')).toBeTruthy();
+  });
+});
+
+describe('伏笔提醒面板', () => {
+  it('已过期的标出过期章数', async () => {
+    mocks.foreshadow.mockResolvedValue({
+      project_id: 'p1', current_chapter: 8, lookahead: 10,
+      items: [{
+        asset_id: 'a1', name: '黑焰印记的来历', summary: null, state: 'planted',
+        hint_description: '左眼印记在夜里发烫', payoff_description: null,
+        planted_in_chapter: 2, expected_payoff_chapter: 5,
+        is_visible_to_reader: true, status: 'canon',
+        chapters_until_due: -3, is_overdue: true,
+      }],
+      overdue_count: 1,
+      message: '共 1 条伏笔待回收，其中 1 条已经过了预期回收章节（当前进度第 8 章）。',
+    });
+    render(<ForeshadowPanel projectId="p1" />);
+
+    await waitFor(() => expect(screen.getByText('1 已过期')).toBeTruthy());
+    expect(screen.getByText('已过期 3 章')).toBeTruthy();
+    // 没写回收方案的要提示，否则容易变成填不上的坑。
+    expect(screen.getByText(/容易变成填不上的坑/)).toBeTruthy();
+  });
+});
+
+describe('叙事线状态面板', () => {
+  it('一切正常时也要说明，不留空白', async () => {
+    mocks.lines.mockResolvedValue({
+      lines: [],
+      health: {
+        project_id: 'p1', current_chapter: 3, alerts: [],
+        message: '当前没有停滞的进行中叙事线。',
+      },
+    });
+    render(<NarrativeLinePanel projectId="p1" />);
+    await waitFor(() => expect(screen.getByText('当前没有停滞的进行中叙事线。')).toBeTruthy());
+    expect(screen.getByText('本项目还没有进行中的叙事线。')).toBeTruthy();
+  });
+
+  it('停滞的线单独列出并给出建议动作', async () => {
+    mocks.lines.mockResolvedValue({
+      lines: [],
+      health: {
+        project_id: 'p1', current_chapter: 30,
+        alerts: [{
+          line_asset_id: 'l1', title: '青岚宗复仇线', last_active_chapter: 8,
+          current_chapter: 30, stall_threshold: 10, inactive_chapters: 22,
+          state: 'active',
+          message: '叙事线《青岚宗复仇线》已连续 22 章未推进，超过停滞阈值 10 章。',
+          suggested_action: '请在后续近纲中安排推进这条叙事线。',
+        }],
+        message: '发现 1 条停滞叙事线，请在近纲中安排推进。',
+      },
+    });
+    render(<NarrativeLinePanel projectId="p1" />);
+    await waitFor(() => expect(screen.getByText('1 停滞')).toBeTruthy());
+    expect(screen.getByText(/已连续 22 章未推进/)).toBeTruthy();
+    expect(screen.getByText(/请在后续近纲中安排推进/)).toBeTruthy();
+  });
+});
+
+describe('上下文来源面板', () => {
+  it('没组装过上下文与「组装过但为空」区分开', async () => {
+    mocks.context.mockResolvedValue(null);
+    render(<ContextSourcePanel chapterId="c1" />);
+    await waitFor(() => expect(screen.getByText(/还没有组装过上下文/)).toBeTruthy());
+  });
+
+  it('十类来源全列，未注入的显示「未注入」', async () => {
+    mocks.context.mockResolvedValue({
+      packet: {
+        packet_id: 'pk1', project_id: 'p1', chapter_id: 'c1', job_id: 'j1',
+        total_tokens: 5200, budget_limit: 8000, section_count: 4,
+        truncated_count: 1, content_hash: 'abc', builder_version: '1',
+        built_at: '2026-08-19T10:00:00+00:00',
+      },
+      breakdown: [
+        {
+          source_type: 'canon_facts', label: '正式事实', order: 1,
+          section_count: 3, token_count: 4200, truncated_count: 0, untrimmable: true,
+        },
+        {
+          source_type: 'semantic_search', label: '语义检索', order: 2,
+          section_count: 0, token_count: 0, truncated_count: 0, untrimmable: false,
+        },
+      ],
+    });
+    render(<ContextSourcePanel chapterId="c1" />);
+
+    await waitFor(() => expect(screen.getByText('正式事实')).toBeTruthy());
+    // 没命中的那类也要在列表里，否则用户看不出它没启用。
+    expect(screen.getByText('语义检索')).toBeTruthy();
+    expect(screen.getByText('未注入')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('截断');
+  });
+});
+
+describe('故事健康面板', () => {
+  const emptyHealth = {
+    project_id: 'p1', is_model_generated: false, open_conflicts: 0,
+    open_blocker_conflicts: 0, committed_chapters: 0, total_chapters: 0,
+    committed_words: 0, active_assertions: 0, pending_proposals: 0,
+    unresolved_findings: {}, stalled_line_count: 0, overdue_foreshadow_count: 0,
+    recent_metrics: [], attention_items: [],
+    message: '还没有已提交的章节，健康统计暂时只能反映设定与提案。',
+  };
+
+  it('明确说明这不是模型评价', async () => {
+    mocks.health.mockResolvedValue(emptyHealth);
+    render(<HealthPanel projectId="p1" />);
+    // 确定性计数被当成模型诊断会让用户过度信任它。
+    await waitFor(() => expect(screen.getByText(/不是模型给出的评价/)).toBeTruthy());
+  });
+
+  it('待处理事项按后端给的顺序显示', async () => {
+    mocks.health.mockResolvedValue({
+      ...emptyHealth,
+      committed_chapters: 12, total_chapters: 15, open_conflicts: 3,
+      open_blocker_conflicts: 1, pending_proposals: 2,
+      attention_items: ['1 个阻塞级事实冲突需要先处理', '2 个待处理事实冲突', '2 条设定提案待你确认'],
+      message: '已提交 12 章。有 3 类事项需要你处理。',
+    });
+    render(<HealthPanel projectId="p1" />);
+
+    await waitFor(() => expect(screen.getByText('3 项待处理')).toBeTruthy());
+    const items = screen.getAllByRole('listitem').map(node => node.textContent);
+    expect(items[0]).toBe('1 个阻塞级事实冲突需要先处理');
+  });
+});
