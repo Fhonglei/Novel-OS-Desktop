@@ -1,0 +1,400 @@
+"""W25 章节与选区 API 合同测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from database.repositories import ChapterRepository, JobRepository, ProjectRepository
+from main import create_app, generate_launch_token
+from schemas.jobs import JobStatus
+from services.chapter_operations_service import (
+    REQUIRED_GENERATION_AGENT_IDS,
+    ChapterOperationsService,
+)
+from utils.auth import TOKEN_HEADER
+from utils.paths import RuntimePaths
+
+
+class RecordingExecutor:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.blueprints: dict[str, dict[str, Any]] = {}
+
+    def start_operation(self, **kwargs: Any) -> None:
+        self.calls.append(kwargs)
+
+    def update_blueprint(self, **kwargs: Any) -> dict[str, Any]:
+        blueprint = kwargs["blueprint"]
+        self.blueprints[kwargs["job_id"]] = blueprint
+        return blueprint
+
+
+class RecordingReadinessGate:
+    def __init__(self) -> None:
+        self.agent_ids: list[str] | None = None
+
+    def assert_ready_for(self, agent_ids: list[str]) -> None:
+        self.agent_ids = agent_ids
+
+
+@pytest.fixture
+def token() -> str:
+    return generate_launch_token()
+
+
+@pytest.fixture
+def api(token: str, temp_data_dir: Path):
+    paths = RuntimePaths.resolve(str(temp_data_dir))
+    app = create_app(launch_token=token, paths=paths)
+    recorder = RecordingExecutor()
+    readiness_gate = RecordingReadinessGate()
+    with TestClient(app) as client:
+        client.headers.update({TOKEN_HEADER: token})
+        db = app.state.db
+        app.state.chapter_operations_service = ChapterOperationsService(
+            chapter_repo=ChapterRepository(db),
+            project_repo=ProjectRepository(db),
+            job_repo=JobRepository(db),
+            job_store=app.state.job_store,
+            executor=recorder,
+            generation_readiness_gate=readiness_gate,
+        )
+        yield client, app, recorder
+
+
+@pytest.fixture
+def chapter(api):
+    client, _, _ = api
+    project = client.post("/api/projects", json={"title": "测试项目"}).json()
+    volume = client.post(
+        f"/api/projects/{project['project_id']}/volumes",
+        json={"title": "第一卷"},
+    ).json()
+    chapter = client.post(
+        f"/api/volumes/{volume['volume_id']}/chapters",
+        json={"title": "第一章"},
+    ).json()
+    return project["project_id"], chapter["chapter_id"]
+
+
+def _assert_accepted(response, expected_type: str) -> str:
+    assert response.status_code == 202
+    body = response.json()
+    assert body["job"]["job_type"] == expected_type
+    assert body["job"]["status"] == "pending"
+    assert body["stream_url"] == f"/api/jobs/{body['job']['job_id']}/stream"
+    return body["job"]["job_id"]
+
+
+def test_generate_chapter_gate_receives_complete_agent_set(api, chapter):
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    response = client.post(
+        f"/api/chapters/{chapter_id}/generate",
+        json={"project_id": project_id, "instruction": "生成章节"},
+    )
+    _assert_accepted(response, "chapter_generate")
+    gate = client.app.state.chapter_operations_service.generation_readiness_gate
+    assert gate.agent_ids == list(REQUIRED_GENERATION_AGENT_IDS)
+    assert len(recorder.calls) == 1
+
+
+def test_generate_chapter_unready_is_503_without_job_or_executor_call(api, chapter):
+    from models.resolver import ModelResolver
+
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    app.state.chapter_operations_service.generation_readiness_gate = ModelResolver(app.state.db)
+    before = app.state.db.query_scalar("SELECT COUNT(*) FROM jobs")
+
+    response = client.post(
+        f"/api/chapters/{chapter_id}/generate",
+        json={"project_id": project_id, "instruction": "生成章节"},
+    )
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "尚未绑定模型" in detail
+    assert "模型设置" in detail
+    assert app.state.db.query_scalar("SELECT COUNT(*) FROM jobs") == before
+    assert recorder.calls == []
+
+
+def test_generate_chapter_accepts_opaque_id_and_preserves_input(api, chapter):
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    response = client.post(
+        f"/api/chapters/{chapter_id}/generate",
+        json={"project_id": project_id, "outline_reference": "v1c1"},
+    )
+    _assert_accepted(response, "chapter_generate")
+    call = recorder.calls[-1]
+    assert call["chapter_id"] == chapter_id
+    assert call["intent_request"] == {
+        "operation": "chapter_generate",
+        "payload": {
+            "project_id": project_id,
+            "outline_reference": "v1c1",
+            "instruction": None,
+            "blueprint_job_id": None,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "job_type", "operation"),
+    [
+        ("blueprint", {"force_regenerate": True}, "chapter_generate", "blueprint_generate"),
+        ("review", {"scope": "quick"}, "chapter_review", "chapter_review"),
+        ("revise", {"finding_ids": ["f1"]}, "chapter_revise", "chapter_revise"),
+    ],
+)
+def test_chapter_operations_dispatch_all_parameters(
+    api, chapter, path, payload, job_type, operation
+):
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    response = client.post(
+        f"/api/chapters/{chapter_id}/{path}",
+        json={"project_id": project_id, **payload},
+    )
+    _assert_accepted(response, job_type)
+    assert recorder.calls[-1]["intent_request"]["operation"] == operation
+    for key, value in payload.items():
+        assert recorder.calls[-1]["intent_request"]["payload"][key] == value
+
+
+@pytest.mark.parametrize("path", ["polish", "rewrite", "expand"])
+def test_selection_operations_use_draft_and_preserve_range(api, chapter, path):
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    client.put(f"/api/chapters/{chapter_id}", json={"content": "旧正文内容"})
+    app.state.db.execute(
+        "UPDATE chapters SET draft_content = ? WHERE chapter_id = ?",
+        ("草稿正文用于选区", chapter_id),
+    )
+    response = client.post(
+        f"/api/selection/{path}",
+        json={
+            "project_id": project_id,
+            "chapter_id": chapter_id,
+            "selection_start": 0,
+            "selection_end": 4,
+            "instruction": "保持语气",
+        },
+    )
+    _assert_accepted(response, f"selection_{path}")
+    payload = recorder.calls[-1]["intent_request"]["payload"]
+    assert payload["source_kind"] == "draft"
+    assert payload["selected_text"] == "草稿正文"
+    assert payload["source_hash"]
+
+
+def test_continue_slices_preceding_text_and_uses_zero_width_selection(api, chapter):
+    """续写：前文在服务层切好，选区是零宽的。
+
+    两件事各有理由：
+    - 前文切片必须在服务层——Agent 与节点都不查库（规格 7.5、9.7）。
+    - 选区零宽（start == end）是因为续写在光标处**插入**，不替换任何字符。
+      补丁层按这个坐标落插入补丁。
+    """
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    app.state.db.execute(
+        "UPDATE chapters SET draft_content = ? WHERE chapter_id = ?",
+        ("前面的正文后面的正文", chapter_id),
+    )
+    response = client.post(
+        "/api/selection/continue",
+        json={"project_id": project_id, "chapter_id": chapter_id, "cursor_offset": 5},
+    )
+    _assert_accepted(response, "chapter_continue")
+    payload = recorder.calls[-1]["intent_request"]["payload"]
+    assert payload["preceding_text"] == "前面的正文"
+    assert payload["selection_start"] == payload["selection_end"] == 5
+    assert payload["selected_text"] == ""
+    assert payload["source_hash"]
+
+
+def test_continue_rejects_cursor_beyond_text(api, chapter):
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    app.state.db.execute(
+        "UPDATE chapters SET draft_content = ? WHERE chapter_id = ?", ("短文", chapter_id)
+    )
+    response = client.post(
+        "/api/selection/continue",
+        json={"project_id": project_id, "chapter_id": chapter_id, "cursor_offset": 99},
+    )
+    assert response.status_code == 409
+    assert "超出正文长度" in response.json()["detail"]
+
+
+def test_continue_on_empty_chapter_says_what_to_do(api, chapter):
+    """空章节续写要说清「先写下开头」，不是抛一句「没有正文」。"""
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    # content 是 NOT NULL，空章节的表示是空串而不是 NULL。
+    app.state.db.execute(
+        "UPDATE chapters SET draft_content = NULL, content = '' WHERE chapter_id = ?",
+        (chapter_id,),
+    )
+    response = client.post(
+        "/api/selection/continue",
+        json={"project_id": project_id, "chapter_id": chapter_id, "cursor_offset": 0},
+    )
+    assert response.status_code == 409
+    assert "先写下开头" in response.json()["detail"]
+
+
+def test_summarize_whole_chapter_passes_full_text(api, chapter):
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    app.state.db.execute(
+        "UPDATE chapters SET draft_content = ? WHERE chapter_id = ?",
+        ("整章的全部正文", chapter_id),
+    )
+    response = client.post(
+        "/api/selection/summarize",
+        json={"project_id": project_id, "chapter_id": chapter_id},
+    )
+    _assert_accepted(response, "chapter_summarize")
+    payload = recorder.calls[-1]["intent_request"]["payload"]
+    assert payload["full_text"] == "整章的全部正文"
+    # 整章时没有选区，selected_text 为空——节点据此选 full_text。
+    assert payload["selected_text"] == ""
+
+
+def test_summarize_selection_passes_only_that_span(api, chapter):
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    app.state.db.execute(
+        "UPDATE chapters SET draft_content = ? WHERE chapter_id = ?",
+        ("前面这一段后面那一段", chapter_id),
+    )
+    response = client.post(
+        "/api/selection/summarize",
+        json={
+            "project_id": project_id, "chapter_id": chapter_id,
+            "selection_start": 0, "selection_end": 5,
+        },
+    )
+    _assert_accepted(response, "chapter_summarize")
+    payload = recorder.calls[-1]["intent_request"]["payload"]
+    assert payload["selected_text"] == "前面这一段"
+    # 选区总结不该顺带把整章塞进 payload。
+    assert "full_text" not in payload
+
+
+def test_summarize_rejects_half_given_range(api, chapter):
+    """只给一半选区是「想总结选区但漏了一半」，静默按整章处理会给错东西。"""
+    client, _, _ = api
+    project_id, chapter_id = chapter
+    response = client.post(
+        "/api/selection/summarize",
+        json={"project_id": project_id, "chapter_id": chapter_id, "selection_start": 2},
+    )
+    assert response.status_code == 422
+
+
+def test_missing_chapter_returns_precise_404(api, chapter):
+    client, _, _ = api
+    project_id, _ = chapter
+    response = client.post(
+        "/api/chapters/missing/generate",
+        json={"project_id": project_id},
+    )
+    assert response.status_code == 404
+    assert response.json()["detail"] == "章节不存在：missing"
+
+
+def test_cross_project_chapter_is_hidden_as_404(api, chapter):
+    client, _, _ = api
+    _, chapter_id = chapter
+    other = client.post("/api/projects", json={"title": "其他项目"}).json()
+    response = client.post(
+        f"/api/chapters/{chapter_id}/review",
+        json={"project_id": other["project_id"]},
+    )
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(2, 2), (3, 2)],
+)
+def test_selection_rejects_empty_or_reverse_range(api, chapter, start, end):
+    client, _, _ = api
+    project_id, chapter_id = chapter
+    response = client.post(
+        "/api/selection/polish",
+        json={
+            "project_id": project_id,
+            "chapter_id": chapter_id,
+            "selection_start": start,
+            "selection_end": end,
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_selection_rejects_range_beyond_text(api, chapter):
+    client, _, _ = api
+    project_id, chapter_id = chapter
+    client.put(f"/api/chapters/{chapter_id}", json={"content": "短文"})
+    response = client.post(
+        "/api/selection/rewrite",
+        json={
+            "project_id": project_id,
+            "chapter_id": chapter_id,
+            "selection_start": 0,
+            "selection_end": 10,
+        },
+    )
+    assert response.status_code == 409
+    assert "超出正文长度" in response.json()["detail"]
+
+
+def test_blueprint_update_validates_job_scope_and_persists_via_executor(api, chapter):
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    accepted = client.post(
+        f"/api/chapters/{chapter_id}/blueprint",
+        json={"project_id": project_id},
+    ).json()
+    job_id = accepted["job"]["job_id"]
+    app.state.job_store.transition(job_id, JobStatus.RUNNING)
+    app.state.job_store.transition(job_id, JobStatus.PAUSED)
+    blueprint = {
+        "chapter_goal": "主角发现线索",
+        "scene_list": [{"summary": "主角进入旧宅"}],
+        "key_beats": ["发现墙上的名字"],
+        "reader_pull": {
+            "opening_hook": "门后传来三下敲击",
+            "central_question": "敲门者是谁",
+            "question_resolution": "escalated",
+            "ending_hook": "失踪者的名字出现在墙上",
+            "hook_type": "suspense",
+            "expectation_curve": "从敲门声逐步升级到身份谜团",
+        },
+    }
+    response = client.put(
+        f"/api/chapters/{chapter_id}/blueprint",
+        json={"project_id": project_id, "job_id": job_id, "blueprint": blueprint},
+    )
+    assert response.status_code == 200
+    assert recorder.blueprints[job_id]["chapter_goal"] == "主角发现线索"
+
+
+def test_unknown_fields_are_rejected(api, chapter):
+    client, _, _ = api
+    project_id, chapter_id = chapter
+    response = client.post(
+        f"/api/chapters/{chapter_id}/generate",
+        json={"project_id": project_id, "typo": True},
+    )
+    assert response.status_code == 422

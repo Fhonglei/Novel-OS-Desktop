@@ -31,7 +31,26 @@ for _trace_var in (
 ):
     os.environ.pop(_trace_var, None)
 
-# --- 以上是遥测硬关闭，以下才允许其他导入 ---
+# ============================================================================
+# LiteLLM 的离线化：同样必须早于任何触发 litellm 导入的语句。
+#
+# litellm 在**模块导入期**会请求
+# https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
+# 拉远程价格表（litellm_core_utils/get_model_cost_map.py）。失败时它会降级到
+# 包内的 model_prices_and_context_window_backup.json，所以不是致命错误——
+# 但降级发生在**读超时之后**，等于给 sidecar 每次启动白加数秒等待。
+# 桌面版必须能离线首启（规格最高原则 1、19.4 数据不出本机）。
+#
+# 设为 True 后直接读本地备份，零网络请求。本项目的价格来自
+# model_configs.price_input_per_1m / price_output_per_1m（用户在 UI 填），
+# 不使用 litellm 的任何成本计算，所以远程价格表对本项目毫无价值。
+#
+# 另一处离线阻塞点在 tiktoken 的 BPE 文件上，不是环境变量能解决的，
+# 见 scripts/normalize-litellm-tokenizers.py。
+# ============================================================================
+os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+
+# --- 以上是遥测硬关闭与 LiteLLM 离线化，以下才允许其他导入 ---
 
 import argparse
 import json
@@ -43,18 +62,102 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 
 from api.health import build_health_router
 from utils.auth import LaunchTokenMiddleware
+from utils.cors import ALLOWED_HEADERS, ALLOWED_METHODS, ALLOWED_ORIGINS
 from utils.logging_setup import setup_logging
 from utils.paths import RuntimePaths
 
 logger = logging.getLogger("novel_os.main")
 
 APP_VERSION = "0.1.0-phase0"
+
+
+def _replace_runtime_refs(value: Any, replacements: dict[int, Any], seen: set[int] | None = None) -> Any:
+    """在恢复数据库后，将现有服务对象图中的旧运行时引用替换掉。"""
+    if seen is None:
+        seen = set()
+    direct = replacements.get(id(value))
+    if direct is not None:
+        return direct
+    if value is None or isinstance(value, (str, bytes, int, float, bool, Path)):
+        return value
+    marker = id(value)
+    if marker in seen:
+        return value
+    seen.add(marker)
+    if isinstance(value, dict):
+        for key, item in list(value.items()):
+            value[key] = _replace_runtime_refs(item, replacements, seen)
+        return value
+    if isinstance(value, (list, set, tuple)):
+        replaced = [_replace_runtime_refs(item, replacements, seen) for item in value]
+        if isinstance(value, tuple):
+            return tuple(replaced)
+        if isinstance(value, set):
+            value.clear(); value.update(replaced); return value
+        value[:] = replaced
+        return value
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, dict):
+        for name, item in list(attributes.items()):
+            new_item = _replace_runtime_refs(item, replacements, seen)
+            if new_item is not item:
+                try:
+                    setattr(value, name, new_item)
+                except (AttributeError, TypeError):
+                    pass
+    return value
+
+
+def _rebind_runtime_services(app: FastAPI, old_db: Any, new_db: Any, paths: RuntimePaths) -> None:
+    """切换活动数据库并重建所有持有旧连接的进程内服务。"""
+    from database.job_store import JobStore
+    from services.job_event_bus import JobEventBus
+    from services.job_execution import CancellationRegistry
+    from services.backup_service import BackupService
+    from workflows.executor import ChapterWorkflowExecutor
+
+    old_executor = getattr(app.state, "job_executor", None)
+    old_store = getattr(app.state, "job_store", None)
+    old_bus = getattr(app.state, "job_event_bus", None)
+    old_cancel = getattr(app.state, "cancellation_registry", None)
+    if old_executor is not None:
+        old_executor.shutdown()
+    if old_bus is not None:
+        old_bus.close()
+    if old_cancel is not None:
+        old_cancel.clear()
+
+    new_bus = JobEventBus()
+    new_cancel = CancellationRegistry()
+    new_store = JobStore(new_db, event_publisher=new_bus)
+    replacements = {id(old_db): new_db, id(old_store): new_store, id(old_bus): new_bus, id(old_cancel): new_cancel}
+    for name, value in list(app.state._state.items()):
+        if name not in {"db", "job_store", "job_event_bus", "cancellation_registry", "job_executor"}:
+            _replace_runtime_refs(value, replacements)
+
+    deps = getattr(old_executor, "_deps", None)
+    if deps is None:
+        raise RuntimeError("工作流执行器依赖未初始化，无法重建应用服务。")
+    _replace_runtime_refs(deps, replacements)
+    new_executor = ChapterWorkflowExecutor(
+        db=new_db, job_store=new_store, job_event_bus=new_bus,
+        cancellation=new_cancel, deps=deps,
+    )
+    _replace_runtime_refs(app.state._state, {id(old_executor): new_executor})
+    app.state.db = new_db
+    app.state.job_event_bus = new_bus
+    app.state.cancellation_registry = new_cancel
+    app.state.job_store = new_store
+    app.state.job_executor = new_executor
+    app.state.backup_service = BackupService(new_db, paths.backups_dir)
 
 
 def pick_free_port() -> int:
@@ -65,10 +168,35 @@ def pick_free_port() -> int:
 
     这中间存在极小的竞争窗口（释放到 uvicorn 重新绑定之间），单机自用场景
     可以接受；uvicorn 若绑定失败会直接报错退出，不会静默降级到其他端口。
+
+    **生产启动路径不用这个函数**，用 `bind_loopback_listener()`——它把 socket
+    留在手里，既没有上面那个窗口，也让握手可以在「端口已在监听」之后才发出。
+    这里保留它是因为若干测试要的只是「一个当前空闲的端口号」。
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def bind_loopback_listener() -> socket.socket:
+    """绑定一个随机空闲端口并开始监听，把 socket 本身交给调用方。
+
+    与 `pick_free_port()` 的差别是**不释放**：socket 一直握在手里，直接交给
+    uvicorn（`server.run(sockets=[...])`），所以没有「读出端口号再重新绑定」
+    那段窗口，也就不存在期间被别的进程抢走的可能。
+
+    真正的用途是让握手行名副其实。握手的契约是「就绪」（见 main() 里那段
+    说明），而 socket 一旦进入 listen 状态，客户端的 connect() 就会成功
+    ——请求排在 backlog 里等 uvicorn 来 accept，不会收到「连接被拒」。
+
+    只监听回环地址（规格 19.2）。不要改成 0.0.0.0。
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    # backlog 给 128：冷启动时前端可能连着发好几个请求，而 uvicorn 还没开始
+    # accept，队列太浅会让多出来的连接直接被拒。
+    sock.listen(128)
+    return sock
 
 
 def generate_launch_token() -> str:
@@ -93,9 +221,13 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         # 迁移失败必须阻止启动：带着不完整的 schema 运行会在写入时
         # 报出难以定位的错误，不如在这里直接失败并给出明确原因。
         from database.migrations.runner import get_current_version, init_database
+        from database.job_store import JobStore
+        from services.job_event_bus import JobEventBus
+        from services.job_execution import CancellationRegistry
         from services.secret_store import SecretStore
 
         logger.info("正在打开数据库 %s", paths.db_path)
+        app.state.runtime_paths = paths
         database = init_database(paths.db_path)
         app.state.db = database
         logger.info(
@@ -109,17 +241,218 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         # 路径配错时启动即失败，而不是悄悄把密钥写到 C 盘。
         app.state.secret_store = SecretStore(paths.secrets_dir)
         logger.info("密钥存储就绪，目录 %s", paths.secrets_dir)
+        app.state.job_event_bus = JobEventBus()
+        app.state.cancellation_registry = CancellationRegistry()
+        app.state.job_store = JobStore(
+            database, event_publisher=app.state.job_event_bus
+        )
+
+        # 工作流执行器（规格 9.2：检查点与续跑）。Phase 7 W23 起注入。
+        # 注入后 rerun-node / resolve-interrupt / resume-from-checkpoint 三个
+        # 接口不再返回 503，而是调用执行器的对应方法。
+        from workflows.executor import ChapterWorkflowExecutor
+        from workflows.graph import WorkflowDependencies
+        from workflows.adapters import (
+            ConstraintKeeperAdapter,
+            ContextBuilderAdapter,
+            ContextPacketBridgeAdapter,
+            ForeshadowTrackerAdapter,
+            OutlineDirectorAdapter,
+            PacingControllerAdapter,
+            DraftRevisorAdapter,
+            AiStyleDetectorAdapter,
+            ProseWriterAdapter,
+            AgentCheckerAdapter,
+            AgentReviewerAdapter,
+            PlanningCrewAdapter,
+            # 选区 / 光标分支（规格 6）。
+            ProseContinuerAdapter,
+            SelectionPatchWriterAdapter,
+            SelectionRevisorAdapter,
+            SummarizerAdapter,
+        )
+        from services.revision_patch_service import RevisionPatchService
+        from workflows.editorial_adapter import EditorialReviewCrewAdapter
+        from workflows.agent_factory import WorkflowAgentFactory
+        from workflows.agent_factory import WorkflowAgentFactory
+        from services.context_builder import ContextBuilder
+        from providers.crew_llm import build_crew_llm
+        from models.resolver import ModelResolver
+
+        # W24 范围：PlanningCrewAdapter 已实现，替换占位。
+        # 其余 4 个 Agent（outline_director / pacing_controller / foreshadow_tracker /
+        # 两个 constraint_keeper）留待后续步骤实现。
+        resolver = ModelResolver(database)
+        secret_store = app.state.secret_store
+
+        def crew_llm_factory(agent_id: str, job_id: str | None) -> Any:
+            """Crew LLM 工厂，按 agent_id 解析模型。"""
+            return build_crew_llm(
+                agent_id=agent_id,
+                resolver=resolver,
+                secret_store=secret_store,
+                job_id=job_id,
+            )
+
+        # W24：模型仅在节点实际执行时由 workflow 工厂解析与构造；未绑定时
+        # ModelResolver 保持抛出既有中文 ModelNotBoundError，绝不回退。
+        agent_factory = WorkflowAgentFactory(database, secret_store)
+        context_builder = ContextBuilder(database)
+        context_bridge = ContextPacketBridgeAdapter(context_builder)
+
+        from database.repositories import FactRepository
+        from services.chapter_operations_service import REQUIRED_GENERATION_AGENT_IDS
+        from services.fact_validation_service import FactValidationService
+        fact_validation = FactValidationService(FactRepository(database))
+
+        workflow_deps = WorkflowDependencies(
+            # 预算按共用这份 packet 的全部 Agent 里最紧的槽位取（规格 11.4）。
+            # 用与 readiness 门禁同一份名单：门禁已保证它们启动前都能解析到模型，
+            # 所以「取最小值」不会因为某个槽位没绑而静默落回兜底值。
+            # 两处若各持一份名单必然不同步，一处定义不会。
+            context_builder=ContextBuilderAdapter(
+                context_builder, budget_agent_ids=REQUIRED_GENERATION_AGENT_IDS
+            ),
+            context_packet_bridge=context_bridge,
+            outline_director=OutlineDirectorAdapter(
+                agent_factory.outline_director, agent_factory.audit_store
+            ),
+            planning_crew=PlanningCrewAdapter(crew_llm_factory),
+            pacing_controller=PacingControllerAdapter(
+                agent_factory.pacing_controller, agent_factory.audit_store, context_bridge
+            ),
+            foreshadow_tracker=ForeshadowTrackerAdapter(
+                agent_factory.foreshadow_tracker, agent_factory.audit_store, context_bridge
+            ),
+            character_keeper=ConstraintKeeperAdapter(
+                agent_factory.character_keeper, agent_factory.audit_store, context_bridge
+            ),
+            worldbuilding_keeper=ConstraintKeeperAdapter(
+                agent_factory.worldbuilding_keeper, agent_factory.audit_store, context_bridge
+            ),
+            cancellation=app.state.cancellation_registry,
+            prose_writer=ProseWriterAdapter(agent_factory.prose_writer, context_bridge),
+            editorial_reviewer=EditorialReviewCrewAdapter(crew_llm_factory),
+            continuity_checker=AgentCheckerAdapter(
+                agent_factory.continuity_checker, agent_factory.audit_store, context_bridge
+            ),
+            redline_checker=AgentCheckerAdapter(
+                agent_factory.redline_checker, agent_factory.audit_store, context_bridge
+            ),
+            ai_style_detector=AiStyleDetectorAdapter(agent_factory.ai_style_detector),
+            draft_revisor=DraftRevisorAdapter(agent_factory.draft_revisor),
+            fact_validation=fact_validation,
+            # 选区 / 光标分支（规格 6）。
+            #
+            # selection_revisor 与 draft_revisor 都调 reviser Agent，但喂给它的
+            # context 形状不同（整章按 findings 修，选区按用户要求改一段），
+            # 所以是两个字段而不是共用一个。
+            selection_revisor=SelectionRevisorAdapter(agent_factory.draft_revisor),
+            prose_continuer=ProseContinuerAdapter(agent_factory.prose_continuer),
+            summarizer=SummarizerAdapter(agent_factory.summarizer),
+            selection_patch_writer=SelectionPatchWriterAdapter(
+                RevisionPatchService(database)
+            ),
+        )
+        app.state.job_executor = ChapterWorkflowExecutor(
+            db=database,
+            job_store=app.state.job_store,
+            job_event_bus=app.state.job_event_bus,
+            cancellation=app.state.cancellation_registry,
+            deps=workflow_deps,
+        )
+
+        # 章节与选区操作统一由领域服务校验、创建任务并提交执行。
+        from database.repositories import ChapterRepository, JobRepository, ProjectRepository
+        from services.chapter_operations_service import ChapterOperationsService
+
+        app.state.chapter_operations_service = ChapterOperationsService(
+            chapter_repo=ChapterRepository(database),
+            project_repo=ProjectRepository(database),
+            job_repo=JobRepository(database),
+            job_store=app.state.job_store,
+            executor=app.state.job_executor,
+            generation_readiness_gate=resolver,
+        )
+        # Canon 确认提交与提交后闭环（规格第 16 章、18.4、26.6）。
+        #
+        # 这里不启动常驻 worker 线程：规格第 16 章要求每一项独立容错、
+        # 可在 UI 后台任务面板手动重跑，因此执行由显式调用驱动
+        # （`POST /api/postcommit-tasks/run` 批量触发，或逐项 retry），
+        # 而不是一个吞掉异常的后台循环。这是明确的设计决定，理由见
+        # docs/phase-9-report.md 的「postcommit 触发方式」一节。
+        from database.postcommit_audit_store import PostcommitAuditStore
+        from database.postcommit_store import PostcommitStore
+        from services.commit_service import CommitService
+        from services.postcommit_service import PostcommitService
+
+        app.state.postcommit_store = PostcommitStore(database)
+        app.state.postcommit_audit_store = PostcommitAuditStore(database)
+        app.state.commit_service = CommitService(database)
+
+        # 派生向量索引（规格 11.2、最高原则 14）。
+        #
+        # 这里注入的是**落盘的** ChromaVectorIndex 与**用户绑定的** embedding
+        # 模型。在此之前 PostcommitService 用默认的 InMemoryVectorIndex，
+        # 于是两件事同时成立：重启即失忆，而且用户在 UI 里绑定 embedding 之后
+        # 什么都不会发生（界面显示已绑定，后端一个向量都不产生）。
+        #
+        # 索引是懒建的：ChromaVectorIndex 的构造会拉起 numpy/onnxruntime，
+        # 几百毫秒。未绑定 embedding 时根本不该付这个代价，所以包一层
+        # LazyVectorIndex，第一次真要写向量时才建。未绑定时它会明确报错，
+        # 由 consume_vector_op 记进 outbox 的失败原因，不会静默丢数据。
+        from services.embedding_provider import ResolvedEmbedding
+        from services.vector_index import LazyVectorIndex
+
+        app.state.embedding_provider = ResolvedEmbedding(
+            database, resolver=resolver, secret_store=secret_store
+        )
+        app.state.vector_index = LazyVectorIndex(
+            indexes_dir=paths.indexes_dir,
+            embedding=app.state.embedding_provider,
+        )
+
+        app.state.postcommit_service = PostcommitService(
+            database,
+            store=app.state.postcommit_store,
+            audit_store=app.state.postcommit_audit_store,
+            vector_index=app.state.vector_index,
+        )
+        from services.backup_service import BackupService
+        app.state.backup_service = BackupService(database, paths.backups_dir)
+        app.state.restore_lock = threading.RLock()
+        logger.info("章节工作流执行器、操作服务与提交闭环服务已注入")
 
         try:
             yield
         finally:
-            logger.info("sidecar 正在退出，关闭数据库")
+            logger.info("sidecar 正在退出，关闭工作流与数据库")
+            executor = getattr(app.state, "job_executor", None)
+            shutdown = getattr(executor, "shutdown", None)
+            if shutdown is not None:
+                shutdown()
+            event_bus = getattr(app.state, "job_event_bus", None)
+            if event_bus is not None:
+                event_bus.close()
+            registry = getattr(app.state, "cancellation_registry", None)
+            if registry is not None:
+                registry.clear()
+            # 释放向量索引句柄：Windows 上未关闭的 chroma.sqlite3 会让
+            # 索引目录删不掉（重建索引与还原点恢复都要能删它）。
+            index = getattr(app.state, "vector_index", None)
+            if index is not None:
+                index.close()
+            # 停掉 embedding 的后台事件循环线程。
+            embedding = getattr(app.state, "embedding_provider", None)
+            if embedding is not None:
+                embedding.close()
             # 关闭前把 WAL 合并回主库，保证下次备份拿到的是完整文件。
             try:
-                database.checkpoint_wal()
+                current_db = getattr(app.state, "db", database)
+                current_db.checkpoint_wal()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("退出前合并 WAL 失败：%s", exc)
-            database.close()
+            current_db.close()
 
     app = FastAPI(
         title="Novel OS Desktop Sidecar",
@@ -131,8 +464,38 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         openapi_url=None,
     )
 
+    @app.post("/internal/shutdown", include_in_schema=False)
+    def shutdown_sidecar(request: Request) -> dict[str, str]:
+        """只允许持有启动令牌的 Tauri 父进程请求正常关闭。"""
+        server = getattr(request.app.state, "uvicorn_server", None)
+        if server is None:
+            raise HTTPException(status_code=503, detail="sidecar 服务尚未就绪。")
+        server.should_exit = True
+        return {"status": "shutting_down"}
+
     # 令牌校验中间件必须最先注册，保证覆盖所有后续路由（规格 19.2）。
     app.add_middleware(LaunchTokenMiddleware, launch_token=launch_token)
+
+    # CORS 必须在令牌中间件**之后**注册，这样它才是更外层。
+    #
+    # Starlette 的 add_middleware 是 `user_middleware.insert(0, ...)`，
+    # build_middleware_stack 再 `for cls in reversed(middleware)` 逐层包裹。
+    # 净效果：**最后注册的最外层**。这与「先注册的更外层」的直觉相反，
+    # 改动此处顺序前请先看 starlette/applications.py:104 与 :81。
+    #
+    # 顺序为什么关键：令牌中间件对无令牌请求直接返回 401 短路，
+    # 不会调用 call_next。只有 CORSMiddleware 在它外层，
+    # 才能给这个 401 响应补上 Access-Control-Allow-Origin——否则浏览器
+    # 会把 401 当成网络错误吞掉，前端读不到后端的中文错误信息，
+    # 用户只能看到「后端连接失败」这种无从下手的提示。
+    #
+    # allow_credentials 保持默认 False：本项目用自定义头传令牌，不用 cookie。
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(ALLOWED_ORIGINS),
+        allow_methods=list(ALLOWED_METHODS),
+        allow_headers=list(ALLOWED_HEADERS),
+    )
 
     app.include_router(build_health_router(version=APP_VERSION, paths=paths))
 
@@ -163,10 +526,104 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
 
     app.include_router(build_projects_router())
 
+    from api.project_archive_router import build_project_archive_router
+
+    app.include_router(build_project_archive_router())
+
     # Story Bible 16 类资产与提案流程（规格 26.3）。Phase 3 起注册。
     from api.bible_router import build_bible_router
 
     app.include_router(build_bible_router())
+
+    from api.craft_reference_router import build_craft_reference_router
+
+    app.include_router(build_craft_reference_router())
+
+    from api.style_profile_router import build_style_profile_router
+
+    app.include_router(build_style_profile_router())
+
+    from api.revision_patch_router import build_revision_patch_router
+
+    app.include_router(build_revision_patch_router())
+    # AI Studio    # AI Studio 对话（规格 26.4）。Phase 5 起注册。
+    from api.chat_router import build_chat_router
+
+    app.include_router(build_chat_router())
+
+    # Prompt 文件版本管理（规格第 28 章），只读写 backend/prompts/。
+    from api.prompts_router import build_prompts_router
+
+    app.include_router(build_prompts_router())
+
+    # 三级大纲与冷启动第 5、6 步（规格 26.3、13 章、29.1）。Phase 6 起注册。
+    from api.outline_router import build_outline_router
+
+    app.include_router(build_outline_router())
+
+    # Jobs 生命周期、SSE 与崩溃恢复控制面（规格 26.5）。
+    from api.jobs_router import build_jobs_router
+
+    app.include_router(build_jobs_router())
+
+    # 章节生成与选区操作（规格 26.5）。
+    from api.chapters_router import build_chapters_router, build_selection_router
+
+    app.include_router(build_chapters_router())
+    app.include_router(build_selection_router())
+
+    # Canon 变更确认与提交后闭环（规格 26.6 的 5 个接口）。Phase 9 起注册。
+    #
+    # 注册在 chapters_router 之后：本路由有
+    # `/api/chapters/{chapter_id}/prepare-commit` 与 `/api/chapters/{id}/commit`，
+    # chapters_router 有 `/api/chapters/{chapter_id}/generate` 等同段数路径。
+    # 三者最后一段都是字面量且互不相同，Starlette 按注册顺序匹配也不会互相遮蔽。
+    from api.commit_router import build_commit_router
+
+    app.include_router(build_commit_router())
+
+    # 右栏审校面板与控制台用量的只读聚合（规格 18.1 右栏与底部控制台）。
+    #
+    # 注册在最后：本路由的 `/api/chapters/{chapter_id}/findings`、`/review`、
+    # `/ai-style` 与前面几个 chapters 路由同段数，但最后一段都是互不相同的
+    # 字面量，不会互相遮蔽。放在末尾是为了让「面板聚合」与前面的领域路由
+    # 在阅读顺序上分开。
+    from api.inspector_router import build_inspector_router
+
+    app.include_router(build_inspector_router())
+
+    # 首页驾驶舱的只读聚合（规格 18.1 首屏）。
+    # 单端点、无路径参数，与谁的注册顺序都不冲突。
+    from api.dashboard_router import build_dashboard_router
+
+    app.include_router(build_dashboard_router())
+
+    # 数据统计：作者视角的只读聚合（规格 18.1）。
+    # 与驾驶舱分工：驾驶舱是「现在该干什么」，这里是「到目前为止写了多少」。
+    # 不含 token 与费用——那是模型中心的调用统计（navDestinations 边界 3）。
+    from api.stats_router import build_stats_router
+
+    app.include_router(build_stats_router())
+
+    # 记忆系统：embedding 槽位与向量索引状态（规格 3.1、11.2）。
+    # 自带 /api/memory 前缀，与其他路由无路径重叠。
+    from api.memory_router import build_memory_router
+
+    app.include_router(build_memory_router())
+
+    # 知识库：导入外部资料并切分向量化（迁移 016）。
+    #
+    # 与记忆系统紧邻注册但**不是同一件事**：记忆系统管「用哪个 embedding 模型」，
+    # 知识库管「导进来哪些资料」。也与设定（/api/bible）分开——
+    # 外部资料不是小说本体数据，不走 Canon 确认（最高原则 17）。
+    from api.knowledge_router import build_knowledge_router
+
+    app.include_router(build_knowledge_router())
+
+    # AI 编辑部面板：30 个 Agent 的实时状态（规格第 7 章、18.1）。
+    from api.editorial_router import build_editorial_router
+
+    app.include_router(build_editorial_router())
 
     return app
 
@@ -254,13 +711,33 @@ def main() -> int:
     paths = RuntimePaths.resolve(args.data_dir)
     setup_logging(paths.logs_dir, level=args.log_level)
 
-    port = pick_free_port()
+    # 先把端口占住并进入 listen，socket 一直握在手里交给 uvicorn。
+    # 这样从这一行起，连到这个端口的 connect() 就不会被拒。
+    listener = bind_loopback_listener()
+    port = listener.getsockname()[1]
     launch_token = generate_launch_token()
+
+    logger.info("sidecar 监听 127.0.0.1:%s（令牌将通过 stdout 交给父进程）", port)
+
+    start_parent_watchdog(args.parent_pid)
+
+    # 建应用（含数据库迁移）。这一步可能慢，尤其首次启动要建库。
+    app = create_app(launch_token=launch_token, paths=paths)
 
     # 与 Tauri 的握手：把端口与令牌用一行 JSON 写到 stdout。
     # 父进程按行读取，遇到 type == "novel-os-sidecar-ready" 即视为就绪。
     # 令牌只走 stdout 管道，不写文件、不进日志、不进命令行参数
     # （命令行参数在 Windows 上可被其他进程通过 WMI 读到）。
+    #
+    # 位置要紧：这一行必须在 listen 之后、且在 create_app() 之后。
+    # 原先它在两者之前，于是「就绪」这个词名不副实——父进程读到它就去发
+    # 健康检查，而 uvicorn 还没绑定端口，请求直接吃「连接被拒」。
+    # 那段窗口里夹着数据库迁移，首次启动最长。
+    #
+    # 这个竞态一直被 test_pyinstaller_sidecar_isolated.py 的 `_wait_for_health`
+    # 用 30 秒重试循环兜着，所以测试是绿的；而产品侧
+    # （stores/sidecarStore.ts 的 checkHealth）只试一次。测试因为重试而通过、
+    # 应用不重试所以会失败——这条注释留在这里，避免有人又把它挪回去。
     handshake = {
         "type": "novel-os-sidecar-ready",
         "version": APP_VERSION,
@@ -272,12 +749,6 @@ def main() -> int:
     sys.stdout.write(json.dumps(handshake, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
-    logger.info("sidecar 监听 127.0.0.1:%s（令牌已通过 stdout 交给父进程）", port)
-
-    start_parent_watchdog(args.parent_pid)
-
-    app = create_app(launch_token=launch_token, paths=paths)
-
     config = uvicorn.Config(
         app,
         # 只监听回环地址（规格 19.2）。不要改成 0.0.0.0，
@@ -288,9 +759,23 @@ def main() -> int:
         access_log=False,
         # 自用单实例，不需要多 worker。
         workers=1,
+        # log_config=None：不让 uvicorn 配置日志，保留 setup_logging 建立的
+        # 根 logger。
+        #
+        # uvicorn 默认会给自己的 logger 挂 StreamHandler 并设
+        # propagate=False，输出只走 stderr。而打包态我们不挂 stderr handler
+        # （见 utils/logging_setup.py 里的说明：父进程用管道接 stderr 又不读
+        # 会把事件循环写死）。两者相加的后果是**未捕获异常的堆栈无处可去**，
+        # 500 变成没有任何线索的黑盒 —— 实测踩过一次，只能靠二分猜。
+        #
+        # 交给根 logger 之后，uvicorn 的记录会落进滚动日志文件。
+        log_config=None,
     )
     server = uvicorn.Server(config)
-    server.run()
+    app.state.uvicorn_server = server
+    # 把前面那个已在 listen 的 socket 交给 uvicorn，而不是让它自己再绑一次。
+    # config 里仍留着 host/port：它们只用于日志与自省，实际监听走这个 socket。
+    server.run(sockets=[listener])
     return 0
 
 

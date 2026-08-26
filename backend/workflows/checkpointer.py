@@ -84,7 +84,9 @@ class NovelOSCheckpointer(BaseCheckpointSaver[int]):
     def _checkpoint_ns(config: RunnableConfig) -> str:
         return config.get("configurable", {}).get("checkpoint_ns", "") or ""
 
-    def _make_config(self, thread_id: str, checkpoint_ns: str, checkpoint_id: str) -> RunnableConfig:
+    def _make_config(
+        self, thread_id: str, checkpoint_ns: str, checkpoint_id: str
+    ) -> RunnableConfig:
         return {
             "configurable": {
                 "thread_id": thread_id,

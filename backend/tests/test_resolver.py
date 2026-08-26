@@ -431,7 +431,11 @@ class TestNoHardcodedDefaults:
     """反向断言：resolver 源码里不存在任何默认模型。"""
 
     def test_resolver_source_has_no_fallback_model(self) -> None:
-        source = Path("models/resolver.py").read_text(encoding="utf-8")
+        # 用 __file__ 锚定而不是 cwd 相对路径：从仓库根目录跑
+        # `pytest backend/tests` 时 cwd 不是 backend\，相对路径会读不到文件。
+        # 同仓 tests/test_architecture_guards.py 的 BACKEND_ROOT 是同一写法。
+        backend_root = Path(__file__).resolve().parent.parent
+        source = (backend_root / "models" / "resolver.py").read_text(encoding="utf-8")
         # 不应出现「默认模型」这类兜底常量名
         for forbidden in ("DEFAULT_MODEL", "FALLBACK_MODEL", "default_model_name"):
             assert forbidden not in source, f"resolver 里不应有 {forbidden}"

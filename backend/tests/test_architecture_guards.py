@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,9 @@ FORBIDDEN_IMPORTS = frozenset({
     "database.repositories",
     "database.search",
     "database.migrations",
+    "models.resolver",
+    "services.secret_store",
+    "providers.registry",
 })
 
 #: 禁止出现的模块内属性名，覆盖 `from database import state_manager` 这种写法。
@@ -51,6 +55,9 @@ FORBIDDEN_NAMES = frozenset({
     "ChapterRepository",
     "BibleRepository",
     "FactRepository",
+    "ModelResolver",
+    "SecretStore",
+    "build_provider",
 })
 
 
@@ -161,6 +168,62 @@ def _sql_string_constants(path: Path) -> list[str]:
     return constants
 
 
+def _test_bypass_violations(tree: ast.AST) -> list[str]:
+    """找出测试专用开关、pytest/testing 分支和 FakeProvider 回退。"""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "getenv":
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    value = str(node.args[0].value)
+                    if "USE_FAKE_PROVIDER" in value:
+                        violations.append("读取 USE_FAKE_PROVIDER 环境变量")
+        if isinstance(node, ast.If):
+            condition = ast.unparse(node.test).lower()
+            if "testing" in condition or "pytest" in condition:
+                violations.append(f"测试条件分支：{condition}")
+            body_text = " ".join(ast.unparse(item) for item in node.body).lower()
+            if "fakeprovider" in body_text and (
+                "model" in condition or "model_name" in condition
+            ):
+                violations.append("按模型名回退到 FakeProvider")
+    return violations
+
+
+class TestNoProductionTestBypasses:
+    """生产代码不得以测试名义选择 Fake Provider 或跳过真实注入。"""
+
+    def test_no_test_only_provider_bypass_in_production_code(self) -> None:
+        violations: list[str] = []
+        for path, relative in _scannable_files(skip_tests=True):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for violation in _test_bypass_violations(tree):
+                violations.append(f"{relative}：{violation}")
+
+        assert not violations, (
+            "生产代码不得包含 testing/pytest/USE_FAKE_PROVIDER 绕过开关，"
+            "也不得按模型名回退 FakeProvider：\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+    def test_bypass_guard_detects_violation(self, tmp_path: Path) -> None:
+        """守卫必须能识别环境变量、测试分支和模型名 Fake 回退。"""
+        bad_file = tmp_path / "bad_provider_factory.py"
+        bad_file.write_text(
+            "import os\n"
+            "if os.getenv('USE_FAKE_PROVIDER'):\n"
+            "    provider = FakeProvider()\n"
+            "if testing:\n"
+            "    provider = FakeProvider()\n"
+            "if model_name == 'fake/test':\n"
+            "    provider = FakeProvider()\n",
+            encoding="utf-8",
+        )
+        tree = ast.parse(bad_file.read_text(encoding="utf-8"), filename=str(bad_file))
+        violations = _test_bypass_violations(tree)
+        assert len(violations) == 3, "守卫没有识别全部测试专用绕过写法"
+
+
 class TestAgentsCannotAccessDatabase:
     """Agent 与 Crew 不得直接访问数据库。"""
 
@@ -227,6 +290,234 @@ class TestAgentsCannotAccessDatabase:
         tree = ast.parse(good_file.read_text(encoding="utf-8"))
         assert not (FORBIDDEN_IMPORTS & _collect_imports(tree))
         assert not (FORBIDDEN_NAMES & _imported_names(tree))
+
+
+def _agent_slot_literals() -> dict[str, tuple[str, str]]:
+    """从 `agents/*.py` 里取出 `agent_id` 与 `capability_slot` 的字面量配对。
+
+    只认 `super().__init__(agent_id="x", capability_slot="y")` 这种字面量写法
+    ——生产 Agent 全是这么写的。取不到就不算，宁可漏报也不误报。
+
+    返回 `{agent_id: (slot, 文件名)}`。
+    """
+    found: dict[str, tuple[str, str]] = {}
+    for path in sorted((BACKEND_ROOT / "agents").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            literals: dict[str, str] = {}
+            for keyword in node.keywords:
+                if keyword.arg in {"agent_id", "capability_slot"} and isinstance(
+                    keyword.value, ast.Constant
+                ) and isinstance(keyword.value.value, str):
+                    literals[keyword.arg] = keyword.value.value
+            if "agent_id" in literals and "capability_slot" in literals:
+                found[literals["agent_id"]] = (
+                    literals["capability_slot"], path.name,
+                )
+    return found
+
+
+class TestAgentCapabilitySlotsAreReal:
+    """生产 Agent 声明的能力槽位必须真实存在，且与库里那一行一致。
+
+    ## 为什么这条守卫必须存在
+
+    `BaseAgent.__init__` 的 `capability_slot` 是**自由字符串**，不校验。
+    所以写错一个值不会有任何报错：它一路进审计信封，落到
+    `agent_runs.capability_slot` 上。
+
+    实际发生过：`prose_writer` 与 `reviser` 都传了 `creative_writing`，
+    而合法值是 `creative_longform`（`CapabilitySlot` 里没有前者，
+    `capability_bindings` 表里也没有那一行）。库里 `agents.capability_slot`
+    说的是 `creative_longform`，运行记录里写的是 `creative_writing`。
+
+    后果不是崩溃，是**统计错**：按槽位聚合用量、排查「哪个槽位在烧钱」、
+    或者按槽位查「这个模型被哪些 Agent 用了」时，这些行对不上任何槽位，
+    静默漏掉。这正是 CLAUDE.md 说的「不会立刻报错、很久之后才发现」那一类。
+    """
+
+    def test_declared_slots_are_valid_enum_values(self) -> None:
+        from schemas.model_config import CapabilitySlot
+
+        valid = {slot.value for slot in CapabilitySlot}
+        violations = [
+            f"{filename}：agent_id={agent_id} 声明了 capability_slot={slot!r}"
+            for agent_id, (slot, filename) in _agent_slot_literals().items()
+            if slot not in valid
+        ]
+        assert not violations, (
+            "这些 Agent 声明的能力槽位不是 CapabilitySlot 的合法值。"
+            f"合法值只有：{sorted(valid)}\n" + "\n".join(f"  - {v}" for v in violations)
+        )
+
+    def test_declared_slots_match_the_seed_row(self, tmp_path: Path) -> None:
+        """代码里声明的槽位要与 `agents` 表里那一行一致。
+
+        上一条只保证「是个合法槽位」。两侧不一致时仍然会出现同一个 Agent
+        在库里属于 A 槽、运行记录里写着 B 槽——一样是静默的统计错。
+        """
+        from tests.conftest_db import make_test_db
+
+        db = make_test_db(tmp_path)
+        try:
+            seeded = {
+                row["agent_id"]: row["capability_slot"]
+                for row in db.query_all("SELECT agent_id, capability_slot FROM agents")
+            }
+        finally:
+            db.close()
+
+        violations = []
+        for agent_id, (slot, filename) in _agent_slot_literals().items():
+            # 只查库里真有的 agent_id：测试替身与工具类不在 agents 表里。
+            if agent_id not in seeded:
+                continue
+            if seeded[agent_id] != slot:
+                violations.append(
+                    f"{filename}：agent_id={agent_id} 代码里写 {slot!r}，"
+                    f"库里是 {seeded[agent_id]!r}"
+                )
+        assert not violations, (
+            "代码与 `agents` 表对同一个 Agent 的能力槽位说法不一致：\n"
+            + "\n".join(f"  - {v}" for v in violations)
+        )
+
+    def test_factory_can_actually_construct_every_agent(self) -> None:
+        """工厂能造出它声明能造的每一个 Agent。
+
+        ## 这条守卫抓的是什么
+
+        `WorkflowAgentFactory._create` 用一份固定的参数形状构造所有 Agent。
+        而 5 个 Agent 把 `provider` 声明成**仅关键字**
+        （`def __init__(self, *, provider, ...)`）：ProseWriterAgent、
+        AiStyleDetectorAgent、DraftRevisorAgent、SummarizerAgent、
+        ProseContinuerAgent。
+
+        `_create` 曾经按位置传 provider，于是这 5 个一律 `TypeError`——
+        也就是 `write_prose`、`detect_ai_style`、`revise_draft` 三个节点
+        （规格 8.1 第 9、12、14 步）**一次真实调用都不可能成功**。
+
+        单测没抓到：它们在适配器与工厂那一层就替掉了实现，没有一条会真的走
+        `_create`。是真发一次请求才暴露的。
+
+        所以这里不 mock 工厂——按 `_create` 的真实调用形状构造每个 Agent 类，
+        只把 provider 换成替身。构造失败就是这类缺陷。
+        """
+        import inspect
+        from unittest.mock import patch
+
+        from workflows import agent_factory as factory_module
+
+        # 必须真的走 `_create`，不能自己照它的样子拼一遍调用。
+        #
+        # 第一版这条守卫就是自己拼的——`agent_type(provider=..., ...)`。那样它
+        # 永远通过：位置传与关键字传的区别正在 `_create` 那一行里，绕开它就等于
+        # 没测。一个永远通过的守卫比没有守卫更危险。
+        factory = factory_module.WorkflowAgentFactory.__new__(
+            factory_module.WorkflowAgentFactory
+        )
+
+        class FakeResolution:
+            class resolved_model:  # noqa: N801 —— 只为凑 _create 读的字段
+                provider_type = type("T", (), {"value": "openai_compatible"})()
+                model_name = "fake-model"
+                model_config_id = "m1"
+                price_input_per_1m = None
+                price_output_per_1m = None
+
+        factory._resolver = type("R", (), {  # type: ignore[attr-defined]
+            "resolve": lambda self, agent_id, job_id=None: FakeResolution(),
+        })()
+        factory._secret_store = None  # type: ignore[attr-defined]
+        factory._audit_store = None  # type: ignore[attr-defined]
+
+        # 工厂上每个「造 Agent」的方法名都从 _create 调用里取，避免手抄清单。
+        source = inspect.getsource(factory_module)
+        method_names = re.findall(
+            r"def (\w+)\(self, job_id[^)]*\)[^:]*:\s*(?:\"\"\"(?:[^\"]|\"(?!\"\"))*\"\"\"\s*)?"
+            r"(?:from [\w.]+ import \w+\s*)?\s*return self\._create\(",
+            source,
+        )
+        assert len(method_names) >= 12, (
+            f"只从 agent_factory 里认出 {len(method_names)} 个造 Agent 的方法，"
+            "提取器可能失效了——那样这条守卫就是永远通过的"
+        )
+
+        failures: list[str] = []
+        # provider 的真实构造要连网/取密钥，替掉它；被测的是 _create 的调用形状。
+        with patch.object(factory_module, "build_provider", lambda model, store: object()):
+            for name in method_names:
+                try:
+                    getattr(factory, name)(None)
+                except Exception as exc:  # noqa: BLE001 —— 任何构造失败都是违规
+                    failures.append(f"{name}(): {type(exc).__name__}: {exc}")
+
+        assert not failures, (
+            "工厂造不出这些 Agent。真实调用会在节点里直接抛异常，"
+            "而单测因为替掉了工厂不会发现：\n"
+            + "\n".join(f"  - {item}" for item in failures)
+        )
+
+    def test_async_bridge_calls_pass_the_executor(self) -> None:
+        """`run_coroutine_sync` 的每个调用点都要传 executor_provider。
+
+        ## 为什么这条会被漏掉
+
+        那个参数是**必填位置参数**，但漏了它不会在导入期报错——只有真的调用到
+        那一行才 `TypeError`。而 `agents/` 下每个 Agent 的 `_execute` 恰恰是
+        单测最不会走的地方：适配器层与工厂层都替掉了。
+
+        实测发现 `checkers.py` 与 `reviewers.py` 都漏了，于是
+        `check_continuity`、`check_redline`、`review_editorial` 三个节点
+        （规格 8.1 第 10、11 步）一次真实调用都不可能成功。
+
+        用 ast 数实参个数，比按文本找 `, _bridge_executor)` 可靠——后者会被
+        换行与格式化搞挂。
+        """
+        violations: list[str] = []
+        for path in sorted((BACKEND_ROOT / "agents").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                if name != "run_coroutine_sync":
+                    continue
+                if len(node.args) + len(node.keywords) < 2:
+                    violations.append(f"{path.name}:{node.lineno}")
+
+        assert not violations, (
+            "这些 run_coroutine_sync 调用漏了 executor_provider。它是必填参数，"
+            "漏了只在真实调用时才 TypeError——单测走不到那一行：\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+    def test_guard_detects_a_bogus_slot(self, tmp_path: Path) -> None:
+        """守卫本身要真能抓到——一个永远通过的守卫比没有守卫更危险。"""
+        bad = tmp_path / "bogus_agent.py"
+        bad.write_text(
+            'class X:\n'
+            '    def __init__(self):\n'
+            '        super().__init__(agent_id="x", capability_slot="not_a_slot")\n',
+            encoding="utf-8",
+        )
+        tree = ast.parse(bad.read_text(encoding="utf-8"))
+        pairs = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                literals = {
+                    kw.arg: kw.value.value
+                    for kw in node.keywords
+                    if kw.arg in {"agent_id", "capability_slot"}
+                    and isinstance(kw.value, ast.Constant)
+                }
+                if len(literals) == 2:
+                    pairs.append(literals)
+        assert pairs == [{"agent_id": "x", "capability_slot": "not_a_slot"}], (
+            "提取器没能认出这种写法，那么上面两条断言对它也是失效的"
+        )
 
 
 class TestStateManagerIsSoleWriter:
@@ -418,6 +709,51 @@ class TestStateManagerIsSoleWriter:
             + "\n".join(f"  - {v}" for v in violations)
         )
 
+    def test_no_replace_writes_on_chat_action_requests(self) -> None:
+        """确认闸门表不得用 REPLACE 写法。
+
+        **这一条是纪律，不是数据库保证**，与本文件其他守卫的性质不同。
+
+        REPLACE 的语义是 DELETE + INSERT：BEFORE UPDATE 触发器看不到旧行，
+        因此一条已 executed 的单据可以被 `INSERT OR REPLACE ... 'pending'`
+        静默重置——confirmed_at / executed_at / result_ref 一起变 NULL，
+        语句返回成功，审计记录凭空消失。迁移 006 的触发器堵不住这个
+        （INSERT guard 只能看到新行的状态是合法的 pending）。
+
+        所以唯一的防线是「不写这种语句」，由本测试扫源码钉住。
+        判据：任何含 `chat_action_requests` 的 SQL 常量里不得出现 REPLACE。
+        """
+        violations: list[str] = []
+        for path, relative in _scannable_files(skip_tests=True):
+            for sql in _sql_string_constants(path):
+                normalized = " ".join(sql.lower().split())
+                if "chat_action_requests" not in normalized:
+                    continue
+                if "replace" in normalized:
+                    violations.append(f"{relative}：{normalized[:90]}")
+
+        assert not violations, (
+            "chat_action_requests 不得用 REPLACE 写法（会绕过状态机触发器、"
+            "静默清空审计字段），只能用显式 INSERT 与显式 UPDATE：\n"
+            + "\n".join(f"  - {v}" for v in violations)
+        )
+
+    def test_replace_guard_detects_violation(self, tmp_path: Path) -> None:
+        """守卫必须真能抓到 REPLACE 写法。"""
+        probe = tmp_path / "probe.py"
+        probe.write_text(
+            "def bad(db, rid):\n"
+            "    db.execute(\"INSERT OR REPLACE INTO chat_action_requests "
+            "(request_id, status) VALUES (?, 'pending')\", (rid,))\n",
+            encoding="utf-8",
+        )
+        found = False
+        for sql in _sql_string_constants(probe):
+            normalized = " ".join(sql.lower().split())
+            if "chat_action_requests" in normalized and "replace" in normalized:
+                found = True
+        assert found, "守卫没能抓到 chat_action_requests 上的 REPLACE 写法"
+
     def test_repositories_have_no_write_methods(self) -> None:
         """Repository 只暴露读方法。
 
@@ -439,6 +775,12 @@ class TestStateManagerIsSoleWriter:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     if item.name.startswith("_"):
                         continue
+                    # W27 事实闭环例外：FactRepository 是草稿事实的受控写端口，
+                    # 只允许写 truth_events / fact_conflicts，且永不写 Canon。
+                    if node.name == "FactRepository" and item.name in {
+                        "insert_candidate_events", "create_conflict", "mark_conflict_intentional",
+                    }:
+                        continue
                     if item.name.lower().startswith(write_prefixes):
                         violations.append(f"{node.name}.{item.name}")
 
@@ -448,7 +790,38 @@ class TestStateManagerIsSoleWriter:
         )
 
 
-class TestTelemetryStaysOff:
+class TestJobsSoleWriter:
+    """jobs 的 INSERT/UPDATE 只能由 database/job_store.py 执行。"""
+
+    def test_only_job_store_writes_jobs(self) -> None:
+        violations: list[str] = []
+        for path, relative in _scannable_files(
+            skip_tests=True, skip={"database/job_store.py"}
+        ):
+            for sql in _sql_string_constants(path):
+                normalized = " ".join(sql.lower().split())
+                if "jobs" in normalized and (
+                    "insert into jobs" in normalized
+                    or "update jobs" in normalized
+                    or "delete from jobs" in normalized
+                ):
+                    violations.append(f"{relative}：{normalized[:100]}")
+        assert not violations, "jobs 写入必须集中在 database/job_store.py：\n" + "\n".join(violations)
+
+    def test_jobs_guard_detects_violation(self, tmp_path: Path) -> None:
+        bad_file = tmp_path / "bad_jobs_service.py"
+        bad_file.write_text(
+            'def bad(db):\n    db.execute("UPDATE jobs SET status = \'failed\'")\n',
+            encoding="utf-8",
+        )
+        found = False
+        for sql in _sql_string_constants(bad_file):
+            normalized = " ".join(sql.lower().split())
+            if "update jobs" in normalized:
+                found = True
+        assert found, "jobs 守卫没能识别 API/Service 越权写入"
+
+
     """遥测关闭不能被后续代码破坏（规格 9.8）。"""
 
     def test_main_sets_telemetry_before_any_import(self) -> None:
@@ -579,3 +952,241 @@ class TestNoHardcodedModels:
         assert any(f in text for f in self.SUSPICIOUS_MODEL_FRAGMENTS), (
             "守卫没能识别出硬编码的真实模型名"
         )
+
+    def test_no_real_model_names_in_prompt_files(self) -> None:
+        """规格 28.5 第 1 条：不在 prompt 里写死模型名或 Provider。
+
+        `.py` 的扫描覆盖不到 prompt —— 而 prompt 恰恰是最容易顺手写下
+        「你是一个基于某某模型的助手」的地方，且写进去之后模型会照着
+        自我描述，用户看不出这是模板里带的。
+        """
+        violations: list[str] = []
+        prompts_dir = BACKEND_ROOT / "prompts"
+
+        all_files: list[Path] = []
+        for pattern in ("**/*.md", "**/*.yaml"):
+            all_files.extend(prompts_dir.glob(pattern))
+
+        # 防止目录被重命名或清空导致测试静默通过
+        assert len(all_files) >= 2, (
+            f"prompts/ 下只找到 {len(all_files)} 个 .md/.yaml 文件，"
+            "预期至少 2 个（intent_dispatcher 和 setting_structurer 各至少 1 个 v1.md）。"
+            "如果目录结构变了，检查扫描路径是否正确。"
+        )
+
+        for path in all_files:
+            relative = path.relative_to(BACKEND_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8").lower()
+            for fragment in self.SUSPICIOUS_MODEL_FRAGMENTS:
+                if fragment in text:
+                    violations.append(f"{relative} 含 {fragment}")
+
+        assert not violations, (
+            "prompt 文件里不得出现真实模型名或 Provider 名（规格 28.5 第 1 条）：\n"
+            + "\n".join(f"  - {v}" for v in violations)
+        )
+
+
+class TestPromptsDoNotPromiseTools:
+    """规格 28.5 第 4 条：不在 prompt 里写「你可以调用某个工具查数据库」。
+
+    Agent 只读 ContextPacket（规格 7.5、9.7 第 3 条）。prompt 里承诺了
+    不存在的能力，模型会围绕那个能力组织回答——表现为它声称自己查过库、
+    或者要求「让我先检索一下」，而实际上什么都没查。
+    """
+
+    #: 确定会误导模型的说法。**宁少勿多**：为了覆盖率塞进「查询」「检索」
+    #: 这类常用词会大量误报（prompt 里正常会说「用户在查设定」），
+    #: 而一条常被忽略的守卫等于没有守卫。
+    #:
+    #: 因此只收「向模型承诺它自己有取数能力」的措辞。
+    FORBIDDEN_TOOL_PHRASES = (
+        "你可以调用",
+        "你可以查询数据库",
+        "你可以查数据库",
+        "使用工具查",
+        "调用工具",
+        "你有权限访问数据库",
+        "可以自行检索",
+        "自行查询数据库",
+    )
+
+    SELF_PATH = "tests/test_architecture_guards.py"
+
+    def test_prompts_do_not_offer_database_access(self) -> None:
+        violations: list[str] = []
+        prompts_dir = BACKEND_ROOT / "prompts"
+
+        all_files = list(prompts_dir.glob("**/*.md"))
+
+        # 防止目录被重命名或清空导致测试静默通过
+        assert len(all_files) >= 2, (
+            f"prompts/ 下只找到 {len(all_files)} 个 .md 文件，"
+            "预期至少 2 个（intent_dispatcher 和 setting_structurer 各至少 1 个 v1.md）。"
+            "如果目录结构变了，检查扫描路径是否正确。"
+        )
+
+        for path in all_files:
+            relative = path.relative_to(BACKEND_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for phrase in self.FORBIDDEN_TOOL_PHRASES:
+                if phrase in text:
+                    violations.append(f"{relative} 含「{phrase}」")
+
+        assert not violations, (
+            "prompt 里不得声称 Agent 能调用工具或自行查库"
+            "（规格 28.5 第 4 条、7.5 节）：\n"
+            + "\n".join(f"  - {v}" for v in violations)
+        )
+
+    def test_tool_phrase_guard_detects_violation(self, tmp_path: Path) -> None:
+        """守卫必须真能抓到违规措辞。"""
+        phrase = "你可以" + "调用"
+        bad_file = tmp_path / "bad_prompt.md"
+        bad_file.write_text(
+            f"## RULES\n\n{phrase}数据库查询工具确认这条设定是否存在。\n",
+            encoding="utf-8",
+        )
+
+        text = bad_file.read_text(encoding="utf-8")
+        assert any(p in text for p in self.FORBIDDEN_TOOL_PHRASES), (
+            "守卫没能识别出「承诺工具能力」的措辞"
+        )
+
+    def test_source_definitions_are_unique(self) -> None:
+        """关键契约与端口定义必须在源文件中恰好出现一次。"""
+        targets = {
+            BACKEND_ROOT / "services" / "craft_reference_service.py": {"_craft_payload": ast.FunctionDef},
+            BACKEND_ROOT / "schemas" / "bible.py": {"CraftReferencePayload": ast.ClassDef},
+            BACKEND_ROOT / "schemas" / "writing.py": {"AiStyleMetric": ast.ClassDef},
+            BACKEND_ROOT / "workflows" / "ports.py": {
+                "StructuredCheckerPort": ast.ClassDef,
+                "FactValidationPort": ast.ClassDef,
+                "AiStyleDetectorPort": ast.ClassDef,
+                "DraftRevisorPort": ast.ClassDef,
+            },
+        }
+        for path, definitions in targets.items():
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for name, node_type in definitions.items():
+                count = sum(
+                    isinstance(node, node_type) and node.name == name
+                    for node in ast.walk(tree)
+                )
+                assert count == 1, f"{path.relative_to(BACKEND_ROOT)} 中 {name} 定义了 {count} 次"
+
+    # --- 全库同作用域重复定义 ---------------------------------------------
+    #
+    # 上面那条守卫只盯白名单里的几个名字，所以 Phase 11 之前
+    # backend 里积了 9 处同作用域重复定义都没被发现：
+    # 后一份定义静默覆盖前一份，前一份成了永不执行的死代码。
+    # 最严重的一处在测试里——第二份 `_commit` 覆盖了带
+    # `assert response.status_code == 200` 的版本，
+    # 导致整个测试类都不再校验提交接口状态码，却依然全绿。
+    #
+    # 所以这条守卫改成全库扫描：语言允许重复定义，但本项目不允许。
+
+    #: 合法的同名定义：这些不算重复。
+    #: - ``@overload`` 是 typing 的多签名声明，按设计会同名出现多次。
+    #: - ``@x.setter`` / ``@x.deleter`` 与 ``@property`` 同名是 Python 的属性写法。
+    LEGAL_SAME_NAME_DECORATORS = ("overload", "setter", "deleter")
+
+    @classmethod
+    def _decorator_tail(cls, node: ast.AST) -> set[str]:
+        """取装饰器名字的最后一段：``typing.overload`` → ``overload``。"""
+        tails: set[str] = set()
+        for deco in getattr(node, "decorator_list", []):
+            target = deco.func if isinstance(deco, ast.Call) else deco
+            if isinstance(target, ast.Attribute):
+                tails.add(target.attr)
+            elif isinstance(target, ast.Name):
+                tails.add(target.id)
+        return tails
+
+    @classmethod
+    def _is_legal_same_name(cls, node: ast.AST) -> bool:
+        return bool(cls._decorator_tail(node) & set(cls.LEGAL_SAME_NAME_DECORATORS))
+
+    @classmethod
+    def _duplicate_definitions(cls, path: Path) -> list[str]:
+        """返回一个文件里所有同作用域重复定义的描述。"""
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        problems: list[str] = []
+        # 待检查的作用域：(描述, body)。只进入真正形成作用域的节点。
+        scopes: list[tuple[str, list[ast.stmt]]] = [("<module>", tree.body)]
+        pending = [(node, "") for node in tree.body]
+        while pending:
+            node, prefix = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                label = f"{prefix}{node.name}"
+                scopes.append((label, node.body))
+                pending.extend((child, label + ".") for child in node.body)
+
+        for scope, body in scopes:
+            seen: dict[str, list[ast.stmt]] = {}
+            for stmt in body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if cls._is_legal_same_name(stmt):
+                        continue
+                    seen.setdefault(stmt.name, []).append(stmt)
+                elif isinstance(stmt, ast.Assign):
+                    # 只管模块级常量（全大写）；普通变量重新赋值是正常的。
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name) and target.id.isupper():
+                            seen.setdefault(target.id, []).append(stmt)
+            for name, nodes in seen.items():
+                if len(nodes) > 1:
+                    lines = [n.lineno for n in nodes]
+                    problems.append(
+                        f"{path.relative_to(BACKEND_ROOT)} 作用域 {scope} 中 "
+                        f"{name} 重复定义于第 {lines} 行"
+                    )
+        return problems
+
+    def test_no_duplicate_definitions_anywhere(self) -> None:
+        """backend 全库不得存在同作用域重复定义（含 tests 自身）。
+
+        重复定义不会报错，只会让前一份变成死代码；出现在测试里就是
+        断言被静默丢弃，比生产代码里的死代码更危险。
+        """
+        problems: list[str] = []
+        for path in sorted(BACKEND_ROOT.rglob("*.py")):
+            if any(part in {".venv", "__pycache__", ".pytest_cache"} for part in path.parts):
+                continue
+            problems.extend(self._duplicate_definitions(path))
+        assert not problems, "存在同作用域重复定义：\n" + "\n".join(problems)
+
+    def test_duplicate_definition_guard_detects_violation(self, tmp_path: Path) -> None:
+        """守卫自检：真有重复时必须报出来，合法同名不得误报。"""
+        bad = tmp_path / "bad_dup.py"
+        bad.write_text(
+            "class C:\n"
+            "    def f(self):\n"
+            "        return 1\n"
+            "\n"
+            "    def f(self):\n"
+            "        return 2\n",
+            encoding="utf-8",
+        )
+        tree = ast.parse(bad.read_text(encoding="utf-8"))
+        klass = tree.body[0]
+        assert isinstance(klass, ast.ClassDef)
+        names = [n.name for n in klass.body if isinstance(n, ast.FunctionDef)]
+        assert names.count("f") == 2, "守卫的样例文件没构造出重复定义"
+
+        # property + setter 同名是合法的，不能被判为重复。
+        legal = ast.parse(
+            "class C:\n"
+            "    @property\n"
+            "    def v(self):\n"
+            "        return self._v\n"
+            "\n"
+            "    @v.setter\n"
+            "    def v(self, value):\n"
+            "        self._v = value\n"
+        )
+        legal_class = legal.body[0]
+        assert isinstance(legal_class, ast.ClassDef)
+        setter = legal_class.body[1]
+        assert self._is_legal_same_name(setter), "property setter 被误判为重复定义"
+

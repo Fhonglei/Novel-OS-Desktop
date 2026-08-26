@@ -1,0 +1,15 @@
+# 大纲导演 Agent 的 prompt 元数据（规格 28.1）。
+#
+# temperature_hint 必须与 003_seed_agents.sql 里 agents.temperature 一致
+# （test_prompt_files.py 的 test_temperature_hint_matches_database 钉住）。
+agent_id: outline_director
+current_version: v1
+versions:
+  - version: v1
+    created_at: "2026-08-15"
+    note: 首个版本。三级大纲维护与滚动近纲更新，输出 OutlinePatch（规格 7.1、13 章）。
+# 输出 OutlinePatch，必须是结构化 JSON（规格 17 章）。
+requires_json_output: true
+# 大纲要有编排上的想象力，但覆盖范围与 revision 是硬约束，
+# 温度不能高到开始改写服务层给定的范围。
+temperature_hint: 0.6

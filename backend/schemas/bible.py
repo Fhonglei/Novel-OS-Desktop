@@ -48,6 +48,16 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from schemas.craft_reference import CraftReference
+from schemas.style_profile import (
+    EmotionStats,
+    ParagraphLengthStats,
+    SentenceLengthStats,
+    StyleSourceType,
+    SyntaxStats,
+    VocabularyStats,
+)
+
 # ============================================================================
 # 枚举：分层与类型
 # ============================================================================
@@ -109,6 +119,7 @@ class AssetType(str, Enum):
     AUTHOR_PREFERENCE = "author_preference"      # 14 作者偏好档案
     OUTLINE = "outline"                          # 15 卷纲 / 近纲 / 单章纲
     REFERENCE = "reference"                       # 16 参考素材与灵感片段
+    CRAFT_REFERENCE = "craft_reference"           # E1 创作基线
 
 
 #: 中文标签。面向用户的所有文案用中文（规格 30.5），错误信息与 UI 都用它。
@@ -129,6 +140,7 @@ ASSET_TYPE_LABELS: dict[AssetType, str] = {
     AssetType.AUTHOR_PREFERENCE: "作者偏好档案",
     AssetType.OUTLINE: "卷纲 / 近纲 / 单章纲",
     AssetType.REFERENCE: "参考素材与灵感片段",
+    AssetType.CRAFT_REFERENCE: "创作基线",
 }
 
 
@@ -739,33 +751,36 @@ class RedlinePayload(AssetPayload):
 
 
 class StyleProfilePayload(AssetPayload):
-    """风格档案 StyleProfile（规格第 10 章第 13 类）。
+    """StyleProfile 资产适配层。
 
-    规格 29.1 第 7 步：由用户粘贴 2000 字以上样章由文风 Agent 蒸馏，
-    或用户直接选预设倾向后手动微调。
-    规格 15.1 统计层要「与用户 StyleProfile 的偏离度」——
-    所以这里的数值字段是 AI 味检测的基线，不是装饰。
+    统计指纹字段与旧版 UI 使用的少量兼容字段都属于文本风格，
+    不包含 CraftReference 的爽点、伏笔或钩子结构参数。
     """
 
+    source_type: str = "preset"
+    sample_word_count: int = Field(default=0, ge=0)
+    sentence_length: dict[str, Any] = Field(default_factory=dict)
+    paragraph_length: dict[str, Any] = Field(default_factory=dict)
+    vocabulary: dict[str, Any] = Field(default_factory=dict)
+    syntax: dict[str, Any] = Field(default_factory=dict)
+    emotion: dict[str, Any] = Field(default_factory=dict)
+    tolerance: dict[str, float] = Field(default_factory=dict)
+    distilled_at: datetime | None = None
+    version: int = Field(default=1, ge=1)
+    algorithm_version: str = "w28-v1"
+    source_note: str | None = None
+    # 旧版本兼容：仍是文本统计/编辑偏好，不承载创作结构。
     tone: str | None = None
-    #: 句长倾向。数值型字段供统计层直接比对，比形容词可校验。
     avg_sentence_length: float | None = Field(default=None, gt=0)
     sentence_length_variance: float | None = Field(default=None, ge=0)
     avg_paragraph_length: float | None = Field(default=None, gt=0)
-    #: 对白占比，0 到 1。
     dialogue_ratio: float | None = Field(default=None, ge=0, le=1)
-    #: 描写密度，0 到 1。偏高意味着慢节奏细描写。
     description_density: float | None = Field(default=None, ge=0, le=1)
     vocabulary_level: str | None = None
-    #: 禁用表达。文风 Agent 与 AI 味检测都读它。
     taboo_expressions: list[str] = Field(default_factory=list)
     preferred_expressions: list[str] = Field(default_factory=list)
-    #: 蒸馏来源说明。不存完整样章正文——规格 19.3 要求日志不记完整正文，
-    #: 这里存来源描述与字数，样章本身由用户自己保管。
     distilled_from: str | None = None
     distilled_from_word_count: int | None = Field(default=None, ge=0)
-    #: 是否由用户选预设而非蒸馏得来。预设倾向没有统计基线，
-    #: 规格 29.1 要求 UI 提示这一点。
     is_preset: bool = False
 
 
@@ -872,6 +887,12 @@ class ReferencePayload(AssetPayload):
     why_relevant: str | None = None
 
 
+class CraftReferencePayload(CraftReference, AssetPayload):
+    """CraftReference 资产适配层，保留 Bible 的 custom_fields/notes。"""
+
+    pass
+
+
 # ============================================================================
 # 注册表：asset_type → payload 模型
 # ============================================================================
@@ -898,6 +919,7 @@ PAYLOAD_MODELS: dict[AssetType, type[AssetPayload]] = {
     AssetType.AUTHOR_PREFERENCE: AuthorPreferencePayload,
     AssetType.OUTLINE: OutlinePayload,
     AssetType.REFERENCE: ReferencePayload,
+    AssetType.CRAFT_REFERENCE: CraftReferencePayload,
 }
 
 

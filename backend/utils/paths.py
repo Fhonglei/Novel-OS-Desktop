@@ -28,6 +28,8 @@ class RuntimePaths:
     backups_dir: Path
     exports_dir: Path
     secrets_dir: Path
+    #: 知识库导入的原始文件（迁移 016）。解析结果落库，这里只留原件。
+    knowledge_dir: Path
 
     @classmethod
     def resolve(cls, explicit_dir: str | None = None) -> RuntimePaths:
@@ -51,6 +53,7 @@ class RuntimePaths:
             backups_dir=data_dir / "backups",
             exports_dir=data_dir / "exports",
             secrets_dir=data_dir / "secrets",
+            knowledge_dir=data_dir / "knowledge",
         )
         paths.ensure_dirs()
         return paths
@@ -64,5 +67,6 @@ class RuntimePaths:
             self.backups_dir,
             self.exports_dir,
             self.secrets_dir,
+            self.knowledge_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)

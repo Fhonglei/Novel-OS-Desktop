@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -26,6 +27,7 @@ from database.connection import Database
 from database.model_config_store import ModelConfigError, ModelConfigStore
 from models.resolver import ModelResolutionError, ModelResolver
 from providers.base import ProviderError
+from providers.model_discovery import fetch_model_list
 from providers.registry import (
     MissingApiKeyError,
     UnsupportedProviderTypeError,
@@ -37,14 +39,22 @@ from schemas.model_config import (
     AgentModelStatus,
     CapabilityBindingRequest,
     CapabilitySlot,
+    ConnectionTestRequest,
     ConnectionTestResult,
+    DiscoveredModel,
+    FallbackCandidateView,
+    FallbackCreateRequest,
+    FallbackMoveRequest,
     ModelConfig,
     ModelConfigCreateRequest,
+    ModelConfigUpdateRequest,
+    ModelDiscoveryResult,
     ModelResolution,
     ProviderCreateRequest,
     ProviderUpdateRequest,
     ProviderView,
     ReadinessReport,
+    SlotFallbackView,
 )
 from services.secret_store import SecretStore, SecretStoreError, key_last4
 
@@ -98,6 +108,19 @@ def _http_transport(request: Request):
     return getattr(request.app.state, "http_transport", None)
 
 
+def _safe_request_path(request_url: str | None) -> str | None:
+    """只返回协议路径，不向前端或审计记录暴露主机、查询参数或凭据。"""
+    if not request_url:
+        return None
+    return urlsplit(request_url).path or None
+
+
+def _provider_protocol(provider_type: str) -> str:
+    if provider_type == "anthropic":
+        return "messages"
+    return "chat/completions"
+
+
 def _bad_request(message: str, error: str = "invalid_request") -> HTTPException:
     """400。面向用户的错误信息必须是中文（规格 23.1）。"""
     return HTTPException(status_code=400, detail={"error": error, "message": message})
@@ -118,12 +141,7 @@ def _provider_view(store: ModelConfigStore, db: Database, provider_id: str) -> P
     if config is None:
         raise _not_found(f"Provider {provider_id} 不存在。")
 
-    model_count = int(
-        db.query_scalar(
-            "SELECT COUNT(*) FROM model_configs WHERE provider_id = ?", (provider_id,)
-        )
-        or 0
-    )
+    model_count = store.count_model_configs(provider_id)
     latest = db.query_one(
         """
         SELECT success, tested_at FROM model_test_results
@@ -260,44 +278,78 @@ def build_models_router() -> APIRouter:
     async def test_provider(
         request: Request,
         provider_id: str,
+        payload: ConnectionTestRequest | None = None,
         model_config_id: str | None = None,
         api_key: str | None = None,
     ) -> ConnectionTestResult:
         """连接测试（规格 26.1、25.1.1 第 4 条）。
 
-        必须真发一次 `POST /v1/messages` 并断言返回体里有 content，
-        不能只探测主机可达。
+        必须真发一次最小请求并断言返回体里有内容，不能只探测主机可达。
+
+        ## 两种指定被测模型的方式
+
+        - `model_config_id`：测一条已保存的模型配置。
+        - `wire_model_id`：直接测一个模型 ID，**不要求先保存配置**。
+          用户刚从「获取模型列表」里选中一个想立刻验证时走这条路——
+          先保存再测意味着他必须先把一个还没验证的配置写进库里。
+
+        两者都可以放在 JSON body 里，也可以用查询参数（保留兼容）。
+        body 优先。
 
         `api_key` 是可选的临时 Key：用户填了但还没保存就想测。
         """
         store = _store(request)
-        db = _db(request)
         secrets = _secret_store(request)
 
         config = store.get_provider(provider_id)
         if config is None:
             raise _not_found(f"Provider {provider_id} 不存在。")
 
-        # 选一个模型来测。没指定就取该 Provider 下第一个启用的。
-        if model_config_id is None:
-            row = db.query_one(
-                """
-                SELECT model_config_id FROM model_configs
-                WHERE provider_id = ? AND enabled = 1 ORDER BY created_at LIMIT 1
-                """,
-                (provider_id,),
-            )
-            if row is None:
+        # body 优先于查询参数。
+        body_model_config_id = payload.model_config_id if payload else None
+        body_wire_model_id = payload.wire_model_id if payload else None
+        body_api_key = payload.api_key if payload else None
+        effective_config_id = body_model_config_id or model_config_id
+        wire_model_id = body_wire_model_id
+        api_key = body_api_key or api_key
+
+        # 必须明确测哪个模型。
+        #
+        # 原先缺省时会「取该 Provider 下第一个启用的模型配置」，那是本项目
+        # 503 误诊链条的一环：前端从不传这个参数，于是用户根本不知道测的是
+        # 哪个模型 —— 测试通过不代表他要用的那个模型能用，
+        # 而一个 Key 下配了多个模型时更是如此。
+        if effective_config_id is None and not wire_model_id:
+            enabled = store.list_enabled_model_configs(provider_id)
+            if not enabled:
                 raise _bad_request(
-                    "该 Provider 下没有启用的模型配置，无法做连接测试。"
-                    "请先添加至少一个模型配置。",
+                    "请指定要测试的模型：给出 wire_model_id，"
+                    "或先添加一条模型配置再用 model_config_id 指定。",
                     "no_model_config",
                 )
-            model_config_id = row["model_config_id"]
+            raise _bad_request(
+                "请指定要测试的模型。该 Provider 下有 "
+                f"{len(enabled)} 个启用的模型，连接测试必须明确测哪一个 —— "
+                "否则「测试通过」不代表你要用的那个模型可用。",
+                "model_config_id_required",
+            )
 
-        model = store.get_model_config(model_config_id)
-        if model is None:
-            raise _not_found(f"模型配置 {model_config_id} 不存在。")
+        if effective_config_id is not None:
+            model = store.get_model_config(effective_config_id)
+            if model is None:
+                raise _not_found(f"模型配置 {effective_config_id} 不存在。")
+            if model.provider_id != provider_id:
+                raise _bad_request(
+                    f"模型配置 {effective_config_id} 不属于 Provider {provider_id}，"
+                    "无法用它做连接测试。",
+                    "model_config_provider_mismatch",
+                )
+            # 用 wire_model_id，与实际生成走的是同一个值（迁移 013）。
+            # 连接测试与生成必须共用同一条模型解析路径，否则会出现
+            # 「测试通过但生成用了另一个模型」。
+            wire_model_id = model.wire_model_id
+
+        model_config_id = effective_config_id
 
         # 取 Key：临时 Key 优先，其次解密已存的。
         effective_key = api_key
@@ -319,8 +371,9 @@ def build_models_router() -> APIRouter:
                 api_key=effective_key,
                 transport=_http_transport(request),
             )
-            result = await run_connection_test(provider, model.model_name)
+            result = await run_connection_test(provider, wire_model_id)
             request_url = result.get("request_url")
+            request_path = _safe_request_path(request_url)
 
             store.record_test_result(
                 provider_id=provider_id,
@@ -334,7 +387,8 @@ def build_models_router() -> APIRouter:
                 provider_id=provider_id,
                 model_config_id=model_config_id,
                 latency_ms=result.get("latency_ms"),
-                request_url=request_url,
+                request_url=request_path,
+                protocol=_provider_protocol(config.provider_type.value),
                 message=f"连接成功，延迟 {result.get('latency_ms')} 毫秒。",
                 tested_at=datetime.now(timezone.utc),
             )
@@ -344,14 +398,15 @@ def build_models_router() -> APIRouter:
             # 而不是拿到一个 500。
             error_type = getattr(exc, "error_type", None)
             request_url = getattr(exc, "request_url", None) or request_url
+            request_path = _safe_request_path(request_url)
             http_status = getattr(exc, "status_code", None)
-            message = str(exc)
+            message = getattr(exc, "message", str(exc))
 
             store.record_test_result(
                 provider_id=provider_id,
                 model_config_id=model_config_id,
                 success=False,
-                request_url=request_url,
+                request_url=request_path,
                 http_status=http_status,
                 error_type=error_type.value if error_type is not None else type(exc).__name__,
                 error_detail=message,
@@ -360,12 +415,120 @@ def build_models_router() -> APIRouter:
                 success=False,
                 provider_id=provider_id,
                 model_config_id=model_config_id,
-                request_url=request_url,
+                request_url=request_path,
                 http_status=http_status,
                 error_type=error_type.value if error_type is not None else type(exc).__name__,
+                protocol=_provider_protocol(config.provider_type.value),
                 message=message,
                 tested_at=datetime.now(timezone.utc),
             )
+
+    # ---------- 模型发现 ----------
+
+    def _discovered_view(
+        store: ModelConfigStore, provider_id: str, entries: list[tuple[str, str | None]]
+    ) -> list[DiscoveredModel]:
+        """把 (wire_id, owned_by) 列表转成对外视图，标出哪些已配置过。"""
+        configured = store.configured_wire_ids(provider_id)
+        return [
+            DiscoveredModel(
+                wire_model_id=wire,
+                owned_by=owned_by,
+                raw_index=index,
+                already_configured=wire in configured,
+            )
+            for index, (wire, owned_by) in enumerate(entries)
+        ]
+
+    @router.post(
+        "/providers/{provider_id}/models/discover",
+        response_model=ModelDiscoveryResult,
+    )
+    async def discover_models(
+        request: Request, provider_id: str, api_key: str | None = None
+    ) -> ModelDiscoveryResult:
+        """拉取该 Provider 上游真实可用的模型 ID 列表。
+
+        这是本轮重构的核心新能力：用户不必再手输 wire ID。手输是本项目
+        503 故障的直接原因 —— 用户填了人类可读的显示名，中转站按字面值
+        找不到渠道。
+
+        `api_key` 是可选的临时 Key：用户填了但还没保存就想拉列表。
+
+        **失败返回 200 + success=false**，与连接测试同一套呈现方式：
+        前端要展示失败原因并保留手动输入通道，而不是拿到一个 500。
+        """
+        store = _store(request)
+        secrets = _secret_store(request)
+
+        config = store.get_provider(provider_id)
+        if config is None:
+            raise _not_found(f"Provider {provider_id} 不存在。")
+
+        # 本地配置缺失仍返回 400（规格 23.1：给出具体的中文原因）。
+        effective_key = api_key
+        if not effective_key:
+            if not config.api_key_ref:
+                raise _bad_request(
+                    "该 Provider 尚未配置 API Key，无法拉取模型列表。"
+                    "请先填写 API Key，或手动输入模型 ID。",
+                    "missing_api_key",
+                )
+            try:
+                effective_key = secrets.load_key(config.api_key_ref)
+            except SecretStoreError as exc:
+                raise _bad_request(str(exc), "secret_store_error") from exc
+
+        protocol = _provider_protocol(config.provider_type.value)
+        try:
+            entries, request_url = await fetch_model_list(
+                provider_type=config.provider_type.value,
+                base_url=config.base_url,
+                api_key=effective_key,
+                transport=_http_transport(request),
+            )
+        except ProviderError as exc:
+            # 拉取失败不阻断手动输入通道，但必须给出中文原因。
+            return ModelDiscoveryResult(
+                success=False,
+                provider_id=provider_id,
+                request_url=_safe_request_path(exc.request_url),
+                http_status=exc.status_code,
+                error_type=exc.error_type.value,
+                protocol=protocol,
+                message=exc.message,
+                fetched_at=datetime.now(timezone.utc),
+            )
+
+        store.replace_model_listings(provider_id, entries)
+
+        return ModelDiscoveryResult(
+            success=True,
+            provider_id=provider_id,
+            models=_discovered_view(store, provider_id, entries),
+            request_url=_safe_request_path(request_url),
+            protocol=protocol,
+            message=f"已拉取到 {len(entries)} 个可用模型。请从列表中选择要使用的模型。",
+            fetched_at=datetime.now(timezone.utc),
+        )
+
+    @router.get(
+        "/providers/{provider_id}/models/discovered",
+        response_model=list[DiscoveredModel],
+    )
+    def list_discovered_models(request: Request, provider_id: str) -> list[DiscoveredModel]:
+        """读上次拉取的模型列表缓存。纯读库，不发网络请求。
+
+        UI 重开设置面板时用它，避免每次都真发一次上游请求（可能计费或限流）。
+        """
+        store = _store(request)
+        if store.get_provider(provider_id) is None:
+            raise _not_found(f"Provider {provider_id} 不存在。")
+
+        cached = store.list_model_listings(provider_id)
+        return _discovered_view(
+            store, provider_id, [(row["wire_model_id"], row["owned_by"]) for row in cached]
+        )
 
     # ---------- 模型配置 ----------
 
@@ -375,11 +538,20 @@ def build_models_router() -> APIRouter:
 
     @router.post("/models", response_model=ModelConfig, status_code=201)
     def create_model(request: Request, payload: ModelConfigCreateRequest) -> ModelConfig:
+        # wire_model_id 是唯一真相；model_name 只是它的历史副本，
+        # display_name 缺省也回落到 wire ID（迁移 013）。
+        try:
+            wire, model_name, display_name = payload.resolved_names()
+        except ValueError as exc:
+            raise _bad_request(str(exc)) from exc
+
         try:
             return _store(request).create_model_config(
                 provider_id=payload.provider_id,
-                model_name=payload.model_name,
-                display_name=payload.display_name,
+                model_name=model_name,
+                wire_model_id=wire,
+                discovered_from=payload.discovered_from,
+                display_name=display_name,
                 context_window=payload.context_window,
                 max_output_tokens=payload.max_output_tokens,
                 supports_structured=payload.supports_structured,
@@ -392,6 +564,59 @@ def build_models_router() -> APIRouter:
             )
         except ModelConfigError as exc:
             raise _bad_request(str(exc)) from exc
+
+    @router.patch("/models/{model_config_id}", response_model=ModelConfig)
+    def update_model(
+        request: Request, model_config_id: str, payload: ModelConfigUpdateRequest
+    ) -> ModelConfig:
+        """改模型配置。
+
+        「一个 Key 下多个模型独立启停」靠这里的 `enabled` 实现——
+        013 之前没有任何改/删模型配置的路由，用户加错了只能删掉整个 Provider。
+        """
+        # 只把用户显式给的字段传下去：全字段可选，None 表示不改。
+        changes = payload.model_dump(exclude_unset=True)
+        if not changes:
+            raise _bad_request("请求体里没有任何要修改的字段。")
+
+        try:
+            updated, dimension_change = _store(request).update_model_config(
+                model_config_id, **changes
+            )
+        except ModelConfigError as exc:
+            raise _bad_request(str(exc)) from exc
+
+        if dimension_change is not None:
+            # embedding 维度变了必须重建向量索引（规格 3.4），已排队，
+            # 这里只记日志，不阻断响应。
+            logger.warning(
+                "模型配置 %s 的 embedding 维度由 %s 变为 %s，已排入 %s 个索引重建任务",
+                model_config_id,
+                dimension_change.old_dimensions,
+                dimension_change.new_dimensions,
+                dimension_change.rebuild_tasks_enqueued,
+            )
+
+        return updated
+
+    @router.delete("/models/{model_config_id}", status_code=200)
+    def delete_model(request: Request, model_config_id: str) -> dict:
+        """删模型配置。
+
+        级联影响由 001 的外键定义：`capability_bindings.model_config_id`
+        置 NULL（槽位变未绑定并阻断相关功能，不静默回退），
+        `agent_model_bindings` 随之删除，历史运行记录保留。
+        """
+        try:
+            _store(request).delete_model_config(model_config_id)
+        except ModelConfigError as exc:
+            raise _not_found(str(exc)) from exc
+
+        return {
+            "deleted": True,
+            "message": "模型配置已删除。绑定到它的能力槽位已变为未绑定状态，"
+            "相关功能会被阻断直到重新绑定。",
+        }
 
     # ---------- 能力槽位绑定 ----------
 
@@ -423,6 +648,117 @@ def build_models_router() -> APIRouter:
             message = f"能力槽位 {slot.value} 已绑定到指定模型。"
 
         return {"slot": slot.value, "bound": payload.model_config_id is not None, "message": message}
+
+    # ---------- 备用候选（迁移 015） ----------
+
+    def _slot_fallbacks(request: Request, slot: CapabilitySlot) -> SlotFallbackView:
+        """组装一个槽位的备用配置全貌。
+
+        空结果分三种，各说各的话：主模型没绑、没登记候选、候选全被停用。
+        三者的下一步动作完全不同，混成一句「没有可用备用」等于没说。
+        """
+        store = _store(request)
+        rows = store.list_fallbacks(slot)
+        primary_id = _db(request).query_scalar(
+            "SELECT model_config_id FROM capability_bindings WHERE capability_slot = ?",
+            (slot.value,),
+        )
+        primary_wire: str | None = None
+        if primary_id:
+            primary = store.get_model_config(str(primary_id))
+            primary_wire = primary.wire_model_id if primary is not None else None
+
+        candidates = [
+            FallbackCandidateView(
+                fallback_id=row["fallback_id"],
+                capability_slot=slot,
+                model_config_id=row["model_config_id"],
+                wire_model_id=row["wire_model_id"],
+                display_name=row.get("display_name"),
+                provider_id=row["provider_id"],
+                provider_display_name=row["provider_display_name"],
+                priority=int(row["priority"]),
+                enabled=bool(row["enabled"]),
+                note=row.get("note"),
+            )
+            for row in rows
+        ]
+        usable = sum(1 for item in candidates if item.enabled)
+
+        if primary_id is None:
+            message = (
+                f"槽位 {slot.value} 还没有绑定主模型。"
+                "先在「任务分配」里绑定主模型，再登记备用候选。"
+            )
+        elif not candidates:
+            message = (
+                "还没有登记备用候选。登记之后，主模型调用失败时会问你要不要"
+                "改用其中一个重试本节点——不会自动切换。"
+            )
+        elif usable == 0:
+            message = (
+                f"登记了 {len(candidates)} 个候选，但全都被停用了。"
+                "调用失败时没有可选的候选。"
+            )
+        else:
+            message = (
+                f"{usable} 个候选可用。主模型调用失败时会问你要不要改用它们重试，"
+                "不会自动切换。"
+            )
+
+        return SlotFallbackView(
+            capability_slot=slot,
+            primary_model_config_id=str(primary_id) if primary_id else None,
+            primary_wire_model_id=primary_wire,
+            candidates=candidates,
+            usable_count=usable,
+            message=message,
+        )
+
+    @router.get("/capability-bindings/{slot}/fallbacks", response_model=SlotFallbackView)
+    def list_slot_fallbacks(request: Request, slot: CapabilitySlot) -> SlotFallbackView:
+        """某槽位的备用候选。
+
+        **不是自动降级链。** 候选不参与模型解析（`ModelResolver` 一行不改），
+        只在主模型调用失败时由界面弹确认，用户点了才换，并在 `agent_runs`
+        记下实际用的模型。理由见迁移 015 的文件头。
+        """
+        return _slot_fallbacks(request, slot)
+
+    @router.post(
+        "/capability-bindings/{slot}/fallbacks",
+        response_model=SlotFallbackView,
+        status_code=201,
+    )
+    def add_slot_fallback(
+        request: Request, slot: CapabilitySlot, payload: FallbackCreateRequest
+    ) -> SlotFallbackView:
+        try:
+            _store(request).add_fallback(
+                slot, model_config_id=payload.model_config_id, note=payload.note,
+            )
+        except ModelConfigError as exc:
+            raise _bad_request(str(exc)) from exc
+        return _slot_fallbacks(request, slot)
+
+    @router.patch("/fallbacks/{fallback_id}", response_model=SlotFallbackView)
+    def move_slot_fallback(
+        request: Request, fallback_id: str, payload: FallbackMoveRequest
+    ) -> SlotFallbackView:
+        """改优先级。路径不带 slot：fallback_id 已唯一确定它属于哪个槽位。"""
+        try:
+            slot = _store(request).move_fallback(fallback_id, payload.priority)
+        except ModelConfigError as exc:
+            raise _not_found(str(exc)) from exc
+        return _slot_fallbacks(request, slot)
+
+    @router.delete("/fallbacks/{fallback_id}", response_model=SlotFallbackView)
+    def remove_slot_fallback(request: Request, fallback_id: str) -> SlotFallbackView:
+        try:
+            slot = _store(request).remove_fallback(fallback_id)
+        except ModelConfigError as exc:
+            raise _not_found(str(exc)) from exc
+        return _slot_fallbacks(request, slot)
 
     # ---------- Agent ----------
 

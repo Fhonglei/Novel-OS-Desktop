@@ -58,9 +58,10 @@ class TestRegistryConsistency:
                 f"{kind.value} 的标签「{label}」不含中文"
             )
 
-    def test_exactly_sixteen_types(self) -> None:
-        """规格第 10 章定义了 16 类。数量变了说明规格或实现有一方改了。"""
-        assert len(AssetType) == 16, f"应为 16 类，实际 {len(AssetType)} 类"
+    def test_seventeen_asset_types_include_craft_reference(self) -> None:
+        """001 的历史清单保持不变，010 新增 E1 类型。"""
+        assert len(AssetType) == 17
+        assert AssetType.CRAFT_REFERENCE in AssetType
 
     def test_enum_matches_migration_check_constraint(self) -> None:
         """枚举取值必须与 `bible_assets.asset_type` 的 CHECK 约束逐项一致。
@@ -69,9 +70,7 @@ class TestRegistryConsistency:
         会撞 CHECK 约束失败，错误信息是 SQLite 的英文原文，
         与「这个类型还没在数据库里注册」这个真实原因毫无关联。
         """
-        sql = (MIGRATIONS_DIR / "001_initial_schema.sql").read_text(encoding="utf-8")
-
-        # 抓 asset_type 的 CHECK (...) 块。
+        sql = (MIGRATIONS_DIR / "010_craft_reference_asset.sql").read_text(encoding="utf-8")
         match = re.search(
             r"asset_type\s+TEXT NOT NULL CHECK \(asset_type IN \((.*?)\)\)",
             sql,
@@ -178,6 +177,7 @@ MINIMAL_PAYLOADS: dict[AssetType, dict] = {
     AssetType.AUTHOR_PREFERENCE: {"observed_pattern": "偏好直接内心独白"},
     AssetType.OUTLINE: {"level": "near_term", "content": "第 5 到 10 章推进主线"},
     AssetType.REFERENCE: {"content": "某段环境描写"},
+    AssetType.CRAFT_REFERENCE: {},
 }
 
 

@@ -14,7 +14,9 @@ from providers.base import (
     CompletionRequest,
     ProviderError,
     ProviderErrorType,
+    base_url_mode,
     normalize_base_url,
+    strip_base_url_marker,
 )
 from providers.fake import FakeBehavior, FakeProvider, FakeProviderConfig
 
@@ -179,3 +181,104 @@ class TestNormalizeBaseUrl:
     def test_only_v1_rejected(self) -> None:
         with pytest.raises(ValueError):
             normalize_base_url("/v1")
+
+
+class TestBaseUrlEscapeHatches:
+    """两个逃生口：尾斜杠「别插版本号」、井号「原样使用」。
+
+    ## 为什么需要它们
+
+    默认模式（剥掉 `/v1` 再由适配器补回）对绝大多数中转站是对的，但有两类
+    站点会因此永远用不了：API 根不在 `/v1` 下的，以及用户手里就是一个完整
+    端点地址的。原先的实现不但没有逃生口，还把井号当非法输入直接拒掉，
+    于是这两类站点无解。
+
+    这套后缀约定是这个生态的既成惯例，采用它意味着用户不需要重新学。
+    """
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            # 尾斜杠 + 非标准路径 → 保留斜杠作为「别插版本号」标记。
+            ("https://example.com/api/", "https://example.com/api/"),
+            ("https://example.com/api/openai/", "https://example.com/api/openai/"),
+            ("  https://example.com/relay/  ", "https://example.com/relay/"),
+            # 井号 → 保留井号作为「原样使用」标记，路径一概不剥。
+            ("https://example.com/hooks/x#", "https://example.com/hooks/x#"),
+            ("https://example.com/v1/chat/completions#",
+             "https://example.com/v1/chat/completions#"),
+            ("https://example.com/#", "https://example.com#"),
+        ],
+    )
+    def test_markers_preserved(self, raw: str, expected: str) -> None:
+        assert normalize_base_url(raw) == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            # 标准布局带尾斜杠必须与不带斜杠完全等价，不能被当成逃生口。
+            # 误判会让最终 URL 掉成 /chat/completions，上游 404。
+            "https://example.com/",
+            "https://example.com/v1/",
+            "https://example.com/v1///",
+        ],
+    )
+    def test_trailing_slash_on_standard_layout_is_not_a_marker(self, raw: str) -> None:
+        assert normalize_base_url(raw) == "https://example.com"
+        assert base_url_mode(normalize_base_url(raw)) == "versioned"
+
+    def test_mode_detection(self) -> None:
+        assert base_url_mode("https://example.com") == "versioned"
+        assert base_url_mode("https://example.com/api/") == "no_version"
+        assert base_url_mode("https://example.com/x#") == "exact"
+
+    @pytest.mark.parametrize(
+        "stored",
+        [
+            # 裸主机多打一个斜杠：没有子路径，不构成「API 根在此」的意思。
+            "https://example.com/",
+            # 标准版本段带斜杠：等价于不带斜杠。
+            "https://example.com/v1/",
+            "https://example.com/proxy/v1/",
+        ],
+    )
+    def test_trailing_slash_without_subpath_is_not_a_marker(self, stored: str) -> None:
+        """回归锁：`base_url_mode()` 与 `normalize_base_url()` 必须同一条规则。
+
+        这两处的判定分叉过一次：`normalize_base_url()` 看「路径是否标准」，
+        而 `base_url_mode()` 只看尾斜杠。代价是未经规范化的
+        `https://host/` 会被当成「别插版本号」，最终 URL 掉成
+        `/chat/completions`，标准中转站 404。
+        """
+        assert base_url_mode(stored) == "versioned"
+
+    def test_marker_stripping(self) -> None:
+        assert strip_base_url_marker("https://example.com/api/") == "https://example.com/api"
+        assert strip_base_url_marker("https://example.com/x#") == "https://example.com/x"
+        assert strip_base_url_marker("https://example.com") == "https://example.com"
+
+    def test_bare_marker_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            normalize_base_url("#")
+
+    def test_mid_url_fragment_rejected(self) -> None:
+        """井号只能在最末尾。写在中间说明用户误解了它的含义，要明确告知。"""
+        with pytest.raises(ValueError) as caught:
+            normalize_base_url("https://example.com/v1#section/more")
+        assert "只能写在最末尾" in str(caught.value)
+
+    def test_query_string_still_rejected_in_every_mode(self) -> None:
+        """查询参数可能夹带凭据，任何模式下都不接受。"""
+        for raw in (
+            "https://example.com/v1?key=secret",
+            "https://example.com/api/?key=secret",
+            "https://example.com/x?key=secret#",
+        ):
+            with pytest.raises(ValueError):
+                normalize_base_url(raw)
+
+    def test_endpoint_path_with_trailing_slash_points_to_hash(self) -> None:
+        """完整端点 + 尾斜杠：提示用井号，而不是含糊地拒绝。"""
+        with pytest.raises(ValueError) as caught:
+            normalize_base_url("https://example.com/weird/chat/completions/x/")
+        assert "#" in str(caught.value)

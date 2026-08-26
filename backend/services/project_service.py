@@ -21,9 +21,17 @@ from typing import Any
 from database.repositories import ChapterRepository, ProjectRepository
 from database.state_manager import CanonWriteError, StateManager, count_chinese_words
 from schemas.project import (
+    ChapterDiffView,
+    ChapterGoalView,
+    ChapterRestoreView,
     ChapterStatus,
+    ChapterVersionDetailView,
     ChapterVersionView,
     ChapterView,
+    DiffLineView,
+    DiffSideKind,
+    DiffSideRef,
+    GoalItemView,
     PovMode,
     ProjectCreateRequest,
     ProjectUpdateRequest,
@@ -34,6 +42,7 @@ from schemas.project import (
     VolumeView,
     WordCountReport,
 )
+from services.text_diff import diff_text
 
 logger = logging.getLogger("novel_os.services.project")
 
@@ -346,6 +355,39 @@ class ProjectService:
         except CanonWriteError as exc:
             raise ProjectServiceError(str(exc)) from exc
 
+    def soft_delete_chapter(
+        self, chapter_id: str, *, reason: str | None = None
+    ) -> None:
+        """把章节移进回收站（K-3）。
+
+        与 `delete_chapter` 的区别不是「温和一点」，而是**可撤销**：
+        正文与历史版本都还在，只是不再出现在卷章树、字数统计与全文检索里。
+
+        只收未提交章节。已提交章节走 `delete_chapter(force=True)`——
+        理由见 `StateManager` 回收站那段分节注释。
+        """
+        if self._chapters.get(chapter_id) is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        try:
+            self._state.soft_delete_chapter(chapter_id, reason=reason)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+
+    def restore_chapter(self, chapter_id: str) -> None:
+        """从回收站恢复章节（K-3）。"""
+        if self._chapters.get(chapter_id) is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        try:
+            self._state.restore_chapter(chapter_id)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+
+    def list_deleted_chapters(self, project_id: str) -> list[dict[str, Any]]:
+        """回收站列表（K-3）。按删除时间倒序。"""
+        if self._projects.get(project_id) is None:
+            raise ProjectNotFoundError(f"项目 {project_id} 不存在。")
+        return self._state.list_deleted_chapters(project_id)
+
     def list_chapter_versions(self, chapter_id: str) -> list[ChapterVersionView]:
         """章节历史版本（规格 26.2 `GET /api/chapters/{id}/versions`）。"""
         if self._chapters.get(chapter_id) is None:
@@ -361,6 +403,286 @@ class ProjectService:
             )
             for row in self._chapters.list_versions(chapter_id)
         ]
+
+    # ========================================================================
+    # 章节目标清单（迁移 014）
+    # ========================================================================
+
+    def get_chapter_goal(self, chapter_id: str) -> ChapterGoalView:
+        """章节目标全貌：自由文本 + 勾选清单。"""
+        chapter = self._chapters.get(chapter_id)
+        if chapter is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+
+        goal_text = chapter["chapter_goal"] or None
+        items = [self._to_goal_item(row) for row in self._chapters.list_goal_items(chapter_id)]
+        done = sum(1 for item in items if item.done)
+
+        # 空态要说清是哪一种空：没填过，与填了自由文本但还没拆成条目，
+        # 对用户是两个不同的下一步。
+        if not items and goal_text is None:
+            message = "这一章还没有目标。写下要发生什么、要推进哪条线、要留下什么钩子。"
+        elif not items:
+            message = "这一章的目标是一段文字，还没有可勾选的条目。"
+        elif done == len(items):
+            message = f"{len(items)} 条目标全部勾完。"
+        else:
+            message = f"{len(items)} 条目标，已勾 {done} 条。"
+
+        return ChapterGoalView(
+            chapter_id=chapter_id,
+            goal_text=goal_text,
+            items=items,
+            done_count=done,
+            total_count=len(items),
+            can_split_text=goal_text is not None and not items,
+            message=message,
+        )
+
+    def add_goal_item(self, chapter_id: str, request: Any) -> ChapterGoalView:
+        if self._chapters.get(chapter_id) is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        try:
+            self._state.add_goal_item(chapter_id, request.text)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+        return self.get_chapter_goal(chapter_id)
+
+    def update_goal_item(self, item_id: str, request: Any) -> ChapterGoalView:
+        row = self._chapters.get_goal_item(item_id)
+        if row is None:
+            raise ProjectNotFoundError(f"目标 {item_id} 不存在。")
+        try:
+            self._state.update_goal_item(
+                item_id, text=request.text, done=request.done, position=request.position,
+            )
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+        return self.get_chapter_goal(str(row["chapter_id"]))
+
+    def delete_goal_item(self, item_id: str) -> ChapterGoalView:
+        row = self._chapters.get_goal_item(item_id)
+        if row is None:
+            raise ProjectNotFoundError(f"目标 {item_id} 不存在。")
+        chapter_id = str(row["chapter_id"])
+        try:
+            self._state.delete_goal_item(item_id)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+        return self.get_chapter_goal(chapter_id)
+
+    def split_goal_text_into_items(self, chapter_id: str) -> ChapterGoalView:
+        """把自由文本目标按行拆成清单项。**由用户显式触发**。
+
+        不在读取时自动做：把一段散文静默切成条目会产出一堆读不通的项，
+        用户看到的是「系统把我写的东西弄乱了」（迁移 014 文件头）。
+
+        已有条目时拒绝：那说明用户已经在用清单了，再拆一次会产生重复项。
+
+        `chapter_goal` 保留不动。拆得不满意时删掉条目即可回到原状——
+        如果顺手清掉原文，用户就没有退路了。
+        """
+        chapter = self._chapters.get(chapter_id)
+        if chapter is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        if self._chapters.list_goal_items(chapter_id):
+            raise ProjectServiceError(
+                "这一章已经有目标条目了。拆分只在还没有条目时可用，"
+                "否则会产生重复项。"
+            )
+
+        text = chapter["chapter_goal"] or ""
+        # 逐行拆，顺带剥掉常见的列表符号：用户手写清单时多半会带上它们，
+        # 留着会让每一条前面多一个「- 」。
+        lines = [
+            stripped.lstrip("-*•·").lstrip("0123456789.、) ").strip()
+            for line in text.split("\n")
+            if (stripped := line.strip())
+        ]
+        lines = [line for line in lines if line]
+        if not lines:
+            raise ProjectServiceError("这一章的目标文本是空的，没有可拆的内容。")
+
+        try:
+            for line in lines:
+                self._state.add_goal_item(chapter_id, line)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+        return self.get_chapter_goal(chapter_id)
+
+    @staticmethod
+    def _to_goal_item(row: dict[str, Any]) -> GoalItemView:
+        return GoalItemView(
+            item_id=row["item_id"],
+            chapter_id=row["chapter_id"],
+            position=int(row["position"]),
+            text=row["text"],
+            done=bool(row["done"]),
+            done_at=(
+                datetime.fromisoformat(row["done_at"]) if row["done_at"] else None
+            ),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def get_chapter_version(
+        self, chapter_id: str, version_id: str
+    ) -> ChapterVersionDetailView:
+        """单条历史版本，含完整正文。
+
+        必须校验这条版本确实属于该章节：只按 version_id 查会让任意章节的
+        URL 都能取到任意版本的正文，而版本号在章节内才唯一——
+        用户看到「第 3 版」却拿到别章的内容，比报错难查得多。
+        """
+        if self._chapters.get(chapter_id) is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        row = self._chapters.get_version(version_id)
+        if row is None or row["chapter_id"] != chapter_id:
+            raise ProjectNotFoundError(
+                f"版本 {version_id} 不存在，或不属于章节 {chapter_id}。"
+            )
+        return ChapterVersionDetailView(
+            version_id=row["version_id"],
+            chapter_id=row["chapter_id"],
+            version_number=row["version_number"],
+            word_count=row["word_count"],
+            source=row["source"],
+            source_detail=row["source_detail"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            content=row["content"] or "",
+        )
+
+    def restore_chapter_version(
+        self, chapter_id: str, version_id: str
+    ) -> ChapterRestoreView:
+        """回滚到某个历史版本（规格 30.5：重写正文前必须先确认）。
+
+        两步，顺序不能颠倒：
+
+        1. 把当前编辑器内容留成一条版本快照。正常写作时内容全在
+           `draft_content`，而草稿不产生版本，所以不留快照就会把用户尚未
+           成为版本的全部草稿抹掉且无从恢复。
+        2. 把目标版本内容写进 `draft_content`。
+
+        **不动 `content`**：已提交章节的正文是 Canon，覆盖它等于绕过 Canon
+        变更确认流程（最高原则 11、12）。回滚后的内容在草稿里，用户继续改，
+        定稿仍走正常的正文保存与提交。
+        """
+        chapter = self._chapters.get(chapter_id)
+        if chapter is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        target = self.get_chapter_version(chapter_id, version_id)
+
+        # 编辑器显示的是草稿优先，回滚要覆盖的也是它。
+        #
+        # 必须用 `is None` 而不是 `or`：草稿是**空串**与草稿**不存在**是两件事。
+        # 前端读章节用的是 `draft_content ?? content`（空串保留），这里若用 `or`
+        # 就会在用户清空全章后回退到正文，于是判成「与目标版本完全相同」，
+        # 而编辑器里明明是空的——两边口径必须一致。
+        current = (
+            chapter["draft_content"]
+            if chapter["draft_content"] is not None
+            else (chapter["content"] or "")
+        )
+
+        if current == target.content:
+            return ChapterRestoreView(
+                chapter_id=chapter_id,
+                restored_from_version_number=target.version_number,
+                snapshot_version_number=None,
+                snapshot_skipped_reason="当前内容与该版本完全相同，没有可回滚的差异。",
+                content=target.content,
+                word_count=count_chinese_words(target.content),
+                message=f"当前内容与第 {target.version_number} 版完全相同，未做改动。",
+            )
+
+        snapshot_number: int | None = None
+        skipped_reason: str | None = None
+        if current == "":
+            skipped_reason = "回滚前没有内容，无需留存快照。"
+        else:
+            existing = self._chapters.find_version_number_by_content(chapter_id, current)
+            if existing is not None:
+                # 连续回滚两次时，「当前内容」正是上一次取回的那一版，
+                # 再留一条就是纯重复记录。
+                skipped_reason = f"回滚前的内容已存为第 {existing} 版，未重复留存。"
+            else:
+                snapshot_number = self._state.snapshot_chapter_text_as_version(
+                    chapter_id, current,
+                    source_detail=f"回滚到第 {target.version_number} 版之前的内容",
+                )
+
+        try:
+            self._state.save_chapter_draft(chapter_id, target.content)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+
+        kept = (
+            f"回滚前的内容已存为第 {snapshot_number} 版，可以再回滚回去。"
+            if snapshot_number is not None
+            else skipped_reason or ""
+        )
+        return ChapterRestoreView(
+            chapter_id=chapter_id,
+            restored_from_version_number=target.version_number,
+            snapshot_version_number=snapshot_number,
+            snapshot_skipped_reason=skipped_reason,
+            content=target.content,
+            word_count=count_chinese_words(target.content),
+            # 说清「取回了什么」与「原来的东西去哪了」。只说前一半，
+            # 用户会以为自己刚写的几千字没了。
+            message=(
+                f"已把第 {target.version_number} 版的内容放进草稿。{kept}"
+                "正式正文未改动，定稿仍需保存正文或走提交流程。"
+            ),
+        )
+
+    def diff_chapter_versions(
+        self, chapter_id: str, request: Any
+    ) -> ChapterDiffView:
+        """两版正文比对（规格 25.1「所有 AI 修改先显示 diff」）。
+
+        diff 是确定性任务，用普通代码算，不做成 Agent（规格 7.5）。
+        算法与取舍见 `services/text_diff.py`。
+        """
+        chapter = self._chapters.get(chapter_id)
+        if chapter is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+
+        left_text = self._diff_side_text(chapter_id, chapter, request.left)
+        right_text = self._diff_side_text(chapter_id, chapter, request.right)
+        result = diff_text(left_text, right_text)
+
+        return ChapterDiffView(
+            chapter_id=chapter_id,
+            left=request.left,
+            right=request.right,
+            left_word_count=count_chinese_words(left_text),
+            right_word_count=count_chinese_words(right_text),
+            lines=[DiffLineView.model_validate(line.as_dict()) for line in result.lines],
+            lines_added=result.lines_added,
+            lines_removed=result.lines_removed,
+            lines_changed=result.lines_changed,
+            chars_inserted=result.chars_inserted,
+            chars_deleted=result.chars_deleted,
+            identical=result.identical,
+        )
+
+    def _diff_side_text(
+        self, chapter_id: str, chapter: dict[str, Any], side: DiffSideRef
+    ) -> str:
+        """取比对一侧的正文。
+
+        草稿为空时**不回退到正式正文**。回退会让「草稿还没写」显示成
+        「草稿与正文完全相同」——那是两件完全不同的事，而后者会让用户
+        以为自己已经把改动同步过去了（规格最高原则 13：草稿不是事实）。
+        """
+        if side.kind is DiffSideKind.VERSION:
+            assert side.version_id is not None  # DiffSideRef 的校验器已保证
+            return self.get_chapter_version(chapter_id, side.version_id).content
+        if side.kind is DiffSideKind.DRAFT:
+            return chapter["draft_content"] or ""
+        return chapter["content"] or ""
 
     def count_words(self, text: str) -> int:
         """中文字数统计（规格 29.3）。

@@ -88,11 +88,19 @@ def create_provider(client: TestClient, **overrides) -> dict:
 def create_model(client: TestClient, provider_id: str, **overrides) -> dict:
     payload = {
         "provider_id": provider_id,
-        "model_name": FAKE_MODEL,
+        # 迁移 013：wire_model_id 是必填的唯一真相，model_name 已降级为
+        # 它的历史副本。两者必须同值，服务端会校验。
+        "wire_model_id": FAKE_MODEL,
         "context_window": 200_000,
         "supports_structured": True,
         "supports_streaming": True,
     }
+    # 调用方习惯用 model_name 指定模型。013 之后两者必须同值，
+    # 所以这里把 model_name override 同步成 wire_model_id，
+    # 免得每个调用点都写两遍同一个值。
+    if "model_name" in overrides and "wire_model_id" not in overrides:
+        overrides["wire_model_id"] = overrides.pop("model_name")
+
     payload.update(overrides)
     response = client.post("/api/models", json=payload)
     assert response.status_code == 201, response.text
@@ -198,6 +206,21 @@ class TestProviderCrud:
     def test_base_url_normalized_on_create(self, client: TestClient, given: str) -> None:
         """规格 25.1.1 第 1、3 条：写入前规范化，保存后回读校验。"""
         body = create_provider(client, base_url=given)
+        assert body["base_url"] == FAKE_BASE
+
+    @pytest.mark.parametrize(
+        "given",
+        [
+            f"{FAKE_BASE}/v1/chat/completions",
+            f"{FAKE_BASE}/v1/chat/completions/",
+            f"{FAKE_BASE}/v1/messages",
+        ],
+    )
+    def test_base_url_with_endpoint_path_is_normalized_not_appended(
+        self, client: TestClient, given: str
+    ) -> None:
+        """用户粘贴了完整端点路径时，规范化掉，不允许二次拼接。"""
+        body = create_provider(client, base_url=given, provider_type="openai_compatible")
         assert body["base_url"] == FAKE_BASE
 
     def test_base_url_normalized_on_update(self, client: TestClient) -> None:
@@ -324,7 +347,7 @@ class TestModelConfigApi:
     def test_unknown_provider_rejected(self, client: TestClient) -> None:
         response = client.post(
             "/api/models",
-            json={"provider_id": "no-such", "model_name": FAKE_MODEL, "context_window": 1000},
+            json={"provider_id": "no-such", "wire_model_id": FAKE_MODEL, "context_window": 1000},
         )
         assert response.status_code == 400
         assert "不存在" in response.json()["detail"]["message"]
@@ -390,6 +413,63 @@ class TestBindings:
             "/api/capability-bindings/not_a_real_slot", json={"model_config_id": None}
         )
         assert response.status_code == 422
+
+    def test_embedding_slot_refuses_chat_model_on_both_write_paths(
+        self, client: TestClient
+    ) -> None:
+        """两个入口对同一个模型必须给同一个答案。
+
+        `capability_bindings` 有两个写入口：通用槽位端点（「任务分配」页的九个
+        下拉走它）与 `/api/memory/embedding`（记忆系统页，还要管向量索引）。
+        后者一直拒绝没勾「支持 embedding」的模型，前者原先只检查模型存在——
+        于是同一个聊天模型走一个页面被拒、走另一个页面能绑上。
+
+        这个洞的症状是延迟的：解析得出来（模型存在且启用），要到请求打到上游
+        才发现端点不对，或者更糟——检索悄悄什么都找不到。所以两条路都要拦。
+        """
+        provider = create_provider(client)
+        chat_only = create_model(
+            client, provider["provider_id"],
+            wire_model_id="fake-model-chat-only", supports_embedding=False,
+        )
+        assert chat_only["supports_embedding"] is False
+        model_id = chat_only["model_config_id"]
+
+        via_memory = client.put("/api/memory/embedding", json={"model_config_id": model_id})
+        via_slot = client.put(
+            "/api/capability-bindings/embedding", json={"model_config_id": model_id}
+        )
+
+        # 两个都必须拒绝。状态码不同是既有约定（memory 用 409，通用端点用 400），
+        # 但都是 4xx，且理由那句话必须一致——同一件事说两句不同的话，
+        # 用户会以为是两种不同的问题。
+        assert via_memory.status_code == 409, via_memory.text
+        assert via_slot.status_code == 400, via_slot.text
+        for response in (via_memory, via_slot):
+            assert "没有勾选「支持 embedding」" in response.json()["detail"]["message"]
+
+        # 而且真的没写进去：拒绝之后槽位仍然是未绑定。
+        bindings = {row["capability_slot"]: row for row in client.get("/api/capability-bindings").json()}
+        assert bindings["embedding"]["model_config_id"] is None
+
+    def test_embedding_slot_accepts_a_real_embedding_model(self, client: TestClient) -> None:
+        """反向锁：这道闸不能把合法的 embedding 模型也拦掉。
+
+        少了这一条，把校验写成「embedding 槽位一律拒绝」也能让上面那条通过。
+        """
+        provider = create_provider(client)
+        embedder = create_model(
+            client, provider["provider_id"],
+            wire_model_id="fake-model-embedder",
+            supports_embedding=True, embedding_dimensions=1024,
+        )
+
+        response = client.put(
+            "/api/capability-bindings/embedding",
+            json={"model_config_id": embedder["model_config_id"]},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["bound"] is True
 
     def test_agent_binding_overrides_slot(self, client: TestClient) -> None:
         provider = create_provider(client)
@@ -543,11 +623,136 @@ class TestConnectionTestEndpoint:
 
     def test_requires_api_key(self, client: TestClient) -> None:
         provider = create_provider(client, api_key=None)
-        create_model(client, provider["provider_id"])
+        model = create_model(client, provider["provider_id"])
 
-        response = client.post(f"/api/providers/{provider['provider_id']}/test")
+        # 必须显式指定测哪个模型（见 test_model_config_id_is_required）。
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test"
+            f"?model_config_id={model['model_config_id']}"
+        )
         assert response.status_code == 400
         assert "API Key" in response.json()["detail"]["message"]
+
+    def test_model_config_id_is_required(self, client: TestClient) -> None:
+        """连接测试必须显式指定模型配置。
+
+        原先缺省时会「取该 Provider 下第一个启用的模型」，而前端从不传这个
+        参数 —— 于是用户不知道测的是哪个模型。一个 Key 下配了多个模型时，
+        「测试通过」根本不代表他要用的那个模型可用。这是本项目 503 误诊
+        链条的一环，所以改成必填。
+        """
+        provider = create_provider(client)
+        create_model(client, provider["provider_id"])
+        create_model(client, provider["provider_id"], model_name="fake-model-two")
+
+        response = client.post(f"/api/providers/{provider['provider_id']}/test")
+
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert detail["error"] == "model_config_id_required"
+        # 文案要说清「为什么必须指定」，而不是只说缺参数。
+        assert "2 个启用的模型" in detail["message"]
+
+    def test_accepts_json_body_instead_of_query_string(self, client: TestClient) -> None:
+        """参数可以走 JSON body。
+
+        安装态实测中，只带查询串、没有 body 的 POST 会在 WebView 层直接
+        `Failed to fetch`，而同一个 sidecar 上带 body 的 POST 一直正常。
+        统一成带 body 的形态是为了消掉这个差异面，所以 body 必须被接受。
+        """
+        client.app.state.http_transport = _mock_transport_ok()
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            json={"model_config_id": model["model_config_id"]},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["model_config_id"] == model["model_config_id"]
+        assert body["success"] is True, body
+
+    def test_body_takes_precedence_over_query_string(self, client: TestClient) -> None:
+        client.app.state.http_transport = _mock_transport_ok()
+        provider = create_provider(client)
+        first = create_model(client, provider["provider_id"])
+        second = create_model(client, provider["provider_id"], model_name="fake-model-two")
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test"
+            f"?model_config_id={first['model_config_id']}",
+            json={"model_config_id": second["model_config_id"]},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["model_config_id"] == second["model_config_id"]
+
+    def test_wire_model_id_works_without_saved_config(self, client: TestClient) -> None:
+        """给 wire_model_id 就能测，不要求先保存模型配置。
+
+        原先只接受 `model_config_id`，意味着用户必须先把一条还没验证过的配置
+        写进库里才能测它 —— 顺序是反的。成熟客户端的流程是
+        「拉列表 → 选一个 → 立刻验证 → 确认能用再留下」。
+        """
+        client.app.state.http_transport = _mock_transport_ok()
+        provider = create_provider(client)
+        # 故意不建任何模型配置。
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            json={"wire_model_id": FAKE_MODEL},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        # 没有保存配置，所以结果里的 model_config_id 为空。
+        assert body["model_config_id"] is None
+        assert body["success"] is True, body
+
+    def test_wire_model_id_takes_precedence(self, client: TestClient) -> None:
+        """两者都给时以 wire_model_id 为准，且不需要它属于任何已存配置。"""
+        client.app.state.http_transport = _mock_transport_ok()
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            json={
+                "model_config_id": model["model_config_id"],
+                "wire_model_id": FAKE_MODEL,
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["success"] is True
+
+    def test_neither_target_given_explains_both_options(self, client: TestClient) -> None:
+        """一个模型配置都没有时，错误文案要给出两条出路。"""
+        provider = create_provider(client)
+        response = client.post(f"/api/providers/{provider['provider_id']}/test", json={})
+
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert detail["error"] == "no_model_config"
+        assert "wire_model_id" in detail["message"]
+
+    def test_model_config_must_belong_to_provider(self, client: TestClient) -> None:
+        """不能拿别的 Provider 的模型配置来测这个 Provider。
+
+        否则会测出一个与被测 Provider 无关的结果，写进 model_test_results
+        后还会污染 readiness 的判断。
+        """
+        provider_a = create_provider(client, display_name="站点甲")
+        provider_b = create_provider(client, display_name="站点乙")
+        model_b = create_model(client, provider_b["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider_a['provider_id']}/test"
+            f"?model_config_id={model_b['model_config_id']}"
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["error"] == "model_config_provider_mismatch"
 
     def test_missing_provider_404(self, client: TestClient) -> None:
         assert client.post("/api/providers/no-such/test").status_code == 404
@@ -572,7 +777,7 @@ class TestConnectionTestEndpoint:
         body = response.json()
         assert body["success"] is True
         assert body["latency_ms"] is not None
-        assert body["request_url"] == f"{FAKE_BASE}/v1/messages"
+        assert body["request_url"] == "/v1/messages"
         assert "连接成功" in body["message"]
 
     def test_success_recorded_and_clears_readiness_issue(self, client: TestClient) -> None:
@@ -616,7 +821,7 @@ class TestConnectionTestEndpoint:
         assert body["success"] is False
         assert body["http_status"] == 404
         assert body["error_type"] == "not_found"
-        assert body["request_url"] == f"{FAKE_BASE}/v1/messages"
+        assert body["request_url"] == "/v1/messages"
         # 失败原因必须是中文，且提示 /v1 问题（规格 23.1、25.1.1）
         assert any("一" <= ch <= "鿿" for ch in body["message"])
         assert "/v1" in body["message"]
@@ -671,6 +876,82 @@ class TestConnectionTestEndpoint:
 
         body = client.get("/api/readiness").json()
         assert any("连接测试失败" in issue for issue in body["provider_issues"])
+
+    def test_upstream_400_is_reported_as_test_result_not_endpoint_400(
+        self, client: TestClient
+    ) -> None:
+        """上游 400 必须走「测试结果」通道，与配置校验 400 区分开。
+
+        端点自身返回 200，body 里携带可安全展示的 detail：
+        HTTP 状态码、脱敏错误类型、协议路径类型。
+        """
+        client.app.state.http_transport = _mock_transport_status(
+            400, {"error": {"message": "unsupported parameter: response_format"}}
+        )
+
+        provider = create_provider(
+            client, provider_type="openai_compatible", display_name="OpenAI 兼容中转站"
+        )
+        model = create_model(client, provider["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+        assert response.status_code == 200
+
+        body = response.json()
+        assert body["success"] is False
+        assert body["http_status"] == 400
+        assert body["error_type"] == "invalid_request"
+        assert body["protocol"] == "chat/completions"
+        assert body["request_url"] == "/v1/chat/completions"
+        assert "unsupported parameter: response_format" in body["message"]
+        assert FAKE_KEY not in response.text
+
+    def test_config_validation_400_differs_from_upstream_400(
+        self, client: TestClient
+    ) -> None:
+        """本地配置校验才返回端点级 HTTP 400，且带结构化 detail。"""
+        provider = create_provider(client, provider_type="openai_compatible")
+
+        response = client.post(f"/api/providers/{provider['provider_id']}/test")
+        assert response.status_code == 400
+
+        detail = response.json()["detail"]
+        assert detail["error"] == "no_model_config"
+        assert "模型配置" in detail["message"]
+
+    def test_error_response_and_audit_row_never_contain_key_or_host(
+        self, client: TestClient
+    ) -> None:
+        """错误响应与落库审计都不得含明文 Key；对外只暴露协议路径。"""
+        client.app.state.http_transport = _mock_transport_status(
+            400, {"error": {"message": f"Authorization: Bearer {FAKE_KEY} rejected"}}
+        )
+
+        provider = create_provider(client, provider_type="openai_compatible")
+        model = create_model(client, provider["provider_id"])
+
+        response = client.post(
+            f"/api/providers/{provider['provider_id']}/test",
+            params={"model_config_id": model["model_config_id"]},
+        )
+        body = response.json()
+
+        assert FAKE_KEY not in response.text
+        assert "Bearer" not in body["message"]
+        assert body["request_url"] == "/v1/chat/completions"
+        assert "provider.example.com" not in response.text
+
+        db = client.app.state.db
+        row = db.query_one(
+            "SELECT * FROM model_test_results ORDER BY tested_at DESC LIMIT 1"
+        )
+        for value in dict(row).values():
+            if isinstance(value, str):
+                assert FAKE_KEY not in value
+                assert "Bearer" not in value
 
     def test_temporary_key_used_when_provider_has_none(self, client: TestClient) -> None:
         """用户填了 Key 但还没保存就点连接测试。
@@ -759,3 +1040,5 @@ class TestLoggingRedaction:
         assert FAKE_KEY not in combined
         # 但尾 4 位是允许出现的
         assert FAKE_KEY_TAIL in combined or not combined
+
+

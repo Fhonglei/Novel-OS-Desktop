@@ -1,0 +1,13 @@
+# 设定整理 Agent 的 prompt 元数据（规格 28.1）。
+#
+# temperature_hint 必须与 003_seed_agents.sql 里 agents.temperature 一致。
+agent_id: setting_structurer
+current_version: v1
+versions:
+  - version: v1
+    created_at: "2026-08-13"
+    note: 首个版本。自然语言转 SettingProposal，抽不到的进 open_questions（规格 5.2）。
+# 输出 SettingProposal，必须是结构化 JSON（规格 17 章）。
+requires_json_output: true
+# 抽取任务需要一点灵活度来断句归类，但不能高到开始编内容。
+temperature_hint: 0.3

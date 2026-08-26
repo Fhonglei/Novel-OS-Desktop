@@ -240,7 +240,7 @@ def _search_via_like(
 
     sql = f"""
         SELECT c.chapter_id, c.project_id, c.chapter_number, c.title, c.content
-        FROM chapters AS c
+        FROM active_chapters AS c
         WHERE {' AND '.join(conditions)}
         ORDER BY c.project_id, c.chapter_number
         LIMIT ?

@@ -144,19 +144,48 @@ class ProviderConfig(BaseModel):
         return self.api_key_ref is not None
 
 
+class DiscoveredFrom(str, Enum):
+    """这条模型配置的 wire ID 是怎么来的（迁移 013）。
+
+    手填的更容易出错——一次真实故障就是用户把显示名手填进了 wire ID 位置。
+    UI 可据此对手填项给出提示。
+    """
+
+    MANUAL = "manual"
+    PROVIDER_LISTING = "provider_listing"
+
+
 class ModelConfig(BaseModel):
     """一个模型配置。
 
     字段对应规格第 3 章「用户必须自己配置」的清单。
-    `model_name` 由用户填写，代码中不得出现任何真实模型名
-    （规格最高原则 15）。
+    模型 ID 由用户配置，代码中不得出现任何真实模型名（规格最高原则 15）。
+
+    ## 三个名字字段的职责（迁移 013 之后）
+
+    | 字段 | 职责 |
+    | --- | --- |
+    | `wire_model_id` | **发给上游的精确 model ID**，原样进请求体。唯一真相 |
+    | `display_name` | 仅供 UI 展示，永不参与请求 |
+    | `model_name` | **历史字段**，与 `wire_model_id` 同值，勿在新代码中使用 |
+
+    `model_name` 在 001 迁移里是唯一的模型标识字段，同时承担了 wire ID
+    与展示名两种职责，而 UI 让用户手输它——用户填了显示名，中转站按字面值
+    找不到渠道，返回 503。013 把 wire ID 拆到 `model_config_identity` 副表，
+    `model_name` 就地降级。它仍然双写同值是为了兼容既有数据与查询，
+    有一条测试断言两者恒等。
     """
 
     model_config = _BASE
 
     model_config_id: str
     provider_id: str
+    #: 历史字段，与 `wire_model_id` 同值。新代码请用 `wire_model_id`。
     model_name: str
+    #: 发给上游的精确 model ID（迁移 013）。请求体里的 model 字段用它。
+    wire_model_id: str
+    #: wire ID 的来源。手填 or 从上游模型列表选取。
+    discovered_from: DiscoveredFrom = DiscoveredFrom.MANUAL
     display_name: str | None = None
     context_window: int = Field(gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
@@ -182,7 +211,10 @@ class ResolvedModel(BaseModel):
     model_config = _BASE
 
     model_config_id: str
+    #: 历史字段，与 `wire_model_id` 同值。构造上游请求请用 `wire_model_id`。
     model_name: str
+    #: 发给上游的精确 model ID（迁移 013）。这是 Provider 唯一该读的字段。
+    wire_model_id: str
     provider_id: str
     provider_type: ProviderType
     base_url: str
@@ -302,6 +334,8 @@ class ConnectionTestResult(BaseModel):
     request_url: str | None = None
     http_status: int | None = None
     error_type: str | None = None
+    #: 本次测试采用的上游协议与最终路径类型，不含主机或查询参数。
+    protocol: str | None = None
     #: 面向用户的中文错误说明。
     message: str
     tested_at: datetime
@@ -310,6 +344,36 @@ class ConnectionTestResult(BaseModel):
 # ============================================================================
 # API 请求体（规格 26.1）
 # ============================================================================
+
+
+class ConnectionTestRequest(BaseModel):
+    """连接测试的请求体（`POST /api/providers/{id}/test`）。
+
+    ## 为什么允许直接给 wire_model_id
+
+    成熟客户端验证一个模型的流程是：填 URL 与 Key → 拉模型列表 → 选一个 →
+    立刻发一次最小请求确认能用。**中间没有「先保存」这一步**。
+
+    原先这个端点只接受 `model_config_id`，意味着用户必须先把一条还没验证过
+    的配置写进库里才能测它。顺序是反的：应该先确认能用，再决定要不要留。
+
+    所以两种都支持，`wire_model_id` 走「不保存也能测」的路径。
+
+    ## 为什么放在 body 而不只是查询参数
+
+    查询参数保留兼容，但 body 是首选形态。只带查询串、没有 body 的 POST 是
+    安装态里唯一一种失败的调用形状，而带 body 的同类调用一直是好的；
+    统一成同一种形状能消掉这个差异面。
+    """
+
+    model_config = _BASE
+
+    #: 测一条已保存的模型配置。
+    model_config_id: str | None = None
+    #: 直接测一个模型 ID，不要求先保存配置。与上者二选一，本字段优先。
+    wire_model_id: str | None = None
+    #: 临时明文 Key：用户填了但还没保存就想测。不落库、不进日志。
+    api_key: str | None = None
 
 
 class ProviderCreateRequest(BaseModel):
@@ -364,13 +428,23 @@ class ProviderUpdateRequest(BaseModel):
 
 
 class ModelConfigCreateRequest(BaseModel):
-    """新增模型配置（规格 26.1 `POST /api/models`）。"""
+    """新增模型配置（规格 26.1 `POST /api/models`）。
+
+    `wire_model_id` 必填且是唯一真相。`model_name` 保留为可选是为了兼容
+    既有调用方，缺省时等于 `wire_model_id`——不允许两者给不同的值。
+    """
 
     model_config = _BASE
 
     provider_id: str
-    model_name: str = Field(min_length=1, max_length=200)
+    #: 发给上游的精确 model ID。填错（例如填了人类可读的显示名）会让上游
+    #: 返回 503「找不到渠道」，这是本项目踩过的真实故障。
+    wire_model_id: str = Field(min_length=1, max_length=200)
+    #: 历史字段。缺省等于 wire_model_id；给了就必须与之相同。
+    model_name: str | None = Field(default=None, min_length=1, max_length=200)
+    #: 仅供 UI 展示。缺省等于 wire_model_id。
     display_name: str | None = None
+    discovered_from: DiscoveredFrom = DiscoveredFrom.MANUAL
     context_window: int = Field(gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
     supports_structured: bool = False
@@ -380,6 +454,94 @@ class ModelConfigCreateRequest(BaseModel):
     price_input_per_1m: float | None = Field(default=None, ge=0)
     price_output_per_1m: float | None = Field(default=None, ge=0)
     enabled: bool = True
+
+    @field_validator("model_name")
+    @classmethod
+    def reject_blank_model_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+    def resolved_names(self) -> tuple[str, str, str]:
+        """(wire_model_id, model_name, display_name) 三者的最终取值。
+
+        Raises:
+            ValueError: 显式给了 `model_name` 但与 `wire_model_id` 不同。
+                两者必须同值——一列一个值会让「发给上游的到底是哪个」
+                重新变成没有唯一答案的问题，那正是 013 要消除的状态。
+        """
+        wire = self.wire_model_id.strip()
+        if self.model_name is not None and self.model_name != wire:
+            raise ValueError(
+                f"model_name（{self.model_name}）必须与 wire_model_id（{wire}）相同。"
+                "model_name 是历史字段，已降级为 wire_model_id 的副本，"
+                "请只填 wire_model_id。"
+            )
+        display = (self.display_name or "").strip() or wire
+        return wire, wire, display
+
+
+class ModelConfigUpdateRequest(BaseModel):
+    """改模型配置（`PATCH /api/models/{id}`）。
+
+    全部字段可选，只传要改的。「一个 Key 下多个模型独立启停」靠这个端点的
+    `enabled` 实现——013 之前没有任何改/删模型配置的路由。
+    """
+
+    model_config = _BASE
+
+    #: 改 wire ID 会同步改 model_name（两者恒等）。
+    wire_model_id: str | None = Field(default=None, min_length=1, max_length=200)
+    display_name: str | None = None
+    discovered_from: DiscoveredFrom | None = None
+    context_window: int | None = Field(default=None, gt=0)
+    max_output_tokens: int | None = Field(default=None, gt=0)
+    supports_structured: bool | None = None
+    supports_streaming: bool | None = None
+    supports_embedding: bool | None = None
+    embedding_dimensions: int | None = Field(default=None, gt=0)
+    price_input_per_1m: float | None = Field(default=None, ge=0)
+    price_output_per_1m: float | None = Field(default=None, ge=0)
+    enabled: bool | None = None
+
+
+class DiscoveredModel(BaseModel):
+    """上游模型列表里的一项（`POST /api/providers/{id}/models/discover`）。
+
+    这是**上游真实存在的 model id**，与用户手填的显示名不是一回事。
+    """
+
+    model_config = _BASE
+
+    wire_model_id: str
+    owned_by: str | None = None
+    #: 上游返回的原始顺序。UI 按此排序，与用户在其他客户端看到的次序一致。
+    raw_index: int
+    #: 该 wire ID 是否已经在本 Provider 下建过模型配置，UI 据此去重。
+    already_configured: bool = False
+
+
+class ModelDiscoveryResult(BaseModel):
+    """模型发现的结果。
+
+    失败时也返回 200 + `success=false`，与连接测试同一套呈现方式：
+    前端要展示失败原因，而不是拿到一个 500。拉取失败不阻断手动输入通道
+    （用户仍可手填 wire ID），但必须给出中文原因。
+    """
+
+    model_config = _BASE
+
+    success: bool
+    provider_id: str
+    models: list[DiscoveredModel] = Field(default_factory=list)
+    #: 实际请求路径，不含主机与查询参数。失败时尤其重要。
+    request_url: str | None = None
+    http_status: int | None = None
+    error_type: str | None = None
+    protocol: str | None = None
+    #: 面向用户的中文说明（规格 23.1）。
+    message: str
+    fetched_at: datetime
 
 
 class CapabilityBindingRequest(BaseModel):
@@ -451,3 +613,68 @@ class ProviderView(BaseModel):
             last_test_success=last_test_success,
             last_tested_at=last_tested_at,
         )
+
+
+# ============================================================================
+# 能力槽位的备用候选（迁移 015）
+# ============================================================================
+
+
+class FallbackCandidateView(BaseModel):
+    """一个备用候选。
+
+    ## 这不是降级链的一环
+
+    候选**不参与模型解析**。`ModelResolver` 刻意不做 fallback，理由是静默换
+    模型会让不同章节被不同模型写而用户不知情，几十章后表现为文风漂移且
+    极难追查。这些候选只在「主模型调用失败」时由界面弹出，用户点了才用。
+
+    所以这个契约里没有 `auto_switch` / `retry_automatically` 之类的字段——
+    有了它，下一步就会有人把它默认打开。
+    """
+
+    model_config = _BASE
+
+    fallback_id: str
+    capability_slot: CapabilitySlot
+    model_config_id: str
+    #: 发给上游的 wire model ID（迁移 013 的三层拆分，取自 model_config_identity）。
+    wire_model_id: str
+    display_name: str | None = None
+    provider_id: str
+    provider_display_name: str
+    #: 1 起，连续。由服务层归一化。
+    priority: int
+    #: 这条模型配置当前是否启用。停用的候选在闸门上不可选，但仍要显示出来——
+    #: 悄悄少一个选项会让用户以为自己没登记过。
+    enabled: bool
+    note: str | None = None
+
+
+class SlotFallbackView(BaseModel):
+    """一个槽位的备用配置全貌。"""
+
+    model_config = _BASE
+
+    capability_slot: CapabilitySlot
+    #: 主模型。未绑定时为 None——此时候选也无从谈起。
+    primary_model_config_id: str | None = None
+    primary_wire_model_id: str | None = None
+    candidates: list[FallbackCandidateView] = Field(default_factory=list)
+    #: 可用候选数（排除已停用的）。为 0 时闸门上没有可点的选项。
+    usable_count: int = 0
+    #: 面向用户的中文说明（规格 23.1）。
+    message: str
+
+
+class FallbackCreateRequest(BaseModel):
+    model_config = _BASE
+
+    model_config_id: str = Field(min_length=1, max_length=200)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class FallbackMoveRequest(BaseModel):
+    model_config = _BASE
+
+    priority: int = Field(ge=1)

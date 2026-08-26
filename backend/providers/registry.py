@@ -20,9 +20,8 @@ from typing import Any
 
 import httpx
 
-from providers.anthropic import AnthropicProvider
-from providers.base import ModelProvider, ProviderError, ProviderErrorType
-from providers.openai_compatible import OpenAICompatibleProvider
+from providers.base import ModelProvider
+from providers.litellm_provider import LiteLLMProvider
 from schemas.model_config import (
     IMPLEMENTED_PROVIDER_TYPES,
     ProviderType,
@@ -31,12 +30,6 @@ from schemas.model_config import (
 from services.secret_store import SecretStore
 
 logger = logging.getLogger("novel_os.providers.registry")
-
-#: 走 OpenAI Chat Completions 协议的类型。协议一致，共用适配器。
-_OPENAI_FAMILY = frozenset(
-    {ProviderType.OPENAI, ProviderType.OPENAI_COMPATIBLE, ProviderType.DEEPSEEK}
-)
-
 
 class UnsupportedProviderTypeError(RuntimeError):
     """选了尚未实现适配器的 Provider 类型。
@@ -146,27 +139,26 @@ def _instantiate(
     timeout_seconds: float,
     transport: httpx.AsyncBaseTransport | None,
 ) -> ModelProvider:
-    """按类型选适配器。"""
-    if provider_type is ProviderType.ANTHROPIC:
-        return AnthropicProvider(
-            base_url=base_url,
-            api_key=api_key,
-            timeout_seconds=timeout_seconds,
-            transport=transport,
-        )
+    """构造 Provider 实例。
 
-    if provider_type in _OPENAI_FAMILY:
-        return OpenAICompatibleProvider(
-            base_url=base_url,
-            api_key=api_key,
-            timeout_seconds=timeout_seconds,
-            transport=transport,
-            provider_type=provider_type.value,
-        )
+    全部类型都走 `LiteLLMProvider`：协议差异由 LiteLLM 消化，本项目只保留
+    错误分类、脱敏与 URL 记录。原先的 `anthropic.py` 与
+    `openai_compatible.py` 已删除。
 
-    # 上面两个分支已覆盖 IMPLEMENTED_PROVIDER_TYPES 的全部成员。
-    # 走到这里说明枚举加了新成员但忘了加分支。
-    raise UnsupportedProviderTypeError(provider_type)
+    仍然保留这一层而不是让调用方直接 new：类型白名单校验与「未实现类型给
+    明确中文提示」的语义（规格 23.1）挂在这里。
+    """
+    if provider_type not in IMPLEMENTED_PROVIDER_TYPES:
+        # local / custom 是规格里的预留项，枚举里有但没有协议映射。
+        raise UnsupportedProviderTypeError(provider_type)
+
+    return LiteLLMProvider(
+        provider_type=provider_type.value,
+        base_url=base_url,
+        api_key=api_key,
+        timeout_seconds=timeout_seconds,
+        transport=transport,
+    )
 
 
 async def run_connection_test(

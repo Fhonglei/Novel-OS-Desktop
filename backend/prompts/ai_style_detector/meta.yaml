@@ -1,0 +1,8 @@
+agent_id: ai_style_detector
+current_version: v1
+versions:
+  - version: v1
+    created_at: "2025-01-16"
+    note: "初始版本：规则层词表扫描（本地执行，不调用模型）"
+requires_json_output: true
+temperature_hint: 0.3

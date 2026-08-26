@@ -1,0 +1,16 @@
+# 意图分发 Agent 的 prompt 元数据（规格 28.1）。
+#
+# temperature_hint 必须与 003_seed_agents.sql 里 agents.temperature 一致，
+# 有测试从库里读出来逐个比对——两处给出不同建议温度不会让任何代码报错，
+# 只会让实际行为取决于哪一处被读到。
+agent_id: intent_dispatcher
+current_version: v1
+versions:
+  - version: v1
+    created_at: "2026-08-13"
+    note: 首个版本。16 个意图分类，unknown 强制反问（规格 4.5）。
+# 输出 IntentResult，必须是结构化 JSON（规格 17 章）。
+# agents.requires_structured_output = 1，有测试钉住两者一致。
+requires_json_output: true
+# 分类任务要稳定复现，温度取最低档。
+temperature_hint: 0.1

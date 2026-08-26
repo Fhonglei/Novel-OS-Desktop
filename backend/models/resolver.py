@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import Any
 
 from database.connection import Database
+from database.model_config_store import ModelConfigStore
 from schemas.model_config import (
     OPTIONAL_SLOTS,
     REQUIRED_SLOTS,
@@ -36,7 +37,6 @@ from schemas.model_config import (
     CapabilitySlot,
     CompatibilityWarning,
     ModelResolution,
-    ProviderType,
     ReadinessReport,
     ResolvedBy,
     ResolvedModel,
@@ -252,10 +252,53 @@ class ModelResolver:
         # 日志只记配置 id 与模型名，不记 Key（规格 19.3）。
         logger.debug(
             "Agent %s 解析到模型配置 %s（%s），来源 %s，警告 %s 条",
-            agent_id, resolved.model_config_id, resolved.model_name,
+            agent_id, resolved.model_config_id, resolved.wire_model_id,
             resolved_by.value, len(warnings),
         )
         return resolution
+
+    def resolve_capability_slot(self, slot: CapabilitySlot) -> ModelResolution:
+        """按能力槽位直接解析，不经 Agent。
+
+        ## 为什么需要这条路径
+
+        `embedding` 槽位没有对应的 Agent：向量化是确定性任务，规格 7.5 明令
+        禁止把确定性任务做成 Agent，所以第 27 章的 30 个 Agent 里没有它。
+        用 `resolve()` 就得先编一个假 agent_id，那会让 `agents` 表里出现一行
+        不是 Agent 的记录，也会让 `agent_runs` 的审计口径变脏。
+
+        与 `resolve()` 的区别只在**跳过第 1、2 级**（任务级覆盖与 Agent 绑定
+        都以 agent_id 为键，槽位维度上不存在），直接看第 3 级槽位绑定。
+        第 4 级同样是阻断：没有 fallback，不返回任何内置默认模型。
+
+        `agent_id` 在返回的 `ModelResolution` 里填 `f"slot:{slot.value}"`，
+        显式标明这不是一个 Agent。
+
+        Raises:
+            ModelNotBoundError: 该槽位没有绑定。
+        """
+        row = self._db.query_one(
+            "SELECT model_config_id FROM capability_bindings WHERE capability_slot = ?",
+            (slot.value,),
+        )
+        if row is None or row["model_config_id"] is None:
+            raise ModelNotBoundError(f"slot:{slot.value}", slot)
+
+        pseudo_agent_id = f"slot:{slot.value}"
+        resolved = self._load_resolved_model(
+            row["model_config_id"], pseudo_agent_id, ResolvedBy.CAPABILITY_SLOT
+        )
+
+        # 不做结构化 / 流式兼容性检查：那两项是 Agent 的输出契约要求
+        # （`agents.requires_structured_output` / `requires_streaming`），
+        # 槽位本身没有这类要求。embedding 模型既不输出 JSON 也不流式。
+        return ModelResolution(
+            agent_id=pseudo_agent_id,
+            capability_slot=slot,
+            resolved_model=resolved,
+            resolved_by=ResolvedBy.CAPABILITY_SLOT,
+            warnings=[],
+        )
 
     def _load_resolved_model(
         self, model_config_id: str, agent_id: str, resolved_by: ResolvedBy
@@ -268,39 +311,15 @@ class ModelResolver:
         `agent_id` 与 `resolved_by` 只用于构造错误信息，
         让用户知道是哪一级的绑定坏了。
         """
-        row = self._db.query_one(
-            """
-            SELECT mc.model_config_id, mc.model_name, mc.context_window,
-                   mc.max_output_tokens, mc.supports_structured, mc.supports_streaming,
-                   mc.supports_embedding, mc.embedding_dimensions,
-                   mc.price_input_per_1m, mc.price_output_per_1m,
-                   mp.provider_id, mp.provider_type, mp.base_url, mp.api_key_ref
-            FROM model_configs AS mc
-            JOIN model_providers AS mp ON mp.provider_id = mc.provider_id
-            WHERE mc.model_config_id = ? AND mc.enabled = 1 AND mp.enabled = 1
-            """,
-            (model_config_id,),
-        )
-        if row is None:
+        # 走 ModelConfigStore 而不是自己写 JOIN：迁移 013 之后读模型配置要联
+        # model_config_identity 副表取 wire_model_id，散在各处的 SQL 会漏。
+        # 投影与行转换成对收敛在 model_config_store 里。
+        resolved = ModelConfigStore(self._db).load_resolved_model(model_config_id)
+        if resolved is None:
             # 绑定指向的模型不存在或被禁用。这不是「找不到模型」，
             # 而是配置处于坏状态——必须让调用方知道，不能静默跳过。
             raise ModelBindingBrokenError(agent_id, model_config_id, resolved_by)
-        return ResolvedModel(
-            model_config_id=row["model_config_id"],
-            model_name=row["model_name"],
-            provider_id=row["provider_id"],
-            provider_type=ProviderType(row["provider_type"]),
-            base_url=row["base_url"],
-            api_key_ref=row["api_key_ref"],
-            context_window=row["context_window"],
-            max_output_tokens=row["max_output_tokens"],
-            supports_structured=bool(row["supports_structured"]),
-            supports_streaming=bool(row["supports_streaming"]),
-            supports_embedding=bool(row["supports_embedding"]),
-            embedding_dimensions=row["embedding_dimensions"],
-            price_input_per_1m=row["price_input_per_1m"],
-            price_output_per_1m=row["price_output_per_1m"],
-        )
+        return resolved
 
     # ========================================================================
     # 兼容性校验（规格 3.4）
@@ -327,7 +346,7 @@ class ModelResolver:
                 CompatibilityWarning(
                     kind="structured_output_unsupported",
                     message=(
-                        f"模型 {model.model_name} 未标记支持结构化输出，"
+                        f"模型 {model.wire_model_id} 未标记支持结构化输出，"
                         "但该 Agent 需要返回 JSON。可能出现 Schema 校验失败，"
                         "建议改用支持结构化输出的模型。"
                     ),
@@ -339,7 +358,7 @@ class ModelResolver:
                 CompatibilityWarning(
                     kind="streaming_unsupported",
                     message=(
-                        f"模型 {model.model_name} 未标记支持流式输出。"
+                        f"模型 {model.wire_model_id} 未标记支持流式输出。"
                         "创作模式仍可运行，但会禁用流式显示，需等全文生成完毕。"
                     ),
                 )
@@ -350,7 +369,7 @@ class ModelResolver:
                 CompatibilityWarning(
                     kind="context_window_small",
                     message=(
-                        f"模型 {model.model_name} 的上下文窗口 {model.context_window} "
+                        f"模型 {model.wire_model_id} 的上下文窗口 {model.context_window} "
                         f"小于本次任务预计需要的 {required_context_tokens}。"
                         "上下文将被裁剪，裁剪记录可在来源清单中查看。"
                     ),

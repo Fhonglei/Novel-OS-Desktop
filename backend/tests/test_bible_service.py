@@ -498,7 +498,7 @@ class TestRetrieval:
         make_character(service, project_id)
         summary = service.summarize_types(project_id)
 
-        assert len(summary) == 16
+        assert len(summary) == 17
         assert all(s.label for s in summary)
 
         characters = next(s for s in summary if s.asset_type is AssetType.CHARACTER)

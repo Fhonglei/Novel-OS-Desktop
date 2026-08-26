@@ -557,7 +557,7 @@ class TestSummaryAndConvenienceEndpoints:
         response = client.get(f"/api/projects/{project_id}/bible")
         assert response.status_code == 200
         body = response.json()
-        assert len(body) == 16
+        assert len(body) == 17
         assert all(item["label"] for item in body)
 
     def test_summary_counts_by_layer(self, client: TestClient, project_id: str) -> None:

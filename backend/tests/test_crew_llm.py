@@ -16,7 +16,7 @@ from crewai.llms.base_llm import BaseLLM
 from database.connection import Database
 from database.model_config_store import ModelConfigStore
 from models.resolver import ModelNotBoundError, ModelResolver
-from providers.anthropic import AnthropicProvider
+from providers.litellm_provider import LiteLLMProvider
 from providers.base import ProviderError, ProviderErrorType
 from providers.crew_llm import NovelOSCrewLLM, build_crew_llm
 from schemas.model_config import (
@@ -39,6 +39,11 @@ def ok_transport(text: str = "这是模型的回复。") -> httpx.MockTransport:
             json={
                 "model": FAKE_MODEL,
                 "content": [{"type": "text", "text": text}],
+                "id": "msg_fake_for_test",
+                "type": "message",
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
                 "usage": {
                     "input_tokens": 50,
                     "output_tokens": 20,
@@ -63,11 +68,31 @@ def capture_transport(sink: dict) -> httpx.MockTransport:
             json={
                 "model": FAKE_MODEL,
                 "content": [{"type": "text", "text": "ok"}],
+                "id": "msg_fake_for_test",
+                "type": "message",
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
                 "usage": {"input_tokens": 1, "output_tokens": 1},
             },
         )
 
     return httpx.MockTransport(handler)
+
+
+def _system_text(system: object) -> str:
+    """取出 system 的文本，兼容纯字符串与 content block 数组两种形态。
+
+    LiteLLM 发 Anthropic 请求时用后者。断言要盯语义（system 的内容是什么、
+    是否在顶层），不该锁死在某一种序列化形态上。
+    """
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        return "".join(
+            block.get("text", "") for block in system if isinstance(block, dict)
+        )
+    raise AssertionError(f"意外的 system 字段类型：{type(system).__name__}")
 
 
 def make_resolution(
@@ -79,6 +104,7 @@ def make_resolution(
     resolved = ResolvedModel(
         model_config_id="mc-1",
         model_name=FAKE_MODEL,
+        wire_model_id=FAKE_MODEL,
         provider_id="p-1",
         provider_type=ProviderType.ANTHROPIC,
         base_url=FAKE_BASE,
@@ -99,7 +125,7 @@ def make_resolution(
 
 
 def make_llm(transport: httpx.MockTransport, **kwargs) -> NovelOSCrewLLM:
-    provider = AnthropicProvider(
+    provider = LiteLLMProvider(provider_type="anthropic", 
         base_url=FAKE_BASE, api_key="test-key-not-real", transport=transport
     )
     return NovelOSCrewLLM(provider=provider, resolution=make_resolution(), **kwargs)
@@ -120,7 +146,7 @@ class TestBaseLLMContract:
         assert make_llm(ok_transport()).model == FAKE_MODEL
 
     def test_context_window_from_config_not_hardcoded(self) -> None:
-        provider = AnthropicProvider(
+        provider = LiteLLMProvider(provider_type="anthropic", 
             base_url=FAKE_BASE, api_key="k", transport=ok_transport()
         )
         llm = NovelOSCrewLLM(
@@ -134,7 +160,7 @@ class TestBaseLLMContract:
 
     def test_agent_id_traceable(self) -> None:
         """带着 agent_id 便于日志追溯「这个 Agent 用了哪个模型」。"""
-        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        provider = LiteLLMProvider(provider_type="anthropic", base_url=FAKE_BASE, api_key="k", transport=ok_transport())
         llm = NovelOSCrewLLM(
             provider=provider, resolution=make_resolution(agent_id="character_keeper")
         )
@@ -147,7 +173,7 @@ class TestBaseLLMContract:
         （vendor base_llm.py:183），同名属性会被它遮蔽，
         取到字符串而非实例——实测报 `'str' object has no attribute 'complete'`。
         """
-        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        provider = LiteLLMProvider(provider_type="anthropic", base_url=FAKE_BASE, api_key="k", transport=ok_transport())
         llm = NovelOSCrewLLM(provider=provider, resolution=make_resolution())
 
         assert llm.model_provider is provider
@@ -186,7 +212,11 @@ class TestCall:
             ]
         )
 
-        assert sink["payload"]["system"] == "红线：不得暴露真实血脉"
+        # LiteLLM 用 Anthropic 的 content block 数组形态发 system
+        # （`[{"type": "text", "text": ...}]`，该形态支持 cache_control），
+        # 原先手写适配器发的是纯字符串。两者都是合法的 Anthropic 请求体。
+        # 本条测试要守的是**语义**：system 必须是顶层字段，不能混进 messages。
+        assert _system_text(sink["payload"]["system"]) == "红线：不得暴露真实血脉"
         assert all(m["role"] != "system" for m in sink["payload"]["messages"])
 
     def test_multiple_system_messages_joined(self) -> None:
@@ -199,7 +229,7 @@ class TestCall:
                 {"role": "user", "content": "继续"},
             ]
         )
-        assert sink["payload"]["system"] == "第一段\n\n第二段"
+        assert _system_text(sink["payload"]["system"]) == "第一段\n\n第二段"
 
     def test_only_system_messages_gets_synthetic_user(self) -> None:
         """全是 system 时补一条 user，否则上游会拒绝。"""
@@ -218,14 +248,14 @@ class TestCall:
         assert sink["payload"]["max_tokens"] == 4096
 
     def test_max_output_tokens_override(self) -> None:
-        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        provider = LiteLLMProvider(provider_type="anthropic", base_url=FAKE_BASE, api_key="k", transport=ok_transport())
         llm = NovelOSCrewLLM(
             provider=provider, resolution=make_resolution(), max_output_tokens=1024
         )
         assert llm.max_output_tokens_value == 1024
 
     def test_falls_back_when_config_has_no_limit(self) -> None:
-        provider = AnthropicProvider(base_url=FAKE_BASE, api_key="k", transport=ok_transport())
+        provider = LiteLLMProvider(provider_type="anthropic", base_url=FAKE_BASE, api_key="k", transport=ok_transport())
         llm = NovelOSCrewLLM(
             provider=provider, resolution=make_resolution(max_output_tokens=None)
         )
@@ -261,7 +291,14 @@ class TestUsageTracking:
         llm.call("第二次")
 
         assert llm.call_count == 2
-        assert llm.total_input_tokens == 100
+        # 50 + 5（cache_read_input_tokens）= 55，两次调用共 110。
+        #
+        # 这个数字比旧实现大 10，是**语义修正而非放宽断言**：
+        # Anthropic 的 input_tokens **不含**缓存命中部分，OpenAI 的
+        # prompt_tokens **含**，LiteLLM 统一到 OpenAI 语义。旧的手写适配器
+        # 直接读 Anthropic 原始字段，等于少算了缓存那部分输入 tokens ——
+        # 写进 agent_runs 的成本会偏低（规格 3.6）。新数字更准确。
+        assert llm.total_input_tokens == 110
         assert llm.total_output_tokens == 40
         assert llm.total_cached_tokens == 10
 

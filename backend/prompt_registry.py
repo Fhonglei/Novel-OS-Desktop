@@ -1,0 +1,146 @@
+"""Prompt 变量与 shared 片段的登记表。
+
+规格依据：第 28.1 节（prompt 存独立文件）、28.3 节（`{{变量名}}` 占位，
+由 Context Builder 填充）、28.5 节（禁止项）。
+
+## 为什么要分成两个集合
+
+28.3 说 `{{}}` 由 Context Builder 填充，但 `shared/` 片段（通用输出格式要求、
+红线提醒、文风提醒）是 prompt 加载器拼进去的，Context Builder 根本不知道
+它们存在。两种填充源共用同一套 `{{}}` 语法。
+
+不分开的后果是两类故障混成一个报错：将来那条「Context Builder 有没有把
+变量都供上」的检查会跟 Context Builder 要 `output_format_json`；反过来，
+加载器漏拼片段也会被算成「Context Builder 少给了一个变量」。排查时得先
+猜是哪一类。
+
+因此语法保持同一套（造第二种括号会让扫描逻辑分叉），但填充源在代码里
+显式分成两个集合，且要求交集为空。
+
+## 本模块的位置
+
+放在 `backend/` 下、与 `prompts/` 目录同层，不塞进任何 Agent 实现：
+这是关于 prompt 目录整体的元数据，任何一个 Agent 都不拥有它。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+#: prompt 文件根目录（规格 28.1 的目录结构）。
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+
+#: shared 片段目录。
+SHARED_DIR = PROMPTS_DIR / "shared"
+
+#: 由 **Context Builder** 填充的变量。
+#:
+#: 前六个是规格 28.3 明列的「必须支持的通用变量」，其余是各 Agent 自己的
+#: 输入。清单是下限不是上限：新 Agent 需要新变量时加在这里，同时它必须
+#: 出现在该 prompt 的 INPUT 段（有测试钉住两边一致）。
+CONTEXT_VARIABLES: frozenset[str] = frozenset(
+    {
+        # --- 规格 28.3 的通用变量 ---
+        "context_packet",
+        "chapter_goal",
+        "redlines",
+        "style_profile",
+        "output_schema",
+        "previous_findings",
+        # --- 意图分发（规格 4.5） ---
+        "user_message",
+        #: 对话历史。**不进 ContextPacket** —— 规格 11.2 的 10 类来源是
+        #: 封闭集合，历史作为独立变量注入（见 W5 的 build_for_chat 说明）。
+        "recent_turns",
+        #: 16 个意图及判定要点，由 `IntentType` 与 `INTENT_LABELS` 生成，
+        #: 不在 prompt 里手抄。
+        "intent_catalog",
+        # --- 设定整理（规格 5.2） ---
+        "source_text",
+        #: 16 类资产，由 `AssetType` 与 `ASSET_TYPE_LABELS` 生成。
+        "asset_type_catalog",
+        "target_asset_type",
+        # --- 大纲导演（规格 7.1、13 章、12.3 节） ---
+        #: 结构化任务：本次要产出哪一层、覆盖哪几章、卷号、目标分层。
+        #: 这些是确定性约束，由服务层算好（规格 7.5），不让 Agent 自行决定。
+        "outline_task",
+        #: 已完成章节。近纲不得与既成事实矛盾。
+        "completed_chapters",
+        #: 现有大纲的只读快照，含 revision —— Agent 拿不到数据库，
+        #: 填 expected_revision 只能依赖这份快照。
+        "existing_outlines",
+        #: 停滞叙事线告警（规格 12.3），由 NarrativeLineService 计算。
+        "stall_alerts",
+        # --- 规划链路四 Agent（W24） ---
+        #: 章节蓝图（规格 8.1 步骤 6），由 planning_crew 产出。
+        "chapter_blueprint",
+        #: 节奏计划（规格 8.1 步骤 5），由 pacing_controller 产出。
+        "pacing_plan",
+        #: 伏笔计划（规格 8.1 步骤 6），由 foreshadow_tracker 产出。
+        "foreshadow_plan",
+        #: 角色约束（规格 8.1 步骤 7），由 character_keeper 产出。
+        "character_constraints",
+        #: 世界观约束（规格 8.1 步骤 7），由 worldbuilding_keeper 产出。
+        "worldbuilding_constraints",
+        # --- 审校链路（W24 步骤 10-12） ---
+        #: 正文初稿（规格 8.1 步骤 9，write_prose 产出）。
+        "prose_draft",
+        #: 审校 Findings（规格 8.1 步骤 13，aggregate_findings 汇总）。
+        "findings",
+        # --- 选区 / 光标分支（规格 6） ---
+        #: 这次总结的对象是整章还是一段选区，以及它在本章的位置。
+        #:
+        #: 必须显式告诉模型：一段选区前后文都不在，模型不知道这件事就会为了让
+        #: 摘要读起来完整而脑补上下文——而作者会把那份摘要当成「我写了什么」。
+        "scope_note",
+        #: 光标之前的正文。续写从它的最后一个字之后接着写。
+        "preceding_text",
+        #: 用户对这次操作的额外要求。可空。
+        "instruction",
+    }
+)
+
+#: 由 **prompt 加载器**填充的 shared 片段：变量名 → `shared/` 下的文件名。
+#:
+#: 这是「**可用**片段」的登记表，不是「已被引用」的登记表。
+#: `style_reminder` 当前没有任何 prompt 引用它 —— 规格 28.1 的目录结构
+#: 明列了三个文件，写手类 Agent 落地后会用上。为了让某个检查过关而去
+#: 空引用它，比留着不引用更容易误导。
+#:
+#: 双向一致检查（有测试）针对**磁盘 ↔ 本登记表**，不针对登记表 ↔ 引用。
+SHARED_FRAGMENTS: dict[str, str] = {
+    "output_format_json": "output_format_json.md",
+    "redline_reminder": "redline_reminder.md",
+    "style_reminder": "style_reminder.md",
+}
+
+#: 两个填充源的并集。prompt 里出现的每个 `{{变量}}` 都必须在此集合内。
+ALL_PROMPT_VARIABLES: frozenset[str] = CONTEXT_VARIABLES | frozenset(SHARED_FRAGMENTS)
+
+#: 规格 28.2 的五段结构，顺序即要求的顺序。
+REQUIRED_SECTIONS: tuple[str, ...] = ("ROLE", "INPUT", "RULES", "OUTPUT", "EXAMPLES")
+
+#: `meta.yaml` 的字段（规格 28.1）。
+REQUIRED_META_FIELDS: tuple[str, ...] = (
+    "agent_id",
+    "current_version",
+    "versions",
+    "requires_json_output",
+    "temperature_hint",
+)
+
+
+def fragment_path(variable: str) -> Path:
+    """shared 片段变量对应的磁盘路径。"""
+    return SHARED_DIR / SHARED_FRAGMENTS[variable]
+
+
+def agent_prompt_dirs() -> list[Path]:
+    """`prompts/` 下每个 agent_id 目录（排除 `shared/`）。"""
+    if not PROMPTS_DIR.is_dir():
+        return []
+    return sorted(
+        path
+        for path in PROMPTS_DIR.iterdir()
+        if path.is_dir() and path.name != "shared"
+    )

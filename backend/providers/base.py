@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 
 class ProviderErrorType(str, Enum):
@@ -30,9 +31,20 @@ class ProviderErrorType(str, Enum):
     RATE_LIMITED = "rate_limited"
     AUTH_FAILED = "auth_failed"
     NOT_FOUND = "not_found"
+    INVALID_REQUEST = "invalid_request"
     INVALID_RESPONSE = "invalid_response"
     EMPTY_RESPONSE = "empty_response"
     NETWORK = "network"
+    #: 上游可用性问题：5xx。**与 NETWORK 分开是一条真实教训**。
+    #:
+    #: 早先的实现把 status >= 500 一律归为 NETWORK，而 NETWORK 的语义是
+    #: 「本地网络问题」。实际发生的是：中转站返回 503
+    #: "No available channel for model ... under group default" ——
+    #: 请求已到达上游、鉴权已通过、路径正确，纯粹是上游没有该模型的渠道。
+    #: 用户看到 network 会去查自己的网络，方向完全错了。
+    #:
+    #: 判据：能收到上游的 HTTP 状态码就不是 NETWORK。
+    UPSTREAM_UNAVAILABLE = "upstream_unavailable"
     UNKNOWN = "unknown"
 
 
@@ -133,12 +145,111 @@ class ModelProvider(abc.ABC):
         """
 
 
-def normalize_base_url(raw: str) -> str:
-    """规范化 Provider 的 Base URL。
+def redact_error_detail(detail: str) -> str:
+    """删除上游错误文本里可能回显的凭据或请求正文（规格 19.1）。
 
-    规格依据：第 25.1.1 节。配置里只存协议加主机，末尾不加 `/`，也不加 `/v1`；
-    请求路径由代码统一补全为 `/v1/messages` 等。两边都带 `/v1` 会拼出
-    `/v1/v1/messages`，上游返回 404，然后被误报成「模型不存在」。
+    上游的错误响应经常把整个请求体或鉴权头回显出来。这段文本会进
+    `ConnectionTestResult.message`、`model_test_results.error_detail` 与日志，
+    所以必须在进 `ProviderError` 之前过一遍。
+
+    判据故意宽松：检测到 `authorization` / `bearer` / `messages` / `prompt`
+    任一字样就整段替换，不做精细的部分遮盖。宁可丢失排错信息，
+    也不能漏出一个 Key —— 部分遮盖的正则总有绕过的输入形态。
+
+    本函数原先是 `openai_compatible.py` 的私有静态方法。改用 LiteLLM 之后
+    两个手写适配器都删了，脱敏这一层必须保留，所以提到 base 成为共享函数，
+    语义与原实现完全一致（有测试钉住）。
+    """
+    compact = " ".join(detail.split())
+    lowered = compact.lower()
+    if "authorization" in lowered or "bearer " in lowered:
+        return "上游错误响应包含敏感鉴权信息，已脱敏"
+    if any(
+        marker in lowered
+        for marker in ('"messages"', "'messages'", '"prompt"', "'prompt'")
+    ):
+        return "上游错误响应包含请求正文，已脱敏"
+    return compact[:300] or "无响应内容"
+
+
+#: 「原样使用」标记。用户在 Base URL 末尾写 `#` 时保留它作为模式标记。
+EXACT_MARKER = "#"
+
+#: 「不要插入版本号」标记。用户在末尾写 `/` 时保留一个尾斜杠作为模式标记。
+NO_VERSION_MARKER = "/"
+
+
+def base_url_mode(stored: str) -> str:
+    """判断已存 Base URL 的拼接模式。
+
+    返回 `"exact"` / `"no_version"` / `"versioned"` 三者之一。
+
+    ## 为什么需要三种模式
+
+    原先只有一种：强行剥掉 `/v1`，适配器必定补回 `/v1`。这对标准布局是对的，
+    但有两类中转站会因此永远用不了：
+
+    - API 根不在 `/v1` 下（形如 `https://host/api/openai/`），补 `/v1` 就 404；
+    - 用户拿到的就是一个完整端点地址，任何拼接都是错的。
+
+    成熟客户端的解法是把控制权交给用户，用后缀约定表达意图，而不是替他猜。
+    这里采用同一套约定，因为它已经是这个生态的既成惯例，用户不需要重新学：
+
+    | 用户填 | 模式 | 最终 URL |
+    |---|---|---|
+    | `https://host` | `versioned` | `https://host/v1/chat/completions` |
+    | `https://host/api/` | `no_version` | `https://host/api/chat/completions` |
+    | `https://host/any/path#` | `exact` | `https://host/any/path` |
+
+    `versioned` 是默认值，行为与改动前完全一致——绝大多数中转站属于这一类，
+    不该让所有人为少数非标准布局付学习成本。
+    """
+    if stored.endswith(EXACT_MARKER):
+        return "exact"
+    if stored.endswith(NO_VERSION_MARKER):
+        # 尾斜杠要算模式标记，必须真的有一段子路径。
+        #
+        # `https://host/` 只是裸主机多打了个斜杠，它没有子路径，
+        # 谈不上「API 根在那个子路径下」——把它当标记会让最终 URL 掉成
+        # `/chat/completions`，标准中转站直接 404。
+        #
+        # 这条规则必须与 `normalize_base_url()` 里的 `looks_standard` 一致：
+        # 两处判定分叉过一次，代价是一个只在未规范化输入上出现的错拼。
+        parts = urlsplit(stored)
+        path = parts.path.rstrip("/")
+        if path and not (
+            path.endswith("/v1")
+            or path.endswith("/chat/completions")
+            or path.endswith("/messages")
+        ):
+            return "no_version"
+    return "versioned"
+
+
+def strip_base_url_marker(stored: str) -> str:
+    """去掉模式标记，得到可直接拼接的前缀（末尾无斜杠）。
+
+    >>> strip_base_url_marker("https://example.com/any#")
+    'https://example.com/any'
+    >>> strip_base_url_marker("https://example.com/api/")
+    'https://example.com/api'
+    >>> strip_base_url_marker("https://example.com")
+    'https://example.com'
+    """
+    trimmed = stored.rstrip(EXACT_MARKER) if stored.endswith(EXACT_MARKER) else stored
+    return trimmed.rstrip("/")
+
+
+def normalize_base_url(raw: str) -> str:
+    """规范化 Provider 的 Base URL，并保留用户表达的拼接模式。
+
+    规格依据：第 25.1.1 节。
+
+    ## 默认模式（不带任何后缀标记）
+
+    只存协议加主机，末尾不加 `/`，也不加 `/v1`；请求路径由适配器统一补全为
+    `/v1/messages` 等。两边都带 `/v1` 会拼出 `/v1/v1/messages`，上游返回 404，
+    然后被误报成「模型不存在」。这是高频误诊来源，所以默认必须剥。
 
     >>> normalize_base_url("https://example.com/")
     'https://example.com'
@@ -146,22 +257,88 @@ def normalize_base_url(raw: str) -> str:
     'https://example.com'
     >>> normalize_base_url("https://example.com/v1/")
     'https://example.com'
+
+    ## 两个逃生口（`base_url_mode()` 有完整说明）
+
+    默认模式覆盖不了两类中转站，所以保留用户的显式意图：
+
+    >>> normalize_base_url("https://example.com/api/openai/")
+    'https://example.com/api/openai/'
+    >>> normalize_base_url("https://example.com/hooks/chat#")
+    'https://example.com/hooks/chat#'
+
+    尾斜杠与井号在这里是**模式标记**，不是笔误——所以它们被保留下来，
+    而不是像默认模式那样被剥掉。
     """
     url = raw.strip()
     if not url:
         raise ValueError("Base URL 不能为空。")
 
-    # 反复去尾，能处理 "https://example.com/v1/" 这类组合。
-    while True:
-        if url.endswith("/"):
-            url = url[:-1]
-            continue
-        if url.endswith("/v1"):
-            url = url[:-3]
-            continue
-        break
+    # 先摘出模式标记，剩下的部分再走各自的校验。
+    exact = url.endswith(EXACT_MARKER)
+    if exact:
+        url = url[: -len(EXACT_MARKER)].strip()
+        if not url:
+            raise ValueError("Base URL 只有一个 # 标记，缺少实际地址。")
 
-    if not url:
-        raise ValueError("Base URL 规范化后为空，请检查输入是否只写了 '/v1'。")
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.netloc:
+        raise ValueError("Base URL 必须以 http:// 或 https:// 开头，并包含主机。")
+    if parts.query:
+        # 查询参数可能夹带凭据，任何模式下都不接受。
+        raise ValueError("Base URL 不应包含查询参数。")
+    if parts.fragment:
+        raise ValueError(
+            "Base URL 的 # 只能写在最末尾，用来表示「原样使用这个地址」，"
+            "后面不能再跟内容。"
+        )
 
-    return url
+    if exact:
+        # 原样模式：用户明确说了别动他的地址，所以不剥任何路径。
+        # 只去掉尾斜杠再把标记加回去，保证同一个地址只有一种存储形态。
+        path = parts.path.rstrip("/")
+        normalized = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        return f"{normalized}{EXACT_MARKER}"
+
+    path = parts.path.rstrip("/")
+
+    # 尾斜杠只有在「剩下的路径不是标准版本段或接口路径」时才算模式标记。
+    #
+    # 这个先后顺序很关键：`https://host/v1/` 是「标准布局多打了个斜杠」，
+    # 必须和 `https://host/v1` 完全等价；把它当成「别加版本号」会让
+    # 最终 URL 掉成 `/chat/completions`，上游 404。
+    # 真正需要逃生口的是 `https://host/api/openai/` 这种根本没有 /v1 的布局。
+    looks_standard = (
+        path == ""
+        or path.endswith("/v1")
+        or path.endswith("/chat/completions")
+        or path.endswith("/messages")
+    )
+    no_version = parts.path.endswith("/") and path != "" and not looks_standard
+
+    if no_version:
+        # 「别插版本号」模式：保留用户给的子路径，用一个尾斜杠记住这个意图。
+        if "/chat/completions" in path or path.endswith("/messages"):
+            raise ValueError(
+                "Base URL 不应包含具体接口路径。若这个地址就是完整端点，"
+                "请在末尾加 # 表示原样使用。"
+            )
+        normalized = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        return f"{normalized}{NO_VERSION_MARKER}"
+
+    # 默认模式：剥掉尾部的接口路径与版本段，行为与改动前一致。
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ("/chat/completions", "/messages", "/v1"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)].rstrip("/")
+                changed = True
+                break
+    if "/chat/completions" in path or path.endswith("/messages"):
+        raise ValueError("Base URL 不应包含具体接口路径，请只填写 API 根地址。")
+
+    normalized = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    if not normalized:
+        raise ValueError("Base URL 规范化后为空，请检查输入。")
+    return normalized

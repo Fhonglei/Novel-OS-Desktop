@@ -23,7 +23,32 @@ TOKEN_HEADER = "X-Novel-OS-Token"
 # 无需令牌的路径。保持为空集合是最安全的默认。
 # /health 也要校验令牌——它会返回版本与数据目录，属于内部信息。
 # Tauri 拿到握手行时就已经有令牌，探活时带上没有额外成本。
+#
+# 注意：不要为了让前端连上而把业务路径加进来。跨源连不上的正确修法是
+# CORS 预检（见下面 is_cors_preflight），不是放宽鉴权白名单。
 PUBLIC_PATHS: frozenset[str] = frozenset()
+
+# CORS 预检的判别头。浏览器发预检时必带此头，普通 OPTIONS 请求没有。
+PREFLIGHT_MARKER_HEADER = "Access-Control-Request-Method"
+
+
+def is_cors_preflight(request: Request) -> bool:
+    """判断是否是浏览器的 CORS 预检请求。
+
+    三个条件必须同时成立：方法是 `OPTIONS`、带 `Origin`、带
+    `Access-Control-Request-Method`。这是 Fetch 规范对预检的定义
+    （见 CORSMiddleware 同样的判别方式）。
+
+    **为什么不能简单地「方法是 OPTIONS 就放行」**：那会把 `OPTIONS`
+    变成一条免鉴权通道。虽然本项目所有路由都不响应 `OPTIONS`（会得到 405），
+    但鉴权边界不应依赖「恰好没有 OPTIONS 路由」这种巧合。
+    绑定到预检三要素，放行范围就严格等于「浏览器必须先问的那一次」。
+    """
+    return (
+        request.method == "OPTIONS"
+        and "origin" in request.headers
+        and PREFLIGHT_MARKER_HEADER.lower() in request.headers
+    )
 
 
 class LaunchTokenMiddleware(BaseHTTPMiddleware):
@@ -32,6 +57,13 @@ class LaunchTokenMiddleware(BaseHTTPMiddleware):
     比较用 hmac.compare_digest 做常量时间比较，避免计时侧信道。
     本项目只监听回环地址、令牌每次启动即变，风险本来极低，
     但这是一行的成本，没有理由不做。
+
+    唯一的例外是 CORS 预检。按 CORS 规范，预检**不得携带**待预检的自定义头
+    （`X-Novel-OS-Token` 正是待预检的那个头），浏览器也不会带。
+    因此要求预检带令牌是一个永远无法被满足的条件：预检被 401 拒绝后，
+    浏览器直接中止真实请求，前端连一次业务调用都发不出去。
+    这不是安全削弱——预检本身不读写任何业务数据，紧随其后的真实请求
+    仍然逐个校验令牌（见 tests/test_cors_preflight.py 的安全侧断言）。
     """
 
     def __init__(self, app: ASGIApp, launch_token: str) -> None:
@@ -42,6 +74,12 @@ class LaunchTokenMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         if request.url.path in PUBLIC_PATHS:
+            return await call_next(request)
+
+        # 预检放行。正常情况下外层的 CORSMiddleware 已经把预检截住并直接应答，
+        # 走不到这里；这一条是防御性的，保证即使中间件顺序被改动，
+        # 预检也不会被令牌校验挡死。
+        if is_cors_preflight(request):
             return await call_next(request)
 
         provided = request.headers.get(TOKEN_HEADER)

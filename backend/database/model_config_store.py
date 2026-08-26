@@ -39,12 +39,62 @@ from database.connection import Database
 from providers.base import normalize_base_url
 from schemas.model_config import (
     CapabilitySlot,
+    DiscoveredFrom,
     ModelConfig,
     ProviderConfig,
     ProviderType,
+    ResolvedModel,
 )
 
 logger = logging.getLogger("novel_os.model_config_store")
+
+
+# ============================================================================
+# JOIN 收敛（迁移 013）
+# ============================================================================
+#
+# 013 把 wire_model_id 拆到 model_config_identity 副表，读模型配置就要多一个
+# JOIN。原本有 6 处查询各自写 SQL，如果每处都自己拼 JOIN，漏一处就会让那条
+# 路径拿不到 wire_model_id —— 而这类错误不会立刻报错，会在实际调用上游时
+# 表现为「模型不存在」，正是 013 想根除的故障形态。
+#
+# 因此全部收敛到下面两个常量，任何读模型配置的地方都必须用它们。
+# 有一条测试断言所有读取路径都能拿到 wire_model_id。
+#
+# 为什么用 LEFT JOIN + COALESCE 而不是 INNER JOIN：
+# 身份行由 013 为每条既有配置回填，正常不会缺。但 INNER JOIN 遇到缺行会让
+# 那条配置**从查询结果里静默消失**——用户会看到「我的模型配置不见了」。
+# LEFT JOIN + COALESCE 回落到 model_name，最坏情况退化成 013 之前的行为，
+# 不会丢数据。COALESCE 也保证 wire_model_id 在 SQL 层永不为 NULL。
+
+#: 单条/多条模型配置的标准投影。调用方自行追加 WHERE 与 ORDER BY。
+MODEL_CONFIG_SELECT_SQL = """
+SELECT mc.model_config_id, mc.provider_id, mc.model_name, mc.display_name,
+       mc.context_window, mc.max_output_tokens, mc.supports_structured,
+       mc.supports_streaming, mc.supports_embedding, mc.embedding_dimensions,
+       mc.price_input_per_1m, mc.price_output_per_1m, mc.enabled,
+       mc.created_at, mc.updated_at,
+       COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id,
+       COALESCE(mci.discovered_from, 'manual')    AS discovered_from
+FROM model_configs AS mc
+LEFT JOIN model_config_identity AS mci
+       ON mci.model_config_id = mc.model_config_id
+"""
+
+#: 解析结果的标准投影：模型配置 + 其 Provider 摊平成一行。
+#: ModelResolver 用它，避免解析器自己再写一份 JOIN。
+RESOLVED_MODEL_SELECT_SQL = """
+SELECT mc.model_config_id, mc.model_name, mc.context_window,
+       mc.max_output_tokens, mc.supports_structured, mc.supports_streaming,
+       mc.supports_embedding, mc.embedding_dimensions,
+       mc.price_input_per_1m, mc.price_output_per_1m,
+       COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id,
+       mp.provider_id, mp.provider_type, mp.base_url, mp.api_key_ref
+FROM model_configs AS mc
+LEFT JOIN model_config_identity AS mci
+       ON mci.model_config_id = mc.model_config_id
+JOIN model_providers AS mp ON mp.provider_id = mc.provider_id
+"""
 
 
 def _utcnow_iso() -> str:
@@ -251,6 +301,8 @@ class ModelConfigStore:
         provider_id: str,
         model_name: str,
         context_window: int,
+        wire_model_id: str | None = None,
+        discovered_from: DiscoveredFrom = DiscoveredFrom.MANUAL,
         display_name: str | None = None,
         max_output_tokens: int | None = None,
         supports_structured: bool = False,
@@ -261,15 +313,37 @@ class ModelConfigStore:
         price_output_per_1m: float | None = None,
         enabled: bool = True,
     ) -> ModelConfig:
-        """新增模型配置（规格 26.1 `POST /api/models`）。"""
+        """新增模型配置（规格 26.1 `POST /api/models`）。
+
+        Args:
+            wire_model_id: 发给上游的精确 model ID（迁移 013）。缺省等于
+                `model_name`。两者必须同值——`model_name` 是历史字段，
+                只保留为副本，不允许出现两个不同的值。
+        """
         if self.get_provider(provider_id) is None:
             raise ModelConfigError(
                 f"Provider {provider_id} 不存在，无法为其添加模型配置。"
             )
 
+        wire = (wire_model_id or model_name).strip()
+        if not wire:
+            raise ModelConfigError("模型 ID 不能为空。请填写上游要求的精确 model ID。")
+
+        # 显示名兜底放在这一层而不是只放在 API 层：store 也是公开入口
+        # （测试与将来的导入功能会直接调它），不变式必须在每个入口都成立，
+        # 否则 UI 会拿到 None 而显示空白。
+        display_name = (display_name or "").strip() or wire
+        if wire != model_name:
+            raise ModelConfigError(
+                f"model_name（{model_name}）必须与 wire_model_id（{wire}）相同。"
+                "model_name 已降级为历史字段，两者不允许存不同的值。"
+            )
+
         model_config_id = _new_id()
         now = _utcnow_iso()
 
+        # 两张表必须在同一个事务里写：只写了 model_configs 而 identity 缺行，
+        # 会让这条配置的 wire_model_id 悄悄回落到 model_name。
         with self._db.transaction():
             self._db.execute(
                 """
@@ -285,6 +359,14 @@ class ModelConfigStore:
                  context_window, max_output_tokens, int(supports_structured),
                  int(supports_streaming), int(supports_embedding), embedding_dimensions,
                  price_input_per_1m, price_output_per_1m, int(enabled), now, now),
+            )
+            self._db.execute(
+                """
+                INSERT INTO model_config_identity
+                    (model_config_id, wire_model_id, discovered_from, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (model_config_id, wire, DiscoveredFrom(discovered_from).value, now),
             )
 
         stored = self.get_model_config(model_config_id)
@@ -313,6 +395,13 @@ class ModelConfigStore:
         if existing is None:
             raise ModelConfigError(f"模型配置 {model_config_id} 不存在。")
 
+        # wire_model_id 与 discovered_from 落在副表，先摘出来单独处理。
+        identity_changes = {
+            key: changes.pop(key)
+            for key in ("wire_model_id", "discovered_from")
+            if key in changes
+        }
+
         allowed = {
             "model_name", "display_name", "context_window", "max_output_tokens",
             "supports_structured", "supports_streaming", "supports_embedding",
@@ -323,6 +412,20 @@ class ModelConfigStore:
         if unknown:
             raise ModelConfigError(f"不支持修改的字段：{sorted(unknown)}")
 
+        # 改 wire ID 必须同步改 model_name，否则两列漂移。
+        new_wire = identity_changes.get("wire_model_id")
+        if new_wire is not None:
+            new_wire = str(new_wire).strip()
+            if not new_wire:
+                raise ModelConfigError("模型 ID 不能为空。")
+            identity_changes["wire_model_id"] = new_wire
+            explicit_name = changes.get("model_name")
+            if explicit_name is not None and explicit_name != new_wire:
+                raise ModelConfigError(
+                    f"model_name（{explicit_name}）必须与 wire_model_id（{new_wire}）相同。"
+                )
+            changes["model_name"] = new_wire
+
         updates = {
             key: (int(value) if isinstance(value, bool) else value)
             for key, value in changes.items()
@@ -330,7 +433,7 @@ class ModelConfigStore:
                                             "embedding_dimensions",
                                             "price_input_per_1m", "price_output_per_1m"}
         }
-        if not updates:
+        if not updates and not identity_changes:
             return existing, None
 
         dimension_change: EmbeddingDimensionChange | None = None
@@ -340,14 +443,39 @@ class ModelConfigStore:
             and new_dimensions != existing.embedding_dimensions
         )
 
-        updates["updated_at"] = _utcnow_iso()
-        assignments = ", ".join(f"{column} = ?" for column in updates)
+        now = _utcnow_iso()
+        updates["updated_at"] = now
 
         with self._db.transaction():
-            self._db.execute(
-                f"UPDATE model_configs SET {assignments} WHERE model_config_id = ?",
-                [*updates.values(), model_config_id],
-            )
+            if len(updates) > 1:  # 除 updated_at 之外还有真实变更
+                assignments = ", ".join(f"{column} = ?" for column in updates)
+                self._db.execute(
+                    f"UPDATE model_configs SET {assignments} WHERE model_config_id = ?",
+                    [*updates.values(), model_config_id],
+                )
+
+            if identity_changes:
+                # 013 之前建的配置可能还没有身份行（正常情况下 013 已回填，
+                # 但外部直接写库的场景要兜住），所以用 upsert 而不是 UPDATE。
+                self._db.execute(
+                    """
+                    INSERT INTO model_config_identity
+                        (model_config_id, wire_model_id, discovered_from, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(model_config_id) DO UPDATE SET
+                        wire_model_id   = excluded.wire_model_id,
+                        discovered_from = excluded.discovered_from,
+                        updated_at      = excluded.updated_at
+                    """,
+                    (
+                        model_config_id,
+                        identity_changes.get("wire_model_id", existing.wire_model_id),
+                        DiscoveredFrom(
+                            identity_changes.get("discovered_from", existing.discovered_from)
+                        ).value,
+                        now,
+                    ),
+                )
 
             if dimensions_changed:
                 enqueued = self._enqueue_vector_rebuild(model_config_id)
@@ -382,7 +510,7 @@ class ModelConfigStore:
 
         # 已提交的章节
         for row in self._db.query_all(
-            "SELECT project_id, chapter_id FROM chapters WHERE status = 'committed'"
+            "SELECT project_id, chapter_id FROM active_chapters WHERE status = 'committed'"
         ):
             rows.append((_new_id(), row["project_id"], "chapter", row["chapter_id"],
                          "upsert", "pending", now, now))
@@ -428,18 +556,63 @@ class ModelConfigStore:
 
     def get_model_config(self, model_config_id: str) -> ModelConfig | None:
         row = self._db.query_one(
-            "SELECT * FROM model_configs WHERE model_config_id = ?", (model_config_id,)
+            f"{MODEL_CONFIG_SELECT_SQL} WHERE mc.model_config_id = ?",
+            (model_config_id,),
         )
         return _row_to_model_config(row) if row else None
 
     def list_model_configs(self, *, provider_id: str | None = None) -> list[ModelConfig]:
         if provider_id is None:
-            rows = self._db.query_all("SELECT * FROM model_configs ORDER BY created_at")
+            rows = self._db.query_all(f"{MODEL_CONFIG_SELECT_SQL} ORDER BY mc.created_at")
         else:
             rows = self._db.query_all(
-                "SELECT * FROM model_configs WHERE provider_id = ? ORDER BY created_at",
+                f"{MODEL_CONFIG_SELECT_SQL} WHERE mc.provider_id = ? ORDER BY mc.created_at",
                 (provider_id,),
             )
+        return [_row_to_model_config(row) for row in rows]
+
+    def load_resolved_model(self, model_config_id: str) -> ResolvedModel | None:
+        """按 id 取「可直接用于调用」的模型信息，含其 Provider。
+
+        只返回 enabled 的模型且其 Provider 也 enabled 的组合，查不到返回 None
+        （调用方决定这是「没配」还是「配了但坏了」——语义区分在 ModelResolver）。
+
+        ModelResolver 走这个方法而不是自己写 JOIN：013 之后读模型配置要联
+        identity 副表，散落的 SQL 会漏。
+        """
+        row = self._db.query_one(
+            f"""
+            {RESOLVED_MODEL_SELECT_SQL}
+            WHERE mc.model_config_id = ? AND mc.enabled = 1 AND mp.enabled = 1
+            """,
+            (model_config_id,),
+        )
+        return _row_to_resolved_model(row) if row else None
+
+    def count_model_configs(self, provider_id: str) -> int:
+        """某 Provider 下的模型配置数量。供 ProviderView 显示。"""
+        return int(
+            self._db.query_scalar(
+                "SELECT COUNT(*) FROM model_configs WHERE provider_id = ?",
+                (provider_id,),
+            )
+            or 0
+        )
+
+    def list_enabled_model_configs(self, provider_id: str) -> list[ModelConfig]:
+        """某 Provider 下所有启用的模型配置。
+
+        「一个 Key 多模型」的读取入口：不再有「只取第一个 enabled」的行为，
+        调用方拿到全部并自行选择。
+        """
+        rows = self._db.query_all(
+            f"""
+            {MODEL_CONFIG_SELECT_SQL}
+            WHERE mc.provider_id = ? AND mc.enabled = 1
+            ORDER BY mc.created_at
+            """,
+            (provider_id,),
+        )
         return [_row_to_model_config(row) for row in rows]
 
     # ========================================================================
@@ -457,9 +630,31 @@ class ModelConfigStore:
 
         `model_config_id=None` 表示解除绑定。解除后相关功能必须被阻断
         并提示用户配置，不得回退到任何内置模型（规格 3.2）。
+
+        ## embedding 槽位的硬拦为什么放在这一层
+
+        `capability_bindings` 有两个写入口：这里（通用槽位端点，「任务分配」页
+        的九个下拉都走它）与 `services/memory_service.bind_embedding_model`
+        （记忆系统页，它还要管向量索引）。后者一直会拒绝没勾
+        「支持 embedding」的模型并返回 409，前者原先只检查「模型存在」——
+        于是同一个聊天模型走记忆系统页被拒、走任务分配页能绑上。
+
+        这个洞的症状是延迟的：`ModelResolver` 解析得出来（模型存在且启用），
+        请求打到上游才发现端点不对，或者更糟——检索悄悄什么都找不到。
+        memory_service 里那条注释说的就是这件事：「错误会在几十章之后表现为
+        『检索不到东西』」。所以校验下沉到这个咽喉点，两条路都过同一道闸。
         """
-        if model_config_id is not None and self.get_model_config(model_config_id) is None:
-            raise ModelConfigError(f"模型配置 {model_config_id} 不存在，无法绑定。")
+        if model_config_id is not None:
+            config = self.get_model_config(model_config_id)
+            if config is None:
+                raise ModelConfigError(f"模型配置 {model_config_id} 不存在，无法绑定。")
+            if slot is CapabilitySlot.EMBEDDING and not config.supports_embedding:
+                # 文案与 memory_service 那条保持一致：同一件事在两个入口
+                # 说两句不同的话，用户会以为是两种不同的问题。
+                raise ModelConfigError(
+                    f"模型「{config.wire_model_id}」没有勾选「支持 embedding」，"
+                    "不能绑定到向量检索。请确认这是一个 embedding 模型。"
+                )
 
         with self._db.transaction():
             affected = self._db.execute(
@@ -483,6 +678,146 @@ class ModelConfigStore:
             slot.value,
             f"绑定到模型配置 {model_config_id}" if model_config_id else "解除绑定",
         )
+
+    # ------------------------------------------------------------------
+    # 能力槽位的备用候选（迁移 015）
+    #
+    # 这些方法**不参与模型解析**。`ModelResolver` 一行不改——候选只给
+    # 「主模型调用失败时弹确认」那个闸门看。自动降级会让不同章节被不同模型
+    # 写而用户不知情，几十章后表现为文风漂移且极难追查。
+    # ------------------------------------------------------------------
+
+    def list_fallbacks(self, slot: CapabilitySlot) -> list[dict[str, Any]]:
+        """某个槽位的备用候选，按优先级。
+
+        wire ID 必须经 `model_config_identity` 取（迁移 013 把它拆到了副表）。
+        直接读 `model_configs.model_name` 会在用户改过 wire ID 后拿到旧值——
+        那正是本轮 503 故障的根因。
+        """
+        rows = self._db.query_all(
+            """
+            SELECT f.fallback_id, f.capability_slot, f.model_config_id,
+                   f.priority, f.note, f.created_at, f.updated_at,
+                   mc.display_name, mc.enabled, mc.provider_id,
+                   COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id,
+                   mp.display_name AS provider_display_name
+            FROM capability_fallbacks AS f
+            JOIN model_configs AS mc ON mc.model_config_id = f.model_config_id
+            LEFT JOIN model_config_identity AS mci
+                   ON mci.model_config_id = mc.model_config_id
+            JOIN model_providers AS mp ON mp.provider_id = mc.provider_id
+            WHERE f.capability_slot = ?
+            ORDER BY f.priority, f.rowid
+            """,
+            (slot.value,),
+        )
+        return [dict(row) for row in rows]
+
+    def get_fallback(self, fallback_id: str) -> dict[str, Any] | None:
+        row = self._db.query_one(
+            "SELECT * FROM capability_fallbacks WHERE fallback_id = ?", (fallback_id,)
+        )
+        return dict(row) if row else None
+
+    def add_fallback(
+        self, slot: CapabilitySlot, *, model_config_id: str, note: str | None = None
+    ) -> str:
+        """给槽位追加一个备用候选。返回 fallback_id。"""
+        if self.get_model_config(model_config_id) is None:
+            raise ModelConfigError(f"模型配置 {model_config_id} 不存在，无法登记为备用。")
+
+        primary = self._db.query_scalar(
+            "SELECT model_config_id FROM capability_bindings WHERE capability_slot = ?",
+            (slot.value,),
+        )
+        if primary == model_config_id:
+            # 主模型自己不能当自己的备用：失败时给出的选项应该是「换成别的」。
+            raise ModelConfigError(
+                "这个模型已经是该槽位的主模型，不能同时登记为它自己的备用。"
+            )
+        if self._db.query_scalar(
+            "SELECT fallback_id FROM capability_fallbacks "
+            "WHERE capability_slot = ? AND model_config_id = ?",
+            (slot.value, model_config_id),
+        ):
+            raise ModelConfigError("这个模型已经是该槽位的备用候选，不必重复登记。")
+
+        now = _utcnow_iso()
+        fallback_id = _new_id()
+        with self._db.transaction():
+            next_priority = self._db.query_scalar(
+                "SELECT COALESCE(MAX(priority), 0) + 1 FROM capability_fallbacks "
+                "WHERE capability_slot = ?",
+                (slot.value,),
+            ) or 1
+            self._db.execute(
+                """
+                INSERT INTO capability_fallbacks
+                    (fallback_id, capability_slot, model_config_id, priority, note,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (fallback_id, slot.value, model_config_id, int(next_priority),
+                 (note or "").strip() or None, now, now),
+            )
+        logger.info("能力槽位 %s 新增备用候选 %s", slot.value, model_config_id)
+        return fallback_id
+
+    def move_fallback(self, fallback_id: str, priority: int) -> CapabilitySlot:
+        """改一个候选的优先级。返回它所属的槽位。"""
+        row = self.get_fallback(fallback_id)
+        if row is None:
+            raise ModelConfigError(f"备用候选 {fallback_id} 不存在。")
+        slot = CapabilitySlot(row["capability_slot"])
+        with self._db.transaction():
+            self._db.execute(
+                "UPDATE capability_fallbacks SET priority = ?, updated_at = ? "
+                "WHERE fallback_id = ?",
+                (max(1, priority), _utcnow_iso(), fallback_id),
+            )
+            self._renumber_fallbacks(slot, moved=fallback_id)
+        return slot
+
+    def remove_fallback(self, fallback_id: str) -> CapabilitySlot:
+        row = self.get_fallback(fallback_id)
+        if row is None:
+            raise ModelConfigError(f"备用候选 {fallback_id} 不存在。")
+        slot = CapabilitySlot(row["capability_slot"])
+        with self._db.transaction():
+            self._db.execute(
+                "DELETE FROM capability_fallbacks WHERE fallback_id = ?", (fallback_id,)
+            )
+            self._renumber_fallbacks(slot)
+        return slot
+
+    def _renumber_fallbacks(
+        self, slot: CapabilitySlot, *, moved: str | None = None
+    ) -> None:
+        """把优先级归一化成 1..n。必须在事务内调用。
+
+        `priority` 没有唯一约束（见迁移 015），所以插入或移动后可能重复。
+        `moved` 是刚被移动的那一条：同优先级时它排在前面，
+        否则「往上移一位」会因为 rowid 更大而看不出效果。
+        """
+        rows = self._db.query_all(
+            "SELECT fallback_id, priority, rowid FROM capability_fallbacks "
+            "WHERE capability_slot = ? ORDER BY priority, rowid",
+            (slot.value,),
+        )
+        ordered = sorted(
+            rows,
+            key=lambda row: (
+                int(row["priority"]),
+                0 if moved is not None and row["fallback_id"] == moved else 1,
+                int(row["rowid"]),
+            ),
+        )
+        for index, row in enumerate(ordered, start=1):
+            if int(row["priority"]) != index:
+                self._db.execute(
+                    "UPDATE capability_fallbacks SET priority = ? WHERE fallback_id = ?",
+                    (index, row["fallback_id"]),
+                )
 
     def bind_agent_model(self, agent_id: str, *, model_config_id: str | None) -> None:
         """Agent 级模型覆盖（规格 26.1 `PUT /api/agents/{agent_id}/binding`）。
@@ -546,6 +881,75 @@ class ModelConfigStore:
         return override_id
 
     # ========================================================================
+    # 模型发现缓存（迁移 013）
+    # ========================================================================
+
+    def replace_model_listings(
+        self, provider_id: str, entries: list[tuple[str, str | None]]
+    ) -> int:
+        """整体替换某 Provider 的模型列表缓存。
+
+        Args:
+            entries: [(wire_model_id, owned_by), ...]，顺序即上游返回顺序。
+
+        Returns:
+            写入的条数。
+
+        整体替换而非增量合并：上游下架了某个模型时，增量合并会让它永远留在
+        列表里，用户选到一个已经不存在的模型 —— 又回到 503 那类故障。
+        """
+        now = _utcnow_iso()
+        with self._db.transaction():
+            self._db.execute(
+                "DELETE FROM provider_model_listings WHERE provider_id = ?",
+                (provider_id,),
+            )
+            if entries:
+                self._db.execute_many(
+                    """
+                    INSERT INTO provider_model_listings
+                        (listing_id, provider_id, wire_model_id, owned_by,
+                         raw_index, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (_new_id(), provider_id, wire, owned_by, index, now)
+                        for index, (wire, owned_by) in enumerate(entries)
+                    ],
+                )
+        logger.info("Provider %s 的模型列表缓存已更新，%s 条", provider_id, len(entries))
+        return len(entries)
+
+    def list_model_listings(self, provider_id: str) -> list[dict[str, Any]]:
+        """读某 Provider 的模型列表缓存。纯读库，不发网络请求。"""
+        rows = self._db.query_all(
+            """
+            SELECT wire_model_id, owned_by, raw_index, fetched_at
+            FROM provider_model_listings
+            WHERE provider_id = ?
+            ORDER BY raw_index
+            """,
+            (provider_id,),
+        )
+        return [
+            {
+                "wire_model_id": row["wire_model_id"],
+                "owned_by": row["owned_by"],
+                "raw_index": row["raw_index"],
+                "fetched_at": row["fetched_at"],
+            }
+            for row in rows
+        ]
+
+    def configured_wire_ids(self, provider_id: str) -> set[str]:
+        """某 Provider 下已建过配置的 wire ID 集合。UI 用它在列表里去重。"""
+        rows = self._db.query_all(
+            f"{MODEL_CONFIG_SELECT_SQL} WHERE mc.provider_id = ?",
+            (provider_id,),
+        )
+        return {row["wire_model_id"] for row in rows}
+
+    # ========================================================================
     # 连接测试结果
     # ========================================================================
 
@@ -600,11 +1004,38 @@ def _row_to_provider(row: Any) -> ProviderConfig:
     )
 
 
+def _row_to_resolved_model(row: Any) -> ResolvedModel:
+    """把 RESOLVED_MODEL_SELECT_SQL 的一行转成 ResolvedModel。
+
+    放在本模块而非 resolver.py：这样「SQL 投影」与「行转换」始终成对，
+    改投影时不会漏改转换。
+    """
+    return ResolvedModel(
+        model_config_id=row["model_config_id"],
+        model_name=row["model_name"],
+        wire_model_id=row["wire_model_id"],
+        provider_id=row["provider_id"],
+        provider_type=ProviderType(row["provider_type"]),
+        base_url=row["base_url"],
+        api_key_ref=row["api_key_ref"],
+        context_window=row["context_window"],
+        max_output_tokens=row["max_output_tokens"],
+        supports_structured=bool(row["supports_structured"]),
+        supports_streaming=bool(row["supports_streaming"]),
+        supports_embedding=bool(row["supports_embedding"]),
+        embedding_dimensions=row["embedding_dimensions"],
+        price_input_per_1m=row["price_input_per_1m"],
+        price_output_per_1m=row["price_output_per_1m"],
+    )
+
+
 def _row_to_model_config(row: Any) -> ModelConfig:
     return ModelConfig(
         model_config_id=row["model_config_id"],
         provider_id=row["provider_id"],
         model_name=row["model_name"],
+        wire_model_id=row["wire_model_id"],
+        discovered_from=DiscoveredFrom(row["discovered_from"]),
         display_name=row["display_name"],
         context_window=row["context_window"],
         max_output_tokens=row["max_output_tokens"],

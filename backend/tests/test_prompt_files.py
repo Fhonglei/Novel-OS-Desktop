@@ -1,0 +1,389 @@
+"""Prompt 文件的静态检查（规格第 28 章）。
+
+这些检查全部是静态可查的：五段结构、占位符与 INPUT 段的一致性、
+meta.yaml 与数据库 Agent 注册表的一致性、正例 JSON 能否被输出契约解析。
+
+为什么静态查：这几类错误都在**加载期或运行期**才炸，而那时的表现难以
+反查。最典型的是「prompt 里用了一个没人注入的变量」——渲染后
+`{{context_packet}}` 字面量原样进模型，模型看到它会自己编内容，
+从输出里几乎看不出根因。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+from prompt_registry import (
+    ALL_PROMPT_VARIABLES,
+    CONTEXT_VARIABLES,
+    PROMPTS_DIR,
+    REQUIRED_META_FIELDS,
+    REQUIRED_SECTIONS,
+    SHARED_DIR,
+    SHARED_FRAGMENTS,
+    agent_prompt_dirs,
+    fragment_path,
+)
+from schemas.chat import IntentResult, SettingProposal
+from schemas.outline import OutlinePatch
+from schemas.writing import (
+    AiStyleReport,
+    ChapterSummary,
+    ConstraintPlan,
+    ForeshadowPlan,
+    PacingPlan,
+    ProseDraft,
+    ReviewReport,
+    RevisionPatch,
+)
+from tests.conftest_db import make_test_db
+
+#: agent_id → 该 Agent 的输出契约。正例 JSON 用它校验。
+OUTPUT_CONTRACTS = {
+    "intent_dispatcher": IntentResult,
+    "setting_structurer": SettingProposal,
+    "outline_director": OutlinePatch,
+    "pacing_controller": PacingPlan,
+    "foreshadow_tracker": ForeshadowPlan,
+    "character_keeper": ConstraintPlan,
+    "worldbuilding_keeper": ConstraintPlan,
+    "reviewer_reader": ReviewReport,
+    "reviewer_professional": ReviewReport,
+    "reviewer_editor": ReviewReport,
+    "continuity_checker": ReviewReport,
+    "redline_checker": ReviewReport,
+    "prose_writer": ProseDraft,
+    "ai_style_detector": AiStyleReport,
+    "reviser": RevisionPatch,
+    #: 摘要 Agent（规格 7.4）。结果只回给界面展示，不写 chapters.summary
+    #: ——那个字段是已提交正文的派生物（最高原则 13：草稿不是事实）。
+    "summarizer": ChapterSummary,
+}
+
+#: 占位符：严格模式（只匹配小写下划线命名）。
+STRICT_PLACEHOLDER = re.compile(r"\{\{([a-z_][a-z0-9_]*)\}\}")
+
+#: 占位符：宽松模式（匹配任何 {{...}} 结构，用于捕获命名风格变体）。
+LOOSE_PLACEHOLDER = re.compile(r"\{\{[^{}]+\}\}")
+
+#: 向后兼容：test_every_variable_is_known 和 test_every_variable_declared_in_input_section 用这个。
+_VARIABLE_PATTERN = STRICT_PLACEHOLDER
+
+#: 二级标题。
+_SECTION_PATTERN = re.compile(r"^## (.+)$", re.MULTILINE)
+
+#: 带信息串的围栏代码块。`json` 是要校验的正例，`json-bad` 是故意写错的
+#: 反例，不校验。
+#:
+#: 用围栏信息串而不是匹配中文标题里有没有「反例」二字：标题措辞将来会改，
+#: 而措辞一改，匹配就静默失效——那种失效的表现是「反例被当成正例校验」
+#: 或更糟的「正例被当成反例跳过」，两者都不会让测试变红。
+_FENCE_PATTERN = re.compile(r"^```(json|json-bad)\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+
+def _version_files(agent_dir: Path) -> list[Path]:
+    return sorted(agent_dir.glob("v*.md"))
+
+
+def _agent_ids() -> list[str]:
+    return [path.name for path in agent_prompt_dirs()]
+
+
+def _load_meta(agent_dir: Path) -> dict:
+    return yaml.safe_load((agent_dir / "meta.yaml").read_text(encoding="utf-8"))
+
+
+class TestPromptDirectoryLayout:
+    """规格 28.1 的目录结构。"""
+
+    def test_prompts_dir_exists(self) -> None:
+        assert PROMPTS_DIR.is_dir()
+
+    def test_at_least_one_agent_prompt(self) -> None:
+        """W3 落盘两个 Agent 的 prompt。0 个说明扫描路径错了。"""
+        assert len(agent_prompt_dirs()) >= 2
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_agent_dir_has_meta_and_version(self, agent_id: str) -> None:
+        agent_dir = PROMPTS_DIR / agent_id
+        assert (agent_dir / "meta.yaml").is_file(), f"{agent_id} 缺 meta.yaml"
+        assert _version_files(agent_dir), f"{agent_id} 没有任何 v*.md 版本文件"
+
+    def test_shared_fragments_match_disk_both_ways(self) -> None:
+        """磁盘 ↔ 登记表双向一致。
+
+        两个方向各防一类错误：磁盘有而登记表没有 = 建了片段却无法引用；
+        登记表有而磁盘没有 = 引用了不存在的片段，加载期才炸。
+
+        注意这条**不检查**「片段是否被某个 prompt 引用」。登记表是
+        「可用片段」的清单，`style_reminder` 当前没人引用是正常的
+        （规格 28.1 明列了三个文件，写手类 Agent 落地后会用）。
+        """
+        on_disk = {path.name for path in SHARED_DIR.glob("*.md")}
+        registered = set(SHARED_FRAGMENTS.values())
+        assert on_disk == registered
+
+    def test_two_fill_sources_are_disjoint(self) -> None:
+        """Context Builder 供给的变量与加载器供给的片段不得重叠。
+
+        重叠会让两类故障混成一个报错：查「Context Builder 有没有供上
+        所有变量」时会跟它要 shared 片段，而它不该知道那些存在。
+        """
+        assert not (CONTEXT_VARIABLES & set(SHARED_FRAGMENTS))
+
+    @pytest.mark.parametrize("variable", sorted(SHARED_FRAGMENTS))
+    def test_fragment_file_is_not_empty(self, variable: str) -> None:
+        assert fragment_path(variable).read_text(encoding="utf-8").strip()
+
+
+class TestPromptStructure:
+    """规格 28.2 的五段结构。"""
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_five_sections_in_spec_order(self, agent_id: str) -> None:
+        """含且仅含五个二级标题，顺序与 28.2 一致，无缺无增。"""
+        for version_file in _version_files(PROMPTS_DIR / agent_id):
+            text = version_file.read_text(encoding="utf-8")
+            sections = tuple(m.group(1).strip() for m in _SECTION_PATTERN.finditer(text))
+            assert sections == REQUIRED_SECTIONS, (
+                f"{agent_id}/{version_file.name} 的段落是 {sections}，"
+                f"规格 28.2 要求 {REQUIRED_SECTIONS}"
+            )
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_placeholders_are_known(self, agent_id: str) -> None:
+        """每个 `{{变量}}` 必须属于两个填充源之一，且必须是严格命名。
+
+        先用宽松正则找出所有 {{...}} 结构，然后检查：
+        1. 每个都能被严格正则匹配（捕获空格/大写/驼峰/短横线变体）
+        2. 提取出的变量名都在 ALL_PROMPT_VARIABLES 里（有人负责填充）
+
+        不在任何集合里的变量没人负责填，渲染后原样进模型。
+        """
+        for version_file in _version_files(PROMPTS_DIR / agent_id):
+            text = version_file.read_text(encoding="utf-8")
+
+            # 用宽松正则找出所有 {{...}} 结构
+            all_placeholders = LOOSE_PLACEHOLDER.findall(text)
+
+            # 每个都必须能被严格正则匹配
+            malformed = []
+            for placeholder in all_placeholders:
+                if not STRICT_PLACEHOLDER.fullmatch(placeholder):
+                    malformed.append(placeholder)
+
+            assert not malformed, (
+                f"{agent_id}/{version_file.name} 含非标准命名的占位符 {malformed}。"
+                "占位符必须是 {{lowercase_underscore}} 格式，"
+                "不能有空格、大写、驼峰或短横线。"
+            )
+
+            # 提取严格匹配的变量名，检查是否都已登记
+            used = {m.group(1) for m in _VARIABLE_PATTERN.finditer(text)}
+            unknown = used - ALL_PROMPT_VARIABLES
+            assert not unknown, (
+                f"{agent_id}/{version_file.name} 用了未登记的变量 {sorted(unknown)}。"
+                "要么加进 prompt_registry 的对应集合，要么是拼写错误。"
+            )
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_every_variable_declared_in_input_section(self, agent_id: str) -> None:
+        """每个变量都要在 INPUT 段里声明过。
+
+        防的是「prompt 里用了一个没人注入的变量」——渲染期表现为占位符
+        原样进模型，模型看到字面量后会自己编内容，最难从输出反查。
+        """
+        for version_file in _version_files(PROMPTS_DIR / agent_id):
+            text = version_file.read_text(encoding="utf-8")
+            input_section = self._section_body(text, "INPUT")
+            declared = {m.group(1) for m in _VARIABLE_PATTERN.finditer(input_section)}
+            used = {m.group(1) for m in _VARIABLE_PATTERN.finditer(text)}
+            missing = used - declared
+            assert not missing, (
+                f"{agent_id}/{version_file.name} 用了 {sorted(missing)} "
+                "但没在 INPUT 段声明。INPUT 段是这份 prompt 的输入契约，"
+                "漏声明意味着注入方不知道要供这个变量。"
+            )
+
+    @staticmethod
+    def _section_body(text: str, name: str) -> str:
+        matches = list(_SECTION_PATTERN.finditer(text))
+        for index, match in enumerate(matches):
+            if match.group(1).strip() != name:
+                continue
+            start = match.end()
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            return text[start:end]
+        raise AssertionError(f"找不到 ## {name} 段")
+
+
+class TestPromptExamples:
+    """规格 28.2 的 EXAMPLES 段：正例必须真能被输出契约解析。"""
+
+    def test_output_contracts_cover_all_agents(self) -> None:
+        """OUTPUT_CONTRACTS 必须覆盖所有已落盘的 Agent。
+
+        新增 Agent 后如果忘了在 OUTPUT_CONTRACTS 里加对应契约，
+        该 Agent 的正例 JSON 永远不会被校验——而没人校验的正例比反例有害。
+        """
+        assert set(OUTPUT_CONTRACTS.keys()) == set(_agent_ids()), (
+            "OUTPUT_CONTRACTS 与磁盘上的 Agent 目录不一致。"
+            "新增 Agent 后必须在 OUTPUT_CONTRACTS 里添加对应的输出契约。"
+        )
+
+    @pytest.mark.parametrize("agent_id", sorted(OUTPUT_CONTRACTS))
+    def test_positive_examples_validate(self, agent_id: str) -> None:
+        """标为 `json` 的块必须通过该 Agent 的输出契约。
+
+        一份解析期就被拒的「正例」比反例有害：反例标了「这是错的」，
+        正例标了「照这样做」。
+        """
+        contract = OUTPUT_CONTRACTS[agent_id]
+        checked = 0
+
+        for version_file in _version_files(PROMPTS_DIR / agent_id):
+            text = version_file.read_text(encoding="utf-8")
+            for info, block in _FENCE_PATTERN.findall(text):
+                if info != "json":
+                    continue
+                payload = json.loads(block)
+                contract.model_validate(payload)
+                checked += 1
+
+        # 断言真的校验过东西。少了这一句，将来有人改了标记形式会让
+        # 这条测试扫出 0 个块然后「通过」，比没有这条测试更危险。
+        assert checked >= 1, (
+            f"{agent_id} 的 prompt 里没有找到任何标为 ```json 的正例块。"
+            "要么 EXAMPLES 段缺正例，要么围栏信息串的写法变了。"
+        )
+
+    @pytest.mark.parametrize("agent_id", sorted(OUTPUT_CONTRACTS))
+    def test_negative_examples_are_marked_not_json(self, agent_id: str) -> None:
+        """反例必须标成 `json-bad`，不能标成 `json`。
+
+        规格 28.2 说反例是「必要时加 1 个」，不强制每个文件都有，
+        所以这里不要求存在。但存在的反例不得被当成正例校验。
+
+        注意不能用「解析失败即反例」来推断：intent_dispatcher 的反例
+        （挑了最像的意图、confidence 给 0.88）结构完全合法，
+        错在语义。靠解析结果分类会把它误判成正例。
+        """
+        for version_file in _version_files(PROMPTS_DIR / agent_id):
+            text = version_file.read_text(encoding="utf-8")
+            blocks = _FENCE_PATTERN.findall(text)
+            for info, block in blocks:
+                if info != "json-bad":
+                    continue
+                # 反例只要求是合法 JSON（否则读者也看不懂它在示范什么），
+                # 不要求通过契约。
+                json.loads(block)
+
+
+class TestMetaYaml:
+    """规格 28.1 的 meta.yaml 字段，以及与数据库注册表的一致性。"""
+
+    @staticmethod
+    @pytest.fixture(scope="class")
+    def agents_table(tmp_path_factory) -> dict[str, dict]:
+        """从库里读 Agent 注册表。
+
+        不在测试里另抄一份 agent_id / temperature 清单：抄的那份迟早与
+        003_seed_agents.sql 不一致，而那时测试会「通过」，掩盖分歧。
+        """
+        database = make_test_db(tmp_path_factory.mktemp("meta"))
+        try:
+            return {
+                row["agent_id"]: dict(row)
+                for row in database.query_all(
+                    "SELECT agent_id, capability_slot, temperature, "
+                    "requires_structured_output FROM agents"
+                )
+            }
+        finally:
+            database.close()
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_required_fields_present(self, agent_id: str) -> None:
+        meta = _load_meta(PROMPTS_DIR / agent_id)
+        for field in REQUIRED_META_FIELDS:
+            assert field in meta, f"{agent_id}/meta.yaml 缺字段 {field}"
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_agent_id_matches_directory(self, agent_id: str) -> None:
+        """目录名即 agent_id（规格 28.1「每个 agent_id 一个目录」）。"""
+        assert _load_meta(PROMPTS_DIR / agent_id)["agent_id"] == agent_id
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_agent_id_is_registered_in_database(
+        self, agent_id: str, agents_table: dict[str, dict]
+    ) -> None:
+        """规格第 27 章末：新增 Agent 必须在数据库注册表里有记录。"""
+        assert agent_id in agents_table, (
+            f"{agent_id} 有 prompt 目录但不在 agents 表里。"
+            "规格 27 章末要求同时更新第 7 章表格、第 27 章命名表与数据库注册表。"
+        )
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_temperature_hint_matches_database(
+        self, agent_id: str, agents_table: dict[str, dict]
+    ) -> None:
+        """meta.yaml 的建议温度必须等于 agents.temperature。
+
+        两处给出不同温度不会让任何代码报错，只会让实际行为取决于
+        哪一处被读到。
+        """
+        meta = _load_meta(PROMPTS_DIR / agent_id)
+        assert meta["temperature_hint"] == pytest.approx(
+            agents_table[agent_id]["temperature"]
+        ), f"{agent_id}：meta.yaml 与 003_seed_agents.sql 的温度不一致"
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_requires_json_output_matches_database(
+        self, agent_id: str, agents_table: dict[str, dict]
+    ) -> None:
+        """requires_structured_output=1 的 Agent，其 meta 必须要求 JSON。"""
+        meta = _load_meta(PROMPTS_DIR / agent_id)
+        expected = bool(agents_table[agent_id]["requires_structured_output"])
+        assert meta["requires_json_output"] is expected
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_current_version_is_consistent(self, agent_id: str) -> None:
+        """current_version 三方一致：文件存在、在 versions 列表里、有版本号。
+
+        三者任一缺失都是加载期才炸的错误，静态可查就静态查。
+        """
+        agent_dir = PROMPTS_DIR / agent_id
+        meta = _load_meta(agent_dir)
+        current = meta["current_version"]
+
+        assert (agent_dir / f"{current}.md").is_file(), (
+            f"{agent_id}：current_version 是 {current}，但磁盘上没有 {current}.md"
+        )
+        listed = {entry["version"] for entry in meta["versions"]}
+        assert current in listed, (
+            f"{agent_id}：current_version 是 {current}，但它不在 versions 列表 {sorted(listed)} 里"
+        )
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_every_version_file_is_listed(self, agent_id: str) -> None:
+        """磁盘上的每个版本文件都要在 versions 里登记。
+
+        规格 28.4：修改 prompt 必须新建版本文件、不覆盖旧版本。
+        漏登记的版本在 UI 的版本切换里看不到。
+        """
+        agent_dir = PROMPTS_DIR / agent_id
+        meta = _load_meta(agent_dir)
+        listed = {entry["version"] for entry in meta["versions"]}
+        on_disk = {path.stem for path in _version_files(agent_dir)}
+        assert on_disk == listed
+
+    @pytest.mark.parametrize("agent_id", _agent_ids())
+    def test_version_entries_have_required_keys(self, agent_id: str) -> None:
+        """规格 28.1：versions 每项含 version / created_at / note。"""
+        for entry in _load_meta(PROMPTS_DIR / agent_id)["versions"]:
+            assert {"version", "created_at", "note"} <= set(entry)

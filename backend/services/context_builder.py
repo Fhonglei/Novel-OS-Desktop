@@ -23,6 +23,13 @@
 
 `ContextPacket.render()` 是唯一产出完整 prompt 文本的地方，它的返回值
 **绝不进日志**。本模块只用 `packet.describe_for_log()`（计数与哈希）。
+
+## 第 9 类是三层，不是一层
+
+规格 11.2 第 9 项的原文是「滚动摘要 + 最近 N 章原文尾部」。ctx-1 只做了
+后半句，`chapters.summary` 与 `volumes.summary` 有生产端却没有消费端，
+于是写到第 30 章时模型只看得见第 28、29 章。ctx-2 起分三层取数，
+见 `_gather_rolling_summary` 与 `_ROLLING_TIER_*` 常量。
 """
 
 from __future__ import annotations
@@ -31,6 +38,7 @@ import hashlib
 import json
 import logging
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -67,6 +75,32 @@ from utils.tokens import DEFAULT_ESTIMATOR, HeuristicTokenEstimator, TokenEstima
 
 logger = logging.getLogger("novel_os.services.context_builder")
 
+#: 第 9 类（滚动摘要）内部三个层级的 group_priority 基址。
+#:
+#: 规格 11.2 第 9 项是「滚动摘要 + 最近 N 章原文尾部」，一类来源里含三种粒度：
+#:
+#: | 层 | 内容 | 基址 | 裁剪次序 |
+#: | --- | --- | --- | --- |
+#: | 9c | 最近 N 章全文 | `-3_000_000` | 最后被裁 |
+#: | 9b | 本卷内更早各章的 `chapters.summary` | `-2_000_000` | 其次 |
+#: | 9a | 之前各卷的 `volumes.summary` | `-1_000_000` | 最先被裁 |
+#:
+#: 不新增 `ContextSourceType` 成员是刻意的：枚举顺序即跨类注入优先级，
+#: 而这三层同属规格的第 9 项、相对第 8 与第 10 项的位置完全一致，
+#: 拆成三个枚举成员会让「10 类来源」与规格对不上。层级用 group_priority 表达，
+#: 与 Lorebook 用负 weight、角色用 role_type 排序是同一个机制。
+_ROLLING_TIER_RECENT_FULLTEXT = -3_000_000
+_ROLLING_TIER_CHAPTER_SUMMARY = -2_000_000
+_ROLLING_TIER_VOLUME_SUMMARY = -1_000_000
+
+#: 每层内部可用的序号跨度。层内用「基址 - 章号（或卷号）」编号，
+#: 于是越近的排越前、越早的先被裁——与既有的 `-chapter_number` 语义一致。
+#:
+#: 章号或卷号一旦到达这个跨度，层级就会串（第 9b 层的编号会落进 9c 层的区间），
+#: 表现为「摘要比全文更晚被裁」这种极难追查的错误顺序。因此越界必须显式报错，
+#: 不能靠 assert——assert 在 -O 下会被剥掉，而这条不变量必须在生产里也成立。
+_ROLLING_TIER_SPAN = 1_000_000
+
 
 class ContextBuildError(RuntimeError):
     """上下文组装失败。面向用户的信息必须是中文（规格 23.1）。"""
@@ -93,6 +127,25 @@ class _Candidate:
     label: str | None = None
 
 
+@dataclass(frozen=True)
+class _MissingSource:
+    """一条**本该有内容却没有**的来源记录。
+
+    与 `_Gathered.unavailable` 的区别：那个记的是「整类来源不可用」，
+    这个记的是「这一类里具体某一条记录缺数据」。
+
+    典型场景是已提交但 `summary IS NULL` 的章节——提交后闭环的摘要任务
+    没跑或失败了（`postcommit_service._handle_summary` 在正文为空时会抛错）。
+    这类章节静默跳过就等于让用户看不见自己的记忆链上有个洞：manifest 里既没有
+    它的摘要，也没有任何说明，而规格 23.1 明确禁止静默失败。
+    """
+
+    source_type: ContextSourceType
+    source_id: str
+    label: str
+    reason: UnavailableReason
+
+
 @dataclass
 class _Gathered:
     """一次取数的结果。"""
@@ -104,6 +157,8 @@ class _Gathered:
     )
     #: 条目自身 max_tokens 导致的截断，与预算裁剪分开记录。
     pre_truncated: list[TruncatedSource] = field(default_factory=list)
+    #: 逐条缺数据的来源，进 manifest 但不进 sections。
+    missing: list[_MissingSource] = field(default_factory=list)
 
 
 def _new_id() -> str:
@@ -139,6 +194,86 @@ class ContextBuilder:
     # ========================================================================
     # 预算解析（规格 11.4）
     # ========================================================================
+
+    def resolve_budget_for_consumers(self, agent_ids: Sequence[str]) -> BudgetPlan:
+        """一份 packet 被多个 Agent 共用时的预算：取**最紧**的那一个。
+
+        ## 为什么不能只按一个 Agent 取
+
+        `build_context` 只组装一次 ContextPacket，`packet.render()` 的同一份
+        文本随后喂给横跨 5 个能力槽位的 13 个 Agent（见 `workflows/adapters.py`
+        的 WorkflowPlannerAdapter、AgentReviewerAdapter、AgentCheckerAdapter、
+        ProseWriterAdapter 与 `nodes.py` 的 update_outline）：
+
+        | 槽位 | 消费该 packet 的 Agent |
+        | --- | --- |
+        | `planning_reasoning` | outline_director、plot_planner、character_keeper、worldbuilding_keeper、pacing_controller、narrative_line_keeper |
+        | `extraction_structured` | foreshadow_tracker |
+        | `creative_longform` | prose_writer、reviser |
+        | `review_reasoning` | reviewer_reader、reviewer_professional、reviewer_editor |
+        | `continuity_check` | continuity_checker、redline_checker |
+
+        只按 `prose_writer` 取预算（creative_longform 常绑大窗口模型）会装出一份
+        按 200k 窗口裁剪的 packet，而用户完全可能把 `extraction_structured`
+        绑到一个便宜的小窗口模型——那个节点收到这份 packet 时会被上游拒掉。
+        失败发生在生成中途、在别的节点上，报的是「上下文超长」，
+        排查的人几乎不可能想到根因是预算按另一个槽位算的。
+
+        所以预算必须能同时装进**所有**消费者的窗口，也就是取各消费者预算的最小值。
+
+        ## 未绑定模型时不阻断
+
+        单个消费者解析不到模型时，`resolve_budget` 会降级到 FALLBACK 而不抛错，
+        于是这里的最小值自然落到 FALLBACK——与改动前的行为一致，保守且安全。
+        真正的阻断由 `ModelResolver.assert_ready_for()` 在启动生成前负责
+        （`services/chapter_operations_service.py` 的 `_assert_generation_ready`）。
+
+        Args:
+            agent_ids: 共用这份 packet 的 Agent。空序列时退回 FALLBACK。
+        """
+        plans = [self.resolve_budget(agent_id=agent_id) for agent_id in agent_ids]
+        if not plans:
+            return BudgetPlan(
+                budget_limit=FALLBACK_BUDGET_TOKENS,
+                source=BudgetSource.FALLBACK,
+                note=(
+                    f"没有指定任何消费该上下文的 Agent，使用保守兜底预算 "
+                    f"{FALLBACK_BUDGET_TOKENS} token。"
+                ),
+            )
+
+        # 最紧的那一个决定预算。同值时取第一个，保证结果确定可复现。
+        binding = min(plans, key=lambda plan: plan.budget_limit)
+        if len(plans) == 1:
+            return binding
+
+        if binding.source is BudgetSource.FALLBACK:
+            # 兜底值胜出说明至少一个槽位没绑模型。这条必须放在最前面：
+            # 说成「槽位 X 给出 8000 token」会让用户以为那是个正常的槽位配置，
+            # 而真实情况是有槽位没配好、预算被迫退回保守值。
+            headline = (
+                f"至少一个消费该上下文的能力槽位还没绑定模型，"
+                f"预算退回保守兜底值 {binding.budget_limit} token。"
+            )
+        else:
+            slot_note = (
+                f"能力槽位「{binding.capability_slot}」"
+                if binding.capability_slot
+                else "该消费者"
+            )
+            headline = (
+                f"这份上下文由 {len(plans)} 个 Agent 共用，预算取其中最紧的一个："
+                f"{slot_note}给出 {binding.budget_limit} token。"
+            )
+
+        return binding.model_copy(update={
+            "note": (
+                f"{headline}\n"
+                f"该槽位的计算依据：{binding.note}\n"
+                "取最小值是因为同一份上下文文本会喂给全部消费者，"
+                "按窗口更大的槽位裁剪会让窗口较小的那个节点在生成中途被上游拒绝。"
+            )
+        })
 
     def resolve_budget(
         self,
@@ -293,6 +428,32 @@ class ContextBuilder:
             lines.extend(f"  {index}. {beat}" for index, beat in enumerate(beats, start=1))
         return self._annotate(record, "\n".join(part for part in lines if part))
 
+    def _render_goal(self, goal_text: str | None, items: list[dict]) -> str:
+        """章节目标的注入文本：自由文本 + 勾选清单。
+
+        两者合成一段而不是两段：分开注入时，预算裁剪可能只留下其中一半，
+        而那一半读起来像是完整的目标。
+
+        勾选状态要告诉模型，并且要说清它的含义——**未勾选的才是这一章仍需
+        完成的**。不加这句解释，模型可能把已勾选的条目再写一遍。
+
+        用 `[x]` / `[ ]` 只是给模型看的渲染形式。存储不用文本标记，理由见
+        迁移 014 的文件头（用文本格式承载结构化状态，迟早两边都不对）。
+        """
+        parts: list[str] = []
+        if goal_text:
+            parts.append(f"本章目标：{goal_text}")
+        if items:
+            pending = sum(1 for item in items if not item["done"])
+            parts.append(
+                f"目标清单（共 {len(items)} 条，其中 {pending} 条尚未完成；"
+                "未勾选的是这一章仍需写到的内容，已勾选的不必重复写）："
+            )
+            parts.extend(
+                f"  [{'x' if item['done'] else ' '}] {item['text']}" for item in items
+            )
+        return "\n".join(parts)
+
     def _render_lorebook(self, entry: dict) -> str:
         return f"[{entry['title']}] {entry['content']}"
 
@@ -431,14 +592,24 @@ class ContextBuilder:
 
         return self._annotate(record, "\n".join(lines))
 
+    # ---------- 第 9 类的三层渲染 ----------
+    #
+    # 三层的注入顺序是**反时序的**（最近的在前、最旧的在后）。这不是疏忽：
+    # group_priority 一个数同时表达「注入顺序」与「裁剪顺序」，而裁剪必须从
+    # 最旧的开始丢，于是最旧的只能排在末尾。为了「读起来顺」去改排序，
+    # 会把裁剪优先级一起改坏。
+    #
+    # 正确的解法是每段自带时间标记：下面三个渲染函数都把「第几章 / 第几卷、
+    # 覆盖哪些章、是全文还是摘要」写进文本，模型不必依赖段落先后就能判断时序。
+
     @staticmethod
     def _render_recent_chapter(chapter: dict) -> str:
-        """最近章节的正文。
+        """9c：最近章节的正文。
 
         整段给出，由裁剪阶段按预算做尾部截断——规格 11.2 第 9 项要的是
         「最近 N 章原文尾部」，所以截断保留结尾。
         """
-        header = f"### 第 {chapter['chapter_number']} 章 {chapter['title']}"
+        header = f"### 第 {chapter['chapter_number']} 章 {chapter['title']}（正文）"
         summary = chapter.get("summary")
         body = chapter.get("content") or ""
         parts = [header]
@@ -447,6 +618,51 @@ class ContextBuilder:
         if body:
             parts.append(body)
         return "\n".join(parts)
+
+    @staticmethod
+    def _render_chapter_summary(*, chapter_number: int, title: str, summary: str) -> str:
+        """9b：本卷内更早某一章的摘要。
+
+        标题里写明「摘要」，与 9c 的「正文」区分开——否则模型分不清
+        自己看到的是完整一章还是一句概括，容易把摘要当全文续写。
+        """
+        return f"### 第 {chapter_number} 章 {title}（摘要）\n{summary}"
+
+    @staticmethod
+    def _render_volume_summary(volume: dict) -> str:
+        """9a：之前某一卷的卷摘要。
+
+        措辞不得暗示这是模型综述。`volumes.summary` 是本卷已提交章节摘要的
+        确定性拼接，并按尾部 4000 字截断（`postcommit_service._handle_summary`），
+        对应的审计里 `is_model_generated=False`。说成「本卷综述」会让用户以为
+        这是一份经过归纳的整卷梗概，从而高估它的完整性。
+        """
+        first, last = volume.get("first_chapter"), volume.get("last_chapter")
+        if first and last:
+            span = f"第 {first}-{last} 章" if first != last else f"第 {first} 章"
+        else:
+            span = "章节区间未知"
+        return (
+            f"### 第 {volume['volume_number']} 卷 {volume['title']}"
+            f"（{span}·各章摘要顺序拼接，非整卷综述，可能只保留了靠后部分）\n"
+            f"{volume['summary']}"
+        )
+
+    @staticmethod
+    def _rolling_priority(tier_base: int, ordinal: int) -> int:
+        """第 9 类某一层内某条记录的 group_priority。
+
+        `ordinal` 是章号或卷号：层内用「基址 - 序号」，于是越近的越靠前、
+        越早的先被裁。越界必须报错，见 `_ROLLING_TIER_SPAN` 的说明。
+        """
+        if not 0 <= ordinal < _ROLLING_TIER_SPAN:
+            raise ContextBuildError(
+                f"章号或卷号 {ordinal} 超出滚动摘要分层可用的编号范围"
+                f"（0 到 {_ROLLING_TIER_SPAN - 1}）。继续下去会让「最近正文」与"
+                "「更早摘要」的注入与裁剪次序互相串层，因此这里直接阻断。"
+                "这是实现层的容量上限，不是配置问题。"
+            )
+        return tier_base - ordinal
 
     # ========================================================================
     # 取数（规格 11.2 的 10 类来源）
@@ -495,14 +711,24 @@ class ContextBuilder:
             )
 
         # --- 2 当前章节目标与单章纲：永远注入 ---
+        #
+        # 目标有两种形态并存（迁移 014）：`chapter_goal` 自由文本与可勾选的
+        # 清单项。两者合并成同一段 CHAPTER_GOAL 上下文——分成两段注入会让
+        # 预算裁剪时可能只留下一半，而那一半读起来像完整的目标。
         goal = chapter.get("chapter_goal")
-        if goal:
+        goal_items = (
+            self._chapters.list_goal_items(chapter["chapter_id"])
+            if chapter.get("chapter_id")
+            else []
+        )
+        goal_body = self._render_goal(goal, goal_items)
+        if goal_body:
             add(_Candidate(
                 section=ContextSection(
                     source_type=ContextSourceType.CHAPTER_GOAL,
                     source_id=chapter["chapter_id"],
-                    content=f"第 {chapter_number} 章 {chapter['title']}\n本章目标：{goal}",
-                    token_count=self._estimator.estimate(goal) + 16,
+                    content=f"第 {chapter_number} 章 {chapter['title']}\n{goal_body}",
+                    token_count=self._estimator.estimate(goal_body) + 16,
                 ),
                 label=f"第 {chapter_number} 章目标",
             ))
@@ -514,7 +740,7 @@ class ContextBuilder:
                 ContextSourceType.CHAPTER_GOAL, record,
                 self._render_outline(record), group_priority=index + 1,
             ))
-        if not goal and not outlines:
+        if not goal_body and not outlines:
             gathered.unavailable[ContextSourceType.CHAPTER_GOAL] = (
                 "no_data",
                 f"第 {chapter_number} 章既没有填写章节目标，也没有覆盖本章的大纲。"
@@ -585,34 +811,13 @@ class ContextBuilder:
             ))
 
         # --- 9 滚动摘要 + 最近 N 章原文尾部 ---
-        if recent_chapter_count > 0:
-            recent = self._chapters.get_recent_committed(
-                project_id, before_chapter=chapter_number, limit=recent_chapter_count
-            )
-            for entry in recent:
-                content = self._render_recent_chapter(entry)
-                add(_Candidate(
-                    section=ContextSection(
-                        source_type=ContextSourceType.ROLLING_SUMMARY,
-                        source_id=str(entry["chapter_number"]),
-                        content=content,
-                        token_count=self._estimator.estimate(content),
-                        # 负章节号：越近的章节排在前，裁剪时先丢最早的。
-                        group_priority=-int(entry["chapter_number"]),
-                    ),
-                    label=f"第 {entry['chapter_number']} 章 {entry['title']}",
-                ))
-            if not recent:
-                gathered.unavailable[ContextSourceType.ROLLING_SUMMARY] = (
-                    "no_data",
-                    f"第 {chapter_number} 章之前没有已提交的章节，"
-                    "因此没有前情可注入。草稿不计入（草稿不是事实）。",
-                )
-        else:
-            gathered.unavailable[ContextSourceType.ROLLING_SUMMARY] = (
-                "disabled_by_user",
-                "本次请求把最近章节数设为 0，未注入前情正文。",
-            )
+        self._gather_rolling_summary(
+            gathered,
+            project_id=project_id,
+            chapter_number=chapter_number,
+            volume_id=chapter.get("volume_id"),
+            recent_chapter_count=recent_chapter_count,
+        )
 
         # --- 10 语义检索补充：MVP 暂缓（规格 21.2） ---
         gathered.unavailable[ContextSourceType.SEMANTIC_SEARCH] = (
@@ -623,6 +828,150 @@ class ContextBuilder:
         )
 
         return gathered
+
+    # ---------- 第 9 类取数（三层） ----------
+
+    def _gather_rolling_summary(
+        self,
+        gathered: _Gathered,
+        *,
+        project_id: str,
+        chapter_number: int,
+        volume_id: str | None,
+        recent_chapter_count: int,
+    ) -> None:
+        """取规格 11.2 第 9 项「滚动摘要 + 最近 N 章原文尾部」的三层。
+
+        在 ctx-1 里这一项只实现了后半句：只注入最近 N 章（默认 2 章）全文，
+        `chapters.summary` 与 `volumes.summary` 都有生产端而没有消费端。
+        后果是写到第 30 章时模型只看得见第 28、29 章。
+
+        三层的取数范围互不重叠：
+
+        - 9c 最近 N 章全文；
+        - 9b 同卷内、9c 之外、当前章之前各章的 `chapters.summary`；
+        - 9a 当前卷**之前**各卷的 `volumes.summary`（当前卷会与 9b 重复）。
+
+        全部只取 `status='committed'`：草稿不是事实（规格最高原则 13）。
+        """
+        before = len(gathered.candidates)
+        add = gathered.candidates.append
+
+        # --- 9c 最近 N 章全文 ---
+        recent: list[dict] = []
+        if recent_chapter_count > 0:
+            recent = self._chapters.get_recent_committed(
+                project_id, before_chapter=chapter_number, limit=recent_chapter_count
+            )
+            for entry in recent:
+                content = self._render_recent_chapter(entry)
+                add(_Candidate(
+                    section=ContextSection(
+                        source_type=ContextSourceType.ROLLING_SUMMARY,
+                        source_id=f"chapter:{entry['chapter_number']}",
+                        content=content,
+                        token_count=self._estimator.estimate(content),
+                        group_priority=self._rolling_priority(
+                            _ROLLING_TIER_RECENT_FULLTEXT, int(entry["chapter_number"])
+                        ),
+                    ),
+                    label=f"第 {entry['chapter_number']} 章 {entry['title']}（正文）",
+                ))
+        recent_numbers = {int(entry["chapter_number"]) for entry in recent}
+
+        # --- 9b 本卷内、9c 之外各章的摘要 ---
+        # volume_id 为 None 只出现在对话模式的虚拟章节上，而对话模式走
+        # `_gather_chat_context`，不会到这里；这里的判空是防御。
+        if volume_id:
+            for row in self._chapters.list_committed_summaries_in_volume(
+                volume_id, before_chapter=chapter_number
+            ):
+                number = int(row["chapter_number"])
+                if number in recent_numbers:
+                    continue  # 已在 9c 给了全文，再给摘要是重复占预算。
+
+                summary = (row["summary"] or "").strip()
+                title = row["title"]
+                if not summary:
+                    # 已提交却没有摘要：记忆链上的真实缺口，必须显式可见。
+                    gathered.missing.append(_MissingSource(
+                        source_type=ContextSourceType.ROLLING_SUMMARY,
+                        source_id=f"chapter:{number}",
+                        label=f"第 {number} 章 {title}（摘要缺失）",
+                        reason="no_data",
+                    ))
+                    continue
+
+                content = self._render_chapter_summary(
+                    chapter_number=number, title=title, summary=summary
+                )
+                add(_Candidate(
+                    section=ContextSection(
+                        source_type=ContextSourceType.ROLLING_SUMMARY,
+                        source_id=f"chapter:{number}",
+                        content=content,
+                        token_count=self._estimator.estimate(content),
+                        group_priority=self._rolling_priority(
+                            _ROLLING_TIER_CHAPTER_SUMMARY, number
+                        ),
+                    ),
+                    label=f"第 {number} 章 {title}（摘要）",
+                ))
+
+            # --- 9a 之前各卷的卷摘要 ---
+            for row in self._projects.list_previous_volume_summaries(
+                project_id, before_volume_id=volume_id
+            ):
+                content = self._render_volume_summary(row)
+                add(_Candidate(
+                    section=ContextSection(
+                        source_type=ContextSourceType.ROLLING_SUMMARY,
+                        source_id=f"volume:{row['volume_id']}",
+                        content=content,
+                        token_count=self._estimator.estimate(content),
+                        group_priority=self._rolling_priority(
+                            _ROLLING_TIER_VOLUME_SUMMARY, int(row["volume_number"])
+                        ),
+                    ),
+                    label=f"第 {row['volume_number']} 卷 {row['title']}（卷摘要）",
+                ))
+
+        if len(gathered.candidates) > before:
+            # 有任何一层拿到内容，这一类就不是「不可用」。此时再设 unavailable
+            # 会让 manifest 自相矛盾：既说整类没注入，又列着注入了的段落。
+            return
+
+        # 三层全空才需要解释原因。注意 recent_chapter_count=0 只关掉 9c——
+        # 摘要两层不受它影响，所以文案不能再说成「未注入前情」。
+        if recent_chapter_count == 0 and gathered.missing:
+            # 两个原因同时成立：9c 被用户关掉，而 9b 的章节又都缺摘要。
+            # 报 disabled_by_user 是因为它有立刻可用的解法（把最近章节数调回非 0
+            # 就能拿到正文），摘要缺失得重跑提交后闭环任务才能补。两者都写进文案，
+            # 免得用户只看到一半原因、去调了不解决问题的那个旋钮。
+            gathered.unavailable[ContextSourceType.ROLLING_SUMMARY] = (
+                "disabled_by_user",
+                "本次请求把最近章节数设为 0，因此不注入最近几章的正文。"
+                "更早章节的摘要与之前各卷的卷摘要不受这个设置影响，"
+                f"但第 {chapter_number} 章之前的已提交章节恰好都没有摘要"
+                "（缺失的章节已逐条列在来源清单里），所以这一类整体为空。"
+                "把最近章节数调回非 0 可立刻拿到最近几章正文；"
+                "补齐摘要需要重跑对应章节的提交后闭环任务。",
+            )
+        elif gathered.missing:
+            gathered.unavailable[ContextSourceType.ROLLING_SUMMARY] = (
+                "no_data",
+                f"第 {chapter_number} 章之前的已提交章节都没有摘要，之前各卷也没有卷摘要，"
+                "因此没有前情可注入。摘要由提交后闭环任务生成，"
+                "缺失的章节已逐条列在来源清单里，可重跑对应任务补齐。",
+            )
+        else:
+            # 一条更早的已提交章节都没有。此时最近章节数是不是 0 都无关——
+            # 调大它也拿不到内容，所以不报 disabled_by_user，免得指错方向。
+            gathered.unavailable[ContextSourceType.ROLLING_SUMMARY] = (
+                "no_data",
+                f"第 {chapter_number} 章之前没有已提交的章节，"
+                "因此没有前情可注入。草稿不计入（草稿不是事实）。",
+            )
 
     # ---------- 取数辅助 ----------
 
@@ -870,14 +1219,18 @@ class ContextBuilder:
         kept: list[_Candidate],
         truncated: list[TruncatedSource],
         unavailable: dict[ContextSourceType, tuple[UnavailableReason, str]],
+        missing: list[_MissingSource] | None = None,
     ) -> list[SourceManifestEntry]:
         """建完整来源清单。
 
         规格 11.3 要求这是**完整**清单，用于溯源。因此被裁掉的来源也必须
         在里面——「为什么这次生成没用上那条设定」只能靠它回答。
 
-        整类来源不可用（比如语义检索未启用）也记一条，
-        规格 23.1 不允许静默失败。
+        三类未注入都要记，规格 23.1 不允许静默失败：
+
+        - 被预算裁掉的候选（在 `considered` 里但不在 `kept` 里）；
+        - 逐条缺数据的记录（`missing`，如已提交但没有摘要的章节）；
+        - 整类来源不可用（`unavailable`，如语义检索未启用）。
         """
         kept_index = {
             (c.section.source_type, c.section.source_id): position
@@ -917,6 +1270,20 @@ class ContextBuilder:
                     section_index=position,
                 ))
 
+        # 逐条缺数据的记录紧跟在候选之后，与整类不可用分开：
+        # 前者是「这一条没有数据」，后者是「这一类整体没启用或没数据」。
+        for item in missing or ():
+            manifest.append(SourceManifestEntry(
+                source_type=item.source_type,
+                source_id=item.source_id,
+                label=item.label,
+                # 已提交章节属 Canon；缺的只是它的摘要，不是它的分层。
+                status="canon",
+                original_tokens=0,
+                injected=False,
+                excluded_reason=item.reason,
+            ))
+
         for kind, (reason, _note) in sorted(
             unavailable.items(), key=lambda item: item[0].value
         ):
@@ -939,7 +1306,7 @@ class ContextBuilder:
         self,
         *,
         project_id: str,
-        chapter_id: str,
+        chapter_id: str | None,
         job_id: str | None,
         budget_limit: int,
         agent_id: str | None,
@@ -954,9 +1321,11 @@ class ContextBuilder:
         跨 job 复用同一行 packet 会让这个溯源接口失效。
         缓存的主要收益（同一个 job 内重跑节点、抽卡多候选）不受影响——
         那些场景 job_id 不变。
+
+        允许 chapter_id=None：对话模式不依赖章节，缓存键用 "chat" 标识。
         """
         parts = [
-            "v1", project_id, chapter_id, job_id or "-", str(budget_limit),
+            "v1", project_id, chapter_id or "chat", job_id or "-", str(budget_limit),
             agent_id or "-", ",".join(sorted(tags)),
             str(recent_chapter_count), str(foreshadow_lookahead),
             self.builder_version,
@@ -1058,6 +1427,15 @@ class ContextBuilder:
     # 入口
     # ========================================================================
 
+    def get_packet(self, *, packet_id: str, project_id: str) -> ContextPacket:
+        """只读加载已组装的 ContextPacket，供 workflow 边界桥接。"""
+        packet = self._load_packet(packet_id, project_id=project_id)
+        if packet is None:
+            raise ContextBuildError(
+                f"ContextPacket {packet_id} 不存在，或不属于项目 {project_id}。"
+            )
+        return packet
+
     def build(
         self,
         *,
@@ -1070,10 +1448,22 @@ class ContextBuilder:
         foreshadow_lookahead: int = 10,
         persist: bool = True,
         use_cache: bool = True,
+        budget_agent_ids: Sequence[str] | None = None,
     ) -> ContextPacket:
         """组装一份 ContextPacket。
 
         流程：解析预算 → 查缓存 → 取数 → 排序 → 裁剪 → 建 manifest → 落库。
+
+        Args:
+            agent_id: 按单个 Agent 的槽位取预算。预览路径用它
+                （`api/context_router.py` 的 `ContextBuildRequest.agent_id`）。
+            budget_agent_ids: 共用这份 packet 的全部 Agent，按其中最紧的取预算。
+                生成路径用它——一份 packet 会喂给横跨多个槽位的 Agent，
+                详见 `resolve_budget_for_consumers`。
+                与 `agent_id` 同时给出时以本参数为准（它更严格）。
+                **必须走这个参数而不是自己算好传 `budget_limit`**：
+                后者会让 `BudgetPlan.source` 变成 EXPLICIT、note 变成
+                「本次调用显式指定预算」，用户就再也看不出预算实际是哪个槽位定的。
 
         Raises:
             ContextBuildError: 章节或项目不存在。
@@ -1088,7 +1478,10 @@ class ContextBuilder:
         if not self._projects.exists(project_id):
             raise ContextBuildError(f"项目 {project_id} 不存在。")
 
-        plan = self.resolve_budget(agent_id=agent_id, explicit_limit=budget_limit)
+        if budget_limit is None and budget_agent_ids:
+            plan = self.resolve_budget_for_consumers(budget_agent_ids)
+        else:
+            plan = self.resolve_budget(agent_id=agent_id, explicit_limit=budget_limit)
 
         cache_key = self._request_key(
             project_id=project_id, chapter_id=chapter_id, job_id=job_id,
@@ -1122,6 +1515,7 @@ class ContextBuilder:
         manifest = self._build_manifest(
             considered=considered, kept=kept,
             truncated=all_truncated, unavailable=gathered.unavailable,
+            missing=gathered.missing,
         )
 
         packet = ContextPacket(
@@ -1145,6 +1539,17 @@ class ContextBuilder:
 
         # 只记摘要，不记内容（规格 19.3）。
         logger.info("上下文已组装：%s", packet.describe_for_log())
+        # 预算来源单独记一行：预算从兜底值跳到按模型窗口推算时，输入 token
+        # 会涨十几倍，而这直接体现在用户的账单上。没有这行日志，
+        # 「为什么这次生成贵了这么多」只能靠猜。
+        # 只记数字与来源枚举，不记 note 之外的任何正文（规格 19.3）。
+        logger.info(
+            "本次预算 %s token，来源=%s，槽位=%s，模型窗口=%s",
+            plan.budget_limit,
+            plan.source.value,
+            plan.capability_slot or "-",
+            plan.model_context_window or "-",
+        )
         if packet.has_truncation:
             logger.info(
                 "本次裁剪 %s 项，共省下约 %s token",
@@ -1191,3 +1596,234 @@ class ContextBuilder:
         if packet is None:
             raise ContextBuildError(f"上下文 {packet_id} 不存在。")
         return packet
+
+    # ========================================================================
+    # 对话模式（chapter_id=None）
+    # ========================================================================
+
+    def build_for_chat(
+        self,
+        *,
+        project_id: str,
+        agent_id: str | None = None,
+        job_id: str | None = None,
+        budget_limit: int | None = None,
+        tags: list[str] | None = None,
+        recent_turns: list[dict] | None = None,
+        persist: bool = True,
+        use_cache: bool = True,
+    ) -> ContextPacket:
+        """组装对话模式的 ContextPacket（chapter_id=None）。
+
+        对话模式特点：
+        - 不依赖章节上下文，chapter_id=None
+        - 红线按「当前进度章号」解析（从 project.current_progress_chapter 读取）
+        - 章节目标缺失时记录 no_data（对话模式不需要章节目标）
+        - 对话历史不进 sections（sections 只含规格 11.2 的十类）
+        - 缓存键用 "chat" 标识，与章节模式隔离
+
+        Args:
+            project_id: 项目 ID（必需）
+            agent_id: Agent ID，用于解析预算
+            job_id: 任务 ID，用于溯源
+            budget_limit: 显式指定的预算上限
+            tags: 标签列表，用于 Lorebook 匹配
+            recent_turns: 对话历史（可选），由调用方处理，不进 sections
+            persist: 是否落库
+            use_cache: 是否使用缓存
+
+        Returns:
+            ContextPacket，chapter_id=None
+
+        Raises:
+            ContextBuildError: 项目不存在
+            UntrimmableBudgetError: 红线本身就超预算
+        """
+        tags = list(tags or [])
+
+        if not self._projects.exists(project_id):
+            raise ContextBuildError(f"项目 {project_id} 不存在。")
+
+        project = self._projects.get(project_id)
+        if project is None:
+            raise ContextBuildError(f"项目 {project_id} 不存在。")
+
+        # 从 project.current_progress_chapter 读取当前进度章号
+        current_chapter_number = project.get("current_progress_chapter", 1)
+
+        # 构造一个虚拟的 chapter 字典，用于 _gather_chat_context
+        # chapter_id=None，chapter_number 用于红线解析
+        virtual_chapter = {
+            "chapter_id": None,
+            "project_id": project_id,
+            "chapter_number": current_chapter_number,
+            "title": "对话模式",
+            "chapter_goal": None,  # 对话模式不需要章节目标
+            "volume_id": None,
+        }
+
+        plan = self.resolve_budget(agent_id=agent_id, explicit_limit=budget_limit)
+
+        cache_key = self._request_key(
+            project_id=project_id, chapter_id=None, job_id=job_id,
+            budget_limit=plan.budget_limit, agent_id=agent_id, tags=tags,
+            recent_chapter_count=0,  # 对话模式不需要最近章节
+            foreshadow_lookahead=0,  # 对话模式不需要伏笔
+        )
+        fingerprint = self._packets.compute_source_fingerprint(project_id)
+
+        if use_cache:
+            cached = self._load_cached(cache_key, fingerprint)
+            if cached is not None:
+                logger.info("对话模式上下文缓存命中：%s", cached.describe_for_log())
+                return cached.model_copy(update={"budget_plan": plan})
+
+        gathered = self._gather_chat_context(
+            project_id=project_id,
+            chapter_number=current_chapter_number,
+            tags=tags,
+        )
+
+        # 空段落不占预算也不进 sections
+        considered = [c for c in gathered.candidates if c.section.token_count > 0]
+        considered.sort(key=lambda c: c.section.sort_key)
+
+        kept, budget_truncated = self._trim(considered, plan.budget_limit)
+        all_truncated = gathered.pre_truncated + budget_truncated
+
+        sections = [c.section for c in kept]
+        manifest = self._build_manifest(
+            considered=considered, kept=kept,
+            truncated=all_truncated, unavailable=gathered.unavailable,
+            missing=gathered.missing,
+        )
+
+        packet = ContextPacket(
+            packet_id=_new_id(),
+            project_id=project_id,
+            chapter_id=None,  # 对话模式的标志
+            job_id=job_id,
+            sections=sections,
+            total_tokens=sum(section.token_count for section in sections),
+            budget_limit=plan.budget_limit,
+            truncated_sources=all_truncated,
+            source_manifest=manifest,
+            content_hash=compute_content_hash(sections),
+            built_at=datetime.now(timezone.utc),
+            builder_version=self.builder_version,
+            budget_plan=plan,
+        )
+
+        if persist:
+            self._persist(packet, cache_key=cache_key, fingerprint=fingerprint)
+
+        logger.info("对话模式上下文已组装：%s", packet.describe_for_log())
+        if packet.has_truncation:
+            logger.info(
+                "本次裁剪 %s 项，共省下约 %s token",
+                len(packet.truncated_sources),
+                sum(t.dropped_tokens for t in packet.truncated_sources),
+            )
+
+        return packet
+
+    def _gather_chat_context(
+        self,
+        *,
+        project_id: str,
+        chapter_number: int,
+        tags: list[str],
+    ) -> _Gathered:
+        """对话模式的取数逻辑。
+
+        只取红线、Lorebook、角色、世界规则，不取章节目标、大纲、伏笔、叙事线、
+        滚动摘要、最近章节（这些都依赖章节上下文）。
+        """
+        gathered = _Gathered()
+        add = gathered.candidates.append
+
+        cast = self._resolve_cast(project_id, tags)
+        cast_ids = [record.asset_id for record in cast]
+        effective_tags = self._effective_tags(tags, cast)
+
+        # --- 1 红线与禁止项：按当前进度章号解析 ---
+        redlines = self._bible.list_applicable_redlines(
+            project_id,
+            chapter_number=chapter_number,
+            volume_id=None,
+            cast_asset_ids=cast_ids,
+        )
+        for record in redlines:
+            add(self._make(
+                ContextSourceType.REDLINE, record,
+                self._render_redline(record, chapter_number=chapter_number),
+            ))
+        if not redlines:
+            gathered.unavailable[ContextSourceType.REDLINE] = (
+                "no_data",
+                "本项目还没有录入红线与禁止项。红线是唯一永不被裁剪的约束，"
+                "建议至少录入几条明确的禁止项。",
+            )
+
+        # --- 2 章节目标：对话模式不需要，标记为 no_data ---
+        gathered.unavailable[ContextSourceType.CHAPTER_GOAL] = (
+            "no_data",
+            "对话模式不依赖章节目标。",
+        )
+
+        # --- 3 标签命中的 Lorebook ---
+        tagged = self._lorebook.find_by_tags(project_id, effective_tags)
+        for entry in tagged:
+            gathered.candidates.append(
+                self._make_lorebook(
+                    ContextSourceType.LOREBOOK_TAGGED, entry, gathered
+                )
+            )
+
+        # --- 4 always_on 的 Lorebook ---
+        tagged_ids = {entry["entry_id"] for entry in tagged}
+        for entry in self._lorebook.list_always_on(project_id):
+            if entry["entry_id"] in tagged_ids:
+                continue
+            gathered.candidates.append(
+                self._make_lorebook(
+                    ContextSourceType.LOREBOOK_ALWAYS_ON, entry, gathered
+                )
+            )
+
+        # --- 5 本章出场角色 Canon ---
+        knowledge = self._bible.list_knowledge_for_characters(project_id, cast_ids)
+        for index, record in enumerate(cast):
+            content = self._render_character(record, knowledge)
+            add(self._make(
+                ContextSourceType.CHARACTER_CANON, record, content,
+                group_priority=self._character_priority(record, index),
+            ))
+
+        # --- 6 世界规则 ---
+        for index, record in enumerate(self._world_rules(project_id, effective_tags)):
+            add(self._make(
+                ContextSourceType.WORLD_RULE, record,
+                self._render_world_rule(record), group_priority=index,
+            ))
+
+        # 对话模式不需要：伏笔、叙事线、滚动摘要、语义检索
+        # 这些都标记为 no_data
+        gathered.unavailable[ContextSourceType.FORESHADOW_DUE] = (
+            "no_data",
+            "对话模式不包含伏笔。",
+        )
+        gathered.unavailable[ContextSourceType.NARRATIVE_LINE] = (
+            "no_data",
+            "对话模式不包含叙事线。",
+        )
+        gathered.unavailable[ContextSourceType.ROLLING_SUMMARY] = (
+            "no_data",
+            "对话模式不包含滚动摘要与最近章节。",
+        )
+        gathered.unavailable[ContextSourceType.SEMANTIC_SEARCH] = (
+            "deferred_phase",
+            "语义检索属后续阶段。",
+        )
+
+        return gathered

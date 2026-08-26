@@ -31,9 +31,13 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from schemas.project_archive import ProjectArchiveBundle
 
 from database.connection import Database
+from database.postcommit_store import PostcommitStore
 from schemas.bible import (
     ALLOWED_TRANSITIONS,
     ASSET_TYPE_LABELS,
@@ -58,6 +62,34 @@ AssetStatus = Literal["canon", "plan", "candidate"]
 #: 生命周期取值（迁移 004 的 bible_asset_lifecycle 表）。
 #: 与 status 正交：status 管分层，lifecycle 管这条记录是否还可见。
 AssetLifecycle = Literal["active", "rejected", "deleted"]
+
+#: 资产来源（迁移 009 的 bible_assets.origin，增补文档 10.4.2）。
+#: 四取值，与数据库 CHECK 约束一致。
+AssetOrigin = Literal["imported", "inferred", "generated", "user_edited"]
+
+#: 允许作为 `inferred` 推导依据的来源。
+#:
+#: 硬规则一（增补文档 10.4.2）：`inferred` 只能基于 `imported` 或已确认
+#: canon 推导，不得基于另一条未确认的 `inferred`。
+#: 理由是漂移放大——A 推出 B、B 再推出 C，每一步的偏差都会被下一步当成
+#: 事实继续放大，而用户从 C 完全看不出它其实是两层猜测的结果。
+INFERENCE_ALLOWED_SOURCE_ORIGINS: frozenset[str] = frozenset({"imported"})
+
+#: 推理深度上限（硬规则二）。
+#:
+#: 1 = 直接基于 imported / canon 推出来的。深度 2 = 基于一条深度 1 的
+#: inferred 再推——但那条 inferred 必须已经被用户确认成 canon，
+#: 否则被硬规则一挡住。因此实际链路是「推一层、确认、再推一层」，
+#: 最多两层。
+MAX_INFERENCE_DEPTH = 2
+
+#: payload 里记录推理来源与深度的保留键。
+#:
+#: 为什么放 payload 而不是新开列：本轮迁移额度只有三项（硬约束 11），
+#: 推理链是 E4 设定导入功能的内部记账，不是单向门字段——它可以事后重建
+#: （origin 在，就能重新推断链路），因此不占额度。
+INFERENCE_SOURCES_KEY = "_inferred_from"
+INFERENCE_DEPTH_KEY = "_inference_depth"
 
 
 def utcnow_iso() -> str:
@@ -91,6 +123,20 @@ class AssetStatusTransitionError(CanonWriteError):
     单独一个异常类型是为了让 API 层能区分「这个操作在当前状态下不允许」
     （409 Conflict）与「参数有问题」（400 Bad Request）——
     两者对用户意味着完全不同的下一步动作。
+    """
+
+
+class AssetOriginError(CanonWriteError):
+    """违反 origin 的推理规则（增补文档 10.4.2 的两条硬规则）。
+
+    三种触发情形：
+    1. `inferred` 的推导依据是另一条未确认的 `inferred`（漂移放大）。
+    2. 推理深度超过 `MAX_INFERENCE_DEPTH`。
+    3. 试图用推理结果改写 `imported` 条目（用户写的东西优先级最高）。
+
+    第 3 种情形值得特别说明：系统**可以**提示某条 imported 设定有问题
+    （产出 Finding、在 UI 上标注），但不得因为「推理结果更自洽」
+    就自行改写它。判断权在用户，不在模型。
     """
 
 
@@ -154,9 +200,216 @@ class StateManager:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    # ========================================================================
-    # 章节正文
-    # ========================================================================
+    def import_project_archive(
+        self,
+        tables: dict[str, list[dict[str, Any]]],
+        *,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        """原子地把已校验的项目归档导入为一个新项目。
+
+        这是导入逻辑唯一允许写入项目/章节/Canon 表的入口。调用方必须先用
+        ``ProjectArchiveService.inspect_archive`` 校验 ZIP、manifest、哈希与
+        Story Bible payload；这里仍在一个最外层事务中重写全部项目域 ID，
+        因而既不会覆盖已有项目，也不会留下半成品。
+        """
+        # 这个集合与导出端的 TABLE_ORDER 严格相等比对（下面那个 `!=`）。
+        # 导出多一张表、这里没加，导入会整体失败并只报「数据不完整」——
+        # 所以加表时两边必须一起改。有一条守卫测试钉住这件事。
+        required = {
+            "projects", "volumes", "chapters",
+            # 回收站（迁移 018）。必须导入：不导的话还原之后被删的章节会**全部
+            # 复活**——「没有 lifecycle 行」就等于「没删过」。
+            "chapter_lifecycle",
+            "chapter_versions", "chapter_goal_items",
+            "bible_assets",
+            "asset_tags", "bible_asset_history", "bible_asset_lifecycle",
+            "lorebook_entries", "lorebook_tags", "narrative_lines",
+            "narrative_line_links", "outlines", "outline_narrative_line_links",
+            "outline_patch_proposals", "outline_asset_projections", "truth_events",
+            "truth_event_causes", "fact_assertions", "fact_assertion_sources",
+            "fact_conflicts", "chapter_metrics", "jobs", "findings", "memory_patches",
+            "revision_patches", "canon_change_decisions", "chat_sessions", "chat_messages",
+            "chat_action_cards", "chat_action_requests",
+            # 知识库文档（迁移 016）。切块刻意不在这里：它是派生数据，
+            # 导入后按文档重新切分（见 project_archive_service 的排除说明）。
+            "knowledge_documents",
+        }
+        if set(tables) != required or len(tables["projects"]) != 1:
+            raise CanonWriteError("导入数据不完整，拒绝写入数据库。")
+
+        primary_keys = {
+            "projects": "project_id", "volumes": "volume_id", "chapters": "chapter_id",
+            "chapter_versions": "version_id", "chapter_goal_items": "item_id",
+            "bible_assets": "asset_id",
+            "bible_asset_history": "history_id", "lorebook_entries": "entry_id",
+            "narrative_lines": "line_id", "outlines": "outline_id",
+            "outline_patch_proposals": "patch_id", "truth_events": "event_id",
+            "fact_assertions": "assertion_id", "fact_conflicts": "conflict_id",
+            "jobs": "job_id", "findings": "finding_id", "memory_patches": "patch_id",
+            "revision_patches": "patch_id", "canon_change_decisions": "decision_id",
+            "chat_sessions": "session_id", "chat_messages": "message_id",
+            "chat_action_cards": "card_id", "chat_action_requests": "request_id",
+            "knowledge_documents": "document_id",
+        }
+        table_primary_keys = {table: key for table, key in primary_keys.items()}
+        id_map: dict[str, str] = {}
+        for table, key in primary_keys.items():
+            for row in tables[table]:
+                source = row.get(key)
+                if not isinstance(source, str) or not source:
+                    raise CanonWriteError("导入数据存在无效标识符。")
+                map_key = f"{table}:{source}"
+                if map_key in id_map:
+                    raise CanonWriteError("导入数据存在重复标识符。")
+                id_map[map_key] = new_id()
+
+        source_project = tables["projects"][0]
+        source_project_id = source_project["project_id"]
+        target_project_id = id_map[f"projects:{source_project_id}"]
+        relation_columns = {
+            "project_id", "volume_id", "chapter_id", "version_id", "asset_id", "history_id",
+            "entry_id", "line_id", "outline_id", "event_id", "assertion_id", "conflict_id",
+            "job_id", "finding_id", "patch_id", "decision_id", "session_id", "message_id",
+            "card_id", "request_id", "caused_by_id", "subject_id", "object_id", "entity_id",
+            "new_event_id", "existing_assertion_id", "source_asset_id", "line_asset_id",
+            "committed_chapter_id", "confirmed_request_id", "task_id", "packet_id", "run_id",
+            "item_id",
+        }
+        id_table_by_column = {
+            "project_id": "projects", "volume_id": "volumes", "chapter_id": "chapters",
+            "version_id": "chapter_versions", "item_id": "chapter_goal_items",
+            "asset_id": "bible_assets", "history_id": "bible_asset_history",
+            "entry_id": "lorebook_entries", "line_id": "narrative_lines", "outline_id": "outlines",
+            "event_id": "truth_events", "assertion_id": "fact_assertions", "conflict_id": "fact_conflicts",
+            "job_id": "jobs", "finding_id": "findings", "decision_id": "canon_change_decisions",
+            "session_id": "chat_sessions", "message_id": "chat_messages", "card_id": "chat_action_cards",
+            "request_id": "chat_action_requests", "task_id": "postcommit_tasks",
+        }
+        order = (
+            "projects", "volumes", "chapters",
+            # 回收站（迁移 018）。**不进 primary_keys**：它的主键就是外键
+            # （chapter_id），没有自己的新 id 要生成——chapter_id 由
+            # relation_columns 那一套重映射。与 bible_asset_lifecycle 同一形态。
+            # 排在 chapters 之后：外键指向它。
+            "chapter_lifecycle",
+            "chapter_versions", "chapter_goal_items",
+            "bible_assets",
+            "asset_tags", "bible_asset_history", "bible_asset_lifecycle", "lorebook_entries",
+            "lorebook_tags", "narrative_lines", "narrative_line_links", "outlines",
+            "outline_narrative_line_links", "truth_events", "truth_event_causes",
+            "fact_assertions", "fact_assertion_sources", "fact_conflicts", "chapter_metrics",
+            "jobs", "findings", "memory_patches", "revision_patches", "canon_change_decisions",
+            "chat_sessions", "chat_messages", "chat_action_cards", "chat_action_requests",
+            "outline_patch_proposals", "outline_asset_projections",
+            # 知识库文档只外键到 projects，所以插在哪都行，放最后。
+            "knowledge_documents",
+        )
+        counts: dict[str, int] = {}
+        with self._db.transaction():
+            for table in order:
+                inserted = 0
+                for original in tables[table]:
+                    row = dict(original)
+                    for column in relation_columns:
+                        value = row.get(column)
+                        if not isinstance(value, str):
+                            continue
+                        lookup_column = {
+                            "caused_by_id": "event_id", "subject_id": "asset_id", "object_id": "asset_id",
+                            "entity_id": "asset_id", "new_event_id": "event_id",
+                            "existing_assertion_id": "assertion_id", "source_asset_id": "asset_id",
+                            "line_asset_id": "asset_id", "committed_chapter_id": "chapter_id",
+                            "confirmed_request_id": "request_id",
+                        }.get(column, column)
+                        target_table = id_table_by_column.get(lookup_column)
+                        if target_table is None:
+                            continue
+                        mapped = id_map.get(f"{target_table}:{value}")
+                        if mapped is not None:
+                            row[column] = mapped
+                        elif table == "chat_messages" and column == "job_id":
+                            # 运行态 Job 不属于可迁移闭包；保留聊天正文，但解除对
+                            # pending/running/paused/awaiting_user 任务的陈旧引用。
+                            row[column] = None
+                        elif column in {"project_id", "volume_id", "chapter_id", "asset_id", "line_id", "outline_id", "event_id", "assertion_id", "conflict_id", "job_id", "session_id", "message_id", "card_id", "request_id"}:
+                            raise CanonWriteError("导入数据包含无法安全映射的外键。")
+                    primary_key = table_primary_keys.get(table)
+                    if primary_key is not None:
+                        row[primary_key] = id_map[f"{table}:{original[primary_key]}"]
+                    if table == "projects":
+                        row["project_id"] = target_project_id
+                        row["title"] = title or f"{source_project['title']}（导入）"
+                        row["created_at"] = utcnow_iso()
+                        row["updated_at"] = utcnow_iso()
+                    elif table == "jobs":
+                        # thread_id 是运行实例标识，不能与本机既有任务冲突。
+                        row["thread_id"] = f"import_{new_id()}"
+                    elif table == "chat_messages":
+                        # 运行快照和 Agent run 不属于可移植闭包，消息正文仍可保留。
+                        row["packet_id"] = None
+                        row["run_id"] = None
+                    elif table == "canon_change_decisions":
+                        source_table = {
+                            "asset": "bible_assets", "truth_event": "truth_events",
+                            "fact_assertion": "fact_assertions", "memory_patch": "memory_patches",
+                        }.get(row.get("kind"))
+                        source_id = row.get("source_id")
+                        if source_table is None or not isinstance(source_id, str):
+                            raise CanonWriteError("Canon 决策缺少可安全映射的来源。")
+                        mapped_source = id_map.get(f"{source_table}:{source_id}")
+                        if mapped_source is None:
+                            raise CanonWriteError("Canon 决策引用了未导出的来源。")
+                        row["source_id"] = mapped_source
+                    elif table == "chapter_versions":
+                        # 归档是用户发起的导入来源；不伪造成原机用户或 Agent 写入。
+                        row["source"] = "import"
+                        row["source_detail"] = "本地项目归档导入"
+                    elif table == "bible_assets":
+                        row["proposed_by_agent"] = None
+                        row["proposed_in_run"] = None
+                    elif table == "bible_asset_history":
+                        row["changed_by"] = "import"
+                        row["reason"] = "本地项目归档导入"
+                    elif table == "bible_asset_lifecycle":
+                        row["changed_by"] = "import"
+
+                    columns = list(row)
+                    placeholders = ", ".join("?" for _ in columns)
+                    self._db.execute(
+                        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})",
+                        tuple(row[column] for column in columns),
+                    )
+                    inserted += 1
+                counts[table] = inserted
+
+            # 导入 Canon 资产的历史必须可审计。源包若是早期版本没有历史，补一条
+            # 明确 attribution 的历史记录，而不是无痕地把它们写成 Canon。
+            history_assets = {
+                row["asset_id"] for row in tables["bible_asset_history"] if row.get("asset_id")
+            }
+            for asset in tables["bible_assets"]:
+                if asset.get("status") == "canon" and asset.get("asset_id") not in history_assets:
+                    target_asset = id_map[f"bible_assets:{asset['asset_id']}"]
+                    self._write_asset_history(
+                        asset_id=target_asset,
+                        change_type="create",
+                        old_payload=None,
+                        new_payload=asset.get("payload"),
+                        old_status=None,
+                        new_status="canon",
+                        changed_by="import",
+                        reason="本地项目归档导入",
+                        chapter_id=None,
+                    )
+                    counts["bible_asset_history"] += 1
+
+        return {
+            "project_id": target_project_id,
+            "title": title or f"{source_project['title']}（导入）",
+            "imported_counts": counts,
+        }
+
 
     def save_chapter_draft(self, chapter_id: str, draft_content: str) -> None:
         """保存草稿。
@@ -180,6 +433,187 @@ class StateManager:
         if affected == 0:
             raise CanonWriteError(f"章节 {chapter_id} 不存在，无法保存草稿。")
 
+    # ------------------------------------------------------------------
+    # 章节目标清单（迁移 014）
+    # ------------------------------------------------------------------
+
+    def add_goal_item(self, chapter_id: str, text: str) -> str:
+        """追加一条章节目标。返回 item_id。
+
+        写入口放这里而不是仓储层：目标清单与 `chapters.chapter_goal` 是同一类
+        数据（这一章的计划），而后者经 `update_chapter_meta` 写。
+        「谁能改一章的什么」收在一个地方，架构守卫也钉住了这一点
+        （`chapter_goal_items` 已列入 CHAPTER_CANON_TABLES）。
+        """
+        cleaned = text.strip()
+        if not cleaned:
+            raise CanonWriteError("目标内容不能为空。")
+
+        now = utcnow_iso()
+        item_id = new_id()
+        with self._db.transaction():
+            if self._db.query_one(
+                "SELECT chapter_id FROM chapters WHERE chapter_id = ?", (chapter_id,)
+            ) is None:
+                raise CanonWriteError(f"章节 {chapter_id} 不存在，无法添加目标。")
+            next_position = self._db.query_scalar(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM chapter_goal_items "
+                "WHERE chapter_id = ?",
+                (chapter_id,),
+            ) or 0
+            self._db.execute(
+                """
+                INSERT INTO chapter_goal_items
+                    (item_id, chapter_id, position, text, done, done_at,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, 0, NULL, ?, ?)
+                """,
+                (item_id, chapter_id, int(next_position), cleaned, now, now),
+            )
+        return item_id
+
+    def update_goal_item(
+        self,
+        item_id: str,
+        *,
+        text: str | None = None,
+        done: bool | None = None,
+        position: int | None = None,
+    ) -> None:
+        """改一条目标：内容、勾选状态、位置。三者可单独改。
+
+        `done_at` 跟着 `done` 走：取消勾选时置回 NULL，不留旧值——
+        留着会让人以为它还是勾上的。
+        """
+        now = utcnow_iso()
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT chapter_id FROM chapter_goal_items WHERE item_id = ?", (item_id,)
+            )
+            if row is None:
+                raise CanonWriteError(f"目标 {item_id} 不存在。")
+
+            if text is not None:
+                cleaned = text.strip()
+                if not cleaned:
+                    raise CanonWriteError("目标内容不能为空。")
+                self._db.execute(
+                    "UPDATE chapter_goal_items SET text = ?, updated_at = ? "
+                    "WHERE item_id = ?",
+                    (cleaned, now, item_id),
+                )
+            if done is not None:
+                self._db.execute(
+                    "UPDATE chapter_goal_items SET done = ?, done_at = ?, updated_at = ? "
+                    "WHERE item_id = ?",
+                    (1 if done else 0, now if done else None, now, item_id),
+                )
+            if position is not None:
+                self._db.execute(
+                    "UPDATE chapter_goal_items SET position = ?, updated_at = ? "
+                    "WHERE item_id = ?",
+                    (max(0, position), now, item_id),
+                )
+            if position is not None:
+                self._renumber_goal_items(str(row["chapter_id"]), moved=item_id)
+
+    def delete_goal_item(self, item_id: str) -> None:
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT chapter_id FROM chapter_goal_items WHERE item_id = ?", (item_id,)
+            )
+            if row is None:
+                raise CanonWriteError(f"目标 {item_id} 不存在。")
+            self._db.execute(
+                "DELETE FROM chapter_goal_items WHERE item_id = ?", (item_id,)
+            )
+            self._renumber_goal_items(str(row["chapter_id"]))
+
+    def _renumber_goal_items(self, chapter_id: str, *, moved: str | None = None) -> None:
+        """把 position 归一化成 0..n-1。必须在事务内调用。
+
+        `position` 没有唯一约束（见迁移 014），所以插入或移动后可能出现重复值。
+        归一化让顺序稳定，也让「移到第 2 位」这种操作不必先给别人腾位置。
+
+        `moved` 是刚被移动的那一条：同 position 时它排在前面，
+        否则「往上移一位」会因为 rowid 更大而看不出效果。
+        """
+        rows = self._db.query_all(
+            "SELECT item_id, position, rowid FROM chapter_goal_items "
+            "WHERE chapter_id = ? ORDER BY position, rowid",
+            (chapter_id,),
+        )
+        ordered = sorted(
+            rows,
+            key=lambda row: (
+                int(row["position"]),
+                0 if moved is not None and row["item_id"] == moved else 1,
+                int(row["rowid"]),
+            ),
+        )
+        for index, row in enumerate(ordered):
+            if int(row["position"]) != index:
+                self._db.execute(
+                    "UPDATE chapter_goal_items SET position = ? WHERE item_id = ?",
+                    (index, row["item_id"]),
+                )
+
+    def snapshot_chapter_text_as_version(
+        self, chapter_id: str, text: str, *, source_detail: str
+    ) -> int:
+        """把一段文本追加成一条历史版本，**不改动 content**。返回新版本号。
+
+        ## 为什么需要一个不写正文的版本写入口
+
+        正常写作时用户的内容全在 `draft_content`，而草稿刻意不产生版本
+        （见上面 `save_chapter_draft`，最高原则 13）。于是「回滚到某个历史
+        版本」会把用户尚未成为任何版本的全部草稿抹掉，且无从恢复——写作
+        软件里最不能原谅的就是弄丢用户写的字。所以回滚前必须先给当前内容
+        留一条版本，而这条快照不该顺手改写正文。
+
+        ## 代价：「最新版本 == 当前正文」不再恒成立
+
+        查过全部读 `chapter_versions` 的地方，没有一处依赖这条：
+
+        - `dashboard_service` 用相邻版本 `word_count` 差分算今日新增字数。
+          这条快照的差值正好是用户自上一条版本以来真写的字，统计变准而非变差。
+        - `commit_service._idempotent_response` 只取 `MAX(version_number)`。
+        - `postcommit_service` 只数条数。
+        - `project_archive_service` 整表搬运。
+
+        `source` 固定为 `'user'`：这条快照记的就是用户自己写的内容。
+        """
+        word_count = count_chinese_words(text)
+        now = utcnow_iso()
+
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT chapter_id FROM chapters WHERE chapter_id = ?", (chapter_id,)
+            )
+            if row is None:
+                raise CanonWriteError(f"章节 {chapter_id} 不存在，无法留存版本快照。")
+
+            next_version = (
+                self._db.query_scalar(
+                    "SELECT COALESCE(MAX(version_number), 0) + 1 FROM chapter_versions "
+                    "WHERE chapter_id = ?",
+                    (chapter_id,),
+                )
+                or 1
+            )
+            self._db.execute(
+                """
+                INSERT INTO chapter_versions
+                    (version_id, chapter_id, version_number, content, word_count,
+                     source, source_detail, created_at)
+                VALUES (?, ?, ?, ?, ?, 'user', ?, ?)
+                """,
+                (new_id(), chapter_id, next_version, text, word_count,
+                 source_detail, now),
+            )
+
+        return int(next_version)
+
     def save_chapter_content(
         self,
         chapter_id: str,
@@ -190,10 +624,27 @@ class StateManager:
     ) -> int:
         """写入章节正文并生成一个历史版本。返回新版本号。
 
-        `source='user'` 是用户手动编辑（规格 26.2 `PUT /api/chapters/{id}`）。
-        `source='agent'` 是用户确认了 RevisionPatch 后应用修订——
-        注意即使标 agent，也必须是用户确认过的（规格第 6 章：
-        所有 AI 修改必须先显示 diff，用户确认后才写入正文）。
+        实际用到的三个取值：
+
+        - `'user'`   用户手动编辑（规格 26.2 `PUT /api/chapters/{id}`）
+        - `'commit'` 用户确认提交入库
+        - `'import'` 归档还原与外部导入
+
+        ## `'agent'` 在 CHECK 约束里，但生产代码不写它
+
+        补丁应用只改 `draft_content`，不在版本表留版本
+        （见 `revision_patch_service` 模块文档），所以 AI 改写的正文最终随
+        提交以 `'commit'` 落库，与「用户自己手写完提交」是同一种记录。
+
+        这是一个决定而不是遗漏：让改写也留一版就能区分二者，但那会让
+        「回退到某一版」从「回到我确认过的正文」变成「回到某次改写的中途」，
+        而版本表的语义是**正文的历史**，不该塞进草稿中间态。代价是「AI 生成
+        字数」这个指标算不出来——改用修订接受率衡量改写贡献，数据源是
+        `revision_patches.user_decision`（见 `schemas/stats.py`）。
+
+        `tests/test_stats.py::test_production_never_writes_agent_source`
+        守住这条：CHECK 约束仍允许 `'agent'`（改 CHECK 要重建表，代价大于
+        收益），所以拦住误写靠的是那条测试。
         """
         word_count = count_chinese_words(content)
         now = utcnow_iso()
@@ -255,6 +706,9 @@ class StateManager:
         confirmed_by: ConfirmedBy | None = None,
         reason: str | None = None,
         canon_since_chapter: int | None = None,
+        origin: AssetOrigin = "generated",
+        inferred_from: list[str] | None = None,
+        protagonist_knows_from_chapter: int | None = None,
     ) -> str:
         """创建资产。返回 asset_id。
 
@@ -263,6 +717,16 @@ class StateManager:
 
         若要直接创建为 canon（用户手动录入表单、或导入旧文），
         必须显式传 status='canon' 并给出 confirmed_by。
+
+        Args:
+            origin: 来源标记（迁移 009，增补文档 10.4.2）。默认 'generated'。
+                `inferred` 必须同时给 `inferred_from`。
+            inferred_from: 推导依据的 asset_id 列表，仅 origin='inferred' 时用。
+                校验见 `_validate_inference_rules`。
+            protagonist_knows_from_chapter: 从第几章起主角已知这条设定。
+                None 表示主角未知或不适用——正文写手组装上下文时会过滤掉
+                这类条目，防止视角越界（增补文档附录 A.2）。
+                **必须在写入这一刻给出**，事后无法推断。
         """
         if status == "canon" and confirmed_by is None:
             raise CanonWriteError(
@@ -274,18 +738,30 @@ class StateManager:
 
         asset_id = new_id()
         now = utcnow_iso()
-        payload_json = json.dumps(payload, ensure_ascii=False)
+
+        # 推理规则校验必须在写入之前：校验要读依据条目的当前 origin/status，
+        # 写完再查就晚了。
+        depth = self._validate_inference_rules(
+            origin=origin, inferred_from=inferred_from, project_id=project_id
+        )
+        payload_to_write = dict(payload)
+        if origin == "inferred":
+            payload_to_write[INFERENCE_SOURCES_KEY] = list(inferred_from or [])
+            payload_to_write[INFERENCE_DEPTH_KEY] = depth
+        payload_json = json.dumps(payload_to_write, ensure_ascii=False)
 
         with self._db.transaction():
             self._db.execute(
                 """
                 INSERT INTO bible_assets
                     (asset_id, project_id, asset_type, name, summary, payload, status,
-                     proposed_by_agent, proposed_in_run, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     proposed_by_agent, proposed_in_run, created_at, updated_at,
+                     origin, protagonist_knows_from_chapter)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (asset_id, project_id, asset_type, name, summary, payload_json,
-                 status, proposed_by_agent, proposed_in_run, now, now),
+                 status, proposed_by_agent, proposed_in_run, now, now,
+                 origin, protagonist_knows_from_chapter),
             )
 
             if canon_since_chapter is not None:
@@ -329,6 +805,10 @@ class StateManager:
         confirmed_by: ConfirmedBy | None = None,
         reason: str | None = None,
         chapter_id: str | None = None,
+        origin: AssetOrigin | None = None,
+        inferred_from: list[str] | None = None,
+        protagonist_knows_from_chapter: int | None = None,
+        set_protagonist_knows: bool = False,
     ) -> None:
         """修改资产内容（规格 26.3 `PUT /api/bible/{asset_type}/{asset_id}`）。
 
@@ -343,6 +823,16 @@ class StateManager:
         且会让校验结果依赖历史状态。
 
         `tags=None` 表示不动标签，`tags=[]` 表示清空。
+
+        Args:
+            origin: 新的来源标记。None 表示不改。
+                imported → inferred 的改写被拒（增补文档 10.4.2）。
+            inferred_from: origin='inferred' 时的推导依据。
+            protagonist_knows_from_chapter: 新的认知章节。
+            set_protagonist_knows: 是否要改认知字段。
+                单独一个开关是因为 None 在这里有两种含义——
+                「不改」与「改成主角未知」，两者必须能区分
+                （与 summary 的处理同构）。
         """
         now = utcnow_iso()
 
@@ -354,8 +844,31 @@ class StateManager:
             # 什么都没传就什么都不做。一条没有实际变化的历史记录只会
             # 让审计日志变长而不增加任何信息——空 PUT 请求不该留痕。
             # 这个判断必须在 Canon 确认要求之前：无变更时没理由要求确认。
-            if name is None and summary is None and payload is None and tags is None:
+            if (
+                name is None
+                and summary is None
+                and payload is None
+                and tags is None
+                and origin is None
+                and not set_protagonist_knows
+            ):
                 return
+
+            # imported 不得被推理结果改写（增补文档 10.4.2 第三条）。
+            self._reject_inferred_overwriting_imported(
+                current_origin=row["origin"],
+                new_origin=origin,
+                asset_id=asset_id,
+            )
+            depth = self._validate_inference_rules(
+                origin=origin or row["origin"],
+                inferred_from=(
+                    inferred_from
+                    if origin == "inferred"
+                    else self._inference_sources_of(old_payload)
+                ),
+                project_id=row["project_id"],
+            ) if origin == "inferred" else 0
 
             if old_status == "canon":
                 if confirmed_by is None:
@@ -369,9 +882,14 @@ class StateManager:
                         "没有原因的 Canon 变更在几十章后无法回溯，等于没有留痕。"
                     )
 
-            payload_json = (
-                json.dumps(payload, ensure_ascii=False) if payload is not None else old_payload
-            )
+            if payload is not None:
+                payload_to_write = dict(payload)
+                if origin == "inferred":
+                    payload_to_write[INFERENCE_SOURCES_KEY] = list(inferred_from or [])
+                    payload_to_write[INFERENCE_DEPTH_KEY] = depth
+                payload_json = json.dumps(payload_to_write, ensure_ascii=False)
+            else:
+                payload_json = old_payload
 
             self._db.execute(
                 """
@@ -379,12 +897,17 @@ class StateManager:
                 SET name = COALESCE(?, name),
                     summary = CASE WHEN ? THEN ? ELSE summary END,
                     payload = ?,
+                    origin = COALESCE(?, origin),
+                    protagonist_knows_from_chapter = CASE WHEN ? THEN ?
+                        ELSE protagonist_knows_from_chapter END,
                     updated_at = ?
                 WHERE asset_id = ?
                 """,
-                # summary 用显式开关而非 COALESCE：None 在这里是「不改」，
-                # 但用户也可能想把 summary 清空成 NULL，两者必须能区分。
-                (name, summary is not None, summary, payload_json, now, asset_id),
+                # summary 与认知字段都用显式开关而非 COALESCE：None 在这里是
+                # 「不改」，但用户也可能想清空成 NULL，两者必须能区分。
+                (name, summary is not None, summary, payload_json,
+                 origin, set_protagonist_knows, protagonist_knows_from_chapter,
+                 now, asset_id),
             )
 
             if tags is not None:
@@ -720,7 +1243,400 @@ class StateManager:
                 now=now,
             )
 
+    # ---------- Phase 6 大纲权威资产与运行态投影 ----------
+
+    def create_outline_patch_proposal(self, patch: Any) -> str:
+        """创建待确认大纲 Patch 单据；此时不写 Canon 与运行态投影。"""
+        from schemas.outline import OutlinePatch
+
+        if not isinstance(patch, OutlinePatch):
+            raise CanonWriteError("大纲 Patch 契约无效，请使用 OutlinePatch 创建提案。")
+        if patch.request_id is not None:
+            raise CanonWriteError("新建大纲 Patch 不得预先指定 request_id。")
+        target_statuses = {
+            item.target_status.value if hasattr(item.target_status, "value") else str(item.target_status)
+            for item in patch.items
+        }
+        if "canon" in target_statuses:
+            raise CanonWriteError("大纲 Patch 不得请求直接写入 Canon。请先创建 Plan 或 Candidate 提案。")
+
+        now = utcnow_iso()
+        request_id = new_id()
+        payload = patch.model_dump(mode="json")
+        with self._db.transaction():
+            self._db.execute(
+                """
+                INSERT INTO chat_action_requests
+                    (request_id, project_id, action_type, status, payload, summary, created_at)
+                VALUES (?, ?, 'create_plan_proposal', 'pending', ?, ?, ?)
+                """,
+                (request_id, patch.project_id, json.dumps(payload, ensure_ascii=False),
+                 f"应用大纲 Patch：{patch.reason}", now),
+            )
+            self._db.execute(
+                """
+                INSERT INTO outline_patch_proposals
+                    (patch_id, project_id, request_id, target_status, patch_json, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (patch.patch_id, patch.project_id, request_id,
+                 "plan" if "plan" in target_statuses else "candidate",
+                 json.dumps(payload, ensure_ascii=False), patch.reason, now),
+            )
+        return request_id
+
+    def apply_confirmed_outline_patch(self, request_id: str) -> list[str]:
+        """在单一事务内应用已确认 Patch，写权威资产、投影、关联与历史。"""
+        from schemas.outline import OutlinePatch
+
+        now = utcnow_iso()
+        with self._db.transaction():
+            request = self._db.query_one(
+                """SELECT request_id, project_id, status FROM chat_action_requests
+                   WHERE request_id = ?""", (request_id,)
+            )
+            if request is None:
+                raise CanonWriteError(f"大纲变更确认请求 {request_id} 不存在。")
+            if request["status"] != "confirmed":
+                raise CanonWriteError(
+                    f"大纲变更请求当前状态为「{request['status']}」，只有用户确认后的 confirmed 请求可以应用。"
+                )
+            proposal = self._db.query_one(
+                "SELECT patch_id, project_id, patch_json, applied_at FROM outline_patch_proposals WHERE request_id = ?",
+                (request_id,),
+            )
+            if proposal is None:
+                raise CanonWriteError("该确认请求不是有效的大纲 Patch 提案，无法应用。")
+            if proposal["applied_at"] is not None:
+                raise CanonWriteError("该大纲 Patch 已应用，不能重复写入。")
+            patch = OutlinePatch.model_validate_json(proposal["patch_json"])
+            if patch.project_id != request["project_id"] or patch.project_id != proposal["project_id"]:
+                raise CanonWriteError("大纲 Patch 的项目归属不一致，已拒绝写入以保护项目数据。")
+
+            asset_ids: list[str] = []
+            for item in patch.items:
+                if item.target_status.value == "canon":
+                    raise CanonWriteError("大纲 Patch 不得通过 payload 指定 Canon 状态。")
+                payload = item.draft.model_dump(mode="json")
+                payload["revision"] = item.expected_revision + 1 if item.expected_revision else 1
+                payload["target_line_asset_ids"] = [link.line_asset_id for link in item.draft.narrative_lines]
+                for link in item.draft.narrative_lines:
+                    line = self._require_asset(link.line_asset_id, action="关联叙事线")
+                    if line["project_id"] != patch.project_id or line["asset_type"] != "narrative_line":
+                        raise CanonWriteError("大纲只能关联同一项目内的叙事线资产。")
+                    self._upsert_narrative_line_projection(line, now)
+
+                if item.operation.value == "create":
+                    asset_id = new_id()
+                    status = item.target_status.value
+                    payload_json = json.dumps(payload, ensure_ascii=False)
+                    self._db.execute(
+                        """INSERT INTO bible_assets
+                            (asset_id, project_id, asset_type, name, payload, status, created_at, updated_at)
+                           VALUES (?, ?, 'outline', ?, ?, ?, ?, ?)""",
+                        (asset_id, patch.project_id, item.draft.name, payload_json, status, now, now),
+                    )
+                    self._write_asset_history(asset_id=asset_id, change_type="create", old_payload=None,
+                        new_payload=payload_json, old_status=None, new_status=status, changed_by="state_manager",
+                        reason=f"用户确认的大纲 Patch：{patch.reason}", chapter_id=None, now=now)
+                    outline_id = new_id()
+                    self._db.execute(
+                        """INSERT INTO outlines (outline_id, project_id, level, volume_id, chapter_id,
+                            covers_from, covers_to, content, payload, status, revision, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                        (outline_id, patch.project_id, item.draft.level.value, item.draft.volume_id,
+                         item.draft.covers_from, item.draft.covers_to, item.draft.content, payload_json,
+                         status, now, now),
+                    )
+                    self._db.execute(
+                        """INSERT INTO outline_asset_projections
+                            (asset_id, outline_id, project_id, revision, confirmed_request_id, updated_at)
+                           VALUES (?, ?, ?, 1, ?, ?)""",
+                        (asset_id, outline_id, patch.project_id, request_id, now),
+                    )
+                else:
+                    asset_id = item.asset_id
+                    row = self._require_asset(asset_id, action="更新大纲")
+                    if row["project_id"] != patch.project_id or row["asset_type"] != "outline":
+                        raise CanonWriteError("待更新资产不是当前项目的大纲资产。")
+                    projection = self._db.query_one(
+                        "SELECT outline_id, revision FROM outline_asset_projections WHERE asset_id = ?", (asset_id,)
+                    )
+                    if projection is None:
+                        raise CanonWriteError("大纲运行态投影缺失，无法安全更新。请先修复投影一致性。")
+                    if projection["revision"] != item.expected_revision:
+                        raise CanonWriteError("大纲版本已变化，请刷新后基于最新 revision 重新提交。")
+                    if row["status"] == "canon":
+                        raise CanonWriteError("本轮 Patch 不得直接修改 Canon 大纲，请走 Canon 变更确认流程。")
+                    if item.draft.level.value != "volume":
+                        self._reject_committed_chapter_rewrite(
+                            patch.project_id, item.draft.covers_from, item.draft.covers_to
+                        )
+                    payload_json = json.dumps(payload, ensure_ascii=False)
+                    revision = int(projection["revision"]) + 1
+                    self._db.execute("UPDATE bible_assets SET name=?, payload=?, status=?, updated_at=? WHERE asset_id=?",
+                        (item.draft.name, payload_json, item.target_status.value, now, asset_id))
+                    self._write_asset_history(asset_id=asset_id, change_type="update", old_payload=row["payload"],
+                        new_payload=payload_json, old_status=row["status"], new_status=item.target_status.value,
+                        changed_by="state_manager", reason=f"用户确认的大纲 Patch：{patch.reason}", chapter_id=None, now=now)
+                    self._db.execute(
+                        """UPDATE outlines SET level=?, volume_id=?, covers_from=?, covers_to=?, content=?,
+                            payload=?, status=?, revision=?, updated_at=? WHERE outline_id=?""",
+                        (item.draft.level.value, item.draft.volume_id, item.draft.covers_from, item.draft.covers_to,
+                         item.draft.content, payload_json, item.target_status.value, revision, now, projection["outline_id"]),
+                    )
+                    self._db.execute("UPDATE outline_asset_projections SET revision=?, confirmed_request_id=?, updated_at=? WHERE asset_id=?",
+                        (revision, request_id, now, asset_id))
+                    outline_id = projection["outline_id"]
+
+                self._db.execute("DELETE FROM outline_narrative_line_links WHERE outline_id = ?", (outline_id,))
+                if item.draft.narrative_lines:
+                    self._db.execute_many(
+                        "INSERT INTO outline_narrative_line_links (outline_id, line_asset_id, role) VALUES (?, ?, ?)",
+                        [(outline_id, link.line_asset_id, link.role) for link in item.draft.narrative_lines],
+                    )
+                asset_ids.append(asset_id)
+
+            self._db.execute("UPDATE outline_patch_proposals SET applied_at=? WHERE request_id=?", (now, request_id))
+        return asset_ids
+
+    def _reject_committed_chapter_rewrite(
+        self, project_id: str, covers_from: int | None, covers_to: int | None
+    ) -> None:
+        """已提交章节对应的大纲不得被 Patch 静默改写（规格 13 章「允许根据已写内容修改未写计划」）。
+
+        必须在事务内调用。范围空值按无界处理会把整本书都算成受保护范围，
+        因此只在两端都给定时判定——近纲与单章纲在契约层已强制带范围。
+        """
+        if covers_from is None or covers_to is None:
+            return
+        row = self._db.query_one(
+            """
+            SELECT GROUP_CONCAT(chapter_number) AS numbers FROM (
+                SELECT chapter_number FROM chapters
+                WHERE project_id = ? AND status = 'committed'
+                  AND chapter_number BETWEEN ? AND ?
+                ORDER BY chapter_number
+            )
+            """,
+            (project_id, covers_from, covers_to),
+        )
+        numbers = (row["numbers"] if row else None) or ""
+        if not numbers:
+            return
+        chapters = "、".join(f"第 {n} 章" for n in numbers.split(","))
+        raise CanonWriteError(
+            f"这条大纲覆盖了已提交章节（{chapters}），不能被滚动更新改写。"
+            "已提交章节是既成事实，请只更新尚未写作的章节范围。"
+        )
+
+    def rebuild_narrative_line_projections(self, project_id: str) -> list[str]:
+        """按权威 bible_assets 重建项目内全部叙事线运行态投影。
+
+        **只能由显式调用触发。** 读路径与一致性校验都不得顺手调它：
+        静默修复会让「投影和权威数据不一致」这个事实永远不被发现，
+        而不一致往往意味着有第二条写入路径在绕过 State Manager
+        （规格最高原则 11）。校验只报告，修不修由用户决定。
+
+        这里不是第二条 Canon 写入路径：`bible_assets` 一个字节都不动，
+        只把权威 payload 投影到 `narrative_lines` 运行态表。
+
+        Returns:
+            被重建的 line_asset_id 列表。
+
+        Raises:
+            CanonWriteError: 项目不存在。
+        """
+        now = utcnow_iso()
+        with self._db.transaction():
+            if self._db.query_one(
+                "SELECT project_id FROM projects WHERE project_id = ?", (project_id,)
+            ) is None:
+                raise CanonWriteError(f"项目 {project_id} 不存在，无法重建叙事线投影。")
+
+            rows = self._db.query_all(
+                """
+                SELECT a.asset_id, a.project_id, a.name, a.payload
+                FROM bible_assets AS a
+                LEFT JOIN bible_asset_lifecycle AS l ON l.asset_id = a.asset_id
+                WHERE a.project_id = ?
+                  AND a.asset_type = 'narrative_line'
+                  AND COALESCE(l.lifecycle, 'active') = 'active'
+                ORDER BY a.name
+                """,
+                (project_id,),
+            )
+            rebuilt: list[str] = []
+            for row in rows:
+                self._upsert_narrative_line_projection(dict(row), now)
+                rebuilt.append(row["asset_id"])
+
+        logger.info("项目 %s 重建了 %s 条叙事线投影", project_id, len(rebuilt))
+        return rebuilt
+
+    def _upsert_narrative_line_projection(self, line: dict[str, Any], now: str) -> None:
+        """让叙事线运行态严格由权威 Bible 资产投影得来。"""
+        payload = json.loads(line["payload"])
+        self._db.execute(
+            """INSERT INTO narrative_lines (line_id, project_id, line_type, title, description, status,
+                current_stage, target_stage, last_active_chapter, stall_threshold, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(line_id) DO UPDATE SET line_type=excluded.line_type, title=excluded.title,
+                description=excluded.description, status=excluded.status, current_stage=excluded.current_stage,
+                target_stage=excluded.target_stage, last_active_chapter=excluded.last_active_chapter,
+                stall_threshold=excluded.stall_threshold, updated_at=excluded.updated_at""",
+            (line["asset_id"], line["project_id"], payload.get("line_type", "sub"), line["name"],
+             payload.get("description"), payload.get("state", "not_started"), payload.get("current_stage"),
+             payload.get("target_stage"), payload.get("last_active_chapter"), payload.get("stall_threshold", 10), now, now),
+        )
+
     # ---------- 资产内部辅助 ----------
+
+    # ------------------------------------------------------------------
+    # origin 校验（增补文档 10.4.2 的两条硬规则）
+    #
+    # 为什么在 State Manager 而不在 Agent 里：Agent 拿不到数据库，
+    # 无从知道「我引用的这条依据当前是什么 origin、什么 status」。
+    # 把校验放 Agent 里等于让它自证清白（规格最高原则 11、12）。
+    # ------------------------------------------------------------------
+
+    def _validate_inference_rules(
+        self,
+        *,
+        origin: str,
+        inferred_from: list[str] | None,
+        project_id: str | None = None,
+    ) -> int:
+        """校验 `inferred` 的推导依据合法，返回本次的推理深度。
+
+        Args:
+            origin: 本次写入的来源。非 `inferred` 时直接返回深度 0。
+            inferred_from: 推导依据的 asset_id 列表。
+            project_id: 期望的项目 ID。给定时校验依据不跨项目——
+                跨项目推导等于把另一本书的设定当依据，一定是 bug。
+
+        Returns:
+            本次写入的推理深度（1 表示直接基于 imported/canon）。
+
+        Raises:
+            AssetOriginError: 依据缺失、依据不合法、或深度超限。
+        """
+        if origin != "inferred":
+            return 0
+
+        if not inferred_from:
+            raise AssetOriginError(
+                "origin='inferred' 必须给出推导依据（inferred_from）。"
+                "没有依据的推理无法追溯，也无法判断推理深度"
+                "（增补文档 10.4.2）。"
+            )
+
+        max_source_depth = 0
+        for source_id in inferred_from:
+            row = self._db.query_one(
+                """
+                SELECT a.asset_id, a.project_id, a.origin, a.status, a.payload,
+                       COALESCE(l.lifecycle, 'active') AS lifecycle
+                FROM bible_assets AS a
+                LEFT JOIN bible_asset_lifecycle AS l ON l.asset_id = a.asset_id
+                WHERE a.asset_id = ?
+                """,
+                (source_id,),
+            )
+            if row is None:
+                raise AssetOriginError(
+                    f"推导依据 {source_id} 不存在，无法作为 inferred 的基础。"
+                )
+            if row["lifecycle"] != "active":
+                raise AssetOriginError(
+                    f"推导依据 {source_id} 已被拒绝或删除"
+                    f"（lifecycle={row['lifecycle']}），不能作为推理基础。"
+                )
+            if project_id is not None and row["project_id"] != project_id:
+                raise AssetOriginError(
+                    f"推导依据 {source_id} 属于项目 {row['project_id']}，"
+                    f"与本次写入的项目 {project_id} 不同，拒绝跨项目推理。"
+                )
+
+            source_origin = row["origin"]
+            source_status = row["status"]
+
+            # 硬规则一：只能基于 imported 或**已确认 canon**推导。
+            # 一条 inferred 只有在被用户确认成 canon 之后才能当依据——
+            # 那时它已经过人工判断，不再是纯猜测。
+            is_allowed = (
+                source_origin in INFERENCE_ALLOWED_SOURCE_ORIGINS
+                or source_status == "canon"
+            )
+            if not is_allowed:
+                raise AssetOriginError(
+                    f"推导依据 {source_id} 的来源是 {source_origin}、"
+                    f"分层是 {source_status}，不能作为 inferred 的基础。"
+                    "inferred 只能基于 imported 或已确认 canon 推导，"
+                    "不得基于另一条未确认的 inferred——"
+                    "A 推 B、B 再推 C 会把每一步的偏差逐级放大，"
+                    "而从 C 完全看不出它是两层猜测的结果"
+                    "（增补文档 10.4.2）。"
+                )
+
+            max_source_depth = max(
+                max_source_depth, self._inference_depth_of(row["payload"])
+            )
+
+        depth = max_source_depth + 1
+        if depth > MAX_INFERENCE_DEPTH:
+            raise AssetOriginError(
+                f"推理深度 {depth} 超过上限 {MAX_INFERENCE_DEPTH}。"
+                "越深的推理链越难验证，偏差也越大；"
+                "请先把中间结论确认为 Canon，再从它继续推导"
+                "（增补文档 10.4.2）。"
+            )
+        return depth
+
+    @staticmethod
+    def _inference_sources_of(payload_json: str | None) -> list[str]:
+        """读一条资产 payload 里记录的推导依据。读不出就当空列表。"""
+        if not payload_json:
+            return []
+        try:
+            payload = json.loads(payload_json)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(payload, dict):
+            return []
+        value = payload.get(INFERENCE_SOURCES_KEY)
+        return [str(v) for v in value] if isinstance(value, list) else []
+
+    @staticmethod
+    def _inference_depth_of(payload_json: str | None) -> int:
+        """读一条资产 payload 里记录的推理深度。读不出就当 0。"""
+        if not payload_json:
+            return 0
+        try:
+            payload = json.loads(payload_json)
+        except (TypeError, ValueError):
+            return 0
+        if not isinstance(payload, dict):
+            return 0
+        value = payload.get(INFERENCE_DEPTH_KEY)
+        return value if isinstance(value, int) and value > 0 else 0
+
+    def _reject_inferred_overwriting_imported(
+        self, *, current_origin: str, new_origin: str | None, asset_id: str
+    ) -> None:
+        """imported 的优先级永远高于 inferred（增补文档 10.4.2）。
+
+        系统可以提示某条 imported 设定有问题，但不得因为「推理结果更自洽」
+        而改写用户写的条目。判断权在用户。
+        """
+        if current_origin == "imported" and new_origin == "inferred":
+            raise AssetOriginError(
+                f"资产 {asset_id} 的来源是 imported（用户提供），"
+                "不能被改写成 inferred（系统推理）。"
+                "imported 的优先级永远高于 inferred：系统可以提示这条设定"
+                "可能有问题，但改不改由用户决定，不得因为「推理结果更自洽」"
+                "就自行覆盖（增补文档 10.4.2）。"
+            )
 
     def _require_asset(self, asset_id: str, *, action: str) -> dict[str, Any]:
         """取资产及其生命周期状态，不存在就报错。
@@ -732,6 +1648,7 @@ class StateManager:
             """
             SELECT a.asset_id, a.project_id, a.asset_type, a.name, a.summary,
                    a.payload, a.status, a.canon_since_chapter,
+                   a.origin, a.protagonist_knows_from_chapter,
                    COALESCE(l.lifecycle, 'active') AS lifecycle
             FROM bible_assets AS a
             LEFT JOIN bible_asset_lifecycle AS l ON l.asset_id = a.asset_id
@@ -876,6 +1793,37 @@ class StateManager:
              old_status, new_status, changed_by, reason, chapter_id, now),
         )
 
+    def save_chapter_summary(
+        self, chapter_id: str, summary: str, *, volume_summary: str | None = None
+    ) -> None:
+        """写章节摘要，并可一并刷新卷摘要（规格第 16 章第 1 项）。
+
+        摘要挂在 `chapters` 行上，属于章节记录的一部分，因此写入必须走
+        State Manager——提交后闭环任务不得直接写章节表（最高原则 11）。
+
+        与 `save_chapter_content` 的区别：摘要是已提交正文的派生物，
+        不产生新的正文版本，也不改章节状态。
+        """
+        if not summary.strip():
+            raise CanonWriteError("章节摘要不能为空。")
+
+        now = utcnow_iso()
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT volume_id FROM chapters WHERE chapter_id = ?", (chapter_id,)
+            )
+            if row is None:
+                raise CanonWriteError(f"章节 {chapter_id} 不存在，无法写入摘要。")
+            self._db.execute(
+                "UPDATE chapters SET summary = ?, updated_at = ? WHERE chapter_id = ?",
+                (summary, now, chapter_id),
+            )
+            if volume_summary is not None:
+                self._db.execute(
+                    "UPDATE volumes SET summary = ?, updated_at = ? WHERE volume_id = ?",
+                    (volume_summary, now, row["volume_id"]),
+                )
+
     # ========================================================================
     # 原子提交（规格 8.1 第 16 步、第 16 章）
     # ========================================================================
@@ -889,6 +1837,7 @@ class StateManager:
         asset_changes: list[AssetChange] | None = None,
         truth_events: list[TruthEventInput] | None = None,
         fact_assertions: list[FactAssertionInput] | None = None,
+        proposal_decision_ids: list[str] | None = None,
         schedule_postcommit: bool = True,
     ) -> CommitResult:
         """提交章节：在同一事务内写入正文与全部 Canon 变更。
@@ -906,6 +1855,9 @@ class StateManager:
             truth_events: 本章提取的事实事件，将写为 status='canon'。
             fact_assertions: 派生的事实断言。写入时会自动关闭同一
                 (entity_id, attribute) 的上一条断言（设 valid_to_chapter）。
+            proposal_decision_ids: `canon_change_decisions` 里本次要标记为
+                applied 的决策 id（规格 18.4）。必须已是 `confirmed`，
+                且属于本章——否则整体回滚。
             schedule_postcommit: 是否排入提交后闭环任务（规格第 16 章 10 项）。
 
         Returns:
@@ -914,6 +1866,7 @@ class StateManager:
         asset_changes = asset_changes or []
         truth_events = truth_events or []
         fact_assertions = fact_assertions or []
+        proposal_decision_ids = proposal_decision_ids or []
         now = utcnow_iso()
 
         with self._db.transaction():
@@ -1038,15 +1991,54 @@ class StateManager:
             if schedule_postcommit:
                 scheduled = self._schedule_postcommit_tasks(chapter_id, now)
 
-            # 8 章节正文进向量索引队列（规格 16 章第 7 项）
-            self._db.execute(
-                """
-                INSERT INTO vector_outbox
-                    (outbox_id, project_id, source_type, source_id, operation,
-                     status, created_at, updated_at)
-                VALUES (?, ?, 'chapter', ?, 'upsert', 'pending', ?, ?)
-                """,
-                (new_id(), project_id, chapter_id, now, now),
+            # 8 Canon 提案决策与章节提交保持同一事务。
+            # CommitService 已在事务外校验过一遍；这里再校验 chapter 归属与
+            # confirmed 状态，因为「决策」与「写 Canon」必须同生同死——
+            # 提交回滚了却留下 applied 决策，界面会把没写进去的变更显示成已应用。
+            if proposal_decision_ids:
+                placeholders = ", ".join("?" for _ in proposal_decision_ids)
+                decision_rows = self._db.query_all(
+                    f"""
+                    SELECT decision_id, chapter_id, decision
+                    FROM canon_change_decisions
+                    WHERE decision_id IN ({placeholders})
+                    """,
+                    proposal_decision_ids,
+                )
+                found = {row["decision_id"]: dict(row) for row in decision_rows}
+                if len(found) != len(set(proposal_decision_ids)):
+                    raise CanonWriteError("待应用的 Canon 变更决策记录不存在，提交已整体回滚。")
+                if any(row["chapter_id"] != chapter_id for row in found.values()):
+                    raise CanonWriteError("待应用的 Canon 变更决策不属于本章，提交已整体回滚。")
+                if any(row["decision"] != "confirmed" for row in found.values()):
+                    raise CanonWriteError(
+                        "只有用户已确认的 Canon 变更才能写入，提交已整体回滚。"
+                    )
+                self._db.execute(
+                    f"""
+                    UPDATE canon_change_decisions
+                    SET decision = 'applied', committed_chapter_id = ?, decided_at = ?
+                    WHERE decision_id IN ({placeholders})
+                      AND chapter_id = ? AND decision = 'confirmed'
+                    """,
+                    [chapter_id, now, *proposal_decision_ids, chapter_id],
+                )
+
+            # 9 章节正文进向量索引队列（规格 16 章第 7 项）。
+            #
+            # 走 PostcommitStore 的队列入口而不是在这里拼 SQL，理由有两条：
+            # 一是队列级去重规则只有一份实现（同一来源的未消费意图只保留最后
+            # 一次）；二是本模块不该出现任何针对 vector_outbox 的读或删——
+            # 派生索引队列不是 Canon，也不是本模块的事实来源（架构守卫钉住）。
+            #
+            # 它内部的 `with transaction()` 复用这里的最外层事务，因此 Canon
+            # 回滚时 outbox 一并回滚，不留残留行。
+            PostcommitStore(self._db).enqueue_vector_op(
+                project_id=project_id,
+                source_type="chapter",
+                source_id=chapter_id,
+                operation="upsert",
+                now=now,
             )
 
         logger.info(
@@ -1307,6 +2299,11 @@ class StateManager:
 
         # UNIQUE(project_id, chapter_number) 会拦下重复，但 IntegrityError
         # 的原文对用户没有意义。先查一次，给出能直接照做的提示。
+        #
+        # 这里必须读基表而不是 active_chapters：回收站里的章节**仍然占着章节
+        # 号**（那个 UNIQUE 建在 chapters 上，视图管不到）。按视图查的话，
+        # 第 5 章在回收站里时新建第 5 章会通过这一关，然后撞 UNIQUE 报英文
+        # IntegrityError——恰好是这段代码要避免的那种错误信息。
         existing = self._db.query_one(
             """
             SELECT c.title, v.title AS volume_title
@@ -1419,6 +2416,126 @@ class StateManager:
             "章节 %s（第 %s 章）已删除，状态 %s，字数 %s。",
             chapter_id, row["chapter_number"], row["status"], row["word_count"],
         )
+
+    # ========================================================================
+    # 章节回收站（K-3，迁移 018）
+    #
+    # ## 为什么软删除只收未提交章节
+    #
+    # 已提交 = Canon。软删一个已提交章节意味着 `fact_assertions` 里那一章提取出
+    # 的事实**仍然在 Canon 里**，而用户以为那一章已经删了——后续生成会引用「已
+    # 删除章节」的事实，且这种矛盾不报错，只会在几十章之后表现为「设定莫名其妙
+    # 变了」。
+    #
+    # 已提交章节保持 `delete_chapter(force=True)` 那条真删路径：它会连带删掉
+    # 本章产生的事实与审计记录，是一致的（代价是不可撤销，所以要显式确认）。
+    #
+    # 这条约束是跨表的，CHECK 管不了，所以在这里强制，并由测试守住。
+    #
+    # ## FTS5 由这里显式维护
+    #
+    # 软删只往 `chapter_lifecycle` 插一行，`chapters` 表**没有任何变化**，
+    # 所以挂在 chapters 上的三个 FTS 触发器一个都不会触发。不显式删索引的话，
+    # 已删除章节的正文仍然能被全文检索命中——而检索结果会进生成上下文。
+    #
+    # 反过来也要成立：恢复时必须重插，否则恢复回来的章节从此搜不到，
+    # 而这件事用户不会立刻发现。
+    # ========================================================================
+
+    def soft_delete_chapter(self, chapter_id: str, *, reason: str | None = None) -> None:
+        """把章节移进回收站（K-3）。
+
+        只收未提交章节，理由见上面那段分节注释。
+        """
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT rowid, chapter_number, status, title, content FROM chapters "
+                "WHERE chapter_id = ?",
+                (chapter_id,),
+            )
+            if row is None:
+                raise CanonWriteError(f"章节 {chapter_id} 不存在。")
+
+            if row["status"] == "committed":
+                raise CanonWriteError(
+                    f"第 {row['chapter_number']} 章已提交，不能放进回收站。"
+                    "它的正文是 Canon，本章提取的事实仍在生效——"
+                    "放进回收站会让后续生成引用一个你以为已删除的章节。"
+                    "要彻底删除请用强制删除，那会一并删掉本章产生的事实。"
+                )
+
+            existing = self._db.query_scalar(
+                "SELECT 1 FROM chapter_lifecycle WHERE chapter_id = ?", (chapter_id,)
+            )
+            if existing is not None:
+                raise CanonWriteError(
+                    f"第 {row['chapter_number']} 章已经在回收站里了。"
+                )
+
+            self._db.execute(
+                "INSERT INTO chapter_lifecycle "
+                "(chapter_id, lifecycle, reason, changed_by, changed_at) "
+                "VALUES (?, 'deleted', ?, 'user', ?)",
+                (chapter_id, reason, utcnow_iso()),
+            )
+            # 从全文索引里摘掉。触发器不会替我们做这件事，见上面的说明。
+            self._db.execute(
+                "INSERT INTO chapters_fts(chapters_fts, rowid, title, content) "
+                "VALUES ('delete', ?, ?, ?)",
+                (row["rowid"], row["title"], row["content"]),
+            )
+
+        logger.info(
+            "章节 %s（第 %s 章）已放进回收站。", chapter_id, row["chapter_number"]
+        )
+
+    def restore_chapter(self, chapter_id: str) -> None:
+        """从回收站恢复章节。"""
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT c.rowid, c.chapter_number, c.title, c.content, l.chapter_id "
+                "FROM chapters AS c "
+                "LEFT JOIN chapter_lifecycle AS l ON l.chapter_id = c.chapter_id "
+                "WHERE c.chapter_id = ?",
+                (chapter_id,),
+            )
+            if row is None:
+                raise CanonWriteError(f"章节 {chapter_id} 不存在。")
+            if row["chapter_id"] is None:
+                raise CanonWriteError(
+                    f"第 {row['chapter_number']} 章不在回收站里，无需恢复。"
+                )
+
+            self._db.execute(
+                "DELETE FROM chapter_lifecycle WHERE chapter_id = ?", (chapter_id,)
+            )
+            # 重插全文索引。不重插的话恢复回来的章节从此搜不到，
+            # 而这件事用户不会立刻发现。
+            self._db.execute(
+                "INSERT INTO chapters_fts(rowid, title, content) VALUES (?, ?, ?)",
+                (row["rowid"], row["title"], row["content"]),
+            )
+
+        logger.info(
+            "章节 %s（第 %s 章）已从回收站恢复。", chapter_id, row["chapter_number"]
+        )
+
+    def list_deleted_chapters(self, project_id: str) -> list[dict[str, Any]]:
+        """回收站列表。按删除时间倒序——最近删的最可能是误删。"""
+        return [
+            dict(row)
+            for row in self._db.query_all(
+                """
+                SELECT c.chapter_id, c.volume_id, c.chapter_number, c.title,
+                       c.word_count, c.status, l.reason, l.changed_at
+                FROM chapter_lifecycle AS l
+                JOIN chapters AS c ON c.chapter_id = l.chapter_id
+                WHERE c.project_id = ?
+                ORDER BY l.changed_at DESC
+                """,
+                (project_id,),
+            )
+        ]
 
     # ========================================================================
     # Lorebook（规格 11.1、26.3）
@@ -1669,3 +2786,318 @@ class StateManager:
             """,
             (utcnow_iso(), cache_key),
         )
+
+    # ================================================================
+    # AI Studio 对话（迁移 006）
+    #
+    # 规格依据：第 4 章（两个模式历史独立、状态独立、权限独立、可切换、
+    # 可分别清空）、4.3 节（10 类可触发操作需用户确认）、26.4 节。
+    #
+    # 为什么对话的写入也走 State Manager：这些表本身不是 Canon，但
+    # `chat_action_requests` 是通往 Canon 的唯一入口 —— 确认闸门若能被
+    # 别处直接写，规格 4.4「不绕过 State Manager」就没有落点。写入口只有
+    # 一个，才谈得上审计。
+    #
+    # 本节所有方法**只用显式 INSERT 与显式 UPDATE，绝不用 REPLACE**。
+    # REPLACE 的语义是 DELETE + INSERT：BEFORE UPDATE 触发器看不到旧行，
+    # 一条已 executed 的单据会被静默重置成 pending，确认时间与执行结果
+    # 一起变 NULL，审计记录凭空消失。数据库堵不住这个（迁移 006 的注释
+    # 已说明原因），因此它是本模块的纪律，并由架构守卫测试扫源码钉住。
+    # ================================================================
+
+    def create_chat_session(
+        self,
+        *,
+        project_id: str,
+        mode: Literal["chat", "create"],
+        title: str | None = None,
+    ) -> str:
+        """新建会话（规格 26.4 `POST /api/chat/sessions`）。返回 session_id。
+
+        `mode` 写入后不可变更 —— 迁移 006 的 `chat_sessions_mode_guard`
+        会拒绝任何改动。切换模式是新建一个会话，不是改这一行
+        （规格第 4 章：两个模式历史独立）。
+        """
+        session_id = new_id()
+        now = utcnow_iso()
+        with self._db.transaction():
+            self._db.execute(
+                """
+                INSERT INTO chat_sessions
+                    (session_id, project_id, mode, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, project_id, mode, title, now, now),
+            )
+        logger.info("新建对话会话 %s（项目 %s，模式 %s）", session_id, project_id, mode)
+        return session_id
+
+    def append_chat_message(
+        self,
+        *,
+        session_id: str,
+        role: Literal["user", "assistant", "system"],
+        content: str,
+        intent: str | None = None,
+        intent_confidence: float | None = None,
+        clarifying_question: str | None = None,
+        packet_id: str | None = None,
+        run_id: str | None = None,
+        job_id: str | None = None,
+        cards: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """追加一条消息，可同时挂操作卡。返回 message_id。
+
+        `seq` 在事务内用 `MAX(seq)+1` 算出，与插入同一事务 ——
+        `chat_messages` 上有 `UNIQUE (session_id, seq)`，并发下最坏是
+        一方拿到约束冲突并回滚，不会出现两条消息共用一个序号
+        （序号错了整段对话的顺序就读不出来）。
+
+        `cards` 每项含 `card_type`、`title`，可选 `payload`、
+        `requires_confirmation`。卡片与消息同事务写入：一条 assistant 消息
+        与它的操作卡是一个整体，只落一半会让 UI 显示出没有按钮的建议。
+        """
+        message_id = new_id()
+        now = utcnow_iso()
+
+        with self._db.transaction():
+            next_seq = self._db.query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE session_id = ?",
+                (session_id,),
+            )
+            self._db.execute(
+                """
+                INSERT INTO chat_messages
+                    (message_id, session_id, seq, role, content, intent,
+                     intent_confidence, clarifying_question,
+                     packet_id, run_id, job_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (message_id, session_id, next_seq, role, content, intent,
+                 intent_confidence, clarifying_question,
+                 packet_id, run_id, job_id, now),
+            )
+
+            for position, card in enumerate(cards or []):
+                self._db.execute(
+                    """
+                    INSERT INTO chat_action_cards
+                        (card_id, message_id, card_type, position, title,
+                         payload, requires_confirmation, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        card.get("card_id") or new_id(),
+                        message_id,
+                        card["card_type"],
+                        position,
+                        card["title"],
+                        json.dumps(card.get("payload") or {}, ensure_ascii=False),
+                        1 if card.get("requires_confirmation") else 0,
+                        now,
+                    ),
+                )
+
+            # 会话的活跃时间跟着消息走，列表页按它排序。
+            self._db.execute(
+                "UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE session_id = ?",
+                (now, now, session_id),
+            )
+
+        return message_id
+
+    def clear_chat_history(
+        self, *, project_id: str, mode: Literal["chat", "create"]
+    ) -> int:
+        """清空**某一个模式**的对话历史。返回删除的消息条数。
+
+        规格第 4 章要求两个模式「可分别清空」，所以按 (project_id, mode)
+        过滤 —— 清对话模式时创作模式一行不动，这一点由测试钉住。
+
+        会话行保留并记下 `cleared_at`：用户应当看到「这里曾经有过对话、
+        于何时被清空」，而不是凭空少了东西。操作卡随消息级联删除。
+
+        **已提出的操作请求不在清空范围内。** 它们是审计记录，
+        对应库里真实存在的资产（某条 Candidate 提案当初是谁批准的）。
+        `chat_action_requests.session_id` 用的是 ON DELETE SET NULL，
+        本方法连会话都不删，因此单据完整保留。
+        """
+        now = utcnow_iso()
+        with self._db.transaction():
+            removed = self._db.execute(
+                """
+                DELETE FROM chat_messages
+                WHERE session_id IN (
+                    SELECT session_id FROM chat_sessions
+                    WHERE project_id = ? AND mode = ?
+                )
+                """,
+                (project_id, mode),
+            )
+            self._db.execute(
+                """
+                UPDATE chat_sessions SET cleared_at = ?, updated_at = ?, last_message_at = NULL
+                WHERE project_id = ? AND mode = ?
+                """,
+                (now, now, project_id, mode),
+            )
+        logger.info(
+            "已清空项目 %s 的 %s 模式历史，删除 %s 条消息", project_id, mode, removed
+        )
+        return removed
+
+    def delete_chat_session(self, session_id: str) -> None:
+        """删除会话（规格 26.4 `DELETE /api/chat/sessions/{id}`）。
+
+        消息与操作卡级联删除；操作请求的 `session_id` 置 NULL 后仍在，
+        因为它们是审计记录（见迁移 006 的说明）。
+        """
+        with self._db.transaction():
+            affected = self._db.execute(
+                "DELETE FROM chat_sessions WHERE session_id = ?", (session_id,)
+            )
+        if affected == 0:
+            raise CanonWriteError(f"会话 {session_id} 不存在，无法删除。")
+        logger.info("已删除对话会话 %s", session_id)
+
+    def create_action_request(
+        self,
+        *,
+        project_id: str,
+        action_type: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        card_id: str | None = None,
+    ) -> str:
+        """提出一条待确认的操作请求。返回 request_id。
+
+        **只能建成 pending。** 状态参数刻意不暴露：允许调用方指定初始状态，
+        就等于允许「直接建一条 executed」——那正是规格 4.4 要禁的绕过确认。
+        迁移 006 的 `chat_action_requests_insert_guard` 会拒绝任何非
+        pending 的插入，这里连表达它的入口都不给。
+
+        `summary` 是确认界面上给用户看的那句话，必须说清「你正在批准什么」
+        （规格 23.1：面向用户的信息必须是中文且说明发生了什么）。
+        """
+        if not summary.strip():
+            raise CanonWriteError(
+                "操作请求必须带一句中文说明，否则用户在确认界面上看不出自己在批准什么。"
+            )
+
+        request_id = new_id()
+        with self._db.transaction():
+            self._db.execute(
+                """
+                INSERT INTO chat_action_requests
+                    (request_id, project_id, session_id, card_id, action_type,
+                     status, payload, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                """,
+                (request_id, project_id, session_id, card_id, action_type,
+                 json.dumps(payload or {}, ensure_ascii=False), summary,
+                 utcnow_iso()),
+            )
+        logger.info(
+            "已提出操作请求 %s（%s），等待用户确认", request_id, action_type
+        )
+        return request_id
+
+    def confirm_action_request(self, request_id: str, *, confirmed_by: ConfirmedBy = "user") -> None:
+        """用户确认一条操作请求：pending -> confirmed。
+
+        `confirmed_by` 与 Canon 写入用同一套取值，刻意不含 'agent'：
+        Agent 无法表达「我自己批准了」。当前只用于日志归因——
+        单据的执行者身份由后续执行阶段落在 `result_note` 里。
+        """
+        self._transition_action_request(
+            request_id, target="confirmed", column="confirmed_at",
+            expected="pending", actor=confirmed_by,
+        )
+
+    def reject_action_request(self, request_id: str, *, reason: str) -> None:
+        """用户拒绝一条操作请求。pending 或 confirmed 都可拒绝。
+
+        不走 `_transition_action_request`：那个函数只支持单一 `expected`
+        状态，而拒绝有两个合法来源。硬套会让签名变复杂，因此这里自己
+        判一次前置状态。
+
+        判这一次的目的和别处一样，是错误文案的口径：触发器拦得住非法流转，
+        但它的报错是给开发者看的（「非法的操作请求状态流转：executed ->
+        rejected」）。规格 23.1 要求面向用户的错误说明发生了什么、
+        可以怎么做。
+        """
+        if not reason.strip():
+            raise CanonWriteError("拒绝操作请求必须给出原因，便于日后回溯当时否掉了什么。")
+        with self._db.transaction():
+            current = self._require_action_request(request_id)
+            if current["status"] not in ("pending", "confirmed"):
+                raise CanonWriteError(
+                    f"这条请求已被处理过（当前状态「{current['status']}」），无需再拒绝。"
+                    "如需撤销已执行的结果，请到对应的设定或章节里单独处理。"
+                )
+            self._db.execute(
+                """
+                UPDATE chat_action_requests
+                SET status = 'rejected', rejected_at = ?, reject_reason = ?
+                WHERE request_id = ?
+                """,
+                (utcnow_iso(), reason, request_id),
+            )
+        logger.info("操作请求 %s 已被用户拒绝：%s", request_id, reason)
+
+    def mark_action_request_executed(
+        self, request_id: str, *, result_ref: str | None = None, result_note: str | None = None
+    ) -> None:
+        """标记执行完毕：confirmed -> executed。
+
+        未经 confirmed 的单据走到这里会被数据库触发器拒绝，
+        本方法不重复判断状态——那样只是把同一条规则写两遍，
+        且两份实现迟早会不一致。让触发器做唯一裁判。
+        """
+        with self._db.transaction():
+            self._require_action_request(request_id)
+            self._db.execute(
+                """
+                UPDATE chat_action_requests
+                SET status = 'executed', executed_at = ?, result_ref = ?, result_note = ?
+                WHERE request_id = ?
+                """,
+                (utcnow_iso(), result_ref, result_note, request_id),
+            )
+        logger.info("操作请求 %s 已执行完毕（结果 %s）", request_id, result_ref or "-")
+
+    # ---------- 对话内部辅助 ----------
+
+    def _require_action_request(self, request_id: str) -> dict[str, Any]:
+        """取出单据，不存在就报中文错误。"""
+        row = self._db.query_one(
+            "SELECT request_id, status, action_type FROM chat_action_requests WHERE request_id = ?",
+            (request_id,),
+        )
+        if row is None:
+            raise CanonWriteError(f"操作请求 {request_id} 不存在。")
+        return dict(row)
+
+    def _transition_action_request(
+        self, request_id: str, *, target: str, column: str, expected: str, actor: str
+    ) -> None:
+        """状态流转的公共实现。
+
+        合法性由迁移 006 的触发器裁定；这里先查一次当前状态，
+        目的只是把错误信息写得能看懂——触发器的报错文案面向开发者，
+        而这一层要告诉用户「这条请求已经被处理过了」。
+        """
+        with self._db.transaction():
+            current = self._require_action_request(request_id)
+            if current["status"] != expected:
+                raise CanonWriteError(
+                    f"操作请求当前状态是「{current['status']}」，"
+                    f"无法{'确认' if target == 'confirmed' else target}。"
+                    f"只有「{expected}」状态的请求可以执行此动作。"
+                )
+            self._db.execute(
+                f"UPDATE chat_action_requests SET status = ?, {column} = ? WHERE request_id = ?",
+                (target, utcnow_iso(), request_id),
+            )
+        logger.info("操作请求 %s 状态变为 %s（来源 %s）", request_id, target, actor)

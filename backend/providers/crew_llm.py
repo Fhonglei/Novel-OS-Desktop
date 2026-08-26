@@ -29,9 +29,8 @@ Crew 内部本来就是顺序执行（规格 9.7 第 4 条只允许 `Process.seq
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import threading
 from typing import Any
 
 from crewai.llms.base_llm import BaseLLM
@@ -42,29 +41,43 @@ from providers.base import (
     ProviderError,
 )
 from schemas.model_config import ModelResolution
+from utils.async_bridge import ensure_single_thread_executor, run_coroutine_sync
 
 logger = logging.getLogger("novel_os.providers.crew_llm")
 
 
+#: 已有事件循环时复用的惰性单线程执行器。W19 与大纲导演收敛到
+#: `utils.async_bridge` 的同一实现；实例仍留在 Provider 模块，线程转储里
+#: 可直接区分 Crew 调用与大纲导演调用，测试也能独立重置各自的状态。
+_BRIDGE_EXECUTOR: Any = None
+_BRIDGE_LOCK = threading.Lock()
+BRIDGE_THREAD_NAME_PREFIX = "crew-llm-bridge"
+
+
 def _run_sync(coro: Any) -> Any:
-    """在同步上下文里跑协程。
+    """在同步上下文里跑协程，保持既有返回值与异常透传语义不变。
 
-    两种情形：
-    - 当前线程没有事件循环（Crew 在普通线程里跑）：直接 `asyncio.run()`。
-    - 已有运行中的事件循环（例如从 FastAPI 的异步处理函数里调进来）：
-      不能嵌套 `asyncio.run()`，改为丢到独立线程里跑一个新循环并阻塞等待。
-
-    第二种情形的阻塞是可接受的：Crew 的 LLM 调用本来就是串行的。
+    CrewAI 的 `BaseLLM.call()` 是同步方法，而 Provider 接口是异步的。共享
+    实现在 `utils.async_bridge`，避免继续保留「事件循环中每次调用新建一个
+    ThreadPoolExecutor」的旧实现。无事件循环仍直接 `asyncio.run()`；已有
+    事件循环时仍在独立的单线程里跑新循环并等待结果。
     """
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        # 没有运行中的循环，直接跑。
-        return asyncio.run(coro)
+    return run_coroutine_sync(coro, _bridge_executor)
 
-    # 有运行中的循环，换个线程跑新循环。
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+
+def _bridge_executor() -> Any:
+    """取 Provider 模块持有的单线程桥执行器（惰性、线程安全）。"""
+    return ensure_single_thread_executor(
+        lambda: _BRIDGE_EXECUTOR,
+        _set_bridge_executor,
+        _BRIDGE_LOCK,
+        thread_name_prefix=BRIDGE_THREAD_NAME_PREFIX,
+    )
+
+
+def _set_bridge_executor(executor: Any) -> None:
+    global _BRIDGE_EXECUTOR
+    _BRIDGE_EXECUTOR = executor
 
 
 class NovelOSCrewLLM(BaseLLM):

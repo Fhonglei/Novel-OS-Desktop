@@ -28,11 +28,54 @@ fastapi==0.141.1
 uvicorn==0.52.1
 # SSE 流式响应用 starlette 自带的 StreamingResponse，不额外引入 sse-starlette。
 
+# 收上传文件（知识库导入）的前提。FastAPI 的 UploadFile / File() 全靠它解析
+# multipart 请求体，缺了它那个端点在**运行期**才抛
+# 「Form data requires "python-multipart" to be installed」——不是启动期。
+#
+# 必须显式声明，不能靠传递依赖：starlette 与 fastapi 都只在 extra 里声明它
+# （starlette 的 `full`、fastapi 的 `standard`），实测本机装到 0.0.32 是因为
+# 某个 extra 被拉进来了，而**干净装一遍 requirements.txt 不保证有它**。
+# 这与 pyyaml 那条同一个道理：一旦本项目直接用上，它就是直接依赖。
+python-multipart==0.0.32
+
 # ---------- 数据校验 ----------
 # CrewAI 1.15.15 要求 pydantic>=2.11.9,<2.13（规格第 25 章），
 # 因此停在 2.12.5 而不是 PyPI 最新的 2.13.4。
 pydantic==2.12.5
 pydantic-settings==2.15.0
+
+# ---------- Prompt 管理（规格第 28 章） ----------
+# 读 prompts/<agent_id>/meta.yaml。此前 PyYAML 只是 crewai（pyyaml~=6.0）与
+# langchain-core（>=5.3,<7）的传递依赖；本项目开始直接 import yaml 之后
+# 它就是直接依赖，按第 4 行的规矩必须显式精确锁定。
+# 6.0.3 同时满足上述两个上游约束。
+pyyaml==6.0.3
+
+# ---------- 模型协议适配：LiteLLM（规格 3 章、9.5 节） ----------
+# 替代原先手写的 openai_compatible.py 与 anthropic.py 两个适配器。
+# 本项目仍保留自己的 ModelProvider 抽象（providers/base.py）：
+# ProviderError 的 9+1 种分类、request_url 记录、_redact_error_detail() 脱敏
+# 是本项目的安全资产，litellm 的原始异常不允许泄漏到 Agent 层。
+#
+# CrewAI 1.15.15 **不**依赖 litellm（它用 openai + instructor），
+# 所以这是纯新增依赖，不是既有传递依赖的显式化。
+litellm==1.97.0
+
+# litellm 的直接依赖中本项目原先没有的三个，按第 4 行的规矩显式精确锁定。
+#
+# tiktoken 有一个必须知道的坑：litellm 的 default_encoding.py 在**导入期**
+# 就把 TIKTOKEN_CACHE_DIR 指向自己打包的 litellm_core_utils/tokenizers 目录，
+# 并立即 tiktoken.get_encoding("cl100k_base")。而 litellm 1.97.0 的
+# win_amd64 wheel 把那三个 BPE 文件写成了 CRLF 换行（打包缺陷），
+# 导致 tiktoken 的 SHA-256 校验失败 → 删除该文件 → 尝试联网下载。
+# 离线首启会直接抛 ConnectionError，且顺手破坏包内文件。
+# 解决办法见 scripts/normalize-litellm-tokenizers.py（LF 归一化后哈希精确匹配）。
+# 该脚本必须在装完依赖后、以及 PyInstaller 打包前各跑一次。
+tiktoken==0.14.0
+fastuuid==0.14.0
+importlib-metadata==8.9.0
+# importlib-metadata 的传递依赖，一并锁定。
+zipp==4.1.0
 
 # ---------- 测试 ----------
 pytest==9.1.1

@@ -1,0 +1,22 @@
+agent_id: prose_writer
+current_version: v1
+versions:
+  - version: v1
+    created_at: "2025-01-16"
+    note: "初始版本：根据蓝图生成章节正文"
+  # 续写用的另一份 prompt。同一个 Agent、同一个能力槽位，但任务不同：
+  # v1 写整章（要蓝图、要章末钩子），v1_continue 只接一段（明确禁止收尾）。
+  #
+  # 为什么挤在同一个目录里而不是另起一个 prose_continuer Agent：
+  # 规格 7.2 与第 27 章的命名表都把「正文写手」定为一个 Agent，续写是它换个
+  # 范围写正文，不是第二个 Agent。另建目录会要求在 agents 表里加一行
+  # （测试守卫要求 prompt 目录必须对应已注册的 agent_id），进而动规格两张表
+  # 与五处 agent 数量断言——为一份 prompt 变体改这些是本末倒置。
+  #
+  # 文件名必须 v 开头：版本文件按 `v*.md` 收集（test_prompt_files 的
+  # `_version_files`）。所以叫 v1_continue 而不是 continue_v1。
+  - version: v1_continue
+    created_at: "2026-08-22"
+    note: "续写变体：从光标处接一段，禁止收尾与新造专名"
+requires_json_output: false
+temperature_hint: 0.9

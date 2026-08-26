@@ -35,7 +35,13 @@ from utils.tokens import normalize_for_hash
 #: Context Builder 的契约版本。写进 ContextPacket 的 builder_version
 #: （与估算器版本一起），让「为什么同一章两次组装结果不同」可追溯。
 #: 改动注入顺序、渲染格式或裁剪算法都必须改这个值。
-BUILDER_CONTRACT_VERSION = "ctx-1"
+#:
+#: ctx-2：第 9 类由「只有最近 N 章全文」扩成三段——最近 N 章全文、
+#: 本卷内更早各章的 `chapters.summary`、之前各卷的 `volumes.summary`。
+#: 取数范围、source_id 格式与渲染文本三者都变了，因此必须升版本。
+#: 缓存键里含 builder_version（`context_builder._request_key`），
+#: 所以升版本天然让 ctx-1 的旧 packet 不再被复用，不需要清 context_cache 表。
+BUILDER_CONTRACT_VERSION = "ctx-2"
 
 
 class ContextSourceType(str, Enum):
@@ -57,6 +63,11 @@ class ContextSourceType(str, Enum):
     规格 11.2 末句：「标签命中优先于语义检索。语义检索只是补充，
     绝不能替代标签与 Canon。」这一点由第 3 项排在第 10 项之前落地——
     裁剪从末尾开始，语义检索必然先被丢掉。
+
+    第 9 项内部还有三个粒度（最近 N 章全文、本卷内更早各章的摘要、
+    之前各卷的卷摘要），用 `group_priority` 分层，不额外占枚举成员——
+    三者相对第 8 与第 10 项的位置完全一致，拆成三个成员会让
+    「10 类来源」与规格对不上。见 `context_builder._ROLLING_TIER_*`。
     """
 
     REDLINE = "redline"
@@ -304,9 +315,27 @@ class ContextPacket(BaseModel):
 
     字段与规格 11.3 逐项对应。校验器保证任何构造出来的实例都不违反
     规格 11.2 与 11.4——见类文档末尾。
+
+    ## 对话模式（chapter_id=None）
+
+    对话模式用于非章节场景（如对话、brainstorm），此时 chapter_id=None：
+
+    - 红线按 project.current_progress_chapter 解析
+    - 章节目标、大纲、伏笔、叙事线、滚动摘要、最近章节均不注入
+    - 只包含：红线、Lorebook、角色 Canon、世界规则
+    - 对话历史不进 sections，由调用方在 prompt 中单独处理
+    - 缓存键用 "chat" 标识，与章节模式隔离
+
+    章节模式与对话模式共用同一 ContextPacket 结构，通过 chapter_id
+    是否为 None 区分。
     """
 
-    model_config = _DTO
+    model_config = ConfigDict(
+        extra="forbid",
+        protected_namespaces=(),
+        str_strip_whitespace=False,
+        frozen=True,
+    )
 
     packet_id: str
     project_id: str

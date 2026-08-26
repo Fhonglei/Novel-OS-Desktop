@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -141,3 +142,77 @@ class TestLoggingSetup:
             getattr(h, "stream", None) for h in logging.getLogger().handlers
         ]
         assert sys.stdout not in stream_targets
+
+    def test_frozen_build_never_logs_to_stdio(self, tmp_path: Path, monkeypatch) -> None:
+        """打包态不得往 stderr 写日志。
+
+        ## 这条守卫防的是一个会让整个应用瘫掉的真实缺陷
+
+        父进程用管道接住 sidecar 的 stderr，读完握手行后不再读。日志把管道
+        缓冲区填满（Windows 约 4–64 KiB）后，下一次 `write()` **永久阻塞**，
+        而它发生在 asyncio 线程里，于是整个事件循环冻结。
+
+        实测表现：`GET` 一直正常（不写业务日志），而建项目/建卷/建章/保存草稿
+        这类会写日志的请求头几次成功、之后全部无响应，前端只看到传输层错误。
+        打包态第 3–5 次请求就会踩到。
+
+        `try/except` 挡不住：阻塞不抛异常，永远进不了 except。所以唯一可靠的
+        做法是打包态不写 stderr —— 滚动日志文件是完整的，stdio 那一份没人看。
+
+        开发态保留 stderr（终端一直在读，没有这个风险），所以这里要显式
+        模拟 frozen 才能验到。
+        """
+        import logging
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        setup_logging(tmp_path / "logs")
+
+        handlers = logging.getLogger().handlers
+        stream_targets = [getattr(h, "stream", None) for h in handlers]
+        assert sys.stderr not in stream_targets, (
+            "打包态挂了 stderr handler。父进程若用管道接 stderr 又不持续读，"
+            "会把整个事件循环写死。"
+        )
+        assert sys.stdout not in stream_targets
+        # 文件日志必须还在，否则等于把日志整体丢了。
+        assert any(
+            isinstance(h, logging.handlers.RotatingFileHandler) for h in handlers
+        ), "打包态去掉 stderr 之后必须仍有滚动文件日志。"
+
+    def test_dev_build_keeps_stderr(self, tmp_path: Path, monkeypatch) -> None:
+        """开发态保留 stderr：终端一直在读，即时看到日志有价值。"""
+        import logging
+
+        monkeypatch.delattr(sys, "frozen", raising=False)
+        setup_logging(tmp_path / "logs")
+        stream_targets = [
+            getattr(h, "stream", None) for h in logging.getLogger().handlers
+        ]
+        assert sys.stderr in stream_targets
+
+    def test_stderr_handler_survives_write_failure(self, tmp_path: Path) -> None:
+        """stderr 写失败时必须自我禁用，不能把异常抛进请求处理流程。
+
+        阻塞是另一回事（靠打包态不挂 handler 解决），但「写坏管道」这类
+        会抛异常的情形也不该影响服务。
+        """
+        import logging
+
+        from utils.logging_setup import _NonBlockingStreamHandler
+
+        class Exploding:
+            def write(self, _text: str) -> int:
+                raise OSError("模拟管道破裂")
+
+            def flush(self) -> None:
+                raise OSError("模拟管道破裂")
+
+        handler = _NonBlockingStreamHandler(Exploding())
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        record = logging.LogRecord(
+            "novel_os.test", logging.INFO, __file__, 1, "一行日志", None, None
+        )
+
+        handler.emit(record)  # 不得抛出
+        assert handler._disabled is True
+        handler.emit(record)  # 已禁用，仍然不抛
