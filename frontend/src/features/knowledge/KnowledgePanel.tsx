@@ -322,6 +322,36 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
             && ' 切分上限用的是保守默认值，因为 embedding 模型没填最大输入长度。'}
         </p>
 
+        {/*
+          「导入后自动执行」（稿 4228-4230）。
+
+          稿把它放在一个导入对话框里；这里的导入是工具条上直接选文件，没有那层
+          对话框，所以这一段紧跟在导入钮下面——它回答的是「我点下去之后会发生
+          什么」，位置必须挨着那个钮，放到文档详情里就晚了（那时已经导完了）。
+
+          三段而不是稿上的五段：后端把向量化、入库、建索引做成一次操作
+          （与文档详情里那条管道同一个理由）。照抄五段会让用户以为能看到
+          三个独立进度，而实际只有一个。
+        */}
+        <div style={{ margin: '0 0 14px' }}>
+          <h4 className="kb-pipe-h">导入后自动执行</h4>
+          <div className="pipe">
+            <span className="pipe-s">解析</span>
+            <i className="pipe-a">→</i>
+            <span className="pipe-s">切分</span>
+            <i className="pipe-a">→</i>
+            <span className="pipe-s">向量化与建索引</span>
+          </div>
+          {/*
+            最后一段要条件化：没绑 embedding 槽位时前两段照样跑完，第三段跑不了。
+            不说清的话用户会以为导入失败了——而实际是导入成功、只是检索不了。
+          */}
+          {data?.semantic_search_enabled === false && <p className="hint" style={{ marginTop: 7 }}>
+            现在只走到「切分」：建索引要 embedding 槽位，未绑定时资料仍会存下来，
+            但语义检索用不了。
+          </p>}
+        </div>
+
         {error !== null && <p className="error-note" role="alert">{error}</p>}
         {notice !== null && <p className="success-note" role="status">{notice}</p>}
         {notes.length > 0 && <ul className="kb-notes">
@@ -611,7 +641,8 @@ function KnowledgeList({
   onRetry: () => void;
 }) {
   if (loading && data === null) {
-    return <StateBlock type="loading" title="读取资料列表……" />;
+    /* rows 骨架：资料列表每条是「格式标记 + 文件名 + 分块数」。 */
+    return <StateBlock type="loading" title="读取资料列表……" skeleton="rows" />;
   }
   if (error !== null && data === null) {
     return <StateBlock
@@ -619,7 +650,7 @@ function KnowledgeList({
       title="读不到资料列表"
       description="已导入的资料与切片都在本地，没有丢。向量库也不受影响。"
       nextStep="重试即可。若反复失败，看控制台的错误页。"
-      action={<button type="button" onClick={onRetry}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={onRetry}>重试</button>}
     />;
   }
   if (data !== null && data.documents.length === 0) {

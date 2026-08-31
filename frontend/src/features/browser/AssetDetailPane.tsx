@@ -7,7 +7,7 @@
  * |---|---|---|
  * | 当前状态 / 设定 | 选中资产的 `payload` | 字段映射见 `assetFields.ts` |
  * | 关系 | `character_relation` 类型的资产 | **不在角色 payload 里**（见下） |
- * | 相关知识 | 尚无检索端点 | 只说明它是什么，不编数字（见下） |
+ * | 相关知识 | `POST /api/knowledge/{project_id}/search` | 语义检索，展开时才发（见下） |
  * | 出处 | `GET /api/bible/{type}/{id}/history` | 变更历史，含章节与原因 |
  *
  * ## 关系为什么要另发一次请求
@@ -17,21 +17,46 @@
  * 变成不可能——history 是按 asset_id 记的」。所以这里按 `from_asset_id` /
  * `to_asset_id` 过滤关系资产，而不是去 payload 里找一个不存在的字段。
  *
- * ## 相关知识为什么不显示相关度
+ * ## 稿的「有 1 项待确认变更：修为 炼气三层 → 炼气五层」为什么没有
  *
- * mockup 画的是「魔域设定补充.md 92%」这种语义检索结果。后端**没有**
- * 知识库检索端点（`knowledge_router` 只有总览、导入、分块、重建索引、删除），
- * 语义检索还依赖 embedding 槽位已绑定。编一个百分比出来是交接文档 3.3
- * 明令禁止的「不编造」。所以这一组只承担它真正的职责：说清「这些是资料、
- * 不是设定，检索到也不会改 Canon」，并给去知识库的入口。
+ * 稿在**正式设定**的字段表下面放一条 `.bb-editnote`（3631），列出针对这条
+ * 已确认设定的待改字段；列表上还有配套的筛选钮「有待确认变更 1」（3536）。
+ * 这需要「某个 candidate 提案指向某条 canon 资产」这层关系，而后端三条路
+ * 都表达不了：
+ *
+ * 1. `bible_assets` 没有指向被改对象的列（001_initial_schema.sql:221-241
+ *    全部列在此，只有 `proposed_by_agent` / `proposed_in_run` 记来源，
+ *    没有 `supersedes_asset_id` 之类）。
+ * 2. `update_asset()` 是**原地改**且明写「不改 status」
+ *    （state_manager.py:797、:815），改 Canon 要 `confirmed_by`——
+ *    也就是说「改既有设定」这件事没有中间的提案态。
+ * 3. 同名不是提案关系：同类型两条同名资产被判为
+ *    `duplicate_primary_name` 缺陷、要求合并（naming_consistency_service.py:30），
+ *    按名字关联会把数据错误读成待确认变更。
+ *
+ * 所以这里只保留下面那条针对 candidate 自身的提示（`.bb-pending`）：
+ * 它说的是「你正在看的这条还不是正式设定」，与稿那条不同——稿那条挂在
+ * 正式设定上。差别不能用文案糊过去：编一条「有 N 项待确认变更」出来，
+ * 用户会去 Canon 确认里找那 N 项，而那里什么都没有。
+ *
+ * ## 相关知识的相关度是后端给的
+ *
+ * 稿画的是「魔域设定补充.md 92%」这种语义检索结果，这一组现在真去检索
+ * （`knowledge_router.py:117`），百分比取响应里的 `relevance`，不由前端
+ * 拿 `distance` 换算——换算要假定后端用的是哪种距离度量，假错了就是一列
+ * 看着合理的假数字。检索不可用时后端返回 200 且 `available=false`，
+ * 所以「没绑 embedding」和「检索失败」是两条不同的分支，不能合并。
  */
 
 import { useEffect, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
 import { fieldsFor, formatFieldValue, ENUM_LABELS } from '@/features/browser/assetFields';
+import { assetTypeLabel } from '@/features/browser/bibleSections';
 import { fetchAssetHistory, fetchAssets } from '@/services/inspectorClient';
+import { searchKnowledge } from '@/services/knowledgeClient';
 import type { AssetHistoryEntry, AssetView } from '@/types/inspector';
+import type { KnowledgeSearchResult } from '@/types/knowledge';
 
 /** 三层的中文标签。与 AssetList 保持一致，不另造措辞。 */
 const STATUS_LABEL: Record<string, string> = {
@@ -49,9 +74,18 @@ interface Props {
   onOpenKnowledge?: (() => void) | undefined;
   /** 打开 Canon 确认覆盖层。待确认资产的出口。 */
   onOpenCanon?: (() => void) | undefined;
+  /**
+   * 编辑这一条。不传表示这一类还没有录入表单，此时不渲染编辑按钮。
+   *
+   * 不用置灰按钮：置灰要给「怎样才能不灰」的出路，而「这一类的表单还没实现」
+   * 不是用户能处理的事。
+   */
+  onEdit?: (() => void) | undefined;
 }
 
-export function AssetDetailPane({ asset, sectionLabel, onOpenKnowledge, onOpenCanon }: Props) {
+export function AssetDetailPane({
+  asset, sectionLabel, onOpenKnowledge, onOpenCanon, onEdit,
+}: Props) {
   if (asset === null) {
     return <StateBlock
       size="mini"
@@ -71,8 +105,9 @@ export function AssetDetailPane({ asset, sectionLabel, onOpenKnowledge, onOpenCa
         <span className="bb-av" aria-hidden="true">{asset.name.slice(0, 1)}</span>
         <div className="bb-hero-text">
           <h3>{asset.name}</h3>
-          {/* 类型与 id 都给：出问题时用户要能报出 id。 */}
-          <p className="bb-hero-meta">{asset.asset_type} · {asset.asset_id}</p>
+          {/* 类型与 id 都给：出问题时用户要能报出 id。类型走中文名，
+              id 保持原样——它就是要被复制粘贴的。 */}
+          <p className="bb-hero-meta">{assetTypeLabel(asset.asset_type)} · {asset.asset_id}</p>
           <div className="bb-hero-tags">
             <span className={`tag asset-status-${asset.status}`}>
               {STATUS_LABEL[asset.status] ?? asset.status}
@@ -84,6 +119,15 @@ export function AssetDetailPane({ asset, sectionLabel, onOpenKnowledge, onOpenCa
             {asset.tags.map(tag => <span className="tag" key={tag}>{tag}</span>)}
           </div>
         </div>
+        {/*
+          编辑入口放在 hero 右上：它作用于「这一条」，和下面按字段分组的内容
+          不是同一层。放到底部会让长详情里的用户找不到——右栏是可滚动的。
+        */}
+        {onEdit !== undefined && <button
+          type="button"
+          className="btn small"
+          onClick={onEdit}
+        >编辑</button>}
       </div>
     </div>
 
@@ -97,7 +141,8 @@ export function AssetDetailPane({ asset, sectionLabel, onOpenKnowledge, onOpenCa
         这是{asset.proposed_by_agent !== null ? `由 ${asset.proposed_by_agent} ` : ''}
         提出的待确认变更，还不是正式设定。它不会进入生成上下文，也不会影响后续章节。
       </p>
-      {onOpenCanon !== undefined && <button type="button" className="btn-sm" onClick={onOpenCanon}>
+      {/* 稿 3632 / 3890 的这个钮原句就是 `class="btn small"`。 */}
+      {onOpenCanon !== undefined && <button type="button" className="btn small" onClick={onOpenCanon}>
         去 Canon 确认
       </button>}
     </div>}
@@ -107,8 +152,12 @@ export function AssetDetailPane({ asset, sectionLabel, onOpenKnowledge, onOpenCa
       <div className="dgrp-b"><p className="bb-prose">{asset.summary}</p></div>
     </section>}
 
-    <FieldGroup title="当前状态" fields={state} payload={asset.payload} />
-    <FieldGroup title="设定内容" fields={profile} payload={asset.payload} />
+    <FieldGroup
+      title="当前状态" fields={state} payload={asset.payload} assetType={asset.asset_type}
+    />
+    <FieldGroup
+      title="设定内容" fields={profile} payload={asset.payload} assetType={asset.asset_type}
+    />
 
     {asset.canon_since_chapter !== null && <p className="hint">
       自第 {asset.canon_since_chapter} 章起生效。
@@ -117,7 +166,7 @@ export function AssetDetailPane({ asset, sectionLabel, onOpenKnowledge, onOpenCa
     {/* 关系只对角色有意义：关系资产两端都是角色 asset_id。 */}
     {asset.asset_type === 'character' && <RelationGroup asset={asset} />}
 
-    <KnowledgeGroup onOpenKnowledge={onOpenKnowledge} />
+    <KnowledgeGroup asset={asset} onOpenKnowledge={onOpenKnowledge} />
 
     <HistoryGroup asset={asset} />
   </div>;
@@ -125,11 +174,20 @@ export function AssetDetailPane({ asset, sectionLabel, onOpenKnowledge, onOpenCa
 
 /** 一组字段。整组没有任何填过的字段就整组不渲染——空标题是噪音。 */
 function FieldGroup(
-  { title, fields, payload }:
-  { title: string; fields: { key: string; label: string }[]; payload: Record<string, unknown> },
+  { title, fields, payload, assetType }:
+  {
+    title: string;
+    fields: { key: string; label: string }[];
+    payload: Record<string, unknown>;
+    /** 枚举值要按类型翻译：不同类型可以用同一个枚举值表示不同意思。 */
+    assetType: string;
+  },
 ) {
   const rows = fields
-    .map(field => ({ label: field.label, value: formatFieldValue(payload[field.key]) }))
+    .map(field => ({
+      label: field.label,
+      value: formatFieldValue(payload[field.key], { assetType, key: field.key }),
+    }))
     .filter((row): row is { label: string; value: string } => row.value !== null);
 
   if (rows.length === 0) return null;
@@ -208,14 +266,59 @@ function RelationGroup({ asset }: { asset: AssetView }) {
 }
 
 /**
- * 相关知识组。
+ * 相关知识组（设计稿 3644-3657）。
  *
- * 折叠且默认收起：它是概念澄清，不是常驻信息。内容刻意只讲边界——
- * 「设定 ≠ 知识库」这条界线是本项目最容易被用户误解的一处（最高原则 17：
- * 对话、资料、自然语言输入都不能自动污染小说记忆）。
+ * 折叠且默认收起：这一组要发一次语义检索，而多数时候用户只看设定本身。
+ *
+ * ## 之前为什么不列条目，现在为什么能列了
+ *
+ * 这里原先写着「检索接口本身也还没接通」——那句话是错的。
+ * `POST /api/knowledge/{project_id}/search` 一直存在（`knowledge_router.py:117`），
+ * 前端的 `searchKnowledge` 也早就有了，只是这一组没去调。所以现在真检索，
+ * 并按稿上的样子列出相关度。
+ *
+ * ## 边界仍然要写在这一组里
+ *
+ * 「设定 ≠ 知识库」是本项目最容易被误解的一处（最高原则 17：对话、资料、
+ * 自然语言输入都不能自动污染小说记忆）。列出条目之后这句话**更**要说：
+ * 用户看到一串 92% / 87% 的命中，第一反应会是「这些已经算进我的设定了」。
+ * 稿自己也在 3653-3655 写了这句，位置就在条目下面。
+ *
+ * ## 用什么当查询词
+ *
+ * 用设定名，不用整个 payload 拼出来的长文本。payload 里含字段标签
+ * （「修为」「位置」），把它们拼进查询词会让检索去匹配这些标签本身，
+ * 命中一堆同样带标签的资料——相关度看着很高，实际是模板在自我匹配。
  */
-function KnowledgeGroup({ onOpenKnowledge }: { onOpenKnowledge?: (() => void) | undefined }) {
+function KnowledgeGroup({ asset, onOpenKnowledge }: {
+  asset: AssetView;
+  onOpenKnowledge?: (() => void) | undefined;
+}) {
   const [open, setOpen] = useState(false);
+  const [result, setResult] = useState<KnowledgeSearchResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  /*
+    项目 id 取自资产自身的 `project_id`，不从上层再传一次：同一个值传两遍
+    就有对不上的可能，而对不上的表现是「检索到了别的项目的资料」——那是
+    最难看出来的一种错，因为结果看着完全正常。
+  */
+  const projectId = asset.project_id;
+
+  useEffect(() => {
+    // 收起时不发请求，与出处组同一个理由。
+    if (!open || projectId === '') return;
+    let cancelled = false;
+    setResult(null);
+    setError(null);
+    searchKnowledge(projectId, asset.name, 5)
+      .then(loaded => { if (!cancelled) setResult(loaded); })
+      .catch((caught: unknown) => {
+        if (cancelled) return;
+        setError(caught instanceof Error ? caught.message : '检索相关资料失败。');
+      });
+    return () => { cancelled = true; };
+  }, [open, projectId, asset.name]);
 
   return <section className="dgrp">
     {/*
@@ -232,22 +335,71 @@ function KnowledgeGroup({ onOpenKnowledge }: { onOpenKnowledge?: (() => void) | 
       <span className="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
     </button>
     {open && <div className="dgrp-b">
+      {error !== null
+        ? <p className="op-error" role="alert">{error}</p>
+        : result === null
+          ? <p className="hint" role="status">正在检索相关资料…</p>
+          /*
+            三档分得很细，因为下一步完全不同：
+              · available=false → 去绑 embedding 槽位
+              · available=true 且 hits 空 → 检索跑了，知识库里确实没有相关资料
+              · 有命中 → 列出来
+            合成一句「没有结果」会让第一种情况的用户以为是知识库空的，
+            于是去导入资料——而导入完仍然检索不到。
+          */
+          : !result.available
+            ? <p className="hint">
+                语义检索没开：{result.unavailable_reason ?? '未绑定 embedding 槽位'}。
+                绑定之后这里会按相关度列出知识库里的相关资料。
+              </p>
+            : result.hits.length === 0
+              ? <p className="hint">
+                  检索跑了，但知识库里没有与「{asset.name}」相关的资料。
+                </p>
+              : <>
+                  {result.hits.map(hit => <div className="xrel" key={`${hit.source_type}-${hit.source_id}`}>
+                    {/*
+                      来源类型缩写。稿用 MD / CH 两种（3647/3651），分别是
+                      知识库资料与章节原文——它们的性质不同：前者是外部参考，
+                      后者是本书已写的内容。混成一种图标会让用户以为都是外部资料。
+                    */}
+                    <span className="ic">{SOURCE_ABBR[hit.source_type] ?? '??'}</span>
+                    <span className="nm">{hit.snippet}</span>
+                    {/*
+                      相关度取后端的 `relevance`，不拿 `distance` 自己换算：
+                      距离到相关度的映射取决于用的是余弦还是 L2，前端算会算出
+                      一份和后端不一致的数。
+                    */}
+                    <span className="sim">{(hit.relevance * 100).toFixed(0)}%</span>
+                  </div>)}
+                </>}
+      {/*
+        这句话在有命中时最重要，所以不放在条件分支里——它对四档都成立。
+        用户看到一串 92% 的命中，第一反应是「这些已经算进我的设定了」。
+      */}
       <p className="hint">
-        知识库里可能有与这条设定相关的资料（参考文档、旧章节、章节摘要）。
-        它们是<b>资料</b>，不属于这条设定：被检索到<b>不会</b>自动成为正式设定，
-        也不会改动 Canon。
+        这些是<b>知识库资料</b>，不属于本条设定。检索到它们<b>不会</b>改动 Canon，
+        也不会自动成为正式设定。
       </p>
-      <p className="hint">
-        按相关度列出资料需要语义检索，而语义检索要先绑定 embedding 槽位；
-        检索接口本身也还没接通，所以这里不列条目——列一个编出来的相关度
-        比不列更糟。
-      </p>
-      {onOpenKnowledge !== undefined && <button type="button" className="btn-sm" onClick={onOpenKnowledge}>
-        打开知识库
+      {onOpenKnowledge !== undefined && <button type="button" className="btn small" onClick={onOpenKnowledge}>
+        在知识库中查看
       </button>}
     </div>}
   </section>;
 }
+
+/**
+ * 来源类型到两字缩写。稿 3647/3651 用的是 MD 与 CH。
+ *
+ * 取不到时显示 `??` 而不是猜一个：后端将来加新来源类型时，一个错的缩写
+ * 比一个明显的占位更难发现。
+ */
+const SOURCE_ABBR: Record<string, string> = {
+  knowledge_document: 'MD',
+  knowledge_chunk: 'MD',
+  chapter: 'CH',
+  chapter_summary: 'CH',
+};
 
 /**
  * 出处组：这条设定被谁、在哪一章、因为什么改过。

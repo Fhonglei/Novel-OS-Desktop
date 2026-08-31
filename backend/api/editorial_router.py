@@ -1,11 +1,11 @@
 """AI 编辑部面板接口。
 
-    GET /api/editorial/status?project_id=...   30 个 Agent 的实时状态
+    GET /api/editorial/status?project_id=...   31 个 Agent 的实时状态
 
 ## 为什么是轮询而不是 SSE
 
 已经有 `GET /api/jobs/{job_id}/stream` 推送任务事件。这个面板要的是
-「30 个 Agent 各自什么状态」的完整快照，而 Agent 状态由 `jobs.current_node`
+「31 个 Agent 各自什么状态」的完整快照，而 Agent 状态由 `jobs.current_node`
 决定——节点切换本来就会走那条 SSE。前端可以在收到节点切换事件时重拉一次
 快照，平时低频轮询兜底。
 

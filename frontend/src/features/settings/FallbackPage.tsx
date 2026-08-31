@@ -74,14 +74,15 @@ export function FallbackPage({ models, disabled = false }: Props) {
     model => model.enabled && !taken.has(model.model_config_id),
   );
 
-  return <section className="section-card" aria-labelledby="fallback-heading">
-    <div className="section-head">
-      <h3 id="fallback-heading">备用策略</h3>
-      <p className="section-desc">
-        主模型调用失败时可以换哪些模型重试。
-      </p>
-    </div>
+  /*
+    标题与那句「主模型调用失败时可以换哪些模型重试」都去掉了：两者都是
+    这一页名字与提示的原话，外层 `.ov-hd` 已经写着（modelCenterPages.ts
+    里那一项的 label 与 hint）。留着就是同一句话上下叠两遍。
 
+    下面那条「只登记候选、不自动切换」的说明留着——它不是重复，
+    而是纠正「备用策略」这个词本身带来的误解。
+  */
+  return <section className="sec" aria-label="备用策略">
     <div className="section-body">
       {/*
         这条说明常驻，不折叠。用户看到「备用策略」这个词，默认理解就是自动的；
@@ -94,29 +95,56 @@ export function FallbackPage({ models, disabled = false }: Props) {
         且极难追查。
       </p>
 
-      <label className="fb-slot-picker">
-        <span>能力槽位</span>
-        <select
-          aria-label="选择能力槽位"
-          value={slot}
-          disabled={busy}
-          onChange={event => { setPicked(''); setSlot(event.target.value as CapabilitySlot); }}
-        >
-          {SLOT_ORDER.map(item => <option key={item} value={item}>
-            {SLOT_LABELS[item]}（{item}）{isOptionalSlot(item) ? ' · 可留空' : ''}
-          </option>)}
-        </select>
-      </label>
+      {/*
+        槽位选择与主模型走设计稿这一页的 `.set-row`：左标题＋说明，右控件
+        （稿 2407-2414 整页都是这个写法）。原来是自造的 `.fb-slot-picker`
+        与 `.fb-primary` 两种排法，同一页上下两行对不齐。
+
+        稿那三行里的另外两行不做：
+        - 「失败时的动作」两个单选（弹确认 / 直接停止）——后端没有这个设置项，
+          `SlotFallbacks` 上没有对应字段，闸门行为是写死的「先问你」。
+          画两个单选就是给一个点了不会有任何后果的控件；第二项还根本没实现。
+          这件事改由下面那条常驻说明讲清楚，它讲的是事实而不是可选项。
+        - 「最大重试次数」——同样没有这个字段。
+      */}
+      <div className="set-row">
+        <div>
+          <div className="lbl">能力槽位</div>
+          <div className="desc">备用候选是按槽位登记的，换槽位看的是另一组候选</div>
+        </div>
+        <div className="set-ctl">
+          <select
+            className="pick"
+            aria-label="选择能力槽位"
+            value={slot}
+            disabled={busy}
+            onChange={event => { setPicked(''); setSlot(event.target.value as CapabilitySlot); }}
+          >
+            {SLOT_ORDER.map(item => <option key={item} value={item}>
+              {SLOT_LABELS[item]}（{item}）{isOptionalSlot(item) ? ' · 可留空' : ''}
+            </option>)}
+          </select>
+        </div>
+      </div>
 
       {error !== null && <p className="op-error" role="alert">{error}</p>}
 
       {data !== null && <>
-        <p className="fb-primary">
-          主模型：
-          {data.primary_wire_model_id !== null
-            ? <span className="model-wire">{data.primary_wire_model_id}</span>
-            : <span className="fb-unbound">未绑定</span>}
-        </p>
+        <div className="set-row">
+          <div>
+            <div className="lbl">主模型</div>
+            <div className="desc">这个槽位当前绑定的模型。候选只在它失败时才会被问到</div>
+          </div>
+          <div className="set-ctl">
+            {data.primary_wire_model_id !== null
+              ? <span className="set-val">{data.primary_wire_model_id}</span>
+              : /*
+                  未绑定用 `.pick.unset`（虚线框）而不是灰字：主模型没绑的话，
+                  这一页登记的候选一个都不会被用到——那比「少填了一项」严重。
+                */
+                <span className="pick unset">未绑定</span>}
+          </div>
+        </div>
 
         <p className="hint" role="status">{data.message}</p>
 
@@ -166,10 +194,14 @@ export function FallbackPage({ models, disabled = false }: Props) {
         </ol>}
 
         {selectable.length > 0
-          ? <div className="fb-add">
-              <label>
-                <span>添加候选</span>
+          ? <div className="set-row">
+              <div>
+                <div className="lbl">添加候选</div>
+                <div className="desc">登记进来只是候选，不会让它自动顶上</div>
+              </div>
+              <div className="set-ctl">
                 <select
+                  className="pick"
                   aria-label="选择要登记为备用的模型"
                   value={picked}
                   disabled={busy}
@@ -181,16 +213,17 @@ export function FallbackPage({ models, disabled = false }: Props) {
                     value={model.model_config_id}
                   >{model.wire_model_id}</option>)}
                 </select>
-              </label>
-              <button
-                type="button"
-                disabled={busy || picked === ''}
-                onClick={() => {
-                  const target = picked;
-                  setPicked('');
-                  void mutate(() => addFallback(slot, target));
-                }}
-              >登记为备用</button>
+                <button
+                  type="button"
+                  className="btn small primary"
+                  disabled={busy || picked === ''}
+                  onClick={() => {
+                    const target = picked;
+                    setPicked('');
+                    void mutate(() => addFallback(slot, target));
+                  }}
+                >登记为备用</button>
+              </div>
             </div>
           : <p className="hint">
               {/*

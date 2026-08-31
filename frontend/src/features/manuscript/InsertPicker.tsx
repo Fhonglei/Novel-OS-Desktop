@@ -97,7 +97,8 @@ export function InsertPicker({ commandId, projectId, onClose, onInsert }: Props)
       {ASSET_KINDS.map(item => <button
         key={item.type}
         type="button"
-        className={`btn-sm ${kind === item.type ? 'is-active' : ''}`}
+        /* 尺寸由 `.insert-picker-kinds button` 给，同 AssetList 的角色筛选片。 */
+        className={kind === item.type ? 'is-active' : ''}
         aria-pressed={kind === item.type}
         onClick={() => setKind(item.type)}
       >{item.label}</button>)}

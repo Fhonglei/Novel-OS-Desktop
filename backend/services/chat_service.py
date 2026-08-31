@@ -15,8 +15,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from agents.intent_dispatcher import IntentDispatcherAgent
@@ -31,14 +35,20 @@ from database.repositories import (
     LorebookRepository,
     ProjectRepository,
 )
+from models.resolver import ModelResolutionError
 from schemas.bible import AssetType
 from schemas.chat import (
+    INTENT_LABELS,
     ActionType,
     CardType,
     IntentType,
     MessageRole,
 )
-from services.chat_agent_factory import ChatAgentFactory, DeferredAgent
+from services.chat_agent_factory import (
+    ChatAgentFactory,
+    DeferredAgent,
+    ResponderBuild,
+)
 from services.chat_action_service import ChatActionService
 from services.chat_query_service import ChatQueryService
 from services.context_builder import ContextBuilder
@@ -48,6 +58,26 @@ logger = logging.getLogger(__name__)
 
 class AgentNotConfiguredError(RuntimeError):
     """对话 Agent 工厂尚未注入，不能静默回退。"""
+
+
+@dataclass
+class _PreparedTurn:
+    """开流之前能确定的一切。
+
+    流式把原本一趟做完的事切成了「流之前」「流」「流之后」三段，中间那段
+    不能碰数据库也不能抛错（前端已经在收字了）。所以凡是要查库、要判断的，
+    都在这里一次算完。
+
+    `fixed_content` 与 `stream_plan` 恰有一个非空：unknown 与写操作的回复是
+    确定性文本，没有可流的东西；只读意图才有。用两个字段而不是一个 union，
+    是为了让「这一轮到底流不流」在调用点一眼可见。
+    """
+
+    intent_result: Any
+    packet_id: str | None
+    cards: list[dict[str, Any]]
+    fixed_content: str | None = None
+    stream_plan: dict[str, str] | None = None
 
 
 class ChatService:
@@ -81,13 +111,25 @@ class ChatService:
         # （`ChatRepository.list_recent_turns` 的文档写明了这条分工）。
         self._chat_repo = ChatRepository(db)
 
+        #: 只用来把 `chapter_id` 换成章号。用户说「这一章写了什么」时
+        #: 前端给的是 id，而查正文的入口按章号取（见 `_query_chapter_for_user`）。
+        self._chapter_repo = ChapterRepository(db)
+
+        #: 流式路径要的不是 `run`，而是「造好 Agent 交给我自己驱动」加上
+        #: 「流完之后帮我记一条审计」。`DeferredAgent` 只包了 run 一个方法，
+        #: 拿不到这两件，所以工厂本体也留一份引用。
+        #: 为 None 时流式入口会明确报未配置，而不是走到一半才发现没有模型。
+        self._agent_factory = agent_factory
+
         # Agent 只在 run() 时惰性解析 Provider；未接线时保留可被测试替换的 run 边界。
         if agent_factory is None:
             self._intent_agent = DeferredAgent(self._agent_not_configured)
             self._structurer_agent = DeferredAgent(self._agent_not_configured)
+            self._responder_agent = DeferredAgent(self._agent_not_configured)
         else:
             self._intent_agent = DeferredAgent(agent_factory.run_intent)
             self._structurer_agent = DeferredAgent(agent_factory.run_structurer)
+            self._responder_agent = DeferredAgent(agent_factory.run_responder)
 
     # ========================================================================
     # 会话管理
@@ -139,8 +181,18 @@ class ChatService:
         project_id: str,
         user_input: str,
         tags: list[str] | None = None,
+        requested_action: Literal["answer", "prose"] | None = None,
+        chapter_id: str | None = None,
+        span: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """处理用户输入的完整流程。
+
+        `chapter_id` 与 `span` 是「这次请求的对象」：用户在看哪一章、选了哪一段。
+        造操作卡时要用——审校卡、润色/重写卡、Canon 确认卡的契约都要求
+        `chapter_id`，选区两张还要偏移量。
+
+        两者刻意**不进** ContextPacket：11.2 的十类来源是封闭集合，而这两个是
+        操作参数，不是检索线索。混进去会让「审这一章」这个动作污染上下文。
 
         流程（规格 18.2）：
         1. 保存用户消息
@@ -189,10 +241,17 @@ class ChatService:
         # recent_turns 从 chat_messages 取，因此必须在保存本轮用户消息**之后**
         # 调用 —— 当前这句话是判定意图最重要的一条上下文，把它排除在外
         # 会让「刚才说的那个」这类指代永远解析不出来。
+        #
+        # 渲染一次传两处：意图分发与对话回复要的是**同一份**历史。原先各调
+        # 一次 `_render_recent_turns`，同一轮里查两遍库拿一样的行；更要紧的是
+        # 两次之间历史可能已经变了（同一会话的并发请求），那会让「判意图看到的
+        # 上下文」与「组织回复看到的上下文」不是同一份，出问题时无从复现。
+        recent_turns = self._render_recent_turns(session_id)
         intent_envelope = self._intent_agent.run(
             user_message=user_input,
-            recent_turns=self._render_recent_turns(session_id),
+            recent_turns=recent_turns,
             context_packet=context_text,
+            requested_action=self._render_requested_action(requested_action),
         )
         intent_result = intent_envelope.output
         if intent_result is None:
@@ -209,12 +268,21 @@ class ChatService:
             # unknown 意图 → 反问
             response = self._handle_unknown(intent_result)
         elif intent_result.intent in self._READONLY_INTENTS:
-            # 只读查询
-            response = self._handle_query(project_id, intent_result, user_input)
+            # 只读查询。回复由 Agent 组织，因此要把会话与上下文一并传下去：
+            # 回复要接得上前几轮，也要能引用已确认的设定。
+            response = self._handle_query(
+                project_id,
+                intent_result,
+                user_input,
+                recent_turns=recent_turns,
+                context=context_text,
+                chapter_id=chapter_id,
+            )
         else:
             # 写操作
             response = self._handle_write_action(
-                project_id, intent_result, user_input, context_text
+                project_id, intent_result, user_input, context_text,
+                chapter_id=chapter_id, span=span, recent_turns=recent_turns,
             )
 
         # 5. 保存 assistant 消息 + 卡片
@@ -242,6 +310,366 @@ class ChatService:
         }
 
     # ========================================================================
+    # 流式主控
+    # ========================================================================
+
+    async def stream_user_message(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        user_input: str,
+        tags: list[str] | None = None,
+        requested_action: Literal["answer", "prose"] | None = None,
+        chapter_id: str | None = None,
+        span: tuple[int, int] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """与 `handle_user_message` 同一轮流程，但边生成边产出。
+
+        产出三类事件，由路由层翻译成 SSE：
+
+        - `{"type": "delta", "text": ...}`：回复的一小段。
+        - `{"type": "done", ...}`：与 `handle_user_message` 的返回**同构**，
+          前端两条路可以共用一套处理。
+        - `{"type": "error", "message": ...}`：这一轮没有留下 assistant 消息。
+
+        ## 为什么 done 里仍然带完整 content
+
+        前端拿到 done 之后要按「服务端持久化历史是唯一来源」重新拉一次历史
+        （审计 P0-1：流式气泡与历史各渲染一遍导致每条回复显示两次）。带上
+        content 是为了让不重拉的调用方（测试、脚本）也能拿到结果，
+        **不是**让前端把它再追加一遍。
+
+        ## 为什么阻塞的部分要丢线程
+
+        意图分发、查库、落库全是同步阻塞调用。在异步生成器里直接调它们会
+        占住事件循环 —— 表现为「流式期间整个后端都不响应」，比不流式更糟。
+        `Database` 已经为此配好（`check_same_thread=False` 加互斥锁）。
+
+        ## 失败一律不落 assistant 消息
+
+        这一层只做一件事：把任何阶段抛出的异常翻成一个 error 事件。**没有
+        任何失败路径会写 assistant 消息** —— 在历史里留一条「生成失败」当成
+        回复，下一轮会被当上下文喂回给模型，于是它开始就着错误信息往下聊。
+        """
+        try:
+            async for event in self._stream_events(
+                session_id=session_id,
+                project_id=project_id,
+                user_input=user_input,
+                tags=tags,
+                requested_action=requested_action,
+                chapter_id=chapter_id,
+                span=span,
+            ):
+                yield event
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("流式对话失败")
+            yield {"type": "error", "message": self._describe_stream_failure(exc)}
+
+    async def _stream_events(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        user_input: str,
+        tags: list[str] | None,
+        requested_action: Literal["answer", "prose"] | None,
+        chapter_id: str | None,
+        span: tuple[int, int] | None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """真正的编排。异常直接往上抛，由 `stream_user_message` 统一翻译。"""
+        prepared = await asyncio.to_thread(
+            self._prepare_turn,
+            session_id=session_id,
+            project_id=project_id,
+            user_input=user_input,
+            tags=tags,
+            requested_action=requested_action,
+            chapter_id=chapter_id,
+            span=span,
+        )
+
+        if prepared.stream_plan is None:
+            #: 确定性文本（反问、写操作卡）。**不**按字切片假装流式 ——
+            #: 原先的 SSE 就是那么做的（按空格切，中文根本切不开），
+            #: 那既骗不到人，又让「流是真的吗」这个问题无法回答。
+            content = prepared.fixed_content or ""
+            if content:
+                yield {"type": "delta", "text": content}
+            yield await asyncio.to_thread(
+                self._finish_turn,
+                session_id=session_id,
+                prepared=prepared,
+                content=content,
+            )
+            return
+
+        build = await asyncio.to_thread(self._build_responder)
+
+        if not build.supports_streaming:
+            #: 用户没给这个模型勾「支持流式」。resolver 对此只给警告，
+            #: 警告原文承诺的是「禁用流式显示，需等全文生成完毕」——
+            #: 那就照承诺办：整段生成完当成一个 delta 推出去。
+            #: 不能改成对它发流式请求，上游会 400，而用户看到的会是
+            #: 「模型不可用」这种与真因无关的说法。
+            content = await asyncio.to_thread(
+                self._compose_without_streaming, build.agent, prepared.stream_plan
+            )
+            yield {"type": "delta", "text": content}
+            yield await asyncio.to_thread(
+                self._finish_turn,
+                session_id=session_id,
+                prepared=prepared,
+                content=content,
+            )
+            return
+
+        agent = build.agent
+        try:
+            async for piece in agent.stream(**prepared.stream_plan):
+                yield {"type": "delta", "text": piece}
+        except Exception as exc:
+            #: 流中断。前面推出去的字已经在屏幕上，但这一轮不落库 ——
+            #: 前端按 done 才重拉历史，没有 done 就不会把半截回复当成事实。
+            #: 这里只补一条审计（否则断掉的流在 `agent_runs` 里查无此事），
+            #: 然后原样抛出交给上层翻译，避免两处都产出 error 事件。
+            await asyncio.to_thread(
+                self._record_stream_failure, agent, f"流中断：{exc}"
+            )
+            raise
+
+        yield await asyncio.to_thread(
+            self._finalize_stream,
+            session_id=session_id,
+            prepared=prepared,
+            agent=agent,
+        )
+
+    def _prepare_turn(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        user_input: str,
+        tags: list[str] | None,
+        requested_action: Literal["answer", "prose"] | None,
+        chapter_id: str | None,
+        span: tuple[int, int] | None,
+    ) -> _PreparedTurn:
+        """跑完 `handle_user_message` 的第 1–4 步，但不生成回复文本。
+
+        与 `handle_user_message` 共用同一批私有方法（保存、建包、判意图、
+        查数据、装卡），所以两条路的这几步不会分叉。
+        """
+        user_msg_id = self._state.append_chat_message(
+            session_id=session_id, role="user", content=user_input
+        )
+        logger.info(
+            "用户消息 %s（会话 %s，流式）：%s", user_msg_id, session_id, user_input[:50]
+        )
+
+        packet = self._context_builder.build_for_chat(
+            project_id=project_id, tags=tags or [], persist=True
+        )
+        context_text = packet.render()
+
+        recent_turns = self._render_recent_turns(session_id)
+        intent_envelope = self._intent_agent.run(
+            user_message=user_input,
+            recent_turns=recent_turns,
+            context_packet=context_text,
+            requested_action=self._render_requested_action(requested_action),
+        )
+        intent_result = intent_envelope.output
+        if intent_result is None:
+            raise ValueError("Intent Agent 返回了空结果")
+
+        logger.info(
+            "意图判定（流式）：%s（置信度 %.2f）",
+            intent_result.intent.value,
+            intent_result.confidence,
+        )
+
+        packet_id = packet.packet_id if packet else None
+
+        if intent_result.needs_clarification:
+            response = self._handle_unknown(intent_result)
+            return _PreparedTurn(
+                intent_result=intent_result,
+                packet_id=packet_id,
+                cards=response.get("cards", []),
+                fixed_content=response["content"],
+            )
+
+        if intent_result.intent in self._READONLY_INTENTS:
+            result = self._run_query(
+                project_id, intent_result, user_input, chapter_id
+            )
+            return _PreparedTurn(
+                intent_result=intent_result,
+                packet_id=packet_id,
+                cards=self._cards_for_query_result(result),
+                stream_plan={
+                    "user_message": user_input,
+                    "reply_task": self._reply_task_for(intent_result.intent, result),
+                    "retrieved_data": self._render_retrieved_data(
+                        intent_result.intent, result
+                    ),
+                    "recent_turns": recent_turns,
+                    "context_packet": context_text,
+                },
+            )
+
+        #: 写操作。卡片文案是确定性的，而且必须过确认闸门（规格 4.3）——
+        #: 这一轮的产物是一张待批准的卡，不是一段正文，没有可流的东西。
+        response = self._handle_write_action(
+            project_id,
+            intent_result,
+            user_input,
+            context_text,
+            chapter_id=chapter_id,
+            span=span,
+            recent_turns=recent_turns,
+        )
+        return _PreparedTurn(
+            intent_result=intent_result,
+            packet_id=packet_id,
+            cards=response.get("cards", []),
+            fixed_content=response["content"],
+        )
+
+    def _build_responder(self) -> ResponderBuild:
+        """取流式用的 Agent。工厂缺失时明确报错，不静默回退到模板文案。"""
+        if self._agent_factory is None:
+            raise AgentNotConfiguredError(
+                "对话 Agent 工厂未配置，无法执行模型调用。"
+            )
+        return self._agent_factory.build_responder()
+
+    def _compose_without_streaming(self, agent: Any, plan: dict[str, str]) -> str:
+        """不支持流式时的一次性调用。
+
+        用**已经造好的** `agent`，不再走 `self._responder_agent.run`（那条路
+        会经工厂再解析一遍模型、再造一个 Provider）。除了白做一遍，两次解析
+        之间配置可能已经改了 —— 于是「判断支持不支持流式」看的是一个模型，
+        「实际生成」用的是另一个，出问题时对不上。
+
+        审计要自己记：`BaseAgent.run` 只返回信封，落库是工厂的活儿，而这里
+        绕过了工厂的 `run_responder`。少这一句会让退回路径的调用整批不进
+        `agent_runs`（规格 3.6）。
+        """
+        envelope = agent.run(**plan)
+        if self._agent_factory is not None:
+            self._agent_factory.record(envelope)
+        reply = envelope.output
+        if reply is None:
+            raise ValueError("对话回复 Agent 返回了空结果")
+        return reply.reply
+
+    def _finalize_stream(
+        self,
+        *,
+        session_id: str,
+        prepared: _PreparedTurn,
+        agent: Any,
+    ) -> dict[str, Any]:
+        """流完之后：校验、记审计、落库。
+
+        校验放在推流之后是不得已（理由见 `ConversationResponderAgent.stream`）。
+        校验不过就**不落库**，并如实返回 error —— 前端不会拿到 done，
+        因此不会把屏幕上那半段当成历史的一部分。
+        """
+        try:
+            reply = agent.parse_stream_result()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("流式回复未通过契约校验：%s", exc)
+            self._record_stream_failure(agent, str(exc))
+            return {
+                "type": "error",
+                "message": (
+                    "模型这次的回复不符合内部格式约定，已丢弃，没有存入历史。"
+                    "可以再发一次；如果反复出现，检查该槽位绑定的模型是否支持"
+                    "结构化输出。"
+                ),
+            }
+
+        #: 能走到这里说明 `_build_responder` 没抛，工厂必然存在；
+        #: 仍然判一次是为了让类型显然成立，而不是靠读者自己推。
+        if self._agent_factory is not None:
+            self._agent_factory.record(agent.stream_envelope(reply))
+        return self._finish_turn(
+            session_id=session_id, prepared=prepared, content=reply.reply
+        )
+
+    def _record_stream_failure(self, agent: Any, detail: str) -> None:
+        """把失败的流也写进 `agent_runs`（规格 3.6）。
+
+        失败不记会让审计只剩成功的那些，于是「这个模型到底稳不稳」永远看不出来。
+        工厂缺失时静默跳过：那种情况根本没跑成模型调用。
+        """
+        if self._agent_factory is None:
+            return
+        try:
+            self._agent_factory.record(
+                agent.stream_envelope(None, error_detail=detail)
+            )
+        except Exception:  # noqa: BLE001
+            #: 记审计失败不该覆盖掉真正的失败原因，所以只记日志。
+            logger.exception("写入流式失败审计时又失败了")
+
+    def _finish_turn(
+        self,
+        *,
+        session_id: str,
+        prepared: _PreparedTurn,
+        content: str,
+    ) -> dict[str, Any]:
+        """落 assistant 消息与卡片，返回与 `handle_user_message` 同构的结果。"""
+        intent_result = prepared.intent_result
+        assistant_msg_id = self._state.append_chat_message(
+            session_id=session_id,
+            role="assistant",
+            content=content,
+            intent=intent_result.intent.value,
+            intent_confidence=intent_result.confidence,
+            clarifying_question=intent_result.clarifying_question,
+            packet_id=prepared.packet_id,
+            cards=prepared.cards or None,
+        )
+        logger.info("Assistant 消息 %s 已保存（流式）", assistant_msg_id)
+        return {
+            "type": "done",
+            "message_id": assistant_msg_id,
+            "intent": intent_result.intent.value,
+            "confidence": intent_result.confidence,
+            "content": content,
+            "cards": prepared.cards,
+            "needs_clarification": intent_result.needs_clarification,
+            "clarifying_question": intent_result.clarifying_question,
+        }
+
+    @staticmethod
+    def _describe_stream_failure(exc: Exception) -> str:
+        """把异常说成用户能行动的一句话（规格 23.1）。
+
+        直接把 `str(exc)` 抛给界面会出现英文栈信息或上游原文，而上游原文
+        可能回显凭据（`_redact_error_detail` 就是为此存在的）。所以这里只
+        按类型给固定文案，细节留在日志里。
+        """
+        if isinstance(exc, AgentNotConfiguredError):
+            return (
+                "对话所需的模型槽位还没配好，无法生成回复。"
+                "请到「模型设置」里给 conversation_reasoning 槽位绑定一个模型。"
+            )
+        if isinstance(exc, ModelResolutionError):
+            return f"模型解析失败：{exc}"
+        return (
+            "生成回复时出错，这一轮没有存入历史。可以再发一次；"
+            "如果反复出现，请查看运行日志里的详细原因。"
+        )
+
+    # ========================================================================
     # 路由处理
     # ========================================================================
 
@@ -256,11 +684,62 @@ class ChatService:
         }
 
     def _handle_query(
-        self, project_id: str, intent_result: Any, user_input: str
+        self,
+        project_id: str,
+        intent_result: Any,
+        user_input: str,
+        *,
+        recent_turns: str = "",
+        context: str = "",
+        chapter_id: str | None = None,
     ) -> dict[str, Any]:
-        """处理只读查询意图。
+        """处理只读查询意图：查真实数据，交由回复 Agent 说成人话。
 
-        返回 InfoCard（展示查询结果）。
+        ## 为什么回复要过模型
+
+        规格 3.1 给 `conversation_reasoning` 槽位定的职责是四件：
+        对话、问设定、剧情讨论、自然语言控制。第四件由 `intent_dispatcher`
+        承载，前三件原先落成了本方法里的模板字符串 —— 闲聊固定回
+        「收到，我在听。」，查询固定回「当前共有 N 个角色：……」。
+
+        后果不是「不够漂亮」，而是**用户配了模型也感觉不到模型存在**：
+        无论问什么，同一类意图永远得到同一句话。
+
+        ## 数据仍然由确定性代码查
+
+        Agent 不查库（架构守卫），也不决定查什么 —— 那是本方法用
+        `ChatQueryService` 做完的判断（规格 7.5：确定性的事不交给 Agent）。
+        查询结果原样喂给 Agent，它只负责组织语言，并在 `grounded_in` 里
+        逐条列出依据。**回复里出现了喂进去的数据里没有的东西，就是编的**，
+        而 `ConversationReply` 的构造期校验让「声称有依据却列不出」无法通过。
+
+        卡片仍由查询结果装配，不经模型：卡片的 `target_id` 必须是真实主键，
+        让模型参与就有编出一个点不开的 id 的可能。
+        """
+        result = self._run_query(project_id, intent_result, user_input, chapter_id)
+        return {
+            "content": self._compose_reply(
+                intent_result.intent,
+                result,
+                user_input,
+                recent_turns=recent_turns,
+                context=context,
+            ),
+            "cards": self._cards_for_query_result(result),
+        }
+
+    def _run_query(
+        self,
+        project_id: str,
+        intent_result: Any,
+        user_input: str,
+        chapter_id: str | None,
+    ) -> dict[str, Any]:
+        """按意图取这一轮该给 Agent 的数据。
+
+        从 `_handle_query` 里拆出来，因为流式路径要在**开流之前**把数据查完：
+        流已经开始之后再查库，一旦查询抛错就只能中断一条已经在推的流。
+        两条路必须查得完全一样，所以只留这一份实现。
         """
         intent = intent_result.intent
 
@@ -268,8 +747,7 @@ class ChatService:
         if intent == IntentType.QUERY_CHARACTER:
             result = self._query_service.query_characters(project_id)
         elif intent == IntentType.QUERY_CHAPTER:
-            # chapter_number 提取属 Phase 6 章节向导，Phase 5 传 None
-            result = self._query_service.query_chapter_content(project_id, None)
+            result = self._query_chapter_for_user(project_id, user_input, chapter_id)
         elif intent == IntentType.QUERY_FORESHADOW:
             result = self._query_service.query_foreshadows(project_id)
         elif intent == IntentType.QUERY_TIMELINE:
@@ -277,25 +755,195 @@ class ChatService:
         elif intent == IntentType.ASK_SETTING:
             result = self._query_service.query_lorebook(project_id, keyword=user_input)
         elif intent == IntentType.CASUAL_CHAT:
-            # 闲聊
-            result = {"summary": "收到，我在听。"}
+            #: 闲聊没有查询对象。给空 dict 而不是编一句 summary ——
+            #: 有 summary 就会被 `_describe_query_result` 当成现成答案返回，
+            #: 那正是原先「收到，我在听。」的来源。
+            result = {}
         else:
             result = {"summary": f"查询意图 {intent.value} 暂未实现。"}
 
+        return result
+
+    @staticmethod
+    def _render_requested_action(
+        requested_action: Literal["answer", "prose"] | None,
+    ) -> str:
+        """把界面档位翻译成给意图分发看的一句话。
+
+        ## 为什么是「强先验」而不是「直接指定意图」
+
+        用户选了「写正文」，说明他想要的是正文而不是一段讨论 —— 这是很强的
+        信号，不该被忽略。但它**不能**直接当成意图用：
+
+        - 他可能选了「写正文」却打了「第 3 章讲了什么」。档位是上一次留下的，
+          输入框里的话才是这一轮的意思。直接照档位执行会答非所问。
+        - 意图不明时仍然必须反问（规格 4.5）。档位不构成「知道要写哪一章」。
+        - 写操作仍然要过确认闸门（规格 4.3）。档位不是确认。
+
+        所以传给 Agent 的是一句「用户偏好」，由它结合话本身判断；反过来
+        「回答」档位则要压住它自作主张去写正文。
+        """
+        if requested_action == "prose":
+            return (
+                "用户在界面上选了「写正文」档位：他倾向于要一段正文，而不是讨论。"
+                "如果这句话确实是在要正文，优先落到相应的写作意图上；"
+                "但如果这句话明显是在提问或闲聊，仍然按话本身判断 —— "
+                "档位可能是上一轮留下的。意图仍然不明时照常返回 unknown 并反问。"
+            )
+        if requested_action == "answer":
+            return (
+                "用户在界面上选了「回答」档位：他要的是回答或讨论，不是正文。"
+                "不要落到生成正文的意图上，除非这句话明确要求写正文。"
+            )
+        return ""
+
+    _CHAPTER_NUMBER_PATTERN = re.compile(r"第\s*(\d+)\s*章|(\d+)\s*章")
+
+    def _query_chapter_for_user(
+        self, project_id: str, user_input: str, chapter_id: str | None
+    ) -> dict[str, Any]:
+        """定位用户问的是哪一章，再取它的正文。
+
+        ## 修的是什么
+
+        原先这里直接传 `None` 当章号，注释写「chapter_number 提取属 Phase 6
+        章节向导，Phase 5 传 None」。但 `query_chapter_content` 的形参是
+        `chapter_number: int`，`None` 进去后与任何章号都不相等，于是
+        **「第 3 章写了什么」永远回「第 None 章不存在」** —— 项目里明明有那一章。
+
+        两个来源，按可靠性排序：
+
+        1. 用户话里显式写出的章号（「第 3 章」「3章」）。他既然点明了，
+           就以他说的为准。
+        2. 当前打开的章节。用户说「这一章写了什么」时没有章号，
+           但中栏正开着一章 —— 那就是他指的。
+
+        两个都没有时返回带 `reason` 的空结果而不是抛错：这不是故障，
+        是缺一个信息，说清要什么就行（规格 23.1）。
+        """
+        match = self._CHAPTER_NUMBER_PATTERN.search(user_input)
+        if match:
+            chapter_number = int(match.group(1) or match.group(2))
+            return self._query_service.query_chapter_content(project_id, chapter_number)
+
+        if chapter_id:
+            chapter = self._chapter_repo.get_active(chapter_id)
+            if chapter is not None:
+                return self._query_service.query_chapter_content(
+                    project_id, chapter["chapter_number"]
+                )
+
         return {
-            "content": self._describe_query_result(intent, result),
-            "cards": self._cards_for_query_result(result),
+            "available": False,
+            "reason": (
+                "没看出你问的是哪一章。可以直接说第几章，"
+                "或者在左栏点开那一章再问一次。"
+            ),
         }
+
+    def _compose_reply(
+        self,
+        intent: IntentType,
+        result: dict[str, Any],
+        user_input: str,
+        *,
+        recent_turns: str,
+        context: str,
+    ) -> str:
+        """把查询结果交给回复 Agent 组织成一段话。
+
+        `_describe_query_result` 保留下来，但只用于**装配喂给 Agent 的数据摘要**
+        （见 `_render_retrieved_data`），不再直接作为回复返回给用户。
+
+        `recent_turns` 由调用方渲染后传入，不在这里重新取：意图分发已经取过
+        一次，两处要的是同一份历史（理由见 `handle_user_message` 第 3 步）。
+        """
+        envelope = self._responder_agent.run(
+            user_message=user_input,
+            reply_task=self._reply_task_for(intent, result),
+            retrieved_data=self._render_retrieved_data(intent, result),
+            recent_turns=recent_turns,
+            context_packet=context,
+        )
+        reply = envelope.output
+        if reply is None:
+            raise ValueError("对话回复 Agent 返回了空结果")
+        return reply.reply
+
+    @staticmethod
+    def _reply_task_for(intent: IntentType, result: dict[str, Any]) -> str:
+        """告诉 Agent 这一轮该怎么答。
+
+        意图已经由 `intent_dispatcher` 判过一次，这里把结论翻译成作答方式，
+        **不让回复 Agent 再判一遍** —— 两次结论不一致时无法确定该信哪个
+        （规格 7.5）。
+        """
+        if intent == IntentType.CASUAL_CHAT:
+            return (
+                "作者在闲聊或寒暄，没有具体查询目标。这一轮没有项目数据可依，"
+                "不要依据数据作答，也不要编造项目里的事。"
+                "回一句之后可以给出一两个接下来能做的方向。"
+            )
+
+        if intent == IntentType.BRAINSTORM_PLOT:
+            #: 讨论没有查询入口，依据来自上下文包里已确认的设定。
+            #: 不能套用下面「没拿到数据就别编」的口径 —— 那会让 Agent
+            #: 连讨论都不敢讨论，而讨论正是这一轮要做的事。
+            return (
+                "作者在跟你讨论剧情或人物是否合理。给出实质意见，"
+                "可以给几个方向并说清各自代价。"
+                "涉及这部小说已有的人物、设定、章节时，只能引用上下文包里出现过的，"
+                "并列入依据；上下文包里没有的不要编。"
+                "你只是在讨论 —— 不要写成正文，也不要声称已经记下来了。"
+            )
+
+        label = INTENT_LABELS.get(intent, intent.value)
+        if not result or result.get("available") is False or "error" in result:
+            return (
+                f"作者的问题属于「{label}」，但这次查询没有拿到数据。"
+                "说清空的是什么、他可以怎么补，不要编造任何内容。"
+            )
+        return (
+            f"作者的问题属于「{label}」。答案必须来自查询结果，"
+            "逐条列出依据。查询结果里没有的，就说没有。"
+        )
+
+    def _render_retrieved_data(
+        self, intent: IntentType, result: dict[str, Any]
+    ) -> str:
+        """把查询结果渲染成 Agent 能读的文本。
+
+        用 JSON 而不是散文：字段名本身就是信息（哪个字段为空、哪条记录缺什么），
+        改写成散文会在这一步丢掉，而「这条记录动机还空着」正是回复里值得说的。
+
+        另外附一行由 `_describe_query_result` 生成的摘要：它是既有的、已被测试
+        覆盖的结构化归纳，给 Agent 一个不会算错的计数与名单基准。
+        """
+        if not result:
+            return ""
+
+        summary = self._describe_query_result(intent, result)
+        payload = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+        return f"摘要：{summary}\n\n原始查询结果：\n{payload}"
 
     # ---------- 查询结果 → 文案与卡片 ----------
 
     @staticmethod
     def _describe_query_result(intent: IntentType, result: dict[str, Any]) -> str:
-        """把结构化查询结果转成一句中文回复。
+        """把结构化查询结果归纳成一句中文。
+
+        ## 它现在给谁看
+
+        **不再直接作为回复返回给用户**（迁移 019 起回复由对话回复 Agent 生成）。
+        它的产物进 `_render_retrieved_data`，作为喂给模型的那份数据的摘要行。
+
+        留着它而不是删掉：这是一段已被测试覆盖的确定性归纳，给模型一个不会
+        算错的计数与名单基准 —— 模型数「一共几个角色」是会数错的，而这一行
+        不会。模型负责组织语言，计数交给代码（规格 7.5）。
 
         四类空查询（规格裁决）返回 `available=False` 与 `reason`，那句 reason
-        本身就是给用户看的说明，直接用，不再包一层「查询完成」——
-        「查询完成」对用户没有信息量，而 reason 说清了为什么没有数据。
+        说清了为什么没有数据，直接用，不再包一层「查询完成」——
+        「查询完成」没有信息量。
         """
         if result.get("available") is False:
             return str(result.get("reason") or "当前没有这类数据。")
@@ -392,10 +1040,23 @@ class ChatService:
         intent_result: Any,
         user_input: str,
         context: str,
+        *,
+        chapter_id: str | None = None,
+        span: tuple[int, int] | None = None,
+        recent_turns: str = "",
     ) -> dict[str, Any]:
-        """处理写操作意图。
+        """处理写操作意图，产出操作卡。
 
-        生成 ActionCard + 创建 ActionRequest（pending 状态）。
+        **只造卡，不建单据。** 待确认单据由 `append_chat_message` 在写卡片的
+        同一事务里建（那里才有 card_id），本函数原先的 docstring 声称自己会建，
+        实际从未建过——那正是「审批钮点了没反应」的成因。
+
+        ## 造不出合法 payload 时不发卡
+
+        四张卡的契约要求 `chapter_id`（min_length=1），两张选区卡还要一对合法
+        偏移。缺参数时**不发一张空 payload 的卡**：那张卡看起来能点，确认后执行
+        必然失败，而失败信息出现在离用户操作很远的地方。改成不发卡 + 在回复里说
+        清缺什么，用户当场就知道要先做什么（规格 23.1：说明发生了什么、可以怎么做）。
         """
         intent = intent_result.intent
 
@@ -455,14 +1116,35 @@ class ChatService:
                 }
             ]
 
-        # 生成剧情方案
+        # 讨论剧情
         elif intent == IntentType.BRAINSTORM_PLOT:
-            content = "以下是三个剧情方向建议（骨架实现）："
+            #: 讨论**本身**是只读的，不该被确认闸门挡住。
+            #:
+            #: 原先这里只回一句「要围绕这个话题生成几个剧情方向吗？」外加一张卡 ——
+            #: 用户问「帮我想这一章的冲突」，得到的是一个反问。而规格 4.1 把
+            #: 「讨论剧情走向」「讨论人物行为是否合理」列为对话模式的用途，
+            #: 4.2 的只读能力里也没有任何一条需要先确认才能讨论。
+            #:
+            #: 卡片留着：它触发的是「存成 Candidate 提案」（`CARD_TO_ACTION`），
+            #: 那是**写**动作，必须过闸门（规格 4.3）。分工是「聊随便聊，
+            #: 要落成东西才需要点确认」。
+            content = self._compose_reply(
+                intent,
+                #: 讨论没有对应的查询入口 —— 依据来自 `context_packet` 里
+                #: 已确认的设定，由 Agent 自己引用并列入 `grounded_in`。
+                {},
+                user_input,
+                recent_turns=recent_turns,
+                context=context,
+            )
             cards = [
                 {
                     "card_type": CardType.GENERATE_PLOT_OPTIONS.value,
                     "title": "生成剧情方案",
-                    "payload": {"count": 3},
+                    #: 字段名必须是 `topic` 与 `option_count`（`PlotOptionsCard`
+                    #: 的契约），原先给的是 `{"count": 3}`——键名和契约都不对，
+                    #: 前端按 card_type 分派后取不到 topic。
+                    "payload": {"topic": user_input, "option_count": 3},
                     "requires_confirmation": True,
                 }
             ]
@@ -481,15 +1163,19 @@ class ChatService:
 
         # 审校章节
         elif intent == IntentType.REVIEW_CHAPTER:
-            content = "准备审校当前章节。"
-            cards = [
-                {
-                    "card_type": CardType.REVIEW_CHAPTER.value,
-                    "title": "审校章节",
-                    "payload": {},
-                    "requires_confirmation": True,
-                }
-            ]
+            if not chapter_id:
+                content = self._NO_CHAPTER_HINT.format(action="审校")
+                cards = []
+            else:
+                content = "要审校这一章吗？"
+                cards = [
+                    {
+                        "card_type": CardType.REVIEW_CHAPTER.value,
+                        "title": "审校章节",
+                        "payload": {"chapter_id": chapter_id},
+                        "requires_confirmation": True,
+                    }
+                ]
 
         # 润色 / 重写
         elif intent in (IntentType.POLISH_SELECTION, IntentType.REWRITE_SELECTION):
@@ -499,27 +1185,49 @@ class ChatService:
                 else CardType.REWRITE_SELECTION
             )
             action_name = "润色" if intent == IntentType.POLISH_SELECTION else "重写"
-            content = f"准备{action_name}选中段落。"
-            cards = [
-                {
-                    "card_type": card_type.value,
-                    "title": f"{action_name}选中段落",
-                    "payload": {"selection": user_input},  # 占位符
-                    "requires_confirmation": True,
-                }
-            ]
+            if not chapter_id:
+                content = self._NO_CHAPTER_HINT.format(action=action_name)
+                cards = []
+            elif span is None:
+                #: 原先这里发的是 `{"selection": user_input}`——把用户那句话当成
+                #: 选区。契约要的是一对字符偏移，拿一句自然语言充数，确认后执行
+                #: 会拿它去切正文，切出来的是别的东西。
+                content = (
+                    f"{action_name}要先在正文里选中一段。"
+                    "请到中栏选中要改的那几句，再把这句话发一次。"
+                )
+                cards = []
+            else:
+                content = f"要{action_name}选中的这一段吗？"
+                cards = [
+                    {
+                        "card_type": card_type.value,
+                        "title": f"{action_name}选中段落",
+                        "payload": {
+                            "chapter_id": chapter_id,
+                            "span_start": span[0],
+                            "span_end": span[1],
+                            "instruction": user_input,
+                        },
+                        "requires_confirmation": True,
+                    }
+                ]
 
         # Canon 变更
         elif intent == IntentType.COMMIT_CANON_REQUEST:
-            content = "准备打开 Canon 变更确认界面。"
-            cards = [
-                {
-                    "card_type": CardType.OPEN_CANON_CONFIRM_UI.value,
-                    "title": "打开 Canon 确认界面",
-                    "payload": {},
-                    "requires_confirmation": True,
-                }
-            ]
+            if not chapter_id:
+                content = self._NO_CHAPTER_HINT.format(action="提交设定变更")
+                cards = []
+            else:
+                content = "要打开这一章的设定变更确认界面吗？"
+                cards = [
+                    {
+                        "card_type": CardType.OPEN_CANON_CONFIRM_UI.value,
+                        "title": "打开 Canon 确认界面",
+                        "payload": {"chapter_id": chapter_id},
+                        "requires_confirmation": True,
+                    }
+                ]
 
         else:
             content = f"写操作意图 {intent.value} 暂未实现。"
@@ -530,6 +1238,14 @@ class ChatService:
     # ========================================================================
     # 意图分类
     # ========================================================================
+
+    #: 缺当前章时的回复。四张卡都要 `chapter_id`，拿不到就不发卡。
+    #:
+    #: 说清「为什么没动作」而不是只说「失败」：用户看到的是自己让 AI 审校，
+    #: 而 AI 回了一句话没给按钮——不解释的话他只会再说一遍。
+    _NO_CHAPTER_HINT = (
+        "{action}需要先确定是哪一章。请在左栏点开要处理的章节，再把这句话发一次。"
+    )
 
     _READONLY_INTENTS = frozenset(
         {

@@ -209,8 +209,14 @@
   margin-top: var(--s1);
 }
 
-.home-quick .btn-primary { flex: 1; justify-content: center; }
-.home-quick > button:not(.btn-primary) { flex: 1; justify-content: center; }
+/*
+ * 一条规则覆盖全部直接子按钮，不再按类名分两条。
+ *
+ * 原先是 `.home-quick .btn-primary` 与 `.home-quick > button:not(.btn-primary)`
+ * 两条、声明完全相同——等于按类名把同一件事写了两遍，而按钮类名一改
+ * （统一到 `.btn` 那套时就发生了）`flex:1` 就会静默失效，整行按钮塌回内容宽度。
+ */
+.home-quick > button { flex: 1; justify-content: center; }
 
 /* ---------------- 进度条 ---------------- */
 

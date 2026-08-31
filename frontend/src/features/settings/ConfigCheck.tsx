@@ -29,6 +29,25 @@ const ROW_CLASS: Record<RowKind, string> = {
   pass: 'check-pass', block: 'check-block', advice: 'check-advice',
 };
 
+/*
+ * `.st-txt` 的后缀 → 那颗圆点的后缀。
+ *
+ * 稿里这两套不同名：文字是 `.st-txt.done/.wait/.err/.none/.run`，
+ * 而圆点默认就是绿的，只有非绿档才加后缀（`.dot.wait/.err/.none`，mockup.css:66-71）。
+ * 不映射而直接把 `st-txt` 的后缀拼到 `.dot` 上，绿色那一档会变成 `.dot.done`——
+ * 这个类不存在，圆点仍然是绿的所以看不出错，但下次有人改绿色就会漏掉它。
+ */
+const DOT_CLASS: Record<string, string> = {
+  done: '',
+  /*
+    「正在检查」配空心点。稿没有紫色圆点这一档，而琥珀（`.wait`）在这一屏
+    表示「有问题」——加载中不是问题，染成琥珀会让人以为自检已经发现了什么。
+    文字那一半仍是紫色（`.st-txt.run`），紫色由那个类给。
+  */
+  run: 'none',
+  wait: 'wait', err: 'err', none: 'none',
+};
+
 interface ConfigCheckProps {
   readiness: ReadinessReport | null;
   readinessLoading: boolean;
@@ -104,21 +123,33 @@ export function ConfigCheck({
   const advices = rows.filter(row => row.kind === 'advice').length;
 
   return <div className={`check-card ${blockers > 0 ? 'is-blocked' : 'is-ready'}`}>
-    <div className="section-head">
-      <span className="section-badge">✓</span>
-      <h3>配置检查</h3>
+    {/*
+      这一块保留 `.check-card` 的边框与底色，不改成裸的 `.sec`：设计稿的分层
+      惯例是「顶层分区不带框，分区内部的盒子带框」，而它是模型管理页里的一个
+      结论盒子，不是顶层分区。只把标题行换成设计稿的 `.sec-h`，并去掉那个 ✓ 圆标。
+    */}
+    <div className="sec-h">
+      配置检查
       <div className="actions">
-        <span className={`status-chip ${state.chipClass}`}>{state.label}</span>
+        {/*
+          走设计稿的 `.st-txt` + 圆点，不用本项目的 `.status-chip`：这一屏别处
+          （路由表、红线表、API 表、记忆页）已经全是这一套，剩这一个胶囊
+          在同一屏里就是另一种视觉语言。判定仍来自 `resolveReadiness` 那一份。
+        */}
+        <span className={`st st-txt ${state.stClass}`}>
+          <i className={`dot ${DOT_CLASS[state.stClass] ?? ''}`} aria-hidden="true" />
+          {state.label}
+        </span>
       </div>
-      <p className="section-desc">
+    </div>
+    <p className="sec-desc">
         {/* 五态里的失败与无数据要单独说清，不能混成「未绑定 0 个」。 */}
         {state.phase === 'loading' ? '正在读取就绪状态。'
           : state.phase === 'failed' ? `读取就绪状态失败：${readinessError}。这是后端连接问题，不是模型配置问题。`
           : state.phase === 'unknown' ? '还没有拿到就绪状态，下面的槽位判断仅基于本地已读数据。'
           : blockers > 0 ? `发现 ${blockers} 项阻断${advices > 0 ? `、${advices} 项建议` : ''}。阻断项清空后功能才会解锁。`
           : advices > 0 ? `没有阻断项，另有 ${advices} 项建议。` : '全部检查通过。'}
-      </p>
-    </div>
+    </p>
 
     <ul className="check-list">
       {rows.map(row => <li className={`check-row ${ROW_CLASS[row.kind]}`} key={`${row.label}-${row.value}`}>

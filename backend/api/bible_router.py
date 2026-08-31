@@ -30,6 +30,13 @@
     POST   /api/bible/{asset_type}/{asset_id}/restore   恢复
     PUT    /api/bible/{asset_type}/{asset_id}/tags      整体替换标签
 
+「从正文提取」的入口——规格 5.2 那条结构化链路，源文本换成章节正文：
+
+    POST   /api/projects/{id}/chapters/{chapter_id}/extract-assets
+
+这条不是规格 5.4。5.4 是章节确认后 Memory Agent 自动跑的提交后闭环，
+产出 MemoryPatch，在 `services/postcommit_service.py`。别把两者当成一件事。
+
 ## URL 里的 asset_type 与资产实际类型必须一致
 
 规格 26.3 的路径带 `{asset_type}`，但 `asset_id` 本身已经唯一。
@@ -45,6 +52,8 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from database.connection import Database
+from database.repositories import ChapterRepository
+from models.resolver import ModelResolutionError
 from schemas.bible import (
     AssetCreateRequest,
     AssetDeleteRequest,
@@ -59,12 +68,20 @@ from schemas.bible import (
     AssetView,
     TagSummary,
 )
+from schemas.extraction import ExtractionRequest, ExtractionResult
+from services.asset_extraction_service import (
+    AssetExtractionService,
+    ChapterNotConfirmedError,
+    ExtractionError,
+    StructurerOutputError,
+)
 from services.bible_service import (
     AssetNotFoundError,
     BibleService,
     BibleServiceError,
     ProjectMissingError,
 )
+from services.chat_agent_factory import ChatAgentFactory
 
 logger = logging.getLogger("novel_os.api.bible")
 
@@ -81,6 +98,34 @@ def _db(request: Request) -> Database:
 
 def _service(request: Request) -> BibleService:
     return BibleService(_db(request))
+
+
+def _extraction_service(request: Request) -> AssetExtractionService:
+    """组装提取服务。
+
+    `structurer_runner` 注入的是工厂方法本身而不是已构造的 Agent：模型解析
+    要留在实际调用那一刻（惰性 composition root，与 `chat_router._chat_service`
+    同一做法）。未绑定「设定整理」槽位时，错误发生在 run 的瞬间，
+    这个接口才能如实回 503，而不是在装配阶段就整体不可用。
+    """
+    db = _db(request)
+    injected = getattr(request.app.state, "chat_agent_factory", None)
+    if injected is None:
+        secret_store = getattr(request.app.state, "secret_store", None)
+        if secret_store is None:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "secret_store_not_ready",
+                    "message": "密钥存储尚未就绪，无法调用模型。请稍后重试。",
+                },
+            )
+        injected = ChatAgentFactory(db, secret_store)
+    return AssetExtractionService(
+        chapters=ChapterRepository(db),
+        bible=BibleService(db),
+        structurer_runner=injected.run_structurer,
+    )
 
 
 def _not_found(message: str) -> HTTPException:
@@ -317,6 +362,63 @@ def build_bible_router() -> APIRouter:
             raise _not_found(str(exc)) from exc
         except BibleServiceError as exc:
             raise _bad_request(str(exc)) from exc
+
+    @router.post(
+        "/projects/{project_id}/chapters/{chapter_id}/extract-assets",
+        response_model=ExtractionResult,
+    )
+    def extract_assets(
+        request: Request,
+        project_id: str,
+        chapter_id: str,
+        payload: ExtractionRequest,
+    ) -> ExtractionResult:
+        """从一章的已确认正文提取设定提案。
+
+        ## 为什么是同步的，不像生成那样返回 202
+
+        章节生成动辄几分钟，必须进任务队列。提取只调一次「设定整理」，
+        与对话里的自然语言录入（规格 5.2，`chat_router` 那条路径同样是同步的）
+        量级相同。为它单开一个 job 类型，用户得多点一次「查看结果」，
+        而且要为「提取任务失败了怎么重试」再造一套 UI——收益不抵成本。
+
+        ## 结果永远是 candidate
+
+        提取出的每一条都落待确认层，用户在待确认列表里逐条拍板。
+        Agent 抽出来的东西不是事实（最高原则 12、13、17）。
+
+        ## 部分成功是正常结果，不是错误
+
+        `created` 与 `skipped` 一起返回，HTTP 仍是 200。提案阶段不校验 payload，
+        落库时才校验（见 `SettingProposalItem.payload` 的说明），所以「抽出 5 条、
+        存下 3 条」是常态。把它当失败整体回滚，用户会连那 3 条都拿不到。
+        """
+        try:
+            return _extraction_service(request).extract(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                target_asset_type=payload.target_asset_type,
+            )
+        except ChapterNotConfirmedError as exc:
+            # 409 而不是 400：参数没问题，是这一章当前的状态不允许。
+            raise _conflict(str(exc)) from exc
+        except StructurerOutputError as exc:
+            # 502：请求本身没问题，是上游模型没给出可用输出。用 4xx 会让用户
+            # 以为是自己填错了，去反复改参数——而这条只能重试或换模型。
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "structurer_output_invalid", "message": str(exc)},
+            ) from exc
+        except ExtractionError as exc:
+            # 剩下的都是「章节找不到 / 不属于这个项目」，都是 404。
+            raise _not_found(str(exc)) from exc
+        except ModelResolutionError as exc:
+            # 未绑定「设定整理」槽位。503 + 中文说明，前端据此把入口置灰
+            # 并提示去配置，绝不回退到任何内置模型（规格 18.5、3.2）。
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "model_not_bound", "message": str(exc)},
+            ) from exc
 
     @router.get("/bible/{asset_type}/{asset_id}", response_model=AssetView)
     def get_asset(request: Request, asset_type: AssetType, asset_id: str) -> AssetView:

@@ -36,6 +36,7 @@ import { VersionMenu } from '@/features/manuscript/VersionMenu';
 import { TypePopover } from '@/features/manuscript/TypePopover';
 import { SelectionBar } from '@/features/manuscript/SelectionBar';
 import { useAiCommand } from '@/hooks/useAiCommand';
+import type { EditorDisplay } from '@/hooks/useEditorDisplay';
 import type { ProsePreferences } from '@/hooks/useProsePreferences';
 import { getChapter, saveChapterDraft, saveChapterTitle } from '@/services/chapterClient';
 import {
@@ -87,6 +88,15 @@ interface Props {
    */
   prose: ProsePreferences;
   onProseChange: (next: ProsePreferences) => void;
+  /**
+   * 显示开关，同一个理由由外壳层持有（见上）。
+   *
+   * 行号原先是这个组件自己的 `useState(true)`：关掉行号、切一次章节又回来了，
+   * 而且设置页「编辑器 · 显示」里改不到它。现在工具条上那个钮与设置页里的
+   * 复选框写的是同一份，改完两处都变、也记住。
+   */
+  display: EditorDisplay;
+  onDisplayChange: (key: keyof EditorDisplay) => void;
   onWordsChange: (words: number) => void;
   onSaveStateChange: (info: {
     state: SaveState; savedAt: string | null; error: string | null;
@@ -118,7 +128,7 @@ type SheetMode = 'edit' | 'diff';
 export function ManuscriptPane({
   onCreateProject, onCreateVolume, onCreateChapter, onSelectionChange, onAskAboutSelection,
   hasVolumes, projectId, prose, onProseChange, onWordsChange, onSaveStateChange, patchesChangedAt,
-  notReady = null, onOpenReview,
+  display, onDisplayChange, notReady = null, onOpenReview,
 }: Props) {
   const chapter = useChapterContext();
   const [draft, setDraft] = useState('');
@@ -127,7 +137,8 @@ export function ManuscriptPane({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [typeOpen, setTypeOpen] = useState(false);
   const [selection, setSelection] = useState<ManuscriptSelection | null>(null);
-  const [showLineNumbers, setShowLineNumbers] = useState(true);
+  /** 行号取自共享的显示偏好，不再是组件内 state。 */
+  const showLineNumbers = display.lineNumbers;
 
   /**
    * 文档身份，交给编辑面判断「这是另一份文档了」。
@@ -687,8 +698,11 @@ export function ManuscriptPane({
                 章节目标清单（设计稿 `.chapter-goals`）。
                 组件早就写好了、也有测试，但**没有任何地方渲染它**——
                 于是「这一章要交代哪几件事」这个信息用户完全看不到。
+
+                可以在「设置 · 编辑器 · 显示」里关掉：它占正文上方一块地方，
+                大纲已经烂熟的人不需要每章都看见。
               */}
-              <GoalChecklist chapterId={chapterId} readOnly={readOnly} />
+              {display.goal && <GoalChecklist chapterId={chapterId} readOnly={readOnly} />}
 
               {mode === 'diff'
                 ? (diff !== null
@@ -716,17 +730,22 @@ export function ManuscriptPane({
                       章节目标在正文上方（图 1 的位置）。默认收起——
                       纸是用来写字的，这块东西不该常占地方。
                     */}
-                    <GoalChecklist chapterId={chapterId} readOnly={readOnly} />
+                    {display.goal && <GoalChecklist chapterId={chapterId} readOnly={readOnly} />}
 
                     <SheetToolbar
                       versionsOpen={versionsOpen}
                       latestVersion={versions[0] ?? null}
                       showLineNumbers={showLineNumbers}
                       readOnly={readOnly}
-                      pendingMarkCount={marks.length}
+                      /*
+                        关掉「AI 修改标记」时这里传 0，于是工具条上那个
+                        「跳到下一处改动」的入口一并消失。只藏高亮、留着跳转钮
+                        会更糟：点了会跳到一处看不见的改动上。
+                      */
+                      pendingMarkCount={display.aiMarks ? marks.length : 0}
                       driftedPatchCount={driftedPatchCount}
                       onToggleVersions={openVersions}
-                      onToggleLineNumbers={() => setShowLineNumbers(current => !current)}
+                      onToggleLineNumbers={() => onDisplayChange('lineNumbers')}
                       onUndo={() => surfaceRef.current?.undo()}
                       onRedo={() => surfaceRef.current?.redo()}
                       onJumpToMark={() => {
@@ -763,6 +782,13 @@ export function ManuscriptPane({
                     />
 
                     {/* 任务进度与取消（规格 18.6）。失败时错误原文不折叠。 */}
+                    {/*
+                      这条里的三个钮**刻意留在 `.btn-sm`**，没跟着全局统一到 `.btn` 那套：
+                      条底是 `--sheet-accent-soft`，属纸面色板，而纸面的紫
+                      (`--sheet-accent` #6b3fe8) 是对纸底 #faf9f6 单独实算过的，
+                      与界面档不是一个值。转过去得先补一层 `.ai-run .btn` 的纸面覆盖
+                      并重算对比度；三个钮本身同为 22px，这一条内部是齐的。
+                    */}
                     {(aiCommand.running || aiCommand.error !== null
                       || aiCommand.notice !== null) && <div className="ai-run">
                       {aiCommand.running && <>
@@ -859,7 +885,8 @@ export function ManuscriptPane({
                       ariaLabel="章节草稿"
                       placeholder={loading ? '' : '在这里写这一章。'}
                       showLineNumbers={showLineNumbers}
-                      marks={marks}
+                      /* 关掉显示开关时不下发标记，正文里就没有高亮。 */
+                      marks={display.aiMarks ? marks : []}
                       onChange={next => { updateDraft(next); autoSave.markDirty(); }}
                       onBlur={() => { void autoSave.flush(); }}
                       onSelectionChange={pushSelection}
@@ -978,7 +1005,9 @@ function EmptySheet({
       <p>一个项目是一部小说。新建之后就能开始写第一章。</p>
       <div className="empty-actions">
         {/* 接 onCreateProject 而不是 onCreateVolume：见 Props 里那段说明。 */}
-        <button type="button" className="btn-primary" onClick={onCreateProject}>
+        {/* 纸面空态的钮统一到 `.btn` 那套；配色仍由 manuscript.css 的
+            `.sheet-empty .empty-actions` 两条覆盖成纸面色板。 */}
+        <button type="button" className="btn primary small" onClick={onCreateProject}>
           新建项目
         </button>
       </div>
@@ -990,9 +1019,9 @@ function EmptySheet({
     <p>{hasVolumes ? '这个项目已经有卷了，加一章就能开始写。' : '先建一卷，再往里加章节。'}</p>
     <div className="empty-actions">
       {hasVolumes
-        ? <button type="button" className="btn-primary" onClick={onCreateChapter}>新建章节</button>
-        : <button type="button" className="btn-primary" onClick={onCreateVolume}>新建第一卷</button>}
-      {hasVolumes && <button type="button" onClick={onCreateVolume}>新建卷</button>}
+        ? <button type="button" className="btn primary small" onClick={onCreateChapter}>新建章节</button>
+        : <button type="button" className="btn primary small" onClick={onCreateVolume}>新建第一卷</button>}
+      {hasVolumes && <button type="button" className="btn small" onClick={onCreateVolume}>新建卷</button>}
     </div>
   </div>;
 }

@@ -122,7 +122,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
       */
       description={`${error} 这次生成用了什么上下文，现在无法确认——排查「AI 是不是漏读了设定」全靠这份报告。上下文数据没有丢，它随任务落库。`}
       nextStep="重试通常能读到。若这次任务本身失败在构建阶段，报告可能确实不存在。"
-      action={<button type="button" onClick={() => setRetryAt(count => count + 1)}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={() => setRetryAt(count => count + 1)}>重试</button>}
     />;
   }
   if (neverBuilt) {
@@ -324,24 +324,32 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
               「语义检索只是补充，绝不能替代标签与 Canon。」
             </p>
           </>
-        : <div className="state-mini" style={{
-            padding: '26px 16px',
-            border: '1px solid var(--ac-line)',
-            borderRadius: 8,
-            background: 'var(--ac-card)',
-          }}>
-            <div className="state-ico" style={{
-              width: 32,
-              height: 32,
-              background: 'rgba(84,197,138,.1)',
-              borderColor: 'rgba(84,197,138,.3)',
-              color: 'var(--green)',
-            }}><Icon name="check" small /></div>
-            <strong>没有内容被裁剪</strong>
-            <span>
-              本次预算充足，{breakdown.length} 类来源里命中的 {hit.length} 类全部完整注入。
-            </span>
-          </div>}
+        /*
+          「没有被裁剪」是好消息，走 StateBlock 的 ok 态（绿）。
+          此前这里手搓 `.state-mini` 并叠了七条内联样式在拼边框与绿图标，
+          还把 `.state-ico` 从 44 压到 32——那是在设计稿之外另立一套尺寸。
+
+          但一类都没命中时不能报绿：真浏览器里实测到过
+          「10 类来源里命中的 0 类全部完整注入」——话没错，可绿色加上
+          「没有内容被裁剪」会读成「该注入的都注进去了」，而实际是一条都没注入。
+          没被裁剪的原因是没有内容可裁，这是要去查的情况，不是好消息。
+        */
+        : hit.length === 0
+          ? <StateBlock
+              description={`${breakdown.length} 类来源一条都没命中，所以也无从裁剪。`}
+              nextStep="先确认这一章的标签与 Canon 绑定是否为空。"
+              size="mini"
+              title="没有内容被注入"
+              type="empty"
+            />
+          : <StateBlock
+              description={`本次预算充足，${breakdown.length} 类来源里命中的 `
+                + `${hit.length} 类全部完整注入。`}
+              icon={<Icon name="check" small />}
+              size="mini"
+              title="没有内容被裁剪"
+              type="ok"
+            />}
 
       {/* ── 4 上下文组成 ── */}
       {hit.length > 0 && <>
@@ -442,10 +450,18 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
                 </p>
               </div>}
             </>
-          : <div className="state-mini" style={{ padding: '16px 8px' }}>
-              <strong style={{ color: 'var(--green)' }}>无警告</strong>
-              <span>没有超预算，也没有单条超限。</span>
-            </div>}
+          : <StateBlock
+              /*
+                同上一处：绿色走 `ok` 态的图标底座，不再拿内联样式染标题文字。
+                这样一屏之内「查过了，没问题」永远是同一个样子——绿色只出现在
+                图标上，不会一处在字上一处在图标上。
+              */
+              description="没有超预算，也没有单条超限。"
+              icon={<Icon name="check" small />}
+              size="mini"
+              title="无警告"
+              type="ok"
+            />}
       </div>
 
       <div className="ctx-grp">

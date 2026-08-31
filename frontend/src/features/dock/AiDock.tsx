@@ -13,7 +13,7 @@
  * 聊清楚怎么写，然后让它写出来。切模式意味着丢上下文或重复说一遍。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { Composer, type SendIntent } from '@/features/dock/Composer';
@@ -22,8 +22,9 @@ import { ProposalCard, type Proposal } from '@/features/dock/ProposalCard';
 import { RUN_STATES, type RunState } from '@/features/dock/runStates';
 import {
   confirmAction, createSession, deleteSession, executeAction,
-  listMessages, listSessions, rejectAction, sendMessage,
+  listMessages, listSessions, rejectAction, streamMessage,
 } from '@/services/chatClient';
+import type { MessageSendResponse } from '@/types/chat';
 import type { ChatMessage, ChatSession } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 
@@ -50,6 +51,14 @@ interface Props {
   providerType: ProviderType | null;
   /** 当前选区。@提及的「选区」项与选中即问都要它。 */
   hasSelection: boolean;
+  /**
+   * 选区偏移。润色/重写卡的契约要 `span_start`/`span_end`，光知道
+   * 「有没有选区」造不出合法 payload。
+   *
+   * 与 `hasSelection` 并存而不是合并：那个布尔在没有选区时也要用来禁用
+   * 「选区」提及项，合并成可空对象会让每个用点都要先判空。
+   */
+  selection: { start: number; end: number } | null;
   /** 选中即问送进来的种子内容。 */
   seed: { content: string; tags: string[] } | null;
   onSeedConsumed: () => void;
@@ -61,7 +70,7 @@ interface Props {
 }
 
 export function AiDock({
-  projectId, readiness, consented, providerType, hasSelection,
+  projectId, readiness, consented, providerType, hasSelection, selection,
   seed, onSeedConsumed, onPendingCountChange, onOpenSettings, onOpenContext,
 }: Props) {
   const chapter = useChapterContext();
@@ -76,6 +85,17 @@ export function AiDock({
   const [composerSeed, setComposerSeed] = useState<{ content: string; tags: string[] } | null>(null);
   /** 每条消息发出时所在的章节。会话是项目级的，章节是消息级的。 */
   const [messageChapters, setMessageChapters] = useState<Record<string, string>>({});
+  /**
+   * 正在流式显示的那段字。
+   *
+   * **它不是消息**，只是一个临时气泡：流一结束就清空，界面回到按
+   * `messages` 渲染。这条纪律来自审计 P0-1 —— 把攒下来的文本追加进
+   * `messages`，就会与随后 `listMessages()` 读回来的同一条回复并存，
+   * 于是每条回复显示两次。
+   */
+  const [streamingText, setStreamingText] = useState('');
+  /** 用于中断进行中的流。停止按钮要真的能停，不能只改本地状态。 */
+  const abortRef = useRef<AbortController | null>(null);
 
   const needsConsent = requiresCloudConsent(providerType);
   const blocked = !readiness?.ready
@@ -160,17 +180,79 @@ export function AiDock({
     if (target === null) return false;
     setRunState('thinking');
     try {
-      const result = await sendMessage(target.session_id, content, [...tags, `intent:${intent}`]);
+      /*
+        章节与选区一并发过去：后端造审校/润色/重写/Canon 确认卡时要它们，
+        缺了就只能造出违反自身契约的空 payload（见 chatClient.sendMessage）。
+
+        章节取 `contextChapterId` 而不是 `displayChapterId`：钉住上下文后纸面
+        可以切到别的章，而这次请求的对象应当是被钉住的那一章——否则用户钉了
+        第 3 章、翻到第 9 章问「审一下这章」，审的会是第 9 章。
+      */
+      /*
+        档位作为 `requestedAction` 单独发，不再塞进 `tags`。
+
+        原先发的是 `intent:${intent}`，而 tags 的去向是 Lorebook 按标签检索 ——
+        档位到不了意图分发那一层，于是「写正文」这个档位其实决定不了任何事：
+        写不写正文全凭这句话的措辞。一个看起来能决定行为的控件决定不了行为，
+        比没有这个控件更糟。
+      */
+      /*
+        流式接收。`delta` 只喂那个临时气泡，`done` 才是事实。
+
+        这里刻意**不**把攒起来的文本写进 `messages`：那正是审计 P0-1 的
+        形状（流式气泡与持久化历史各渲染一遍，每条回复显示两次）。
+        收到 done 之后丢掉气泡、整体替换历史。
+      */
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setStreamingText('');
+      let result: MessageSendResponse | null = null;
+      let failure = '';
+
+      await streamMessage(
+        target.session_id, content, tags,
+        event => {
+          if (event.type === 'delta') {
+            setRunState('streaming');
+            setStreamingText(current => current + event.text);
+          } else if (event.type === 'done') {
+            result = event.result;
+          } else {
+            failure = event.error;
+          }
+        },
+        {
+          ...(chapter.contextChapterId ? { chapter_id: chapter.contextChapterId } : {}),
+          ...(selection ? { span_start: selection.start, span_end: selection.end } : {}),
+        },
+        intent,
+        controller.signal,
+      );
+
+      abortRef.current = null;
+      setStreamingText('');
+
+      if (result === null) {
+        /*
+          没有 done：后端没有落 assistant 消息，这一轮不算发出去。
+          返回 false 让输入框保留用户打的字（他要么重发，要么改一改）。
+        */
+        report(failure || '生成中断，这一轮没有存入历史，输入内容已保留。', true);
+        setRunState('failed');
+        return false;
+      }
+
+      const settled: MessageSendResponse = result;
       const updated = await listMessages(target.session_id);
       setMessages(updated);
       setMessageChapters(current => ({
         ...current,
-        [result.message_id]: chapter.contextChapterId,
+        [settled.message_id]: chapter.contextChapterId,
       }));
-      if (result.needs_clarification && result.clarifying_question) {
+      if (settled.needs_clarification && settled.clarifying_question) {
         setMessages(current => [...current, {
-          message_id: `system-${result.message_id}`, role: 'system',
-          content: result.clarifying_question ?? '', cards: [],
+          message_id: `system-${settled.message_id}`, role: 'system',
+          content: settled.clarifying_question ?? '', cards: [],
         }]);
         report('意图不明确，请先回答系统反问；不会自动执行任何操作卡。');
         setRunState('awaiting-input');
@@ -180,6 +262,13 @@ export function AiDock({
       setRunState('succeeded');
       return true;
     } catch (error) {
+      abortRef.current = null;
+      setStreamingText('');
+      /*
+       * 用户按了停止：那是他自己的动作，不是失败。`stop()` 已经把状态与
+       * 提示写好了，这里再报一次会把它盖成红色的「发送失败」。
+       */
+      if (error instanceof DOMException && error.name === 'AbortError') return false;
       report(error instanceof Error ? error.message : '发送失败，输入内容已保留，可重试。', true);
       setRunState('failed');
       return false;
@@ -192,11 +281,25 @@ export function AiDock({
    * UI 状态一帧内就变（乐观），再去和后端对账。等服务端往返才改界面，
    * 与「停止没生效」在用户看来是一回事，他会再按四次。
    *
-   * 后端当前没有中断进行中会话的接口，所以这里只停本地状态并如实说明。
+   * 现在它真的能停：流式是一次进行中的请求，abort 掉连接就中断了生成。
+   * 后端那一轮不会落 assistant 消息（落库在流的末尾），所以中断之后
+   * 历史里不会留下半截回复。
+   *
+   * 非流式的那条路（模型未标记支持流式时的回退）仍然停不掉：那是一次
+   * 同步调用，abort 只断本地等待，上游那一次生成会跑完。如实说明，
+   * 不假装停住了。
    */
   function stop() {
+    const inflight = abortRef.current;
+    abortRef.current = null;
+    setStreamingText('');
     setRunState('stopped');
-    report('已停止本地等待。后端没有中断进行中会话的接口，那一轮可能仍在服务端跑完。');
+    if (inflight === null) {
+      report('当前没有进行中的生成。');
+      return;
+    }
+    inflight.abort();
+    report('已停止生成。这一轮没有存入历史。');
   }
 
   const currentChapterLabel = chapter.context === null
@@ -217,6 +320,12 @@ export function AiDock({
       >⋯</button>
     </div>
 
+    {/*
+      这个弹出菜单里的钮**刻意不转** `.btn` 那套（其余各处已统一到它）：
+      容器是 `flex-direction:column` 的竖向菜单，而 `.btn` 带
+      `justify-content:center`，套上去会把菜单项文字居中——菜单项该左对齐。
+      裸 `button` 与 `.btn-danger` 同为 26px，这一组内部本来就是齐的。
+    */}
     {menuOpen && <div className="status-popover" style={{ top: 68, right: 'var(--s2)', width: 220 }}>
       <button
         type="button"
@@ -248,6 +357,8 @@ export function AiDock({
           ));
         }}
       >删除这个会话</button>
+      {/* 内联在文字流里的钮保持 `.btn-quiet`：`.btn` 是 34px 的块级片，
+          塞进 `<p class="hint">` 会把这行的行高顶开。 */}
       <p className="hint">模型：{readiness?.ready ? '按槽位绑定' : '未绑定'}
         <button type="button" className="btn-quiet" onClick={onOpenSettings}>去设置</button>
       </p>
@@ -267,7 +378,9 @@ export function AiDock({
     </div>}
 
     <div className="dock-body">
-      {session === null || messages.length === 0
+      {/* 流式气泡也算「有内容」：第一句话就流式时，`messages` 还是空的，
+          光看它会把起手示例留在屏幕上，正在生成的字反而没有地方显示。 */}
+      {session === null || (messages.length === 0 && streamingText === '')
         ? <div className="dock-starter">
             <span className="empty-mark" aria-hidden="true">◇</span>
             <strong style={{ color: 'var(--ink-1)', fontSize: 13 }}>
@@ -316,6 +429,25 @@ export function AiDock({
               }}
               onEdit={content => setComposerSeed({ content, tags: [] })}
             />)}
+            {/*
+              正在生成的那段字。**不在 `messages` 里**，所以流一结束它就消失，
+              随后由持久化历史接管显示 —— 同一条回复只会有一个来源。
+
+              `aria-live="polite"` 而不是 `assertive`：逐字追加会触发大量
+              更新，assertive 会让读屏软件打断自己上一句，读出来是一串
+              被截断的碎片。
+            */}
+            {streamingText !== '' && <article
+              className="run-step"
+              aria-live="polite"
+              aria-busy="true"
+            >
+              <span className="step-dot" aria-hidden="true" />
+              <div className="step-head">
+                <span className="step-role">编辑部</span>
+              </div>
+              <p className="step-body">{streamingText}</p>
+            </article>}
           </div>}
     </div>
 
@@ -365,7 +497,10 @@ function RunStep({ message, chapterLabel, confirmed, onConfirm, onReject, onEdit
   const proposals: Proposal[] = message.cards.map(card => ({
     id: `${message.message_id}-${card.title}`,
     title: card.title,
-    body: card.note ?? message.content,
+    //: 卡片自己的说明。没有 note 时留空，**不再回落到 message.content** ——
+    //: 回复正文已经在卡片上方渲染了（见下方注释），再灌进卡片就是同一段话
+    //: 出现两次。
+    body: card.note ?? '',
     segments: [],
     basis: null,
     requestId: typeof card.request_id === 'string' ? card.request_id : null,
@@ -383,7 +518,19 @@ function RunStep({ message, chapterLabel, confirmed, onConfirm, onReject, onEdit
       {chapterLabel !== null && <span className="step-chapter">{chapterLabel}</span>}
     </div>
 
-    {message.cards.length === 0 && <p className="step-body">{message.content}</p>}
+    {/*
+      回复正文只要非空就渲染，**不再因为「有卡片」而藏起来**。
+
+      原先的条件是 `cards.length === 0`。那在当时说得通：带卡片的回复正文
+      都是「要围绕这个话题生成几个剧情方向吗？」这类问句，跟卡片标题重复，
+      藏掉更干净。
+
+      但「讨论剧情」现在回的是实质意见（后端迁移 019 起，讨论不再被确认闸门
+      挡住——讨论是只读的，规格 4.2），同时仍带一张「存成 Candidate」的卡。
+      继续藏就等于把用户要的那段话藏进卡片里：他问「这一章的冲突怎么写」，
+      看到的却只是一个按钮。
+    */}
+    {message.content.trim() !== '' && <p className="step-body">{message.content}</p>}
 
     {proposals.map(proposal => <ProposalCard
       key={proposal.id}

@@ -47,34 +47,15 @@
   margin-inline: auto;
 }
 
-/* 设计稿 `.ov-h`：46px 高、独立底色、左图标右动作。 */
-.overlay-head {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 12px;
-  height: 46px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--ac-line);
-  background: var(--ac-head);
-}
-
-.overlay-head h2 {
-  flex: none;
-  margin: 0;
-  font-size: 13px;
-  font-weight: 650;
-}
-
-/* 标题与上下文之间的竖分隔线（设计稿 `.ov-h .bar`）。 */
-.overlay-head .head-bar {
-  width: 1px;
-  height: 15px;
-  background: var(--ac-line);
-}
-
-.overlay-head .head-work { color: var(--ink-2); font-size: 12px; }
-.overlay-head .head-spacer { margin-left: auto; }
+/*
+ * 标题行的样式不在这里——它用设计稿自己的 `.ov-h`（mockup.css:377-383），
+ * 由 OverlayHost 里的 MkScope 提供作用域。
+ *
+ * 这里原先有一整套 `.overlay-head` / `.head-bar` / `.head-work` /
+ * `.head-spacer`，逐条对应设计稿的 `.ov-h` / `.bar` / `.work` / `.sp`，
+ * 只是各自换了个名字。后两个从来没有任何组件用过——也就是说那条竖分隔线和
+ * 「当前在处理什么」在屏幕上从未出现过，样式却一直躺在这里，看起来像已经做了。
+ */
 
 .overlay-body {
   flex: 1;
@@ -84,120 +65,58 @@
 }
 
 /*
- * 三栏覆盖层（设计稿 `.ov-split.three`）：左分组导航、中主区、右详情。
- * 用它的屏自己在 body 上加 `is-split`——不是所有覆盖层都需要三栏。
+ * 分栏覆盖层要满幅：栅格自己带分栏线与各栏底色，外面再套一圈内边距会让
+ * 左栏的右边线浮在半空、够不到面板边缘。
+ *
+ * 原来这里是 `.overlay-body.is-split` 和 `.is-split.has-aside`，由用它的屏
+ * 自己在 body 上加类。但**没有一处加过**——分栏屏改用设计稿的
+ * `.ov-split` / `.ov-split.three` 之后，那两个类名再没人写，于是这两条规则
+ * 一起失效，三栏屏一直带着 `var(--s3)` 的内边距在渲染。
+ *
+ * 所以改成按结构判断：子元素是 `.ov-split` 就满幅。这样不必靠调用方记得加类，
+ * 也就不会再出现「换了栅格名字，边距规则悄悄失配」。栅格列宽本身仍归稿
+ * （mockup.css:392-393），这里只管容器。
  */
-.overlay-body.is-split {
-  display: grid;
-  grid-template-columns: 210px minmax(0, 1fr);
+.overlay-body:has(> .ov-split) {
   padding: 0;
   overflow: hidden;
 }
 
-.overlay-body.is-split.has-aside {
-  grid-template-columns: 210px minmax(0, 1fr) 330px;
-  /* 第二行是横跨三栏的状态条（设计稿 `.ov-status`）。 */
-  grid-template-rows: minmax(0, 1fr) auto;
-}
-
 /* 底部状态条：总数与阻断数常驻，不必滚到底才看得到。 */
-.ov-status {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  gap: var(--s3);
-  padding: 0 16px;
-  height: 34px;
-  border-top: 1px solid var(--ac-line);
-  background: var(--ac-head);
-  color: var(--ink-3);
-  font-size: 11px;
-}
+/*
+ * 底部状态条也是稿的（mockup.css:388-390）。原来这里有一份副本，
+ * 把高度从稿的 26px 抬到 34px、并另起了一个 `.ov-status-spacer` 顶替
+ * 稿的 `.sp`——组件用的是 `.sp`（AgentCenter.tsx:674），所以那条从未生效，
+ * 而抬高的 34px 一直在盖着稿。
+ */
 
-.ov-status-spacer { flex: 1; }
-.ov-status .dot { margin-right: 5px; }
+/*
+ * `.ov-nav` 整族交给设计稿（mockup.css:394-403）。这里原来是一份逐条抄过来的
+ * 副本，抄的时候把选中态的名字写成了 `.ov-nav-item.is-active`——而组件按稿
+ * 渲染的是 `` `ov-nav-item${on ? ' on' : ''}` ``（BibleOverlay.tsx:165、
+ * KnowledgePanel.tsx:471 起四处）。
+ *
+ * 于是这条规则一次都没命中过，选中态实际一直由稿的 `.ov-nav-item.on` 提供。
+ * 两份的视觉不完全一样（稿的选中项在暗色下是纯白字，这里是 `--ink-1`），
+ * 也就是说这份副本存在期间，谁照它调色都调不动。
+ *
+ * 按钮重置（`border: 0` / `background: none` / `text-align: left`）也不用留：
+ * mockup.css:46 已经全局重置过 `button`。而 `.ov-nav-item` 有一处是 `<li>`，
+ * 那里本来就不需要重置。
+ */
 
-.ov-nav {
-  border-right: 1px solid var(--ac-line);
-  background: var(--ac-panel);
-  padding: 12px 10px;
-  overflow: auto;
-}
-
-.ov-nav h4 {
-  margin: 16px 10px 6px;
-  color: var(--ink-3);
-  font-size: 10px;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-}
-
-.ov-nav h4:first-child { margin-top: 0; }
-
-.ov-nav-item {
-  display: flex;
-  width: 100%;
-  align-items: center;
-  gap: 9px;
-  padding: 9px 10px;
-  border: 0;
-  border-radius: 6px;
-  background: none;
-  color: var(--ink-2);
-  font-size: 12px;
-  text-align: left;
-}
-
-.ov-nav-item:hover { background: var(--ac-hover); color: var(--ink-1); }
-
-.ov-nav-item.is-active {
-  background: var(--accent-soft);
-  box-shadow: inset 2px 0 var(--accent);
-  color: var(--ink-1);
-  font-weight: 600;
-}
-
-.ov-nav-item .count { margin-left: auto; color: var(--ink-3); font-size: 11px; }
-
-.ov-main { min-width: 0; padding: 18px 22px 26px; overflow: auto; }
-
-.ov-aside {
-  border-left: 1px solid var(--ac-line);
-  background: var(--ac-panel);
-  padding: 14px 16px;
-  overflow: auto;
-}
-
-/* 主区里的分节标题：文字后面拖一条到底的细线（设计稿 `.sec-h:after`）。 */
-.ov-sec { margin-bottom: 22px; }
-.ov-sec:last-child { margin-bottom: 0; }
-
-.ov-sec-h {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 10px;
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.ov-sec-h::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--ac-line);
-}
+/*
+ * `.ov-main`（mockup.css:404）、右栏、分节标题同理，都是稿已有的：
+ * 分节标题用稿的 `.sec-h`（mockup.css:410-412，那条到底的细线是它的 `:after`），
+ * 组件二十来处都写 `sec-h`；`.ov-sec` / `.ov-sec-h` / `.ov-aside` 这三个
+ * 项目自起的名字一处都没用过。
+ */
 
 /* 覆盖层底部动作条。主操作在右，只允许一个主操作。 */
-.overlay-foot {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  padding: var(--s3);
-  border-top: 1px solid var(--border);
-}
-
-.overlay-foot .foot-spacer { flex: 1; }
+/*
+ * `.overlay-foot` / `.foot-spacer` 也删了：需要底部一条的覆盖层用的是稿的
+ * `.ov-status`（带状态点与常驻计数）或各自的 `.dfoot`，没有一处用这两个。
+ */
 
 /* ------------------------------------------------- 命令面板 */
 
@@ -281,33 +200,21 @@
 /* ------------------------------------------------- 设定覆盖层 */
 
 /*
- * 八类设定的覆盖层，三栏：类目 / 列表 / 详情（交接文档阶段 2）。
+ * 八类设定的覆盖层（交接文档阶段 2）。
  *
- * 不是九个手风琴：展开「角色」时不该把别的类目顶掉。
- * 详情单独一栏而不是列表里原地展开——原地展开会把列表推得很长，
- * 而右边那块地方本来就是空的。
+ * 整屏已改用设计稿的三栏外壳 `.ov-split.three` + `.ov-nav` / `.ov-main` /
+ * `.bb-side`（BibleOverlay.tsx:124 起）。这里原来有一份项目自写的
+ * `.bible-overlay` / `.bible-nav*` / `.bible-list*` / `.bible-side`，
+ * 从类目导航到详情栏各写了一遍，现在一条都没有元素带了。
+ *
+ * 其中 `.bible-nav-item.is-active` 与 `.ov-nav-item.is-active` 是同一个毛病：
+ * 组件按稿用 `on`。也就是说这份副本存在期间，分类选中态是稿在管，
+ * 而这里的「强调色文字 + 浅底」从未出现过。
+ *
+ * 只留下面这一条：稿的左栏没有「共 N 条设定」这个位置（稿把总数放在 `.ov-h`
+ * 那一行，而那里没有分类计数，搬过来会与「角色 42」撞成同一个数字）。
+ * 窄窗口下收掉详情栏的媒体查询也不用留了——稿的三栏由 `.ov-split.three` 管。
  */
-.bible-overlay {
-  display: grid;
-  grid-template-columns: 168px minmax(0, 1fr) minmax(0, 300px);
-  min-height: 0;
-  height: 100%;
-}
-
-/* 窄窗口下详情栏挤掉列表，所以先收掉它——列表比详情更常用。 */
-@media (max-width: 1100px) {
-  .bible-overlay { grid-template-columns: 148px minmax(0, 1fr); }
-  .bible-side { display: none; }
-}
-
-.bible-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: var(--s2);
-  border-right: 1px solid var(--border);
-  overflow-y: auto;
-}
 
 /* 「共 N 条设定」加待确认徽标。数字等宽，切分类时不跳动。 */
 .bible-nav-total {
@@ -322,150 +229,29 @@
   font-variant-numeric: tabular-nums;
 }
 
-.bible-nav-item {
-  display: flex;
-  align-items: center;
-  gap: var(--s1);
-  width: 100%;
-  min-height: 26px;
-  padding: 3px var(--s2);
-  border: 1px solid transparent;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--ink-2);
-  font-size: 12px;
-  text-align: left;
-}
-
-.bible-nav-item:hover { background: var(--panel-2); }
-
-.bible-nav-item.is-active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.bible-nav-label { flex: 1; min-width: 0; }
-
-.bible-nav-count {
-  color: var(--ink-3);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-}
-
 /*
- * 待确认件数用警示色，与总数分开显示。
+ * 待确认件数的警示色徽标换成了稿的 `.cn.cn-pending`（BibleOverlay.tsx:140）。
  *
- * 它是**待办件数**，和「有多少条正式设定」是两件事。合成一个总数之后
- * 用户就看不出「有东西等我确认」——而候选设定被当成既有事实去写后续章节，
- * 是最高原则 17 专门要防的那种缺陷。
+ * 换名字不影响那条约束本身，它仍然成立且要紧：待确认件数是**待办**，
+ * 和「有多少条正式设定」是两件事，合成一个总数用户就看不出「有东西等我确认」，
+ * 而候选设定被当成既有事实往后写，正是最高原则 17 要防的缺陷。
  */
-.bible-nav-pending {
-  flex: none;
-  min-width: 16px;
-  padding: 0 4px;
-  border-radius: var(--r-sm);
-  background: var(--warn-soft);
-  color: var(--warn);
-  font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-}
-
-.bible-nav-foot {
-  margin: auto 0 0;
-  padding: var(--s2) var(--s1) 0;
-  border-top: 1px solid var(--border);
-  color: var(--ink-3);
-  font-size: 10px;
-  line-height: 1.6;
-}
-
-.bible-list {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: var(--s3);
-  overflow: hidden;
-}
-
-/* 对照卡固定在顶部，列表自己滚动——不然每次滚列表都要先划过对照卡。 */
-.bible-list-body {
-  flex: 1;
-  min-height: 0;
-  margin-top: var(--s3);
-  overflow-y: auto;
-}
-
-.bible-side {
-  min-height: 0;
-  padding: var(--s3);
-  border-left: 1px solid var(--border);
-  overflow-y: auto;
-}
-
-.asset-row {
-  display: flex;
-  align-items: baseline;
-  gap: var(--s2);
-  padding: 5px 0;
-  border-bottom: 1px solid var(--border);
-  font-size: 12px;
-}
-
-.asset-row:last-child { border-bottom: 0; }
 
 .asset-name { flex: 1; min-width: 0; color: var(--ink-1); }
 
 /* ------------------------------------------------- 上下文透明度 */
 
 /*
- * 「你引用的」与「实际注入的」两段并列。最值钱的是那行截断告警：
- * 用户看见 @标签在，就以为整章都进去了，实际可能只截进去一部分。
- */
-.context-report {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-}
-
-.context-report-section {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s1);
-}
-
-.manifest-row {
-  display: grid;
-  grid-template-columns: 20px minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: var(--s2);
-  padding: 3px 0;
-  font-size: 11.5px;
-}
-
-.manifest-order {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.manifest-label { min-width: 0; color: var(--ink-2); }
-
-.manifest-row.is-excluded .manifest-label { color: var(--ink-3); }
-
-/*
- * 被裁剪的那几条。
+ * 注入清单（原 `.context-report` / `.manifest-*` 一族）已整体交给设计稿：
+ * 外壳 `.cx-wrap` / `.cx-main` / `.cx-side`，清单是表格 `.cx-tbl` / `.cx-r`
+ * （ContextReport.tsx）。这里那份自写的三列栅格没有元素带了。
  *
- * 与「没进上下文的」区分开：excluded 是压根没命中，truncated 是命中了
- * 却因为预算被丢——后者是规格 11.4 点名要求可见的那一类，所以给警示色
- * 和一个剪刀图形，不跟着 excluded 一起压暗。
+ * 其中两条状态规则要单独交代，因为它们守的是规格 11.4：
+ * 旧的 `.manifest-row.is-excluded` / `.is-truncated` 分别压暗「压根没命中的」
+ * 与标黄「命中了却因预算被丢的」。这个区分**没有丢**，换成了稿的 `.cx-r.dropped`
+ * 加行内文字：组件对整条丢弃的行写 `dropped`，并在四格里给出「已裁剪 / 完整注入」
+ * 与「N 条整条丢弃」。也就是说裁剪仍然可见，且不只靠颜色承载。
  */
-.manifest-row.is-truncated .manifest-label { color: var(--ink-2); }
-.manifest-row.is-truncated .manifest-order { color: var(--warn); }
-.manifest-row.is-truncated .manifest-amount { color: var(--warn); }
 
 /* ------------------------------------------------ 上下文概览四格 */
 
@@ -479,76 +265,38 @@
   gap: var(--s2);
 }
 
-.cx-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: var(--s2) var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--panel-2);
-}
-
-/* 只有「状态」与「被裁剪」两格带语义色：其余两格是中性统计量。 */
-.cx-cell.is-warn {
-  border-color: var(--warn-line);
-  background: var(--warn-soft);
-}
-
-.cx-cell.is-ok { border-color: var(--border); }
-
-.cx-cell-label {
-  color: var(--ink-3);
-  font-size: 10px;
-  letter-spacing: .04em;
-}
-
-.cx-cell-value {
-  color: var(--ink-1);
-  font-size: 15px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.cx-cell.is-warn .cx-cell-value { color: var(--warn); }
-.cx-cell.is-ok .cx-cell-value { color: var(--up); }
-
-/* 「被裁剪 0」那一格不该显示成绿色的大字——它是中性的。 */
-.cx-cell.is-ok .cx-cell-value.tabular { color: var(--ink-1); }
-
-.cx-cell-note {
-  color: var(--ink-3);
-  font-size: 10px;
-  line-height: 1.5;
-}
+/*
+ * `.cx-cell` 一整族已删（基座、`.is-warn` / `.is-ok`、`.cx-cell-label`
+ * `.cx-cell-value` `.cx-cell-note`），改由 `mockup.css` 735-742 提供：
+ * 摘要格用元素选择器（`label` / `b` / `span`），变体是 `.warn` / `.ok`。
+ *
+ * 删的理由有两层，第二层才是真的：
+ *
+ * 1. 三个子类名早就没人用了——组件渲染的是稿的元素结构。
+ *
+ * 2. 变体名对不上。这里写 `.is-warn` / `.is-ok`，组件渲染
+ *    `class="cx-cell warn"` / `"cx-cell ok"`。于是**语义色一直是稿在给，
+ *    基座却是这份在盖**（overlay.css 在 @import 里排在 mockup 之后）。
+ *    结果是同一屏里摘要格用 `--panel-2` / `--border`（界面面板色），
+ *    紧挨着的 `.cx-tbl` 用 `--ac-card` / `--ac-line`（覆盖层色板，更暗更细）
+ *    ——两块卡片底色不一致。整族交给稿，这处不一致跟着消失。
+ *
+ * 有一条判断随之改变，记在这里：原来第 498 行写「『被裁剪 0』不该显示成
+ * 绿色的大字，它是中性的」，稿的 `.cx-cell.ok b` 会把它染绿。保留稿的做法：
+ * 「被裁剪 0」与旁边「完整注入」是同一件事的两种说法，两格同时转绿或
+ * 同时转琥珀，比一格中性一格上色更容易读成一个结论。
+ *
+ * 规格 11.4 要求裁剪必须可见，这条没有被削弱：发生裁剪时稿给的是琥珀边框
+ * + 琥珀底 + 琥珀数字，且格子里始终有「已裁剪」「N 条整条丢弃」的文字，
+ * 不靠颜色单独承载。
+ */
 
 /*
- * 预算占用条。
+ * 预算占用条换成了稿的 `.mini-bar`（mockup.css:263）。
  *
- * 只在有上限时渲染：没有分母的进度条是假信息。发生裁剪时转警示色——
- * 那一刻这条的含义从「用了多少」变成「已经顶到天花板」。
+ * 「只在有上限时渲染」这条判断留在组件里（ContextReport.tsx:160）——
+ * 没有分母的进度条是假信息，那是组件该决定的事，不是样式。
  */
-.cx-budget-bar {
-  height: 6px;
-  border-radius: 3px;
-  background: var(--panel-3);
-  overflow: hidden;
-}
-
-.cx-budget-bar span {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-}
-
-.cx-budget-bar span.is-warn { background: var(--warn); }
-
-.manifest-amount {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-}
 
 /* 截断告警。比前面所有信息都值钱，所以给它 --warn 和一个图形。 */
 .truncation-warning {
@@ -563,21 +311,11 @@
   font-size: 11.5px;
 }
 
-/* 预算来源。让用户能回答「为什么这次上下文只有 8000 token」。 */
-.budget-note {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: var(--s2);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-  font-size: 11.5px;
-}
-
-.budget-source {
-  color: var(--ink-3);
-  font-size: 10.5px;
-}
+/*
+ * 预算来源说明搬到了右栏的 `.ctx-grp` + `.kv`（ContextReport.tsx 右栏四组）。
+ * 「为什么这次上下文只有 8000 token」这个问题仍然答得上，只是换了位置：
+ * 那是设计稿的判断，读主区那张表时右栏一直在视野里，比夹在表下面更常被看到。
+ */
 
 /* --------------------------------------------------- 章节生成向导 */
 

@@ -45,6 +45,9 @@ function statsStub(overrides: Partial<StatsResponse> = {}): StatsResponse {
         { day: '2026-08-24', words: 4100 },
       ],
       window_days: 30,
+      /* 与 daily_output 的三天对得上：窗口是 30 天，落库只有其中 3 天。 */
+      window_start: '2026-07-27',
+      window_end: '2026-08-25',
       avg_daily_words: 2383,
       active_day_count: 3,
       streak_days: 3,
@@ -275,5 +278,38 @@ describe('数据统计', () => {
     render(<StatsPanel projectId="p1" />);
 
     expect(await screen.findByText('这个窗口内还没有正文落库')).toBeTruthy();
+  });
+
+  it('柱图按整个窗口排格子，只有一天有产出也不会撑满整幅', async () => {
+    /*
+     * 真实缺陷的守卫：后端只下发有产出的天，早先的图直接 map 这个数组，
+     * 于是「一天有产出」= 一个格子 =`flex:1 0 8px` 撑满 1576px，屏幕上是
+     * 一整条通幅紫色实心块。jsdom 量不到宽度，但格子数就是根因——
+     * 30 天窗口必须有 30 个格子。
+     */
+    mockedFetch.mockResolvedValue(statsStub({
+      writing: {
+        ...statsStub().writing,
+        daily_output: [{ day: '2026-08-25', words: 3200 }],
+        active_day_count: 1,
+        streak_days: 1,
+      },
+    }));
+    render(<StatsPanel projectId="p1" />);
+
+    await screen.findByText('近 30 天产出');
+    expect(document.querySelectorAll('.output-col')).toHaveLength(30);
+    /* 有产出的那天才画柱子，其余是空格子——缺口本身是信息。 */
+    expect(document.querySelectorAll('.output-bar')).toHaveLength(1);
+  });
+
+  it('轴标写窗口两端，不是数据两端', async () => {
+    // 数据只到 08-24，但轴必须显示窗口的 07-27 ~ 08-25，否则 30 天的图看着像 3 天。
+    mockedFetch.mockResolvedValue(statsStub());
+    render(<StatsPanel projectId="p1" />);
+
+    const axis = await screen.findByText('2026-07-27');
+    expect(axis).toBeTruthy();
+    expect(screen.getByText('2026-08-25')).toBeTruthy();
   });
 });

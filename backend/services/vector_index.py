@@ -42,6 +42,7 @@ Canon，这正是第 11 项要证明的性质。
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import logging
 import shutil
@@ -327,6 +328,24 @@ class ChromaVectorIndex:
             SharedSystemClient.clear_system_cache()
         except Exception as exc:  # noqa: BLE001 - 关闭失败不该让调用方崩
             logger.warning("关闭派生索引时出现异常：%s", exc)
+
+        # 必须强制一次循环 GC，否则上面两步**不足以**释放 chroma.sqlite3 的句柄。
+        #
+        # `stop()` 只是丢掉引用。底层那个 `sqlite3.Connection` 被引用环持着，
+        # 引用计数归零不了，要等循环 GC 才终结——句柄在那之前一直占着。
+        #
+        # 实测数据（30 次开-关-删循环，见修复时的探针）：
+        #   只 delete 不存在的 id：不加 GC 20/30 成功，加了 30/30
+        #   有 upsert 的路径：      不加 GC 28/30 成功，加了 30/30
+        # 表现就是 `test_repeated_delete_and_close_are_idempotent` 三次单跑里
+        # 失败一次，而整文件跑又能过——因为后续测试恰好触发了 GC。
+        #
+        # 别把它当测试抖动放过：这条路径服务的是「重建索引」与「还原点恢复」
+        # （规格 24.3 第 11 项），漏在生产里就是用户点重建偶发
+        # 「另一个程序正在使用此文件」。
+        #
+        # 全量 GC 有开销，但 close() 只在退出、删除索引、重建前调用，不在热路径上。
+        gc.collect()
 
     def __enter__(self) -> "ChromaVectorIndex":
         return self

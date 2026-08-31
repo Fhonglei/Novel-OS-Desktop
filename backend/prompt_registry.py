@@ -55,6 +55,26 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         #: 16 个意图及判定要点，由 `IntentType` 与 `INTENT_LABELS` 生成，
         #: 不在 prompt 里手抄。
         "intent_catalog",
+        #: 用户在输入框旁边选的档位（「回答」/「写正文」）翻译成的一句话。
+        #:
+        #: 它是**先验，不是结论**：同一句话在两种档位下可以落到不同意图，
+        #: 但档位盖不过话本身 —— 用户选着「写正文」却问「第 3 章讲了什么」，
+        #: 那是在提问。档位由服务层翻译成自然语言而不是直接传枚举，是为了让
+        #: 「这是倾向、判据仍是原话」这层语义在 prompt 里说得明白。
+        "requested_action",
+        # --- 对话回复（规格 3.1 `conversation_reasoning` 槽位、4.1 用途清单） ---
+        #: 本轮怎么答：是哪一类问题、要不要依据数据。
+        #:
+        #: 由服务层按已判定的意图给出，**不让 Agent 自己决定**。意图已经由
+        #: `intent_dispatcher` 判过一次，再让回复 Agent 重判一遍，两次结论
+        #: 不一致时无法确定该信哪个（规格 7.5：确定性的事不交给 Agent）。
+        "reply_task",
+        #: 服务层查库拿到的真实结果，已渲染成文本。
+        #:
+        #: 必须由外部喂进来：Agent 不查库（架构守卫）。这个变量的存在本身
+        #: 就是「不许编」的落点 —— 回复里出现了它没有的东西就是编的，
+        #: 由 `ConversationReply.grounded_in` 把这件事变成可核对的。
+        "retrieved_data",
         # --- 设定整理（规格 5.2） ---
         "source_text",
         #: 16 类资产，由 `AssetType` 与 `ASSET_TYPE_LABELS` 生成。
@@ -97,6 +117,22 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         "preceding_text",
         #: 用户对这次操作的额外要求。可空。
         "instruction",
+        # --- 记忆 Agent（规格 5.4、17.3；提交后闭环第 2 项） ---
+        #: 本章已提交的正文。
+        #:
+        #: 不复用 `source_text`：那个变量的语义是「用户交给 Agent 的一段素材」
+        #: （设定整理、摘要都用它）。这里的输入必定是**已提交章节的完整正文**，
+        #: 两者混用会让「这段文字可能是残缺选区」那类提示写不清楚。
+        "chapter_text",
+        #: 这是哪一章（章号 + 标题）。提取出的每条变更都要落到具体章节，
+        #: 模型在引原文时也要知道自己在读第几章。
+        "chapter_label",
+        #: 本项目已登记的 Canon 实体清单（id | 名字 | 当前字段值）。
+        #:
+        #: 必须由外部喂进来：Agent 不查库（架构守卫），而 `updates.entity_id`
+        #: 必须是真实 `bible_assets.asset_id` —— 编出来的 id 会在用户勾选
+        #: 之后才在写入时失败。
+        "known_entities",
     }
 )
 

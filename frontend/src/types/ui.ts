@@ -17,6 +17,17 @@ export type Theme = 'dark' | 'light';
 export type ThemeMode = Theme | 'system';
 
 /**
+ * 顶层两个位置：驾驶舱与工作区。
+ *
+ * 不引路由库：只有两个位置，且都不需要 URL 可分享（桌面应用没有地址栏）。
+ * 加一个 react-router 会为两个分支引入一整套依赖与 history 抽象。
+ *
+ * 放在这里而不是 `App.tsx`：`useLastPlace` 要用它，而 `App` 又要用那个 hook，
+ * 声明留在 App 里就成了循环引用。
+ */
+export type Place = 'home' | 'workspace';
+
+/**
  * 覆盖层。
  *
  * ## 为什么这些不是中栏标签
@@ -54,7 +65,15 @@ export type OverlayView =
   | 'agents'
   | 'stats'
   /* 通用设置：主题、排版、默认行为。与「模型与设置」分开——那边管用哪个模型。 */
-  | 'prefs';
+  | 'prefs'
+  /*
+   * 冷启动向导：新建项目并一次填完创作参数（规格 29.1）。
+   *
+   * 与 `wizard`（章节生成向导）是两件事，名字容易混：这个建**项目**，
+   * 那个写**一章**。顶栏那个一行输入框的「新建项目」保留——写到一半要开新项目时
+   * 那条最快，这一屏是给「要把题材、字数、视角一次配好」用的。
+   */
+  | 'coldstart';
 
 /** 覆盖层的中文标题。命令面板与覆盖层头部共用一份，避免两处分叉。 */
 export const OVERLAY_TITLES: Record<OverlayView, string> = {
@@ -75,6 +94,7 @@ export const OVERLAY_TITLES: Record<OverlayView, string> = {
   agents: 'Agent 中心',
   stats: '数据统计',
   prefs: '设置',
+  coldstart: '新建项目',
 };
 
 /**

@@ -376,7 +376,8 @@ mockup 参考：`#scrStyle` · `#scrCraft` · `#scrPrompts` · `#scrArchive`。
 
 **不做**：创建、删除、权限编辑。
 
-四组 30 个 Agent（迁移 003）：planning 8 · writing 8 · review 7 · memory 7。
+四组 31 个 Agent（迁移 003 预置 30 个，迁移 019 加 conversation_responder）：
+planning 8 · writing 8 · review 7 · memory 8。
 **不要用 mockup 早期的 7 分类 26 个** —— 那是编的，且 7 分类与 4 组是交叉切分，
 不能作为子层。mockup 的「战斗」类三个 Agent 在项目里不存在。
 

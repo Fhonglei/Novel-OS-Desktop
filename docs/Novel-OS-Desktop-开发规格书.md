@@ -469,6 +469,7 @@ Candidate 设定提案：
 | 圆桌主持 Agent | 组织多 Agent 讨论并收敛结论 | RoundtableConclusion | planning_reasoning |
 | 设定整理 Agent | 自然语言转结构化设定提案 | SettingProposal | setting_structuring |
 | 意图分发 Agent | 判断用户输入意图 | Intent + 置信度 | conversation_reasoning |
+| 对话回复 Agent | 把查到的数据与作者的话组织成回复 | ConversationReply | conversation_reasoning |
 | Agent Router | 根据章节难度决定启用哪些 Agent | AgentPlan | planning_reasoning |
 
 ### 7.5 Agent 权限规则
@@ -1661,10 +1662,17 @@ summarizer              摘要
 roundtable_host         圆桌主持
 setting_structurer      设定整理
 intent_dispatcher       意图分发
+conversation_responder  对话回复
 agent_router            Agent Router
 ```
 
-共 30 个。第 7 章的表格是职责说明，本章是落地标识，两者必须一一对应。
+共 31 个。第 7 章的表格是职责说明，本章是落地标识，两者必须一一对应。
+
+`conversation_responder` 是后补的第 31 个（2026-08-30，迁移 019）。补它是因为
+3.1 节给 `conversation_reasoning` 槽位定的职责有四项——对话、问设定、剧情讨论、
+自然语言控制——而本章原先绑到该槽位的只有 `intent_dispatcher`，它的输出契约是
+分类结果，没有任何字段能放一段回复。结果是四项里只有「自然语言控制」真正落地，
+其余三项的回复退化成代码里的固定字符串：用户配好了模型，对话却每次回同一句话。
 
 新增 Agent 时必须同时更新第 7 章表格和本章命名表，并在数据库的 Agent 注册表中插入记录。
 

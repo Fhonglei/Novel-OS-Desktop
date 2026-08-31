@@ -6,7 +6,7 @@
  * 1. 四个引用按钮改成 @ 提及。引用出现在它在句子里该出现的位置。
  * 2. 「临时切换模型」移出引用区：它是配置不是引用，做成会话头部的模型芯片。
  * 3. 停止与发送合并为一个按钮：空闲是发送，运行中变停止。常驻占位，
- *    不进菜单，不靠 hover——30 个 Agent 按 token 计费，停止必须永远可见。
+ *    不进菜单，不靠 hover——31 个 Agent 按 token 计费，停止必须永远可见。
  *
  * 意图选择器是对**这一条消息**的声明，不是对整个会话的模式声明。
  * 这是「合并对话模式与创作模式」的落点：区别在 AI 返回了什么，
@@ -183,11 +183,19 @@ export function Composer({
       </select>
 
       {/* 空闲是发送，运行中变停止。同一个位置，同一个按钮。 */}
+      {/*
+        `.btn small` 档：同行的 `.intent-select` 现在是 30px（照稿改的，
+        见 controls.css 那条输入规则），29px 的按钮与它差 1px，正是稿的配对。
+        改之前输入框是 26px，那时换套会让按钮比 select 高 3px，所以卡着没动。
+
+        稿的发送键是 39×39 的图标钮 `.send`，这里刻意用文字「发送」——
+        纯图标对读屏不友好，且停止/发送两态用文字更不容易误触。
+      */}
       {running
-        ? <button type="button" className="btn-danger send-button" onClick={onStop}>停止</button>
+        ? <button type="button" className="btn danger small send-button" onClick={onStop}>停止</button>
         : <button
             type="button"
-            className="btn-primary send-button"
+            className="btn primary small send-button"
             disabled={content.trim() === '' || blockedReason !== ''}
             title={blockedReason || undefined}
             onClick={() => void submit()}

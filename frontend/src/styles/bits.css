@@ -106,18 +106,18 @@
 .status-connecting { color: var(--accent); }
 .status-error { color: var(--down); }
 .status-idle { color: var(--ink-3); }
+/*
+ * 待确认：还没有约束力的提案（红线管理页用它区分提案与已生效的红线）。
+ * 用 --warn 而不是 --down：它不是错误，是「等你处理」——用红色会让用户
+ * 以为出了问题，而实际只是有东西等着确认。
+ */
+.status-pending { color: var(--warn); }
 
 /*
- * 卡片。要么发丝边框要么无边框加阴影，绝不用硬灰线
- * （product-ui.md §0.1：那一条线就是廉价感的来源）。
+ * `.card` 已删除：卡片全部走设计稿自己的几种（`.mcard` / `.acard` / `.sec`）。
+ * 「要么发丝边框要么无边框加阴影，绝不用硬灰线」这条约束仍在
+ * （product-ui.md §0.1：那一条线就是廉价感的来源），由那几个类各自遵守。
  */
-.card {
-  padding: var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--bg);
-  box-shadow: var(--shadow);
-}
 
 /*
  * 骨架屏。加载态用骨架而不是转圈：它占住最终高度，不产生布局跳动。
@@ -149,9 +149,9 @@
 /*
  * 一句话空态。
  *
- * 与下面的 `.empty-state` 分工：那个是三段式（缺什么 + 为什么 + 动作），
- * 用在「这一屏还没东西」的主区域；这个用在列表或子区块里，只说一句
- * 「这里还没有内容」。
+ * 与下面的四态件（`.state-box` / `.state-mini`）分工：那套是「缺什么 + 为什么 +
+ * 下一步」的完整空态，用在主区域或坞里；这个只用在列表与子区块里，说一句
+ * 「这里还没有内容」就够。
  *
  * 此前 21 处使用而样式表里没有定义，于是它和正文一个颜色一个字号——
  * 「列表是空的」这句话看起来像一条正常的列表项。
@@ -164,30 +164,13 @@
 }
 
 /*
- * 空态。规矩是「缺什么 + 为什么 + 下一步做什么」，且下一步必须是
- * 可点的动作而不是让用户去看另一个面板（product-ui.md §5）。
+ * 改造前的三段式 `.empty-state` 曾在这里，现已删除：最后一个使用点
+ * （VolumeTree 的「还没有卷」）已换成 StateBlock 的 mini 尺寸，全项目 22 屏
+ * 的空态统一走四态件。留着一份没人引用的定义，只会让下一个人以为还有两套可选。
+ *
+ * `ManuscriptPane` 里仍有 `.empty-actions`，但它在 `.sheet-empty` 之内、
+ * 样式由 manuscript.css 提供，与这里删掉的 `.empty-state .empty-actions` 无关。
  */
-.empty-state {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  padding: var(--s4) var(--s3);
-  color: var(--ink-3);
-  font-size: 12px;
-}
-
-.empty-state strong {
-  color: var(--ink-2);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.empty-state .empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2);
-  margin-top: var(--s1);
-}
 
 /* 中性徽标：无图片管线，空态的视觉承载由它来做。 */
 .empty-mark {
@@ -203,15 +186,10 @@
   font-size: 13px;
 }
 
-/* 分组小标题。侧栏靠间距和这一行分组，不靠边框。 */
-.group-label {
-  padding: 0 var(--s2);
-  color: var(--ink-3);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: .06em;
-  text-transform: uppercase;
-}
+/*
+ * `.group-label` 已删除：分组小标题现在用 `.tree-group-title`（browser.css）
+ * 与稿的 `.dgrp-h`。「侧栏靠间距和这一行分组，不靠边框」这条仍然成立。
+ */
 
 /*
  * ── 四态状态块（StateBlock 组件的样式承载）──
@@ -223,8 +201,8 @@
  *      （守卫只回答「有没有定义」，见 styleCoverage.test.ts 的 .log-row 教训）。
  *   2. 修饰用 is- 前缀（.is-err 而非 .err），与全项目分段控件一致。
  *
- * 与上面 .empty-state 的分工：那是改造前各屏在用的三段式空态，暂不动；
- * 新改造的屏一律用这套四态件，改造完成后再统一清理旧件。
+ * 改造前的三段式 `.empty-state` 已经删了（见上），全项目的空态只有这一套。
+ * 单行的「这里还没有内容」仍走 `.empty`，那是列表内的一句话，不是一个态。
  */
 .state-box {
   display: flex;
@@ -272,6 +250,16 @@
   border-color: var(--down-line);
   background: var(--down-soft);
   color: var(--down);
+}
+
+/*
+ * 「查过了，确实没问题」。设计稿只画了 warn 与 err 两档，绿色这一档是本项目补的：
+ * 「没有错误」是好消息，画成中性灰会让用户以为检查根本没跑。
+ */
+.state-ico.is-ok {
+  border-color: var(--up-line);
+  background: var(--up-soft);
+  color: var(--up);
 }
 
 .state-mini .state-ico {
@@ -376,101 +364,94 @@
 }
 
 .state-loading .skeleton-line { height: 11px; }
-.state-loading .skeleton-line:nth-child(1) { width: 72%; }
-.state-loading .skeleton-line:nth-child(2) { width: 56%; }
-.state-loading .skeleton-line:nth-child(3) { width: 64%; }
 
 /*
- * ── 概念对照卡（.xp 族，自 mockup 下沉）──
+ * 三条横条的错落宽度只对**直接子元素**生效。
  *
- * 「设定 ≠ 知识库」这类概念说明用。阶段 2 设定页、阶段 6 知识库都要它。
- * 只用既有令牌与卡片语言，不引新视觉。
+ * 加上 `>` 是因为 `rows` 形态里 `.skeleton-line` 嵌在 `.skeleton-row-text`
+ * 里，不带 `>` 的话这三条会去匹配每行内部的第 1、2 条，把行内宽度改掉——
+ * 行内宽度是照稿逐行给的（`SKELETON_ROWS`），被改掉就成了三行等宽。
  */
-.xp {
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--bg);
+.state-loading > .skeleton-line:nth-child(1) { width: 72%; }
+.state-loading > .skeleton-line:nth-child(2) { width: 56%; }
+.state-loading > .skeleton-line:nth-child(3) { width: 64%; }
+
+/*
+ * 列表形态的骨架（稿 `.skel-line` + `.skel-dot`，1844-1848 / 3573-3576）。
+ *
+ * 每行是「方块 + 两条横条」，预告将要出现的是「图标 + 标题 + 副标题」的
+ * 列表项。方块用 6px 圆角而不是稿在 CSS 里写的圆形（mockup.css:999）——
+ * 稿自己在两处调用点都用内联样式改成了 6px 方角，因为列表项左侧是图标
+ * 不是头像；圆形会让用户预期一张人像。
+ */
+.skeleton-row {
+  display: flex;
+  gap: var(--s3);
+  align-items: center;
+  margin-bottom: var(--s3);
 }
 
+.skeleton-row:last-child { margin-bottom: 0; }
+
+.skeleton-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  /* 不许被 flex 压扁：横条抢空间时方块要保持正方。 */
+  flex: none;
+}
+
+.skeleton-row-text { flex: 1; min-width: 0; }
+
+/* 副标题那条比标题细一档，与真实列表项的字号差对应。 */
+.state-loading .skeleton-line.is-sub { height: 9px; margin-bottom: 0; }
+
 /*
- * 折叠头。是 <button>，所以要清掉按钮默认的边框与居中对齐——
- * 不清的话它在两个主题下都会带一圈系统边框，看起来像输入框。
+ * ── 概念对照卡（.xp 族）──
+ *
+ * 「设定 ≠ 知识库」这类概念说明用。整族已改由 `mockup.css` 628-642 提供
+ * （`.xp` `.xp-h` `.xp-b` `.xp-pair` `.xp-col` `.xp-col.canon/.kb`
+ * `.xp-col .eg` `.xp-h .sp`），这里原本那一整份重复定义已删。
+ *
+ * 删之前那份不是「没生效」，恰恰相反：bits.css 在 global.css 的 @import 里
+ * 排在 mockup 之后，同权重下是它赢。于是这一族的活样式是两个文件混出来的,
+ * 而两份取值经 mockup-tokens.css 的桥接后逐字相同（8px = --r-lg，
+ * 6px = --r，--purple = --accent，--cyan = --info），删掉不改渲染。
+ *
+ * 混着放的真实代价：那份里写的是 `.xp-col.is-canon`，而组件渲染
+ * `class="xp-col canon"`（BibleOverlay）——变体名对不上，紫色左边线一直是
+ * 稿那条在给。读 bits.css 的人会以为紫线来自 `--accent`，改它却没有反应。
+ *
+ * 只留稿没有的两条：
+ *   1. 按钮复位。折叠头是 <button>，稿用的是 div，没这层。不复位它在两个
+ *      主题下都带一圈系统边框，看起来像输入框。
+ *   2. hover 反馈。同理，稿的 div 不需要，能点的东西需要。
+ * 顺带把下边框钉在 `--border`：稿写的是 `--line-soft`（= `--ed-line`，
+ * 编辑器纸面的线），但这张卡长在界面面板里，不该跟纸面色板一起变。
+ * 这也正是当前的实际渲染值，所以同样不改观感。
  */
 .xp-h {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
   width: 100%;
-  padding: 9px var(--s3);
   border: 0;
   border-bottom: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--ink-1);
-  font-size: 12px;
-  font-weight: 650;
   text-align: left;
   cursor: pointer;
 }
 
 .xp-h:hover { background: var(--panel-3); }
 
-/* 头部右侧推挤件（徽标、折叠钮靠右）。 */
-.xp-spacer { margin-left: auto; }
-
-.xp-b { padding: 11px var(--s3); }
-
-/* 两栏对照：设定 vs 知识库。 */
-.xp-pair {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 11px;
-}
-
-.xp-col {
-  padding: 9px 10px;
-  border-radius: var(--r);
-  background: var(--panel-2);
-}
-
-/* 紫=Canon（设定），青=资料（知识库）。2px 图形线，两主题均 ≥3:1。 */
-.xp-col.is-canon { border-left: 2px solid var(--accent); }
-.xp-col.is-kb { border-left: 2px solid var(--info); }
-
-.xp-col h5 {
-  margin: 0 0 5px;
-  font-size: 11.5px;
-  font-weight: 650;
-  color: var(--ink-1);
-}
-
-.xp-col p {
-  margin: 0;
-  color: var(--ink-2);
-  font-size: 10.5px;
-  line-height: 1.65;
-}
-
 /*
- * 例子行：比正文再淡一档。
+ * `.xp-foot`（卡片底部的动作行）已删。三处展开卡（BibleOverlay.tsx:284、
+ * KnowledgePanel.tsx:581、ModelSection.tsx:918）的 `.xp-b` 里都没有按钮行，
+ * 结尾是一段 `.note` 或 `.hint` 说明。
  *
- * 选择器带 .xp-col 是为了压过上面 `.xp-col p { margin: 0 }`——
- * 那条是 (0,1,1)，光写 `.xp-eg` 是 (0,1,0)，margin-top 会被吃掉。
- * 交接文档 7.2 记着同一类坑：:where() 不提权，要提权就得写具体。
+ * 需要按钮行的话**不要**裸用稿的 `.acts`。这条原先写的是「`.acts` 已经是全项目
+ * 动作行的统一件」，那是错的：稿里 `.acts` 只有三条带父级的规则
+ * （`.ov-hd .acts` / `.errow .acts` / `.state-box .acts`，mockup.css:417、727、
+ * 1014），没有裸 `.acts` 规则。不在这三个父级下写 `className="acts"` 等于没样式，
+ * 而 inline-flex 的 `.btn` 之间没有 margin、JSX 也不留空白文本节点，按钮就贴上了。
+ * 样式守卫查不出来——它只问「`.acts` 这个词在 CSS 里出现过没」，出现过就算有。
+ *
+ * 要按钮行就在自己这一屏的 CSS 里定一个（例如 panels.css 的 `.archive-actions`），
+ * 或者确实处在上述父级之内再用 `.acts`。
  */
-.xp-col .xp-eg,
-.xp-eg {
-  margin-top: 6px;
-  color: var(--ink-3);
-  font-size: 10px;
-  line-height: 1.6;
-}
-
-/* 卡片底部的动作行：按钮加一句说明，说明会换行所以允许折行。 */
-.xp-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s2);
-  margin-top: 11px;
-}

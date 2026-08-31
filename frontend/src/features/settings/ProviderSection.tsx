@@ -114,73 +114,176 @@ interface ProviderSectionProps {
   enabledModelCount: (providerId: string) => number;
 }
 
+/*
+ * 表头与数据行共用的列模板。稿是五列
+ * `minmax(0,1fr) minmax(0,1.5fr) 90px 76px 80px`（2434 行），
+ * 这里多一列「模型」（见那一格的注释），操作列也更宽——稿里只有一个
+ * 「测试」钮，这里是选中/编辑/删除三个。
+ */
+const PROVIDER_COLS
+  = 'minmax(0,1fr) minmax(0,1.5fr) 88px 78px 108px minmax(216px,auto)';
+
+/**
+ * 上次测试时间。
+ *
+ * 后端给的是**带 Z 的 UTC** ISO 串（`2026-08-19T15:27:47.686954Z`）。
+ * 两件事都得处理：
+ *
+ * 1. 原样渲染是一长串，而状态列只有 108px，`.route-st` 又是 `nowrap`——
+ *    多出来的部分会压到右边的操作列上，把「当前操作对象」那个钮盖掉一半。
+ * 2. 不能靠截字符串缩短。那样显示的是 UTC，本机是 +0800，读到的时间会比
+ *    实际早八小时——一个看起来正常的错时间比一串明显过长的字符串更坏，
+ *    因为没有人会怀疑它。
+ *
+ * 所以走 `Date` 解析（`Z` 后缀会被正确识别成 UTC）再按本地时区格式化。
+ * 只保留「月-日 时:分」：这一格回答的是「这条结论有多新」，年份与秒
+ * 在这里没有用，而列宽是硬约束。
+ */
+function formatTestedAt(iso: string): string {
+  const at = new Date(iso);
+  // 解析不出来就原样返回：宁可显示一串怪东西，也不要显示一个看着正常的错时间。
+  if (Number.isNaN(at.getTime())) return iso;
+  return at.toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  });
+}
+
 export function ProviderSection({
   providers, selectedProviderId, form, editingId, disabled,
   onFormChange, onSelect, onSubmit, onEdit, onCancelEdit, onDelete, enabledModelCount,
 }: ProviderSectionProps) {
   const supported = IMPLEMENTED_PROVIDER_TYPES.includes(form.providerType);
 
-  return <section className="section-card" aria-labelledby="provider-heading">
-    <div className="section-head">
-      <span className="section-badge">1</span>
-      <h3 id="provider-heading">Provider 与凭据</h3>
-      <p className="section-desc">
-        Base URL 有三种写法，按你的中转站选一种：
-        <code>https://host</code> 是标准布局，程序自动补 <code>/v1/…</code>；
-        末尾加 <code>/</code>（如 <code>https://host/api/</code>）表示 API 根就在那里，不补版本号；
-        末尾加 <code>#</code> 表示原样使用这个地址，什么都不补。
-        输入框下方会实时显示最终请求的地址。
-      </p>
-    </div>
+  return <section className="sec" aria-labelledby="provider-heading">
+    <h3 className="sec-h" id="provider-heading">Provider 与凭据</h3>
+    <p className="sec-desc">
+      Base URL 有三种写法，按你的中转站选一种：
+      <code>https://host</code> 是标准布局，程序自动补 <code>/v1/…</code>；
+      末尾加 <code>/</code>（如 <code>https://host/api/</code>）表示 API 根就在那里，不补版本号；
+      末尾加 <code>#</code> 表示原样使用这个地址，什么都不补。
+      输入框下方会实时显示最终请求的地址。
+    </p>
 
     <div className="section-body">
       {providers.length === 0
         ? <p className="empty">还没有 Provider。先在下面添加一个，它是后面所有步骤的前提。</p>
-        : <div className="provider-list">
-          {providers.map(provider => <article
-            className={`provider-card ${provider.provider_id === selectedProviderId ? 'is-selected' : ''}`}
-            key={provider.provider_id}
-          >
-            <div className="provider-top">
-              <div className="provider-ident">
-                <span className="provider-name">
-                  {provider.display_name}
-                  <span className="tag tag-mono">{provider.provider_type}</span>
-                  {!provider.enabled && <span className="tag tag-warn">已停用</span>}
+        : <div className="rtbl" role="table" aria-label="Provider 列表">
+          <div className="rrow head" role="row" style={{ gridTemplateColumns: PROVIDER_COLS }}>
+            <span role="columnheader">名称</span>
+            <span role="columnheader">Base URL</span>
+            <span role="columnheader">Key</span>
+            <span role="columnheader">模型</span>
+            <span role="columnheader">状态</span>
+            <span role="columnheader"><span className="sr-only">操作</span></span>
+          </div>
+          {providers.map(provider => {
+            const selected = provider.provider_id === selectedProviderId;
+            /*
+              状态列＝最近一次连接测试的结果。三档都得分开：
+              从未测过不是「正常」也不是「失败」——把它显示成正常，用户会
+              以为这份凭据已经验过了。空心点（`.dot.none`）就是稿给未测试
+              准备的那一档（mockup.css:71）。
+            */
+            const test = provider.last_test_success === null
+              ? { cls: 'none', text: '未测试' }
+              : provider.last_test_success
+                ? { cls: 'done', text: '正常' }
+                : { cls: 'err', text: '失败' };
+            const enabledCount = enabledModelCount(provider.provider_id);
+
+            return <div
+              className={`rrow${selected ? ' is-selected' : ''}`}
+              role="row"
+              key={provider.provider_id}
+              style={{ gridTemplateColumns: PROVIDER_COLS }}
+            >
+              <span role="cell">
+                <b>{provider.display_name}</b>
+                {/*
+                  类型与「已停用」挤在名称格里：两者都是这个 Provider 的身份，
+                  各自单独占一列会让六列变八列，而它们都很短。
+                  用设计稿自己的 .amber，不用项目的 .tag-warn：这一屏在 MkScope 里，
+                  `.mk .tag`（0,2,0）会压过 .tag-warn（0,1,0），标签会变成中性灰。
+                  颜色是「已停用」唯一的信息，压掉等于把警示删了。
+                */}
+                <span className="slug">{provider.provider_type}</span>
+                {!provider.enabled && <span className="tag amber">已停用</span>}
+              </span>
+
+              {/*
+                Base URL 用 --muted 照稿（2436 行）：它长，且不是这一行的主角。
+                `.provider-url` 留着不是为了颜色，是为了它的 `overflow-wrap`：
+                `.rtbl` 是 `overflow:hidden`，一串没有空格的长 URL 在栅格格子里
+                不换行就会被切掉——而「两边都带 /v1 拼出 /v1/v1」是本项目最高频的
+                误诊来源，切掉这一串等于把唯一的线索藏起来。
+              */}
+              <span role="cell" className="mono provider-url">{provider.base_url}</span>
+
+              {/*
+                Key 只显示掩码与尾四位（规格 19.1）。稿里是 `••••3f2a`。
+                没配 Key 的照实说「未配置」——稿那一行写的是「无需」，
+                那是本机模型的情况，这里分不出「本机不需要」和「忘了填」，
+                说「未配置」不会把后者说成前者。
+              */}
+              <span role="cell" className="mono">
+                {provider.has_api_key
+                  ? `••••${provider.api_key_last4 ?? '????'}`
+                  : <span style={{ color: 'var(--faint)' }}>未配置</span>}
+              </span>
+
+              {/*
+                稿没有这一列。加它是因为这个数决定「这个 Provider 现在能不能用」：
+                凭据正常但 0 个模型启用，一样跑不了任何东西，
+                而那种情况下前面五列全是绿的。
+              */}
+              <span role="cell" className="provider-facts">
+                {/*
+                  「启用」两个字要留着：光一个数字配「模型」表头，读不出
+                  是「启用了 2 个」还是「一共 2 个」——而这两件事的后果不同。
+                */}
+                <span><b className="mono">{enabledCount}</b> 启用</span>
+                <span className="slug">共 {provider.model_count} 个</span>
+              </span>
+
+              {/*
+                自己一个类而不是直接改 `.route-st`：那个类是设计稿的，模型路由页
+                整张表都在用它（单行 + nowrap 在那边是对的，行高一致才扫得动）。
+                这里要的是两行——结论一行、时间一行，和左边「模型」那一格
+                （`.provider-facts` 也是两行）对齐，列宽也就不用为时间再撑一截。
+              */}
+              <span role="cell" className={`route-st provider-test-st st-txt ${test.cls}`}>
+                <span className="provider-test-verdict">
+                  <i className={`dot ${test.cls}`} aria-hidden="true" />
+                  {test.text}
                 </span>
-                <p className="provider-url">{provider.base_url}</p>
-              </div>
-              <div className="provider-actions">
+                {provider.last_tested_at !== null && provider.last_test_success !== null
+                  && <span className="slug">{formatTestedAt(provider.last_tested_at)}</span>}
+              </span>
+
+              <span role="cell" className="provider-actions">
                 <button
                   type="button"
-                  className={provider.provider_id === selectedProviderId ? 'btn-primary' : ''}
+                  className={`btn small${selected ? ' primary' : ''}`}
                   disabled={disabled}
                   onClick={() => onSelect(provider.provider_id)}
                 >
-                  {provider.provider_id === selectedProviderId ? '当前操作对象' : '选中并操作'}
+                  {selected ? '当前操作对象' : '选中并操作'}
                 </button>
-                <button type="button" disabled={disabled} onClick={() => onEdit(provider)}>编辑</button>
-                <button type="button" className="btn-danger" disabled={disabled} onClick={() => onDelete(provider)}>删除</button>
-              </div>
-            </div>
-
-            <p className="provider-facts">
-              <span>
-                API Key：{provider.has_api_key
-                  ? <b>已配置（尾四位 {provider.api_key_last4 ?? '不可用'}）</b>
-                  : <b>未配置</b>}
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={disabled}
+                  onClick={() => onEdit(provider)}
+                >编辑</button>
+                <button
+                  type="button"
+                  className="btn small danger"
+                  disabled={disabled}
+                  onClick={() => onDelete(provider)}
+                >删除</button>
               </span>
-              <span>模型配置：<b>{enabledModelCount(provider.provider_id)}</b> 个启用 / 共 {provider.model_count} 个</span>
-              <span>
-                最近连接测试：{provider.last_test_success === null
-                  ? <b>从未测试</b>
-                  : provider.last_test_success
-                    ? <b style={{ color: 'var(--up)' }}>成功</b>
-                    : <b style={{ color: 'var(--down)' }}>失败</b>}
-                {provider.last_tested_at ? ` · ${provider.last_tested_at}` : ''}
-              </span>
-            </p>
-          </article>)}
+            </div>;
+          })}
         </div>}
 
       <form className="form-grid" onSubmit={onSubmit}>
@@ -238,7 +341,7 @@ export function ProviderSection({
         </p>}
 
         <div className="actions" style={{ gridColumn: '1 / -1' }}>
-          <button type="submit" className="btn-primary" disabled={disabled || !supported}>
+          <button type="submit" className="btn primary" disabled={disabled || !supported}>
             {editingId !== null ? '保存 Provider' : '添加 Provider'}
           </button>
           {editingId !== null && <button type="button" onClick={onCancelEdit}>取消编辑</button>}

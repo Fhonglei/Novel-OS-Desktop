@@ -45,6 +45,10 @@ from schemas.bible import (
 )
 from schemas.bible import AssetStatus as AssetStatusEnum
 from schemas.bible import AssetType as AssetTypeEnum
+#: 卡片 → 需确认操作的映射。`append_chat_message` 用它决定哪张卡要配一张
+#: 待确认单据。放在 schemas 而不是这里：它是规格 4.6 的契约，前后端共用。
+#: `schemas.chat` 只导 `schemas.bible`，不会与本模块成环。
+from schemas.chat import CARD_TO_ACTION, CardType
 
 logger = logging.getLogger("novel_os.state_manager")
 
@@ -2856,6 +2860,24 @@ class StateManager:
         `cards` 每项含 `card_type`、`title`，可选 `payload`、
         `requires_confirmation`。卡片与消息同事务写入：一条 assistant 消息
         与它的操作卡是一个整体，只落一半会让 UI 显示出没有按钮的建议。
+
+        ## 会确认操作的卡同时配一张待确认单据
+
+        `CARD_TO_ACTION` 里映射到某个动作的卡（15 张里的 12 张），在这里同步
+        建一条 `chat_action_requests`（status=pending），并把 `request_id`
+        **写回传入的 card 字典**，好让调用方原样返回给前端。
+
+        为什么必须在这里、必须同事务：前端拿 `card.request_id` 决定审批钮能不能
+        点，拿不到就是一个点了没反应的死钮。而这条链路原先整个缺失——
+        `chat_action_cards` 表没有 `request_id` 列（迁移 006，到 018 也没谁加），
+        生产代码里没有一处调用 `create_action_request`，于是**所有**卡片的审批钮
+        都是死的。分两步写（先落卡、再建单据）会在中间失败时留下同样的死钮，
+        那正是要修掉的状态。
+
+        单据的 `summary` 取卡片 `title`：确认界面上要回答「你正在批准什么」
+        （规格 23.1），卡片标题本就是为此写的。
+
+        需要 `project_id` 而入参只有 `session_id`，所以在事务内回查一次会话。
         """
         message_id = new_id()
         now = utcnow_iso()
@@ -2878,7 +2900,16 @@ class StateManager:
                  packet_id, run_id, job_id, now),
             )
 
+            #: 建单据要 project_id。只有挂了卡才查，纯文本消息不付这次代价。
+            project_id: str | None = None
+            if cards:
+                project_id = self._db.query_scalar(
+                    "SELECT project_id FROM chat_sessions WHERE session_id = ?",
+                    (session_id,),
+                )
+
             for position, card in enumerate(cards or []):
+                card_id = card.get("card_id") or new_id()
                 self._db.execute(
                     """
                     INSERT INTO chat_action_cards
@@ -2887,7 +2918,7 @@ class StateManager:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        card.get("card_id") or new_id(),
+                        card_id,
                         message_id,
                         card["card_type"],
                         position,
@@ -2898,6 +2929,23 @@ class StateManager:
                     ),
                 )
 
+                action_type = self._action_for_card_type(card["card_type"])
+                if action_type is None or project_id is None:
+                    continue
+                #: 写回 card 字典，供调用方原样返回前端。用 setdefault：
+                #: 调用方已经自带 request_id 的话（重放、测试夹具）不覆盖。
+                card.setdefault(
+                    "request_id",
+                    self.create_action_request(
+                        project_id=project_id,
+                        action_type=action_type,
+                        summary=card["title"],
+                        payload=card.get("payload") or {},
+                        session_id=session_id,
+                        card_id=card_id,
+                    ),
+                )
+
             # 会话的活跃时间跟着消息走，列表页按它排序。
             self._db.execute(
                 "UPDATE chat_sessions SET updated_at = ?, last_message_at = ? WHERE session_id = ?",
@@ -2905,6 +2953,30 @@ class StateManager:
             )
 
         return message_id
+
+    @staticmethod
+    def _action_for_card_type(raw_card_type: str) -> str | None:
+        """这个 card_type 该配哪种待确认操作。不认识就返回 None。
+
+        入参是字符串而不是 `CardType`：`append_chat_message` 的 `cards` 是
+        裸字典（调用方从 Agent 输出拼出来的），值可能是任何东西。
+
+        **不认识的值刻意不抛异常。** 卡片本身已经落库了，为一个认不出的
+        card_type 让整条消息回滚，代价是用户丢掉一整轮回复，而他能看到的
+        只是「发送失败」。这里退化成「这张卡没有审批钮」——前端已会把钮
+        置灰并说明原因（`ProposalCard` 的 `actionlessReason`），是可见的降级
+        而不是静默失败。真正的取值合法性由 `chat_action_cards.card_type` 的
+        CHECK 约束与契约测试守住。
+        """
+        try:
+            action = CARD_TO_ACTION[CardType(raw_card_type)]
+        except (ValueError, KeyError):
+            logger.warning(
+                "认不出的操作卡类型 %s：这张卡不会有待确认单据，审批钮将置灰。",
+                raw_card_type,
+            )
+            return None
+        return action.value if action is not None else None
 
     def clear_chat_history(
         self, *, project_id: str, mode: Literal["chat", "create"]
@@ -3066,6 +3138,39 @@ class StateManager:
                 (utcnow_iso(), result_ref, result_note, request_id),
             )
         logger.info("操作请求 %s 已执行完毕（结果 %s）", request_id, result_ref or "-")
+
+    def record_action_request_failure(
+        self, request_id: str, *, result_note: str
+    ) -> None:
+        """记下这次执行失败，**但保持 confirmed，不转 executed**。
+
+        ## 为什么失败不能标成 executed
+
+        `executed` 是终态：迁移 006 的白名单里没有任何一条从它出去的边。
+        把失败标成 executed，等于「这件事永远做不了了」——用户看到的是
+        「审批钮点了报错，再点变成『已执行过』」，而那件事其实一次都没做成。
+
+        失败的成因大多是**可修复的当下状态**：这一章还没有正文、必需槽位没绑
+        模型、上游超时。修好之后原来那次批准仍然有效，应该能直接重试。所以
+        状态留在 confirmed，只把原因写进 `result_note`。
+
+        同值自更新是触发器明确放行的（迁移 006 第 323 行），`result_note`
+        也不在冻结列里，因此这条更新合法。
+        """
+        with self._db.transaction():
+            row = self._require_action_request(request_id)
+            if row["status"] != "confirmed":
+                #: 只在 confirmed 上记失败。别的状态走到这里说明调用方搞错了
+                #: 阶段，静默改 result_note 会掩盖那个 bug。
+                raise CanonWriteError(
+                    f"操作请求 {request_id} 当前状态「{row['status']}」，"
+                    "不是待执行状态，无法记录执行失败。"
+                )
+            self._db.execute(
+                "UPDATE chat_action_requests SET result_note = ? WHERE request_id = ?",
+                (result_note, request_id),
+            )
+        logger.warning("操作请求 %s 执行失败，保持待执行以便重试：%s", request_id, result_note)
 
     # ---------- 对话内部辅助 ----------
 

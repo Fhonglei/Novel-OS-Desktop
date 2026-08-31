@@ -25,7 +25,6 @@ from collections.abc import Sequence
 from typing import Any
 
 from agents.envelope import AgentRunStatus
-from agents.envelope import AgentRunStatus
 from agents.ai_style_detector import AiStyleDetectorAgent
 from agents.checkers import ContinuityCheckerAgent, RedlineCheckerAgent
 from agents.draft_revisor import DraftRevisorAgent
@@ -34,6 +33,7 @@ from agents.reviewers import ReviewerEditorAgent, ReviewerProfessionalAgent, Rev
 from agents.outline_director import OutlineDirectorAgent
 from agents.workflow_planners import _WorkflowPlannerAgent
 from database.agent_run_audit import AgentRunAuditStore
+from schemas.bible import AssetType
 from schemas.context import ContextPacket
 from schemas.outline import OutlineDirectorInput
 from schemas.writing import ChapterBlueprint
@@ -420,6 +420,287 @@ class SummarizerAdapter:
                 f"总结未能产出结果：{envelope.error_detail or '未提供失败详情。'}"
             )
         return envelope.output.model_dump(mode="json")
+
+
+class ChapterSummarizerAdapter:
+    """把摘要 Agent 接到提交后闭环的第 1 项（规格第 16 章第 1 项、7.4）。
+
+    ## 为什么这一项需要真摘要
+
+    `chapters.summary` 有消费端：`ContextBuilder` 的第 9b 档把它渲染成
+    「### 第 N 章 标题（摘要）」喂给后续章节（context_builder.py:623）。
+
+    在此之前这一项写的是**正文前 500 字**（`deterministic_truncation`）。于是
+    模型读到的每一条「第 N 章摘要」其实都是那一章的**开头**——它永远不知道
+    任何一章是怎么收尾的。写到几十章之后表现为「设定莫名其妙变了」，而真正
+    的原因在这里：模型手上那份「前情」系统性地缺了每一章的后半段。
+
+    审计里那句 `is_model_generated=False` 拦不住这件事：它记在审计行里，
+    而进 prompt 的是 `chapters.summary` 的**文本**，标题上只写着「（摘要）」。
+
+    ## 与 summarize 节点共用同一个 Agent
+
+    工具栏那个「总结」跑的是草稿（结果只回界面，不落库，见 `ChapterSummary`
+    的说明）；这一项跑的是已提交正文。同一个 Agent、同一个 prompt，区别只在
+    `scope_note` 与调用时机。
+    """
+
+    #: 摘要的目标长度提示。写进 `scope_note` 而不是截断产出：截断会把最后一句
+    #: 砍掉一半，而摘要的最后一句往往正是「这一章收在哪里」。
+    TARGET_CHARS = 400
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+
+    def __call__(self, chapter: dict[str, Any]) -> dict[str, Any]:
+        """`PostcommitService` 的 `ChapterSummarizer` 契约：章节 → 摘要字典。"""
+        text = str(chapter.get("content") or "").strip()
+        if not text:
+            raise WorkflowDomainError(
+                "本章正文为空，无法生成摘要。已提交的章节不应为空，"
+                "请检查这一章的内容是否正常。"
+            )
+
+        envelope = self._factory(None).summarize(
+            source_text=text,
+            scope_note=(
+                "这是一章**已提交**的完整正文。请写一段供后续章节参考的前情摘要，"
+                f"目标 {self.TARGET_CHARS} 字左右。"
+                "必须交代这一章**结束时**的状态：谁在哪里、发生了什么变化、"
+                "留下了什么未解决的事。只写这一章里确实写到的内容，不要推测后续。"
+            ),
+            node_name="postcommit_summary",
+        )
+        if envelope.status is not AgentRunStatus.OK or envelope.output is None:
+            raise WorkflowDomainError(
+                f"章节摘要未能产出结果：{envelope.error_detail or '未提供失败详情。'}"
+            )
+        return envelope.output.model_dump(mode="json")
+
+
+class MemoryPatchExtractorAdapter:
+    """把记忆 Agent 接到提交后闭环的第 2 项（规格 5.4、16 章第 2 项、17.3）。
+
+    ## 为什么由适配器组装实体清单
+
+    Agent 不查库（架构守卫钉住 `agents/` 不得导入 `database.*`）。而 Agent 必须
+    知道本项目已登记了哪些实体、它们当前的字段值是什么——否则它只能凭名字编
+    `entity_id`，编出来的那条更新在应用时会被 `commit_service` 以「不是已登记的
+    设定」拒绝，可用户已经在确认界面上把它勾中了。
+
+    所以「读库 → 拼清单 → 调 Agent」这三步收在这一层，与其它适配器同一分工。
+
+    ## 只喂 Canon
+
+    清单来自 `list_canon`，不含 candidate 与 plan。理由是最高原则 17：
+    未确认的设定不能影响后续产出。一条随口的头脑风暴若能成为 Agent 眼里的
+    「现有事实」，它就会围着那条去比对本章、产出一堆基于假设的变更候选。
+    """
+
+    #: 喂进 prompt 的资产类型。不是全部 16 类。
+    #:
+    #: 取的是「有可能发生字段级事实变更」的那几类：人物的状态、地点的归属、
+    #: 势力的强弱、物品的下落、关系的亲疏。世界规则、写作风格、红线这些是
+    #: **约束**而不是事实——它们不会因为某一章写了什么就变，把它们喂进去只会
+    #: 让模型试图给「力量体系」提一条 old → new。
+    #: 用枚举成员而不是字符串字面量：`list_canon` 拿到一个不存在的类型名不会
+    #: 报错，只会返回空列表，于是清单少一整类实体而没有任何迹象。
+    ENTITY_TYPES: tuple[AssetType, ...] = (
+        AssetType.CHARACTER,
+        AssetType.CHARACTER_RELATION,
+        AssetType.CHARACTER_KNOWLEDGE,
+        AssetType.LOCATION,
+        AssetType.FACTION,
+        AssetType.ITEM,
+    )
+
+    #: 清单里每个实体最多列几个字段。有界是必要的：一个主角的 payload 可能有
+    #: 几十个字段，几十个角色乘起来会把 prompt 顶到上下文上限，而被顶掉的往往
+    #: 是后面的正文——那时模型看到的是完整清单加半章正文。
+    MAX_FIELDS_PER_ENTITY = 12
+    #: 单个字段值的截断长度。长背景故事对「这一章之后变了什么」没有帮助。
+    MAX_FIELD_CHARS = 200
+
+    def __init__(self, factory: Any, bible_repo: Any) -> None:
+        self._factory = factory
+        self._bible = bible_repo
+
+    def __call__(self, chapter: dict[str, Any]) -> dict[str, Any]:
+        """`PostcommitService` 的 `MemoryPatchExtractor` 契约：章节 → patch 字典。
+
+        做成 `__call__` 而不是命名方法：那个参数的类型就是
+        `Callable[[dict], dict]`，包一层同名方法只是多一次转发。
+        """
+        text = str(chapter.get("content") or "").strip()
+        if not text:
+            #: 正文为空时不调模型。调了也只会得到四个空数组，白付一次 token，
+            #: 而且审计里会留下一条「提取成功、无变更」，掩盖了「这一章没内容」。
+            raise WorkflowDomainError(
+                "本章正文为空，无法提取事实变更。已提交的章节不应为空，"
+                "请检查这一章的内容是否正常。"
+            )
+
+        chapter_number = chapter.get("chapter_number")
+        label = f"第 {chapter_number} 章" if chapter_number is not None else "本章"
+        title = str(chapter.get("title") or "").strip()
+        if title:
+            label = f"{label}「{title}」"
+
+        envelope = self._factory(None).extract(
+            chapter_text=text,
+            chapter_label=label,
+            known_entities=self._known_entities(str(chapter["project_id"])),
+            node_name="postcommit_memory_patch",
+        )
+        if envelope.status is not AgentRunStatus.OK or envelope.output is None:
+            raise WorkflowDomainError(
+                f"事实变更提取未能产出结果：{envelope.error_detail or '未提供失败详情。'}"
+            )
+        return envelope.output.model_dump(mode="json")
+
+    def _known_entities(self, project_id: str) -> str:
+        """已登记 Canon 实体清单，每行 `id | 名字 | 字段: 值`。
+
+        清单为空时返回一句说明而不是空串：空串会让 prompt 里那一节变成
+        「已登记实体：」后面什么都没有，模型容易理解成「这项输入缺失」而开始
+        自行编造 id。明说「一个都没有」才能让它把所有实体都归到 `adds`。
+        """
+        lines: list[str] = []
+        for asset_type in self.ENTITY_TYPES:
+            for asset in self._bible.list_canon(project_id, asset_type.value):
+                fields = self._describe_fields(asset)
+                lines.append(
+                    f"{asset.asset_id} | {asset.name}"
+                    + (f" | {fields}" if fields else " | （暂无字段）")
+                )
+        if not lines:
+            return "（本项目还没有任何已确认的设定实体，因此不存在可更新的对象。）"
+        return "\n".join(lines)
+
+    def _describe_fields(self, asset: Any) -> str:
+        """把资产 payload 压成 `字段: 值；字段: 值`。
+
+        只取标量与短列表。嵌套对象展开后没法让模型对上 `field` 该填什么——
+        它要填的是一个能被 `fact_assertions.attribute` 收下的平面字段名。
+        """
+        parts: list[str] = []
+        for key, value in (asset.payload or {}).items():
+            if len(parts) >= self.MAX_FIELDS_PER_ENTITY:
+                break
+            if value is None or isinstance(value, (dict, bool)):
+                continue
+            if isinstance(value, (list, tuple)):
+                if not all(isinstance(item, (str, int, float)) for item in value):
+                    continue
+                text = "、".join(str(item) for item in value)
+            else:
+                text = str(value)
+            text = " ".join(text.split())
+            if not text:
+                continue
+            if len(text) > self.MAX_FIELD_CHARS:
+                text = text[: self.MAX_FIELD_CHARS] + "…"
+            parts.append(f"{key}: {text}")
+        return "；".join(parts)
+
+
+class NearTermOutlineUpdaterAdapter:
+    """把大纲导演接到提交后闭环的第 9 项（规格第 16 章第 9 项、13 章）。
+
+    ## 这里只是装配，编排早就写好了
+
+    滚动更新的全部逻辑在 `OutlineDirectorService.propose_rolling_near_term_update`：
+    范围由服务层算（最高已提交章号的下一章起，往后五章）、必须以 update 返回、
+    已提交章节被列为受保护不得改写。这一层不重算任何一条，只负责在提交后闭环
+    这条路径上把那个方法**叫起来**。
+
+    在此之前 `near_term_outline_updater` 一直是 `None`，于是十项闭环的第 9 项与
+    第 2 项同病：编排、Agent、prompt、契约全都在，只差一次装配，而用户看到的是
+    「未配置更新器」。
+
+    ## 为什么每次调用都重建服务
+
+    Agent 的模型在 `agent_factory.outline_director(job_id)` 那一刻才解析（W24）。
+    放到启动时构造，`planning_reasoning` 未绑定就会在 sidecar 启动阶段炸开，
+    把「一个槽位没配」升级成「后端起不来」。留在调用时，未绑定只让这一项任务
+    failed 并给出可读原因，其余九项照跑。
+
+    ## 返回值只作审计
+
+    返回的是提案摘要，不是「大纲已更新」。近纲改动一律经既有提案通路等用户
+    确认（最高原则 11、12），本适配器一个字节都不写大纲 Canon。
+    """
+
+    def __init__(self, factory: Any, db: Any) -> None:
+        """
+        Args:
+            factory: `agent_factory.outline_director`，签名 `(job_id) -> Agent`。
+            db: `Database`。适配器层允许取数（架构守卫只约束 `agents/` 与
+                `workflows/crews/`），下游那几个 repo 都要它。
+        """
+        self._factory = factory
+        self._db = db
+
+    def __call__(self, chapter: dict[str, Any]) -> dict[str, Any]:
+        """`PostcommitService` 的 `NearTermOutlineUpdater` 契约：章节 → 审计字典。"""
+        project_id = str(chapter.get("project_id") or "").strip()
+        if not project_id:
+            raise WorkflowDomainError(
+                "这一章没有关联项目，无法滚动更新近纲。请检查章节数据是否完整。"
+            )
+
+        from services.outline_director_service import OutlineDirectorError
+
+        service = self._build_service()
+        try:
+            proposal = service.propose_rolling_near_term_update(project_id)
+        except OutlineDirectorError as error:
+            #: 转成领域异常，让 PostcommitService 把原因写进审计。
+            #: 直接放过去也能被捕获，但那样审计里留下的是异常类名而不是
+            #: 服务层精心写好的中文说明。
+            raise WorkflowDomainError(f"滚动近纲更新未完成：{error}") from error
+
+        return {
+            #: 提案的 request_id 是用户后续确认时的凭据，必须落进审计——
+            #: 否则用户只知道「生成了一条提案」，找不到是哪一条。
+            "request_id": proposal.patch.request_id,
+            "patch_id": proposal.patch.patch_id,
+            "item_count": len(proposal.patch.items),
+            "summary": proposal.summary,
+            "requires_user_confirm": True,
+        }
+
+    def _build_service(self) -> Any:
+        """组装 `OutlineDirectorService`。
+
+        在方法内 import 而不是模块级：依赖方向上 services → workflows 这条边
+        已经存在（`services/jobs_service.py` 模块级导入 `workflows.checkpointer`），
+        所以在 workflows 里模块级反向导入 services 是在给一个已有单向边加环的
+        可能。这条具体路径实测不成环，但它随时会因为下游多一个 import 而成环，
+        而那时报错出现在完全无关的模块加载处。
+        """
+        from database.repositories import (
+            BibleRepository,
+            ChapterRepository,
+            ProjectRepository,
+        )
+        from database.state_manager import StateManager
+        from services.narrative_line_service import NarrativeLineService
+        from services.outline_director_service import OutlineDirectorService
+        from services.outline_service import OutlineService
+
+        bible = BibleRepository(self._db)
+        chapters = ChapterRepository(self._db)
+        state = StateManager(self._db)
+        return OutlineDirectorService(
+            agent=self._factory(None),
+            outline_service=OutlineService(bible, state, chapters),
+            narrative_line_service=NarrativeLineService(bible, chapters, state),
+            project_repo=ProjectRepository(self._db),
+            bible_repo=bible,
+            chapter_repo=chapters,
+            context_builder=ContextBuilder(self._db),
+        )
 
 
 class SelectionPatchWriterAdapter:

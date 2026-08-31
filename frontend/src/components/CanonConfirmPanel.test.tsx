@@ -340,6 +340,65 @@ describe('没有绕过闸门的入口', () => {
   });
 });
 
+describe('后处理任务清单说的是中文', () => {
+  /** 一条任务行。默认是四项要模型槽位之一，失败是它的常态入口。 */
+  function taskStub(overrides: Record<string, unknown> = {}) {
+    return {
+      task_id: 'task-1',
+      chapter_id: 'chapter-1',
+      project_id: 'project-1',
+      task_type: 'near_term_outline',
+      status: 'failed',
+      attempt_count: 1,
+      last_error: '近纲滚动更新需要大纲导演 Agent，planning_reasoning 槽位未绑定模型。',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  it('任务名与状态都是中文，不把库里的键名摆给用户', async () => {
+    fetchPostcommitTasks.mockResolvedValue({
+      items: [taskStub(), taskStub({ task_id: 'task-2', task_type: 'summary', status: 'pending', last_error: null })],
+      pending_count: 2,
+      message: null,
+    });
+    await load();
+
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('近纲滚动更新');
+    expect(text).toContain('章节摘要');
+    expect(text).toContain('失败');
+    expect(text).toContain('待执行');
+    // 键名不该出现在正文里。`task-failed` 这类 className 不算——查的是文本。
+    expect(text).not.toContain('near_term_outline');
+    expect(text).not.toContain('pending');
+  });
+
+  it('未知任务类型原样显示键名，而不是显示空白', async () => {
+    // 后端将来加第十一项时，前端应该还能查得出是哪一项。
+    fetchPostcommitTasks.mockResolvedValue({
+      items: [taskStub({ task_type: 'brand_new_task' })],
+      pending_count: 1,
+      message: null,
+    });
+    await load();
+
+    expect(document.body.textContent).toContain('brand_new_task');
+  });
+
+  it('失败原因照原样显示，用户才知道去绑哪个槽位', async () => {
+    fetchPostcommitTasks.mockResolvedValue({
+      items: [taskStub()],
+      pending_count: 1,
+      message: null,
+    });
+    await load();
+
+    expect(document.body.textContent).toContain('planning_reasoning');
+  });
+});
+
 describe('读取失败要说清数据有没有丢', () => {
   it('读取失败时明确 Canon 没被改动，并给重试', async () => {
     prepareCommit.mockRejectedValue(new Error('HTTP 503'));

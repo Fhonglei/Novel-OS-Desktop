@@ -58,14 +58,22 @@ class IntentDispatcherAgent(BaseAgent[IntentResult]):
         user_message: str,
         recent_turns: str = "",
         context_packet: str = "",
+        requested_action: str = "",
         job_id: str | None = None,
         node_name: str | None = None,
     ):
-        """渲染仅供意图判断使用的 prompt 上下文。"""
+        """渲染仅供意图判断使用的 prompt 上下文。
+
+        `requested_action` 是用户在输入框旁边选的档位（「回答」/「写正文」）
+        翻译成的一句话，由服务层给出。它是**先验，不是结论** ——
+        判定仍然以 `user_message` 为准（理由见
+        `ChatService._render_requested_action`）。
+        """
         context = {
             "user_message": user_message,
             "recent_turns": recent_turns,
             "context_packet": context_packet,
+            "requested_action": requested_action,
             "intent_catalog": self._generate_intent_catalog(),
             "output_schema": json.dumps(
                 IntentResult.model_json_schema(),

@@ -1,5 +1,25 @@
 /**
- * Agent 中心（交接文档阶段 8，mockup `#scrAgents`）。
+ * Agent 中心（交接文档阶段 8，设计稿 `#scrAgents`）。
+ *
+ * ## 类名一律用设计稿那一套，不另造
+ *
+ * `.ag-tree` / `.ag-cat` / `.ag-row` / `.ag-item` / `.lanes` / `.lane` /
+ * `.lane-lbl` / `.lane-nodes` / `.node` / `.ag-th` / `.ag-tr` / `.dhead` /
+ * `.dico` / `.dgrp` / `.kv` / `.chips` / `.dnote` / `.dfoot` / `.legend`
+ * ——**这些全都已经在 `styles/mockup.css` 里**，那份文件是设计稿 `<style>`
+ * 块的原样搬运。
+ *
+ * 上一版在 agents.css 里另造了 `.ac-lanes` / `.ac-node` / `.ac-list` 去
+ * 「复刻」它们的数值。那是错的：复刻出来的永远差一点（节点宽度、行高、
+ * 灰阶各差一档，叠起来就是「看着不对」），而且设计稿改了这边不会跟着改。
+ * 现在直接用稿的类名，视觉由 mockup.css 保证，这个文件只管把真实数据
+ * 填进正确的结构里。
+ *
+ * ## 折叠默认展开，用 `.shut` 收起
+ *
+ * 设计稿的 `.fsec.shut .fbody{display:none}` 是**默认展开**、加类收起。
+ * 上一版两个折叠区的初值都是 `false`，于是泳道图、图例、视图切换器全
+ * 藏在收起的 body 里——屏幕上只剩两行折叠头，稿的主体内容一个也看不到。
  *
  * ## 只读，且不加库表
  *
@@ -12,12 +32,10 @@
  *
  * ## 数量与分类只能来自真实 API
  *
- * 四组 30 个（迁移 003）：planning 8 · writing 8 · review 7 · memory 7。
- * 组名从 `agent_group` 读，不在前端写死一份清单——写死的那份必然与库里漂移，
- * 而漂移的表现是「界面上有这个 Agent，实际不存在」。
- *
- * mockup 早期版本画的是 7 分类 26 个，那是编的；而且 7 分类与 4 组是交叉切分，
- * 不能作为子层。所以这里只按 `agent_group` 分组。
+ * 四组 31 个：planning 8 · writing 8 · review 7 · memory 8。
+ * 前 30 个来自迁移 003，memory 组的第 8 个是迁移 019 的 conversation_responder。
+ * 组名从 `agent_group` 读，不在前端写死一份清单——写死的那份必然与库里
+ * 漂移，而漂移的表现是「界面上有这个 Agent，实际不存在」。
  *
  * ## 两个折叠区必须独立
  *
@@ -25,7 +43,7 @@
  * 用户经常要同时看这两块（对照「这一步是谁在跑」与「他把结果交给谁」）。
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
@@ -33,7 +51,8 @@ import { StateBlock } from '@/components/StateBlock';
 import {
   WorkflowTimeline, workflowTitle, type WorkflowState,
 } from '@/features/agents/WorkflowTimeline';
-import { SLOT_LABELS } from '@/features/settings/slots';
+import { isOptionalSlot, SLOT_LABELS } from '@/features/settings/slots';
+import { listPrompts } from '@/services/promptsClient';
 import type { AgentModelStatus } from '@/types/models';
 
 /**
@@ -46,7 +65,21 @@ const GROUP_LABEL: Record<string, string> = {
   planning: '规划与决策',
   writing: '写作',
   review: '审校',
-  memory: '记忆与一致性',
+  memory: '记忆与后处理',
+};
+
+/**
+ * 组图标（设计稿的 `GROUP_EMO`）。
+ *
+ * 用 emoji 而不是 `IconSprite`：稿里就是 emoji，而且树、泳道节点、列表、
+ * 详情头四处共用同一个字符，换成 svg 得给四处都定尺寸。未知组给一个中性
+ * 的 ◇，不留空——空的那一格会让树的缩进看起来是错的。
+ */
+const GROUP_EMOJI: Record<string, string> = {
+  planning: '🎬',
+  writing: '✍',
+  review: '🔍',
+  memory: '🧠',
 };
 
 /** 组的显示顺序＝创作流程顺序：先规划、再写、再审、最后落记忆。 */
@@ -58,6 +91,86 @@ const RESOLVED_BY_LABEL: Record<string, string> = {
   agent_binding: 'Agent 单独绑定',
   capability_slot: '继承槽位绑定',
 };
+
+/**
+ * 调度组（设计稿 LANES 的第一道）。
+ *
+ * 这两个 Agent 在 `agent_group` 上分属 planning 与 memory，但它们做的是
+ * 「派活」而不是「干活」：总编拆解目标分派任务，Router 挑本章参与的 Agent。
+ * 稿把它们抽成单独一道，因为泳道图回答的是「谁把结果交给谁」——调度层
+ * 混在策划与记忆道里，那条线就看不出来了。
+ *
+ * 写 id 而不是从数据推：这层语义在库里没有字段。库里没有的东西只能在
+ * 前端标注，那就标注得能被发现——这两个 id 若哪天改名，下面的 `LANES`
+ * 会因为筛不到而让「调度」道整道消失（不会显示成空道），而不是静默错分。
+ */
+const DISPATCH_AGENT_IDS = ['chief_editor', 'agent_router'];
+
+/**
+ * 五条泳道（设计稿的 `LANES`）。
+ *
+ * 不是按 `agent_group` 分四道——那样总编与 Router 会混进策划道和记忆道。
+ * 判定函数只读 `agent_id` 与 `agent_group`，两个字段都来自真实 API。
+ */
+const LANES: Array<[string, (agent: AgentModelStatus) => boolean]> = [
+  ['调度', agent => DISPATCH_AGENT_IDS.includes(agent.agent_id)],
+  ['策划', agent => agent.agent_group === 'planning'
+    && !DISPATCH_AGENT_IDS.includes(agent.agent_id)],
+  ['执笔', agent => agent.agent_group === 'writing'],
+  ['质检', agent => agent.agent_group === 'review'],
+  ['记忆', agent => agent.agent_group === 'memory'
+    && !DISPATCH_AGENT_IDS.includes(agent.agent_id)],
+];
+
+/**
+ * 运行态。取值与设计稿的 `.dot` / `.st-txt` 修饰类一一对应，
+ * 所以 className 直接拼这个字符串。
+ */
+type AgentState = 'done' | 'run' | 'off' | 'err';
+
+/** 五态的中文名。稿的 `ST_CN`，去掉没有数据源的 wait（见 `stateOf`）。 */
+const STATE_LABEL: Record<AgentState, string> = {
+  run: '运行中',
+  done: '已完成',
+  off: '降级 / 停用',
+  err: '阻断',
+};
+
+/**
+ * 算一个 Agent 的运行态。
+ *
+ * 稿有五态，这里只出四态——**`wait`（等待）没有数据源**。稿的等待态是
+ * 「本章计划要跑但还没跑到」，而后端没有「这个任务计划跑哪些节点」的清单
+ * （`WorkflowTimeline` 文件头有完整理由）。编一批等待中的 Agent 出来是
+ * 交接文档明令禁止的，所以这一态不出现。
+ *
+ * 四态各自的真实来源：
+ *
+ * - `err` 阻断：`resolution === null` 且槽位是必需的。这就是稿图例里
+ *   「阻断（槽位未绑定）」那一态。
+ * - `off` 降级：`resolution === null` 但槽位可选（`ai_style_detection`
+ *   与 `embedding`）。未绑定时降级运行，不是坏了——用灰点而非红点，
+ *   否则用户会去排查一个不存在的故障。
+ * - `run` 运行中：这个 agent_id 是当前任务的 `current_node`。
+ * - `done` 已完成：当前任务的调用记录里有它且成功。
+ *
+ * 都不命中就回落 `done`（绿点）：能解析出模型，就是「可运行」。稿里绿点
+ * 的语义是「这一环是通的」，不是「刚刚跑过」。
+ */
+function stateOf(
+  agent: AgentModelStatus,
+  ran: Map<string, boolean>,
+  currentNode: string | null,
+): AgentState {
+  if (agent.resolution === null) {
+    return isOptionalSlot(agent.capability_slot) ? 'off' : 'err';
+  }
+  if (currentNode !== null && currentNode === agent.agent_id) return 'run';
+  const succeeded = ran.get(agent.agent_id);
+  /* 记录在案但失败了：那一环确实断了，红点。 */
+  if (succeeded === false) return 'err';
+  return 'done';
+}
 
 interface Props {
   agents: AgentModelStatus[];
@@ -90,11 +203,91 @@ export function AgentCenter({
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set(GROUP_ORDER));
   /** 左栏搜索词。按 agent_name 与 agent_id 过滤已载入的清单。 */
   const [query, setQuery] = useState('');
-  /* 两个折叠区各自独立的开关，不是一个 selectedPanel。 */
-  const [showWorkflow, setShowWorkflow] = useState(false);
-  const [showCollab, setShowCollab] = useState(false);
-  /* 右栏详情选中的那一个。null = 还没选，右栏给一句说明而不是空白。 */
+  /*
+   * 两个折叠区各自独立的开关，不是一个 selectedPanel。
+   *
+   * 初值 true＝**默认展开**，与设计稿一致（稿的 `aria-expanded="true"`，
+   * 收起靠加 `.shut` 类）。上一版初值是 false，屏幕上只剩两行折叠头，
+   * 泳道图、图例、视图切换器全看不到。
+   */
+  const [showWorkflow, setShowWorkflow] = useState(true);
+  const [showCollab, setShowCollab] = useState(true);
+  /*
+   * 右栏详情选中的那一个。
+   *
+   * 载入后**自动选中第一个**（设计稿的 `let acSel='plot_planner'` 也是开屏就
+   * 有选中项）。原来初值是 null、右栏给一句「选一个 Agent」的说明——那句说明
+   * 本身没错，但它让右栏在开屏时是空的，而这一屏三分之一的宽度都是它。
+   */
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  /*
+   * 协作区的视图（设计稿 `#acSeg` 的 graph / list）。
+   * 默认关系图：它回答的「谁和谁在一条泳道上」是打开这一区最常想看的事，
+   * 稿里也是它带 `.on`。
+   */
+  const [collabView, setCollabView] = useState<'graph' | 'list'>('graph');
+  /** 右栏两个默认收起的分组（设计稿的 `.dgrp.shut`）。 */
+  const [showPermissions, setShowPermissions] = useState(false);
+
+  /*
+   * 清单载入后自动选中第一个。
+   *
+   * 依赖里只放 `agents`：用户手动选过之后不能再被覆盖回第一个，所以有
+   * `selectedId === null` 这个前置判断——它同时保证了「清单刷新后保持
+   * 用户的选择」。
+   */
+  useEffect(() => {
+    if (selectedId === null && agents.length > 0) {
+      setSelectedId(agents[0]!.agent_id);
+    }
+  }, [agents, selectedId]);
+
+  /*
+   * Prompt 版本。
+   *
+   * 真实来源是 `GET /api/prompts` 的 `current_version`——`AgentModelStatus`
+   * 里没有这个字段（那是模型解析状态）。
+   *
+   * 开屏就拉一次，不再懒加载：上一版只在切到列表视图时拉，因为当时只有
+   * 那一列用得到。现在右栏详情的「Prompt」分组也要显示版本号，而右栏是
+   * 开屏就有内容的（自动选中第一个），懒加载会让那一行长期显示「—」。
+   *
+   * 拉失败不给整页报错：版本号缺失时显示「—」，其余信息照常可读。
+   * 为一个可选字段把整屏判死是不合适的取舍。
+   */
+  const [promptVersions, setPromptVersions] = useState<Record<string, string> | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void listPrompts()
+      .then(list => {
+        if (cancelled) return;
+        setPromptVersions(Object.fromEntries(
+          list.map(item => [item.agent_id, item.current_version])));
+      })
+      .catch(() => {
+        // 读不到就留空表：下面按 agent_id 取不到时显示「—」。
+        if (!cancelled) setPromptVersions({});
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  /*
+   * 「这个 Agent 在本次任务里跑过吗、成功没有」。
+   *
+   * 来自 `/api/jobs/{id}/node-events` 的调用记录（每次调用结束落库）。
+   * 同一个 Agent 可能有多条记录（重试、多次调用），只要有一条失败就按
+   * 失败算——那一环确实出过问题，标绿会把故障藏掉。
+   */
+  const ranAgents = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const entry of workflow.events?.entries ?? []) {
+      const previous = map.get(entry.agent_id);
+      map.set(entry.agent_id, previous === false ? false : entry.succeeded);
+    }
+    return map;
+  }, [workflow.events]);
+
+  const currentNode = workflow.job?.current_node ?? null;
 
   /** 按 agent_group 分组。组名与顺序都来自数据，未知组排在已知组之后。 */
   const groups = useMemo(() => {
@@ -117,15 +310,22 @@ export function AgentCenter({
     }
     const known = GROUP_ORDER.filter(name => byGroup.has(name));
     const unknown = [...byGroup.keys()].filter(name => !GROUP_ORDER.includes(name)).sort();
+    /*
+     * 组内**保持接口给的顺序**，不按 agent_id 排字母序。
+     *
+     * 后端按迁移 003 的插入顺序返回，那是创作流程顺序（总编 → 大纲导演 →
+     * 剧情策划 → …），与设计稿左栏一致。按 id 排字母序会把它打乱成
+     * 「人物/总编/伏笔/叙事线/大纲导演」——读起来像随机排列。
+     */
     return [...known, ...unknown].map(name => ({
       name,
-      items: (byGroup.get(name) ?? []).slice()
-        .sort((a, b) => a.agent_id.localeCompare(b.agent_id)),
+      items: byGroup.get(name) ?? [],
     }));
   }, [agents, query]);
 
   if (loading && agents.length === 0) {
-    return <StateBlock type="loading" title="正在读取 Agent 清单……" />;
+    /* rows 骨架：接下来出现的是「图标 + 名字 + 一句说明」的列表，见稿 1844。 */
+    return <StateBlock type="loading" title="正在读取 Agent 清单……" skeleton="rows" />;
   }
   if (error !== null && agents.length === 0) {
     return <StateBlock
@@ -133,7 +333,7 @@ export function AgentCenter({
       title="读不到 Agent 清单"
       description={`${error} Agent 的定义在本地数据库里，读取失败不代表它们没了。`}
       nextStep="重试通常就能恢复。若数据库是新建的，检查迁移有没有跑完。"
-      action={<button type="button" onClick={onRetry}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={onRetry}>重试</button>}
     />;
   }
   if (agents.length === 0) {
@@ -143,18 +343,11 @@ export function AgentCenter({
       /* 空清单不是正常状态：Agent 随迁移 003 种入库，空了说明迁移没跑完。 */
       description="Agent 定义随数据库迁移种入，正常情况下有四组共三十个。清单为空说明迁移没有跑完。"
       nextStep="重启应用让迁移重跑一次；若仍为空，看控制台里的启动日志。"
-      action={<button type="button" onClick={onRetry}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={onRetry}>重试</button>}
     />;
   }
 
-  /*
-   * 三栏（设计稿 `.ov-split.three`）：左分组树、中主区、右选中详情。
-   *
-   * 之前这一页是一列堆叠的文字块，因为覆盖层被做成了 980px 居中面板，
-   * 三栏放不下。覆盖层改成整页之后，这里按设计稿铺开。
-   */
   const selected = agents.find(item => item.agent_id === selectedId) ?? null;
-
   const blockedTotal = agents.filter(item => item.resolution === null).length;
 
   /*
@@ -174,7 +367,7 @@ export function AgentCenter({
     <div className="ov-split three">
     <nav className="ov-nav" aria-label="Agent 分组">
       {/*
-        搜索框（设计稿 `.tree-search`）。30 个 Agent 分四组，要找某一个
+        搜索框（设计稿 `.tree-search`）。31 个 Agent 分四组，要找某一个
         得先猜它在哪组。搜索按 Agent 名与 id 过滤，匹配到的组自动展开——
         否则搜出结果却藏在收起的组里，看起来像没搜到。
       */}
@@ -188,65 +381,70 @@ export function AgentCenter({
         />
       </div>
       <div className="ov-nav-head">
-        <span>全部 Agent</span>
+        <span>全部 AGENT</span>
         <span className="count mono">{agents.length}</span>
       </div>
-      {groups.map(group => {
-        const open = expandedGroups.has(group.name);
-        const blocked = group.items.filter(item => item.resolution === null).length;
-        return <div key={group.name} className="ag-group">
-          <button
-            type="button"
-            className="ag-group-h"
-            aria-expanded={open}
-            onClick={() => setExpandedGroups(current => {
-              const next = new Set(current);
-              if (next.has(group.name)) next.delete(group.name); else next.add(group.name);
-              return next;
-            })}
-          >
-            <span className="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
-            <span className="ag-group-name">{GROUP_LABEL[group.name] ?? group.name}</span>
-            <span className="count">{group.items.length}</span>
-          </button>
-          {open && <div className="ag-kids">
-            {group.items.map(agent => <button
-              key={agent.agent_id}
+
+      {/* 分组树（设计稿 `.ag-tree` / `.ag-cat` / `.ag-row` / `.ag-item`）。 */}
+      <div className="ag-tree">
+        {groups.map(group => {
+          const open = expandedGroups.has(group.name);
+          return <div key={group.name} className={`ag-cat${open ? '' : ' shut'}`}>
+            <button
               type="button"
-              className={`ov-nav-item ag-item${
-                agent.agent_id === selectedId ? ' on' : ''}`}
-              onClick={() => setSelectedId(agent.agent_id)}
+              className="ag-row"
+              aria-expanded={open}
+              onClick={() => setExpandedGroups(current => {
+                const next = new Set(current);
+                if (next.has(group.name)) next.delete(group.name); else next.add(group.name);
+                return next;
+              })}
             >
-              <span className="ag-item-name">{agent.agent_name}</span>
-              {/*
-                状态点：解析不出模型的那些是被阻断的，必须在树里就看得出来，
-                否则用户要逐个点开才知道哪个不能跑。
-              */}
-              <span
-                className={`dot ${agent.resolution === null ? 'dot-error' : 'dot-ready'}`}
-                aria-hidden="true"
-              />
-            </button>)}
-          </div>}
-          {blocked > 0 && !open && <p className="ag-group-warn">{blocked} 个被阻断</p>}
-        </div>;
-      })}
-      <div className="ag-foot">{groups.length} 个分组</div>
+              <span className="chev" aria-hidden="true">▾</span>
+              <span className="emo" aria-hidden="true">{GROUP_EMOJI[group.name] ?? '◇'}</span>
+              <span>{GROUP_LABEL[group.name] ?? group.name}</span>
+              <span className="n">{group.items.length}</span>
+            </button>
+            {/*
+              收起靠 `.ag-cat.shut .ag-kids{display:none}`（设计稿），
+              不做条件渲染：CSS 收起时子项仍在 DOM 里，读屏的浏览顺序
+              与展开时一致，展开也不会重新挂载一遍。
+            */}
+            <div className="ag-kids">
+              {group.items.map(agent => {
+                const state = stateOf(agent, ranAgents, currentNode);
+                return <button
+                  key={agent.agent_id}
+                  type="button"
+                  className={`ag-item${agent.agent_id === selectedId ? ' on' : ''}`}
+                  onClick={() => setSelectedId(agent.agent_id)}
+                >
+                  <span className="nm">{agent.agent_name}</span>
+                  {/*
+                    状态点：解析不出模型的那些是被阻断的，必须在树里就看得出来，
+                    否则用户要逐个点开才知道哪个不能跑。
+                  */}
+                  <i className={`dot ${state}`} aria-hidden="true" />
+                </button>;
+              })}
+            </div>
+          </div>;
+        })}
+      </div>
+
+      <div className="ag-foot">
+        <Icon name="layers" small />
+        <span>{groups.length} 个分组</span>
+      </div>
     </nav>
 
     <div className="ov-main">
-      <AiStyleLayers bound={aiStyleSlotBound} onOpenSettings={onOpenSettings} />
-
       {/*
-        当前工作流（设计稿 `.sec` + `.flow`）。
+        当前工作流（设计稿 `.sec.fsec` + `.flow`）。
         这里**不显示百分比**——后端只给阶段与耗时，一个算出来的百分比
         会被当成「还剩多久」，而它并不是。没有任务在跑时走空态。
-
-        时间线数据来自 `/api/jobs/{id}/node-events`（agent_runs 的回放），
-        设计稿画的「等待中」行不画——后端没有计划节点清单（WorkflowTimeline
-        文件头有完整理由）。
       */}
-      <section className="ac-sec">
+      <section className={`sec fsec${showWorkflow ? '' : ' shut'}`}>
         <div className="flow">
           <button
             type="button"
@@ -267,108 +465,183 @@ export function AgentCenter({
             <span
               className={`chev${workflowActive ? '' : ' sp'}`}
               aria-hidden="true"
-            >{showWorkflow ? '▾' : '▸'}</span>
+            >▾</span>
           </button>
-          {showWorkflow && <div className="fbody">
+          <div className="fbody">
             <WorkflowTimeline workflow={workflow} onRetry={onRetryWorkflow} />
-          </div>}
+          </div>
         </div>
-        <p className="hint">
+        <p className="hint" style={{ marginTop: 8 }}>
           这一次任务现在怎么执行。不显示百分比——后端只给阶段与耗时。
         </p>
       </section>
 
       {/*
-        Agent 协作关系（设计稿 `.lanes` 关系图）。
+        Agent 协作关系（设计稿 `.sec.fsec` 里的 `.lanes`）。
         它是**长期结构**，与有没有任务在跑无关，也与模型配好没有无关——
         所以首次启动时它照样完整可看。
       */}
-      <section className="ac-sec">
+      <section className={`sec fsec${showCollab ? '' : ' shut'}`}>
         <div className="flow">
-          <button
-            type="button"
-            className="flow-h"
-            aria-expanded={showCollab}
-            onClick={() => setShowCollab(value => !value)}
-          >
-            <div>
-              <span className="lbl">Agent 协作关系</span>
-              <h4>系统中的 Agent 长期怎么协作</h4>
+          {/*
+            折叠头与段控件必须是**兄弟**，不能嵌套：button 里再放 button
+            会被 HTML 解析器自动闭合外层，整棵树被拆散（交接文档 7.1）。
+            设计稿为此专门有一个 `.flow-h-row` 容器。
+          */}
+          <div className="flow-h-row">
+            <button
+              type="button"
+              className="flow-h"
+              aria-expanded={showCollab}
+              onClick={() => setShowCollab(value => !value)}
+            >
+              <div>
+                <span className="lbl">Agent 协作关系</span>
+                <h4>系统中的 Agent 长期怎么协作</h4>
+              </div>
+              <span className="chev sp" aria-hidden="true">▾</span>
+            </button>
+            {/*
+              关系图 / 列表两个视图（设计稿的 `#acSeg`）。它在折叠头**同一行
+              的右端**、折叠头外面——放进 fbody 里的话收起就看不见了。
+
+              两者看的是同一批 Agent，回答的问题不同：关系图看「谁和谁在
+              一条泳道上」，列表看「槽位与 Prompt 版本这些逐项字段」。
+              选中态两个视图**共用** `selectedId`。
+            */}
+            <div className="seg" role="group" aria-label="协作视图">
+              <button
+                type="button"
+                className={collabView === 'graph' ? 'on' : ''}
+                aria-pressed={collabView === 'graph'}
+                onClick={() => setCollabView('graph')}
+              >关系图</button>
+              <button
+                type="button"
+                className={collabView === 'list' ? 'on' : ''}
+                aria-pressed={collabView === 'list'}
+                onClick={() => setCollabView('list')}
+              >列表</button>
             </div>
-            <span className="chev sp" aria-hidden="true">{showCollab ? '▾' : '▸'}</span>
-          </button>
-          {showCollab && <div className="fbody">
-            <div className="ac-lanes">
-              {groups.map(group => <div className="ac-lane" key={group.name}>
-                <span className="ac-lane-label">{GROUP_LABEL[group.name] ?? group.name}</span>
-                <div className="ac-lane-items">
-                  {group.items.map(agent => <button
+          </div>
+
+          <div className="fbody">
+            {collabView === 'graph' && <div style={{ padding: '0 12px 12px' }}>
+              <div className="lanes">
+                {LANES.map(([label, belongs]) => {
+                  const items = agents.filter(belongs);
+                  /* 空道不画：一条只有标签的空泳道看起来像渲染坏了。 */
+                  if (items.length === 0) return null;
+                  return <div className="lane" key={label}>
+                    <span className="lane-lbl">{label}</span>
+                    <div className="lane-nodes">
+                      {items.map(agent => {
+                        const state = stateOf(agent, ranAgents, currentNode);
+                        return <button
+                          key={agent.agent_id}
+                          type="button"
+                          className={`node${agent.agent_id === selectedId ? ' on' : ''}`}
+                          onClick={() => setSelectedId(agent.agent_id)}
+                        >
+                          <b>
+                            <span className="emo" aria-hidden="true">
+                              {GROUP_EMOJI[agent.agent_group] ?? '◇'}
+                            </span>
+                            {agent.agent_name}
+                          </b>
+                          <i>{agent.agent_id}</i>
+                          <em>
+                            <i className={`dot ${state}`} aria-hidden="true" />
+                            <span className={`st-txt ${state}`}>{STATE_LABEL[state]}</span>
+                          </em>
+                        </button>;
+                      })}
+                    </div>
+                  </div>;
+                })}
+              </div>
+              {/*
+                图例（设计稿 `.legend`）。四态，不含 wait——见 `stateOf`：
+                等待态没有数据源，图例里列一个界面上永远不出现的颜色
+                只会让人以为哪里坏了。
+              */}
+              <div className="legend">
+                <span><i className="dot run" aria-hidden="true" />运行中</span>
+                <span><i className="dot" aria-hidden="true" />已完成</span>
+                <span><i className="dot off" aria-hidden="true" />降级 / 停用</span>
+                <span><i className="dot err" aria-hidden="true" />阻断（槽位未绑定）</span>
+              </div>
+            </div>}
+
+            {/*
+              列表视图（设计稿 `#acList`）。五列与稿一致：
+              Agent / 组 / 状态 / 能力槽位 / Prompt 版本。
+
+              用 `<table>` 而不是稿里的 div：这是五列的表格数据，屏幕阅读器
+              需要列头关联（规格要求无障碍合规）。视觉靠稿的 `.ag-th` /
+              `.ag-tr` 类——它们本身就是 `display:grid`，套在 table 元素上
+              一样生效（grid 会覆盖 table 的默认 display）。
+            */}
+            {collabView === 'list' && <table
+              className="ag-list"
+              aria-label="Agent 列表"
+              style={{ padding: '0 12px 12px' }}
+            >
+              <thead>
+                <tr className="ag-th">
+                  <th scope="col">Agent</th>
+                  <th scope="col">组</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">能力槽位</th>
+                  <th scope="col">Prompt 版本</th>
+                </tr>
+              </thead>
+              <tbody>
+                {agents.map(agent => {
+                  const state = stateOf(agent, ranAgents, currentNode);
+                  return <tr
                     key={agent.agent_id}
-                    type="button"
-                    className={`ac-node${agent.resolution === null ? ' is-blocked' : ''}${
-                      agent.agent_id === selectedId ? ' on' : ''}`}
-                    onClick={() => setSelectedId(agent.agent_id)}
+                    className={`ag-tr${agent.agent_id === selectedId ? ' on' : ''}`}
                   >
-                    <b>{agent.agent_name}</b>
-                    <code>{agent.agent_id}</code>
-                    <span className="ac-node-state">
-                      <span
-                        className={`dot ${agent.resolution === null ? 'dot-error' : 'dot-ready'}`}
-                        aria-hidden="true"
-                      />
-                      {agent.resolution === null ? '阻断' : '就绪'}
-                    </span>
-                  </button>)}
-                </div>
-              </div>)}
-            </div>
-            <div className="ac-legend">
-              <span><span className="dot dot-ready" aria-hidden="true" />就绪</span>
-              <span><span className="dot dot-error" aria-hidden="true" />阻断（槽位未绑定）</span>
-            </div>
-          </div>}
+                    <th scope="row" className="nm">
+                      <i className="emo" aria-hidden="true">
+                        {GROUP_EMOJI[agent.agent_group] ?? '◇'}
+                      </i>
+                      <button
+                        type="button"
+                        aria-pressed={agent.agent_id === selectedId}
+                        onClick={() => setSelectedId(agent.agent_id)}
+                      >
+                        {agent.agent_name}
+                      </button>
+                    </th>
+                    <td>{GROUP_LABEL[agent.agent_group] ?? agent.agent_group}</td>
+                    <td>
+                      <i className={`dot ${state}`} aria-hidden="true" />
+                      <span className={`st-txt ${state}`}>{STATE_LABEL[state]}</span>
+                    </td>
+                    {/*
+                      槽位与 Prompt 版本用 mono：它们是标识符，等宽下逐字符
+                      对比才看得出差异（稿里也是 .mono）。
+                    */}
+                    <td className="mono">{agent.capability_slot}</td>
+                    <td className="mono">{promptVersions?.[agent.agent_id] ?? '—'}</td>
+                  </tr>;
+                })}
+              </tbody>
+            </table>}
+          </div>
         </div>
-        <p className="hint">
+        <p className="hint" style={{ marginTop: 8 }}>
           与「当前工作流」是两件事：这里是长期协作结构，上面是本次任务的执行进度。
           组之间不直接互调，产出经 LangGraph 的 state 传递；写入 Canon 必须经
-          用户确认（最高原则 11、12）。
+          用户确认（最高原则 11、12）。两个区域可以同时展开或分别收起。
         </p>
       </section>
-
-    {/* 分组清单 */}
-    {groups.map(group => {
-      const open = expandedGroups.has(group.name);
-      return <section className="ac-group" key={group.name}>
-        <button
-          type="button"
-          className="ac-group-h"
-          aria-expanded={open}
-          onClick={() => setExpandedGroups(current => {
-            const next = new Set(current);
-            if (next.has(group.name)) next.delete(group.name); else next.add(group.name);
-            return next;
-          })}
-        >
-          <span className="ac-group-name">{GROUP_LABEL[group.name] ?? group.name}</span>
-          <code className="ac-group-key">{group.name}</code>
-          <span className="ac-group-count">{group.items.length} 个</span>
-          <span className="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
-        </button>
-
-        {open && <div className="ac-rows">
-          {group.items.map(agent => <AgentRow
-            key={agent.agent_id}
-            agent={agent}
-            selected={agent.agent_id === selectedId}
-            onSelect={() => setSelectedId(agent.agent_id)}
-          />)}
-        </div>}
-      </section>;
-    })}
     </div>
 
     {/*
-      右栏：选中那一个的详情（设计稿 `.ov-aside`）。
+      右栏：选中那一个的详情（设计稿 `.ov-side`）。
       没选时不留空白，说明它是干什么用的——空白会被当成加载没完成。
     */}
     <aside className="ov-side" aria-label="Agent 详情">
@@ -381,18 +654,14 @@ export function AgentCenter({
           />
         : <AgentDetail
             agent={selected}
+            state={stateOf(selected, ranAgents, currentNode)}
+            promptVersion={promptVersions?.[selected.agent_id] ?? null}
+            aiStyleSlotBound={aiStyleSlotBound}
+            showPermissions={showPermissions}
+            onTogglePermissions={() => setShowPermissions(value => !value)}
             onOpenPrompts={onOpenPrompts}
             onOpenSettings={onOpenSettings}
           />}
-
-      {/*
-        「这一页只读」原先是中栏顶部一大段说明，占掉第一屏。设计稿没有这段，
-        它属于「用到时才需要知道」——所以收到右栏底部，靠近真正的动作按钮。
-      */}
-      <p className="ac-scope">
-        <b>这一页只读。</b>建 / 删 Agent 与权限编辑不在这里——权限规则还没有
-        对应的库表，做成可编辑会出现「改完存不进去」。
-      </p>
     </aside>
 
     {/* 底部状态条（设计稿 `.ov-status`）：总数与阻断数常驻。 */}
@@ -403,10 +672,10 @@ export function AgentCenter({
         两个数字都叫「共 N 个」会让人以为 Agent 变少了。
       */}
       <span>共 {agents.length} 个 Agent · {groups.length} 组</span>
-      <span className="ov-status-spacer" />
+      <span className="sp" />
       {blockedTotal > 0
         ? <span className="ac-summary-warn">
-            <span className="dot dot-error" aria-hidden="true" />
+            <i className="dot err" aria-hidden="true" />
             {blockedTotal} 个解析不出模型，相关功能会被阻断
           </span>
         : <span>全部已解析出模型</span>}
@@ -415,137 +684,234 @@ export function AgentCenter({
   </MkScope>;
 }
 
-/** 右栏详情。与中栏的行不同：这里逐项展开，不做压缩。 */
-function AgentDetail({ agent, onOpenPrompts, onOpenSettings }: {
+/**
+ * 右栏详情（设计稿 `#acDetail` 的 `.dhead` + 多个 `.dgrp` + `.dfoot`）。
+ *
+ * ## 稿有九个分组，这里只做有数据源的那些
+ *
+ * 稿的「当前任务」「职责」「输入」「运行日志」四个分组，数据来自它自己
+ * 那份演示数组的 `task` / `duty` / `inputs` 字段。**库里没有这三列**
+ * （`agents` 表见 001_initial_schema.sql：只有 id / 名字 / 组 / 槽位 /
+ * 输入输出要求 / prompt_version / 上限与重试那些）。所以：
+ *
+ * - 「职责」「输入」「运行日志」不做——编一段职责描述出来，用户会拿它
+ *   当规格读，而它是我写的。
+ * - 「当前任务」只在这个 Agent 真在跑（或本次任务里跑过）时出现，内容是
+ *   调用记录里确实有的：状态与耗时。
+ *
+ * 其余五个分组（当前模型 / 能力槽位 / Prompt / 权限 / 底部动作）数据齐全，
+ * 按稿的结构做。
+ */
+function AgentDetail({
+  agent, state, promptVersion, aiStyleSlotBound,
+  showPermissions, onTogglePermissions, onOpenPrompts, onOpenSettings,
+}: {
   agent: AgentModelStatus;
+  state: AgentState;
+  promptVersion: string | null;
+  aiStyleSlotBound: boolean;
+  showPermissions: boolean;
+  onTogglePermissions: () => void;
   onOpenPrompts?: (() => void) | undefined;
   onOpenSettings?: (() => void) | undefined;
 }) {
   const blocked = agent.resolution === null;
-  return <div className="ag-detail">
-    <header className="ag-detail-h">
-      <h3>{agent.agent_name}</h3>
-      <code>{agent.agent_id}</code>
-      <span className={`tag ${blocked ? 'tag-down' : 'tag-accent'}`}>
-        {blocked ? '解析不出模型' : '可运行'}
-      </span>
-    </header>
+  const optional = isOptionalSlot(agent.capability_slot);
+  /*
+   * AI 味检测的三层状态（规格 3.1）走这一支。
+   *
+   * 上一版把它做成中栏顶部一张常驻大卡，占掉第一屏——而它只跟三十个
+   * Agent 里的一个有关。设计稿把它放在**右栏详情的「当前模型」分组里**，
+   * 选中 ai_style_detector 时才出现，这是对的：它是那个 Agent 的属性。
+   */
+  const isAiStyle = agent.agent_id === 'ai_style_detector';
 
-    <dl className="ag-detail-list">
-      <div>
-        <dt>能力槽位</dt>
-        <dd>{SLOT_LABELS[agent.capability_slot] ?? agent.capability_slot}
-          <code>{agent.capability_slot}</code>
-        </dd>
+  return <>
+    {/* 头部（设计稿 `.dhead`）：图标方块 + 名字 + mono id + 状态点。 */}
+    <div className="dhead">
+      <div className="dico" aria-hidden="true">{GROUP_EMOJI[agent.agent_group] ?? '◇'}</div>
+      <div className="who">
+        <h2>{agent.agent_name}</h2>
+        <p>{agent.agent_id}</p>
+        <div className="st">
+          <i className={`dot ${state}`} aria-hidden="true" />
+          <span className={`st-txt ${state}`}>{STATE_LABEL[state]}</span>
+        </div>
       </div>
-      <div>
-        <dt>当前模型</dt>
-        <dd>{agent.resolution === null
-          ? <span className="ac-blocked-text">未解析出模型，这个 Agent 会被阻断</span>
-          : <b>{agent.resolution.resolved_model.model_name}</b>}</dd>
-      </div>
-      {agent.resolution !== null && <div>
-        <dt>来源</dt>
-        {/* 三级解析：运行时覆盖 > Agent 绑定 > 能力槽位。来源不同，改的地方也不同。 */}
-        <dd>{RESOLVED_BY_LABEL[agent.resolution.resolved_by] ?? agent.resolution.resolved_by}</dd>
-      </div>}
-      <div>
-        <dt>输入输出要求</dt>
-        <dd>
-          {agent.requires_structured_output ? '需结构化输出' : '不要求结构化输出'}
-          {' · '}
-          {agent.requires_streaming ? '需流式' : '不要求流式'}
-        </dd>
-      </div>
-      {agent.error !== null && <div>
-        <dt>错误</dt>
-        <dd className="ac-blocked-text">{agent.error}</dd>
-      </div>}
-    </dl>
-
-    <div className="actions">
-      {onOpenPrompts !== undefined
-        && <button type="button" className="btn-sm" onClick={onOpenPrompts}>改 Prompt</button>}
-      {onOpenSettings !== undefined
-        && <button type="button" className="btn-sm" onClick={onOpenSettings}>改模型绑定</button>}
-    </div>
-    <p className="hint">
-      单独运行某个 Agent 暂不可用：后端没有对应端点，做成按钮点了只会失败。
-    </p>
-  </div>;
-}
-
-/**
- * 一个可折叠区。
- *
- * 折叠头与内容是兄弟节点而非嵌套（交接文档 7.1：button 套 button 会让
- * HTML 解析器自动闭合外层，症状是「点了没反应」而源码标签是配平的）。
- */
-function AgentRow({ agent, selected, onSelect }: {
-  agent: AgentModelStatus;
-  selected: boolean;
-  /** 点行＝在右栏看它的详情。动作按钮在那边，这里不重复。 */
-  onSelect: () => void;
-}) {
-  return <article
-    className={`ac-row${agent.resolution === null ? ' is-blocked' : ''}${
-      selected ? ' on' : ''}`}
-    role="button"
-    tabIndex={0}
-    onClick={onSelect}
-    onKeyDown={event => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(); }
-    }}
-  >
-    <div className="ac-row-main">
-      <span className="ac-row-name">{agent.agent_name}</span>
-      <code className="ac-row-key">{agent.agent_id}</code>
-      <span className="tag">{SLOT_LABELS[agent.capability_slot] ?? agent.capability_slot}</span>
-      {/* 输入输出要求：结构化与流式决定这个 Agent 能用哪些模型。 */}
-      {agent.requires_structured_output && <span className="tag">需结构化输出</span>}
-      {agent.requires_streaming && <span className="tag">需流式</span>}
+      {/*
+        稿的右上角有一个「…」更多菜单。这里不做：那个菜单里稿没画内容，
+        而这一页能做的动作（改 Prompt / 配置模型）已经在底部动作栏里。
+        一个点开是空的菜单比没有菜单更糟。
+      */}
     </div>
 
-    <p className="ac-row-model">
-      {agent.resolution === null
-        ? <span className="ac-row-blocked">
-            解析不出可用模型，这个 Agent 的相关功能会被阻断，不会回退到任何内置模型。
-            {agent.error !== null && ` 原因：${agent.error}`}
+    {/* 当前模型（只读）。这一页最常被问的就是它。 */}
+    <div className="dgrp">
+      <div className="dgrp-h">当前模型（只读）</div>
+      <div className="dgrp-b">
+        {isAiStyle
+          ? <AiStyleLayers bound={aiStyleSlotBound} />
+          : blocked
+            ? <>
+                <p className="note red" style={{ margin: 0 }}>
+                  {agent.error ?? `能力槽位 ${agent.capability_slot} 未绑定模型，无法解析。`}
+                </p>
+                <div className="kv" style={{ marginTop: 7 }}>
+                  <span>影响</span>
+                  {/*
+                    可选槽位未绑定是**降级**，必需槽位未绑定才是停用。
+                    两者用同一句「已停用」会让用户去排查一个不存在的故障。
+                  */}
+                  <strong className={optional ? 'st-txt off' : 'st-txt err'}>
+                    {optional ? '降级运行，不影响其余功能' : '该 Agent 的相关功能被阻断'}
+                  </strong>
+                </div>
+                {!optional && <p className="dnote">
+                  <Icon name="warn" small />
+                  不会回退到任何内置模型——系统不预置模型（规格第 3 章）。
+                </p>}
+              </>
+            : <>
+                {/* wire_model_id 才是真正发给上游的那一串。 */}
+                <div className="kv">
+                  <span>生效模型</span>
+                  <strong className="mono">{agent.resolution!.resolved_model.wire_model_id}</strong>
+                </div>
+                <div className="kv">
+                  <span>来源</span>
+                  <strong>{RESOLVED_BY_LABEL[agent.resolution!.resolved_by]
+                    ?? agent.resolution!.resolved_by}</strong>
+                </div>
+                <div className="kv">
+                  <span>上下文窗口</span>
+                  <strong className="mono">
+                    {agent.resolution!.resolved_model.context_window.toLocaleString('zh-CN')}
+                  </strong>
+                </div>
+              </>}
+        <p className="dnote">
+          <Icon name="settings" small />模型由模型配置统一管理
+        </p>
+        {onOpenSettings !== undefined && <button
+          type="button"
+          className="btn small"
+          style={{ width: '100%', marginTop: 9 }}
+          onClick={onOpenSettings}
+        >查看模型路由 <Icon name="arrow" small /></button>}
+      </div>
+    </div>
+
+    {/* 能力槽位。三行都有真实数据：槽位名、中文名、是否可留空。 */}
+    <div className="dgrp">
+      <div className="dgrp-h">能力槽位</div>
+      <div className="dgrp-b">
+        <div className="kv">
+          <span>槽位</span>
+          <strong className="mono" style={{ fontSize: 10 }}>{agent.capability_slot}</strong>
+        </div>
+        <div className="kv">
+          <span>中文名</span>
+          <strong>{SLOT_LABELS[agent.capability_slot] ?? agent.capability_slot}</strong>
+        </div>
+        <div className="kv">
+          <span>是否可留空</span>
+          <strong>{optional ? '可留空（降级运行）' : '必需'}</strong>
+        </div>
+      </div>
+    </div>
+
+    {/* 输入输出要求。决定这个 Agent 能用哪些模型，所以紧跟槽位。 */}
+    <div className="dgrp">
+      <div className="dgrp-h">输入输出要求</div>
+      <div className="dgrp-b">
+        <div className="chips">
+          <span className="chip">
+            {agent.requires_structured_output ? '需结构化输出' : '不要求结构化输出'}
           </span>
-        : <>
-            {/* wire_model_id 才是真正发给上游的那一串。 */}
-            当前模型 <b>{agent.resolution.resolved_model.wire_model_id}</b>
-            <span className="ac-row-by">
-              {RESOLVED_BY_LABEL[agent.resolution.resolved_by] ?? agent.resolution.resolved_by}
-            </span>
-            {/*
-              上下文窗口有数据源（`ResolvedModel.context_window`），显示它。
+          <span className="chip">{agent.requires_streaming ? '需流式' : '不要求流式'}</span>
+        </div>
+        <p className="dnote">
+          <Icon name="shield" small />只读外部组装好的 ContextPacket，不直连数据库
+        </p>
+      </div>
+    </div>
 
-              温度与 top_p 刻意不显示：它们存在 `agents` 表里，但**没有 API 出口**
-              （`ResolvedModel` 里没有这两个字段）。编一个数字出来是交接文档 3.3
-              明令禁止的。要显示就得先给后端加字段，那属于改契约。
-            */}
-            <span className="ac-row-temp">
-              上下文 {agent.resolution.resolved_model.context_window.toLocaleString('zh-CN')}
-            </span>
-          </>}
-    </p>
+    {/* Prompt。版本号来自 `GET /api/prompts`，读不到显示「—」。 */}
+    <div className="dgrp">
+      <div className="dgrp-h">Prompt</div>
+      <div className="dgrp-b">
+        <div className="kv">
+          <span>版本</span>
+          <strong className="mono">{promptVersion ?? '—'}</strong>
+        </div>
+        {onOpenPrompts !== undefined && <button
+          type="button"
+          className="btn small"
+          style={{ width: '100%', marginTop: 9 }}
+          onClick={onOpenPrompts}
+        >改 Prompt</button>}
+        <p className="dnote">
+          <Icon name="warn" small />改 Prompt 影响所有后续章节，会记录版本
+        </p>
+      </div>
+    </div>
 
     {/*
-      这里**不再重复动作按钮**。设计稿把「改 Prompt / 改模型绑定」放在右侧
-      详情栏里，对选中的那一个出现一次；平铺在 30 行上就是同一组按钮重复
-      三十遍，屏幕被按钮塞满，而真正要读的信息（谁被阻断了）反而看不见。
+      权限（只读），默认收起。
+      这里就是原先那个「这一页只读」方框的去处——稿把它收在这个分组的
+      一行 hint 里。它属于「用到时才需要知道」，做成常驻方框会占掉右栏
+      顶部，而右栏顶部该给「这个 Agent 用哪个模型」。
     */}
-  </article>;
+    <div className={`dgrp${showPermissions ? '' : ' shut'}`}>
+      <button
+        type="button"
+        className="dgrp-h"
+        aria-expanded={showPermissions}
+        onClick={onTogglePermissions}
+      >
+        权限（只读）<span className="chev" aria-hidden="true">▾</span>
+      </button>
+      <div className="dgrp-b">
+        <div className="kv"><span>可读</span><strong>外部组装的 ContextPacket</strong></div>
+        <div className="kv"><span>可写</span><strong>无 · 只输出提案</strong></div>
+        <p className="hint" style={{ marginTop: 6 }}>
+          <b>这一页只读。</b>建 / 删 Agent 与权限编辑不在这里——权限规则（规格 7.5）
+          还没有对应的库表，做成可编辑会出现「改完存不进去」。
+        </p>
+      </div>
+    </div>
+
+    {/* 底部动作栏（设计稿 `.dfoot`）。 */}
+    <div className="dfoot">
+      {/*
+        「单独运行」置灰并写明缺什么，而不是留一个点了会失败的按钮：
+        后端没有「运行单个 Agent」的端点。disabled 加 title，读屏也读得到。
+      */}
+      <button
+        type="button"
+        className="btn small primary"
+        disabled
+        title="单独运行某个 Agent 暂不可用：后端没有对应端点，做成按钮点了只会失败。"
+      >单独运行</button>
+      {onOpenSettings !== undefined && <button
+        type="button"
+        className="btn small"
+        onClick={onOpenSettings}
+      >配置模型</button>}
+    </div>
+    <p className="hint" style={{ padding: '0 14px 12px' }}>
+      单独运行某个 Agent 暂不可用：后端没有对应端点，做成按钮点了只会失败。
+    </p>
+  </>;
 }
 
 /**
- * AI 味检测的三层状态（交接文档阶段 8）。
+ * AI 味检测的三层状态（交接文档阶段 8，规格 3.1）。
  *
  * ## 为什么必须显示三层而不是一个开关
  *
- * `ai_style_detection` 是**可选槽位**（规格 3.1）。未绑定时检测降级为
- * 规则层加统计层，仍然在工作——只是少了模型层。
+ * `ai_style_detection` 是**可选槽位**。未绑定时检测降级为规则层加统计层，
+ * 仍然在工作——只是少了模型层。
  *
  * 显示成「AI 味检测：不可用」是错的：用户会以为这个功能完全没跑，
  * 于是不再相信它给出的任何结论。而实际上规则层与统计层的结论是有效的。
@@ -553,54 +919,35 @@ function AgentRow({ agent, selected, onSelect }: {
  * ## 用黄色而非红色
  *
  * 这不是坏了，是降级。红色会让用户去排查一个不存在的故障。
+ *
+ * 结构按设计稿 `renderDetail` 里的那一支：三行 `.kv` + 一条 `.note.warn`。
  */
-function AiStyleLayers({ bound, onOpenSettings }: {
-  bound: boolean;
-  onOpenSettings?: (() => void) | undefined;
-}) {
-  const layers = [
-    {
-      name: '模型层',
-      ok: bound,
-      note: bound
-        ? '已绑定，用模型判断 AI 味'
-        : '未绑定 —— 这一层不启用',
-    },
-    {
-      name: '规则层',
-      ok: true,
-      note: '固定规则匹配，不依赖模型',
-    },
-    {
-      name: '统计层',
-      ok: true,
-      note: '与文风档案的统计基线比对；没有档案时这一层显示为跳过',
-    },
-  ];
-
-  return <section className={`ac-aistyle${bound ? '' : ' is-degraded'}`}>
-    <div className="ac-aistyle-h">
-      <h4>AI 味检测</h4>
-      <span className="ac-aistyle-mode">
-        当前模式：{bound ? '模型 + 规则 + 统计检测' : '规则 + 统计检测'}
-      </span>
+function AiStyleLayers({ bound }: { bound: boolean }) {
+  return <div className="ac-aistyle">
+    {/* 符号加颜色双编码：灰度下也要看得出哪一层没启用。 */}
+    <div className="kv">
+      <span>模型层</span>
+      <strong className={bound ? 'st-txt done' : 'st-txt wait'}>
+        {bound ? '✓ 已绑定' : '⚠ 未绑定'}
+      </strong>
     </div>
-    <ul className="ac-layers">
-      {layers.map(layer => <li key={layer.name} className={layer.ok ? 'is-on' : 'is-off'}>
-        {/* 符号加颜色双编码：灰度下也要看得出哪一层没启用。 */}
-        <span className="ac-layer-mark" aria-hidden="true">{layer.ok ? '✓' : '⚠'}</span>
-        <span className="ac-layer-name">{layer.name}</span>
-        <span className="ac-layer-note">{layer.note}</span>
-      </li>)}
-    </ul>
-    {!bound && <p className="ac-aistyle-note">
-      这是<b>降级运行</b>，不是故障：规则层与统计层的结论仍然有效。
-      绑定模型层之后检测会更准，但不绑也能用。
-      {onOpenSettings !== undefined && <button
-        type="button"
-        className="btn-sm"
-        onClick={onOpenSettings}
-      >去绑定 AI 味检测槽位</button>}
-    </p>}
-  </section>;
+    <div className="kv">
+      <span>规则层</span>
+      <strong className="st-txt done">✓ 可用</strong>
+    </div>
+    <div className="kv">
+      <span>统计层</span>
+      <strong className="st-txt done">✓ 可用</strong>
+    </div>
+    {bound
+      ? <p className="note" style={{ marginTop: 9 }}>
+          当前模式：<b>模型 + 规则 + 统计检测</b>。三层齐全。
+        </p>
+      : <p className="note warn" style={{ marginTop: 9 }}>
+          当前模式：<b>规则 + 统计检测</b>。这是<b>降级运行</b>，不是故障：
+          规则层与统计层的结论仍然有效。绑定 ai_style_detection 槽位后三层齐全。
+        </p>}
+  </div>;
 }
+
+

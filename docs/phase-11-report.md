@@ -2806,3 +2806,567 @@ sidecar 未重建：本次修复只动前端，输入未变，重建只会浪费
 
 **最小下一步**：用户对第 17 节的产物给出明确的「装」→ 执行 K3 三十六项逐条验收
 → 回填第 13 节。
+
+## 19. 后续批次（2026-08-30）：三件遗留 + 两个实测挖出的缺陷
+
+本节只追加，不改上面任何历史结论。第 18 节关于阶段 K 的结论不受影响。
+
+### 19.1 三件遗留的处置
+
+**1）裸 sqlite 连接那批 ResourceWarning —— 已归因，无需修。**
+
+全部来自 crewai 自身的 `kickoff_task_outputs_storage.py:174`：
+
+```python
+with sqlite3.connect(self.db_path, timeout=30) as conn:
+```
+
+`sqlite3.Connection` 的上下文管理器只提交或回滚事务，**不关连接**。与本项目在
+`services/memory_service.py` 修掉的是同一个错（那处已用 `contextlib.closing` 修复）。
+
+归因方法：把 `sqlite3.connect` 的 factory 换成子类记 close 标记，`weakref.finalize`
+在**回收那一刻**回看，回溯记在**创建处**。必须记创建处——警告自报的位置是 GC 发生点
+（`typing.py` / `_weakrefset.py`），按文件归因完全是误导，实测单跑被点名的文件是零警告。
+`sqlite3.Connection` 是不可变 C 类型，不能直接给实例赋 `close`，只能走子类。
+
+诊断插件先用一个故意泄漏的用例证明「抓得到」才采信它的「无」。上一版插件把
+「已被 GC」当作「不算泄漏」跳过，恰好跳掉了要找的那一类，报出的「无泄漏」与
+219 条警告自相矛盾——是判定口径错，不是没有泄漏。
+
+**关键结论：会话末没有任何连接仍活着且未 close。** 这些是「开了没关、随后被 GC」，
+不攥句柄，不会造成 Windows 上删不掉目录那类真故障。属第三方 vendor 代码，不改。
+
+**2）`main.py` 接线守卫 —— 已补，并验证会咬人。**
+
+新增 `backend/tests/test_app_wiring.py`（20 条）。针对本项目反复出现的一种缺陷：
+**接缝留好了，但没人插进去**——功能在界面上存在、点了也「成功」，只是什么都没发生。
+已知三次：AI 坞操作卡按钮、提交后闭环第 9 项近纲滚动更新、第 1 项章节摘要。
+这类缺陷和「用户还没配模型」在界面上长得一模一样。
+
+变异验证：删掉 `main.py` 里 `generation_readiness_gate=resolver,` 一行后，
+`test_chapters_api.py` 22 条全过（生成静悄悄失去闸门），只有新守卫变红。
+
+**3）测试并行化 —— 不做，且不是「暂缓」。**
+
+`CLAUDE.md` 在技术层面禁止：测试共用 D 盘临时目录与 mock transport 状态，并发会
+互相污染；xdist 也未安装。这是项目自身的设计决定，不是待办。要并行须先拆共享状态，
+属重构范畴。
+
+### 19.2 实测挖出并修掉的缺陷（均为「不报错、只是悄悄变坏」类）
+
+**A）CrewAI 往 C 盘写库 —— 违反规格 25.2 规则 6。**
+
+不设 `CREWAI_STORAGE_DIR` 时 crewai 走 `appdirs.user_data_dir(Path.cwd().name,
+"CrewAI")`（`crewai_core/paths.py:16-26`），Windows 上落到
+`%LOCALAPPDATA%\CrewAI\<当前工作目录名>\latest_kickoff_task_outputs.db`。
+
+实测确认：`C:\Users\...\AppData\Local\CrewAI\` 下有三份库，其中 `backend\` 那份的
+时间戳正是当次 pytest 全量跑的时间。目录名取自 cwd，所以同一项目在不同工作目录下
+会散成好几份。
+
+该变量名叫 STORAGE_DIR，但被当作 **app name** 传给 appdirs；给绝对路径时 Windows 的
+join 会整段顶掉前缀，等价于直接指定目录（已实测）。
+
+已在三处入口拨到 D 盘：`main.py`、`web_main.py`、`tests/conftest.py`。守卫
+`backend/tests/test_crewai_storage_dir.py`（12 条）。
+
+修复过程中一度引入同类缺陷并坐实：`main.py` 顶部原先**直接赋值**，于是测试里任何
+`import main` 都把 conftest 设好的 `.tmp` 路径盖成真实数据目录，全量跑真的往
+`D:\Novel-OS-Desktop-Data\crewai\` 写了文件。改为识别外部显式设置后不动
+（`CREWAI_STORAGE_DIR_IS_EXTERNAL`），另加 3 条测试钉住。验证靠时间戳比对，不靠读代码。
+
+**B）`ChromaVectorIndex.close()` 不可靠地释放 `chroma.sqlite3` 句柄。**
+
+从一次偶发 `PermissionError: [WinError 32]` 挖出：`_system.stop()` 只丢引用，底层
+`sqlite3.Connection` 被引用环持着，要等**循环 GC** 才终结，句柄在那之前一直占着。
+修复是在 `close()` 末尾强制 `gc.collect()`。
+
+实测 30 次冷循环：不加 GC 时「只 delete 不存在 id」路径 20/30 成功、有 upsert 的
+29/30；加了都是 30/30。
+
+**这不是测试抖动。** `delete_index_directory` 服务的是「重建索引」与「还原点恢复」
+（规格 24.3 第 11 项），漏在生产里的表现是用户点重建偶发「另一个程序正在使用此文件」，
+而且重试往往又好了——这类最难查。
+
+守卫改了两版才对。行为断言在进程内**原理上钉不住**，三条路都试过：
+
+1. 循环 N 轮开-关-删——循环自身的分配 churn 触发分代 GC，把引用环收掉了。
+   让断言变灵敏的手段同时消除了缺陷。移除修复后 10 轮全绿。
+2. `gc.disable()` 后再循环——同样全绿，pytest 已跑过的 GC 就够。
+3. 数 `gc.get_objects()` 里活着的 `sqlite3.Connection`——恒为 0，它是不支持 GC
+   协议的 C 类型，根本不在那个列表里。
+
+冷子进程能复现（8 次里 2 次 HELD），但漏检率 10% 且每轮都要重新 import chromadb。
+一个偶尔假绿的守卫正是本项目要避免的东西。最终用 AST 结构守卫钉实现，与
+`test_architecture_guards.py` 同一套路。
+
+### 19.3 规格缺口（不是缺陷，需规格层面决定）
+
+提交后闭环第 8 项 `health_report` 与第 10 项 `author_preference` 目前是**确定性快照**，
+并诚实标记 `is_model_generated=False`。原因是没有承载表，而新增迁移 013 被交接约束
+禁止。两项功能可用，但不具备模型生成能力。要做成真正的模型产出，需要先在规格层面
+决定表结构并解禁迁移。
+
+### 19.4 本批测试基线
+
+| 范围 | 结果 |
+|---|---|
+| 后端 pytest（串行，全量） | 3259 passed / 6 skipped / 0 failed |
+| 前端 vitest（全量） | 1293 passed / 85 files |
+| 前端 `tsc --noEmit` | 干净，退出 0 |
+
+落盘位置核验（时间戳比对，证明全量只写 `.tmp`）：
+
+- `D:\Novel-OS-Desktop-Data\crewai\` —— 停在修复前的 14:03:53，全量未再写入
+- `C:\Users\...\AppData\Local\CrewAI\backend\` —— 停在修复前的 13:47:18
+- `D:\Novel-OS-Desktop\.tmp\crewai-test\` —— 14:43:23，本次全量写的就是这里
+
+### 19.5 清理
+
+删除两个 2026-08-22 遗留的一次性探针 `backend/.tmp_probe.py` 与
+`backend/.tmp_probe2.py`（本就被 `.gitignore` 的 `.tmp_*` 忽略，不在版本库内）。
+删除原因是它们会碰生产库：`.tmp_probe2.py` 只读连接 `novel_os.db`；
+`.tmp_probe.py` 更进一步，`RuntimePaths.resolve("D:/Novel-OS-Desktop-Data")` 之后
+往真实库建项目、卷、章节。交接约束明文禁止访问该库。
+
+本批诊断用的临时插件（`tmp_leakcheck.py`、三个 `.tmp_chroma_race*.py`）均已删除。
+
+
+---
+
+## 20. 对话不智能的根因与修复（2026-08-30，第 31 个 Agent）
+
+用户反馈：「为什么对话这么不智能，我不是配了个模型吗？对话和创作都别这么死板行不行？」
+截图里连续两轮不同的问题（「在不」「你是什么模型？」）得到了完全相同的一句
+「收到，我在听。」。
+
+### 20.1 根因：槽位职责与 Agent 名册之间的缺口
+
+模型确实在被调用，但**只用于分类**。
+
+规格 3.1 第 152 行给 `conversation_reasoning` 槽位定的职责是四项：
+「对话、问设定、剧情讨论、自然语言控制」。而规格第 27 章的名册里绑到这个槽位的
+只有 `intent_dispatcher` 一个，它的输出契约 `IntentResult` 是分类结果 ——
+里面没有任何字段能放一段回复。
+
+于是四项里只有「自然语言控制」真正落地。其余三项的回复退化成
+`chat_service.py` 里的固定字符串：
+
+| 意图 | 修复前的回复来源 |
+|---|---|
+| `casual_chat` | 写死的 `{"summary": "收到，我在听。"}`（原 291 行） |
+| `ask_setting` | 关键词匹配 Lorebook，再套模板句 |
+| `query_character` 等四类 | 「当前共有 N 个角色：……」模板 |
+| `brainstorm_plot` | 「要围绕这个话题生成几个剧情方向吗？」+ 一张卡 |
+
+这不是观感问题。**同一类意图永远得到同一句话**，与用户输入无关，也与他配的
+模型无关 —— 那条路径上根本没有模型参与。
+
+需要澄清一点：审校、润色、重写那几个「先给卡、点确认再执行」的意图**不是**
+这个缺陷。规格 4.3 要求写操作必须过确认闸门，点确认后是真跑模型。创作侧
+`prose_writer` 也一直是真出正文。问题只在只读那一侧。
+
+### 20.2 顺带查出的真 bug：章节查询永远查不到
+
+`chat_service.py` 原 282 行把 `None` 当章号传给
+`query_chapter_content(project_id, chapter_number: int)`，注释写「Phase 5 传 None」。
+`None` 与任何章号都不相等，于是「第 3 章写了什么」**永远**回
+「第 None 章不存在」—— 项目里明明有那一章。
+
+修复后按两个来源定位，可靠性排序：用户话里显式写出的章号（`第\s*(\d+)\s*章`）
+优先，其次是当前打开的章节（`chapter_id` → 章号）。两者都没有时说清缺什么，
+不抛错 —— 这不是故障，是缺一个信息（规格 23.1）。
+
+### 20.3 修复方式：补第 31 个 Agent
+
+规格第 27 章末句明确允许扩充：「新增 Agent 时必须同时更新第 7 章表格和本章命名表，
+并在数据库的 Agent 注册表中插入记录。」按这条流程走完了三处。
+
+不选另外两条路的理由：
+
+- **不复用 `intent_dispatcher`。** 它 temperature 0.1、输出分类 JSON，是要稳定的
+  判断器。让同一个 Agent 既判意图又写回复，等于把「要准」和「要活」压进一个
+  temperature。
+- **不用 `ModelResolver.resolve_capability_slot()`。** 它的 docstring 把自己限定在
+  「没有 Agent 的确定性任务」（embedding 那类）。对话回复是一次 LLM 调用，必须
+  进 `agent_runs` 才能被审计。
+
+新增内容：
+
+| 文件 | 作用 |
+|---|---|
+| `backend/agents/conversation_responder.py` | Agent 本体，槽位 `conversation_reasoning` |
+| `backend/schemas/chat.py` | 输出契约 `ConversationReply` |
+| `backend/prompts/conversation_responder/{meta.yaml,v1.md}` | 提示词，temperature 0.7 |
+| `backend/database/migrations/019_conversation_responder.sql` | 注册表插入一行 |
+| `backend/services/chat_agent_factory.py` | `run_responder()` |
+
+`agent_group` 的 CHECK 只允许 `planning`/`writing`/`review`/`memory` 四值，
+所以它和 `intent_dispatcher`、`setting_structurer` 一样归 `memory`。四组规模因此
+从 `[8, 8, 7, 7]` 变成 `[8, 8, 7, 8]`。
+
+结构化输出与某些模型不兼容时 `resolver.py:344` 只告警不拦截，所以这个 Agent 解析
+得到的模型与意图分发器完全一致 —— 用户不需要额外配任何东西。
+
+### 20.4 `grounded_in`：让编造变成可检查的
+
+`ConversationReply` 三个字段：`reply`、`grounded_in`、`answered_from_data`。
+后两个不是给用户看的，是**约束**：
+
+```python
+if self.answered_from_data and not self.grounded_in:
+    raise ValueError(...)   # 声称依据数据，却列不出依据
+if not self.answered_from_data and self.grounded_in:
+    raise ValueError(...)   # 声称没依据，却列了依据
+```
+
+把这条放在类型层而不是提示词里，是因为提示词里的「不要编造」无法验证，而
+「说了依据数据就必须列出条目」可以在解析时就失败。编造这部小说里的事最坏的
+形态不是回答离谱 —— 是听起来合理，作者当成自己的设定用下去，几十章后才发现，
+届时无从追查（同 `agents/` 不许连库的那条守卫，理由一致）。
+
+### 20.5 谁决定说什么：`reply_task` 由服务层给
+
+意图已经在 `intent_dispatcher` 判过一次，不能让回复 Agent 再判一次
+（规格 7.5 单一职责）。所以服务层按意图算出 `reply_task` 交给它：
+
+- `casual_chat` → 「不要依据数据作答，也不要编造项目里的事」
+- `brainstorm_plot` → 「给出实质意见，只能引用上下文包里出现过的，不要写成正文」
+- 查询类且拿到数据 → 「答案必须来自查询结果，逐条列出依据」
+- 查询类但结果空 / 不可用 / 出错 → 「说清没拿到数据，不要编造任何内容」
+
+`_describe_query_result` 保留了，但降级为喂给模型的基线摘要（数量、名册），
+让它不至于数错自己手上的数据。**卡片仍然由查询结果直接拼装，不经模型** ——
+模型编出来的 `target_id` 会做出一张点不动的卡。
+
+### 20.6 讨论本身是只读的
+
+`brainstorm_plot` 原先只回一句「要生成几个剧情方向吗？」加一张卡。
+
+规格 4.1 把「讨论剧情走向」列为对话用途，4.2 的只读清单里讨论不需要确认；
+需要确认的是 4.3 的写操作。所以修复后**两者都要**：正文给出实质讨论，卡片留着
+（点它才触发写）。
+
+前端 `AiDock.tsx` 因此改了两处：原先 `message.cards.length === 0` 才渲染正文 ——
+那在「带卡的回复只是一句和卡标题重复的问话」时是对的，现在讨论有实质内容了，
+不改就会出现作者问「这一章的冲突怎么写」而屏幕上只有一个按钮。
+另一处是提案卡的 `body` 不再回落到 `message.content`，否则同一段话出现两次。
+
+### 20.7 两处修复都做了变异验证
+
+不只跑绿，还确认测试真的钉住了行为：
+
+| 变异 | 结果 |
+|---|---|
+| `_query_chapter_for_user` 改回传 `None` | 3 个测试转红，报错里出现字面量 `"error": "第 None 章不存在"` |
+| `AiDock.tsx` 渲染条件改回 `cards.length === 0` | 前端 `2 failed \| 16 passed` |
+
+两处随后都已还原。
+
+### 20.8 自己引入又自己查出的一个缺口
+
+`editorial_service.py` 的 `_DUTIES` 是 Agent 到职责文案的映射，新增 Agent 时漏了
+一条 —— 编辑部面板会显示一个空白职责。全量套件里
+`test_editorial_panel.py` 把它抓出来了，不是靠人工回看。
+
+这类「加了东西但忘了同步另一处」的缺陷，和 `CapabilitySlot` 新增槽位要同步改三处
+是同一形态，值得记一笔。
+
+### 20.9 测试基线变化
+
+Agent 总数 30 → 31，涉及 7 个文件的断言。**刻意区分了两种写法**：
+
+- 改成实时 `COUNT` 的（`test_resolver.py` 之一、`test_models_api.py`、
+  `test_editorial_panel.py` 的总数）：这些验的是「注册表和别处一致」。
+- 保留写死 31 的（`test_migrations.py`、`test_sidecar_database_wiring.py`、
+  `test_state_manager.py`、`test_editorial_panel.py` 的职责映射数）：这些验的是
+  「数量确实是这个」。改成 COUNT-vs-COUNT 就什么都不验了。
+
+`test_phase9_architecture_guards.py` 的 `test_no_new_historical_migration` 也要求
+显式加入 `019_conversation_responder.sql` —— 它的写死名单存在的目的就是逼这一步
+变成有意识的动作。
+
+新增测试 `backend/tests/test_conversation_responder.py`，13 个：契约 4、闲聊过模型 2、
+查询数据进提示词 2、章节定位 3、讨论不被闸门挡 2。
+
+写测试时踩了一个坑值得记：辅助类最初用 `Mock()` 造 `intent_result.intent`，
+结果 13 个里 8 个失败。原因是分发靠 `intent == IntentType.X` 比较，而 `Mock` 与
+任何枚举成员都不相等，于是每个分支都掉进 else 的「暂未实现」。改用真枚举的
+`_Intent` 类解决，坑记在类的 docstring 里。
+
+### 20.10 验证结果
+
+| 套件 | 结果 |
+|---|---|
+| 后端全量 `python -m pytest` | **3286 passed, 6 skipped**（997.66s） |
+| 后端受影响文件复跑（注释扫尾在全量启动后才改，未被它覆盖） | **300 passed**（224.97s） |
+| 前端全量 `npm test` 默认并发 | 3 files failed / 9–11 tests failed（两次跑数目不同） |
+| 前端全量 `--maxWorkers=4` | **85 files, 1295 passed**（133.13s） |
+| `tsc --noEmit` | 通过 |
+
+基线：后端 3118 → 3286，前端 1193 → 1295。
+
+### 20.11 前端全量的失败是并发过载，不是回归
+
+默认并发下失败的 11 个分布在三个文件：`writingChain.test.tsx` 6 个、
+`styleCoverage.test.ts` 4 个、`AgentCenter.test.tsx` 1 个。三个文件**单独跑全绿**
+（17/17、20/20、53/53 含 AiDock），失败用例的耗时都在 5–19 秒量级 —— 是超时，
+不是断言不成立。两次全量跑出 9 个和 11 个也说明它与用例本身无关。
+
+`--maxWorkers=4` 下 85 个文件 1295 个用例全过，**墙钟时间几乎不变**
+（133.13s vs 132.47s）—— 默认 worker 数在这台机器上把自己压住了，限并发不花钱。
+
+文件数涨到 85 之后默认并发已经不可靠。**判断前端是否回归要用 `--maxWorkers=4`**，
+默认并发的红字先当噪声，确认方式是把那个文件单独跑一遍。
+
+
+## 21. 对话流式化与两处正确性修复
+
+用户的话是「都做。把这个项目做好」，指的是上一轮我提的四项：真流式、
+把「回答/写正文」档位接通、一轮别读两遍历史、工程卫生。本节按此记录。
+
+### 21.1 原先的 SSE 是自己承认的假货
+
+`chat_router.py` 那段注释写得很直白：
+
+> Phase 5 实现：取最后一条 assistant 消息，fake 分段推送（按空格切片）。
+
+两个问题叠在一起：
+
+1. **它不是流**，是对**已经落库**的最后一条 assistant 消息的重播。
+2. **连假分段都没做到**：切法是 `content.split()`，按空白切。中文正文没有空格，
+   所以整段回复只会得到一块 —— 对本项目的语言，这个 fake 从来没生效过。
+
+更要紧的是第 1 点直接造成了审计 P0-1：前端先 `listMessages()` 拿到那条回复，
+又订阅重播把同样的内容累加一遍，于是**每条回复与每张操作卡在界面上各显示两次**，
+操作卡出现两个相同 `request_id` 的按钮 —— 点第二个会对同一个提案再执行一次。
+
+还有一件事在动手前才发现：**在此之前没有任何 Agent 调用过 `stream_complete`**。
+Provider 侧实现了、也测了，但没有调用方。`agents` 表里 6 个写作 Agent 的
+`requires_streaming: 1` 是一个没有任何代码读取的标记位。
+
+### 21.2 结构化输出与流式的冲突
+
+`ConversationReply` 的契约要校验「声称依据了项目数据就必须列出依据」，
+那需要**完整** JSON；而流式的意义正是不等完整结果。这是真冲突，不是实现难点。
+
+折中：流式期间只把 `reply` 字段的内容推出去，同时把原始文本全部攒下来，
+流结束后再解析、再校验。于是用户看到的字来自模型的真实增量，契约仍然被验。
+
+从没写完的 JSON 里增量取一个字段，落成 `agents/reply_stream.py` 的
+`ReplyTextExtractor`。它比看起来难，边界都在「转义序列被切在两块之间」：
+
+- `\` 是最后一个字符时必须**扣住不吐** —— 下一块的第一个字符决定它是
+  `\n` 还是 `\\`。
+- `中` 被切成 `\u` + `4e2d` 时，第二块的 `4` 不能当普通字符吐出去。
+  这一条我第一版写错了：用「已读到的十六进制位非空」来判断「在转义里」，
+  而刚吃掉 `\u`、还没读到任何一位时它是空串，与「不在转义里」无法区分。
+  症状是回复里出现 `4e2d` 这种字面量（测试实测 `中文转4e49`、`表情：d83dde00 完`）。
+  修法是加一个显式的 `_in_unicode` 标志位。
+- 代理对（emoji）的高低半区可能分在两块，要把高半区held住等低半区。
+
+`test_reply_stream.py` 用 8 组载荷 × 4 种切法（逐字符、每种固定块长、
+随机块长、整块）交叉覆盖 —— 36 个用例。**随机块长固定种子 20260830**，
+不固定的话失败无法复现。
+
+### 21.3 流式的 usage 原先会被整个丢掉
+
+`usage` 只在最后一个 chunk 上，而那个 chunk 通常**没有文本**。原先
+`litellm_provider.stream_complete` 只取文本，于是流式调用往 `agent_runs`
+写的 tokens 恒为 0（规格 3.6）——**用得越多，账面越便宜**。
+
+修法是给 `stream_complete` 加 `usage_sink` 回调（异步生成器没法在产出文本
+之外再返回一个值）。`FakeProvider` 也同步实现了这条：不实现的话，
+「流式的 usage 有没有被记下来」在测试里永远是绿的，而线上恒为 0。
+
+### 21.4 流式的失败面，以及每一条的处置
+
+真流式带来四个新的失败面。口径统一是：**任何失败都不落 assistant 消息**。
+在历史里留一条「生成失败」当成回复，下一轮它会被当上下文喂回给模型，
+于是模型开始就着错误信息往下聊。
+
+| 失败面 | 处置 |
+|---|---|
+| 流中断（上游 5xx、超时） | 补一条失败审计，报 error，不落库 |
+| 流完了但不合契约 | 丢弃，报 error，不落库，审计归因 `output_format_error` |
+| 模型没勾「支持流式」 | 真的退回同步一次性调用，整段作一个 delta 推出 |
+| 槽位没配好 | 明确报错，**不回退到模板文案** |
+
+两处刻意的设计决定：
+
+**流式路径不重试。** `BaseAgent.run` 的三次重试建立在「失败了没人看见」之上。
+流式下前面的字已经在用户屏幕上，第二次尝试会把它们换成另一段话，
+而用户不知道发生了什么。所以这条路失败就是失败，由调用方如实告知。
+
+**「不支持流式」不是错误。** `resolver` 对它只给警告，警告原文承诺的是
+「创作模式仍可运行，但会禁用流式显示，需等全文生成完毕」。那就必须照承诺办。
+照发流式请求会让上游 400，而用户看到的会是「模型不可用」这种与真因无关的说法。
+
+退回路径上还有一处我第一版写错了：先 `build_responder()` 拿到能力位，
+判断不支持之后却去调 `self._responder_agent.run`，那会经工厂**再解析一遍模型、
+再造一个 Provider**。除了白做一遍，两次解析之间配置可能已经改了 —— 于是
+「判断支不支持流式」看的是一个模型，「实际生成」用的是另一个，出问题对不上。
+改成直接用已经造好的那个 agent，并自己补一句审计（绕过工厂就绕过了它的记账）。
+
+### 21.5 前端：临时气泡不是消息
+
+P0-1 的修复口径是「以服务端持久化历史为唯一来源」。流式必然要有一个
+「正在生成」的气泡，这就把那个缺陷的形状重新造了出来 —— 只要把攒下来的增量
+写进 `messages`，或者忘了在流末清空临时状态，屏幕上立刻是同一段话两遍。
+
+所以 `streamingText` 是**独立于 `messages` 的一个 state**，流一结束就清空，
+界面回到按持久化历史渲染。`done` 事件里仍然带完整 content，但那是给不重拉历史的
+调用方（测试、脚本）用的，**不是**让前端把它再追加一遍。
+
+顺带修好一处一直没法用的东西：**停止按钮现在真的能停**。原先它只改本地状态，
+注释里如实写着「后端没有中断进行中会话的接口，那一轮可能仍在服务端跑完」。
+流式是一次进行中的请求，abort 掉连接就中断了生成，而且后端落库在流的末尾 ——
+中断之后历史里不会留下半截回复。非流式那条回退路径仍然停不掉，文案照实说。
+
+### 21.6 `GET /stream` 改成 `POST /stream`
+
+流的产物**只在这次请求期间存在**。先 POST 发消息、再 GET 订阅的话，
+中间那段增量文本没有任何地方存着，谁都拿不到 —— 这也正是原实现只能去重播
+已落库消息的原因。所以新接口在一次请求里完成「收下这句话 → 判意图 → 边生成边推」。
+
+`POST .../messages` 保留：测试、脚本与不关心逐字显示的调用方要的是一次拿到完整结果。
+
+404 在构造 `StreamingResponse` **之前**判：一旦返回流式响应，状态码就定成 200 了，
+之后只能在流里报错。而「会话不存在」是调用方的参数错误，应当拿到 404。
+
+### 21.7 「回答/写正文」档位原先决定不了任何事
+
+那个下拉发出去的是一个 tag：`intent:prose`。追下去它的唯一去向是
+`build_for_chat` → `LorebookRepository.find_by_tags`，也就是**内容检索**。
+它从未到达意图分发。所以写不写正文全凭这句话的措辞，档位纯属装饰 ——
+**一个看起来能决定行为的控件决定不了行为，比没有这个控件更糟**。
+
+它没造成错检索只是因为碰巧没有 Lorebook 条目叫 `intent:prose`，
+而「碰巧没撞上」不是设计。
+
+改成独立字段 `requested_action`，由意图分发当**强先验**用，不是结论：
+
+- 用户可能选了「写正文」却打了「第 3 章讲了什么」。档位是上一次留下的，
+  输入框里的话才是这一轮的意思。
+- 意图不明时仍然必须反问（规格 4.5）。档位不构成「知道要写哪一章」。
+- 写操作仍然要过确认闸门（规格 4.3）。**档位不是确认。**
+
+### 21.8 一轮读两遍历史
+
+`handle_user_message` 原先调两次 `_render_recent_turns`：一次给意图分发，
+一次给回复组织。同一轮里查两遍库拿一样的行，多一次查询只是小事；要紧的是
+**两次之间历史可能已经变了**（同一会话的并发请求），那会让「判意图看到的上下文」
+与「组织回复看到的上下文」不是同一份 —— 出问题时无从复现。改成渲染一次传两处。
+
+### 21.9 验证
+
+改动涉及生产代码，按纪律逐条验，并用变异测试确认新断言真的会红。
+
+| 项 | 结果 |
+|---|---|
+| `test_reply_stream.py`（新） | 36 passed |
+| `test_chat_streaming.py`（新） | 19 passed |
+| `test_chat_router.py` | 22 passed |
+| `test_conversation_responder.py` | 19 passed |
+| 架构守卫（两个文件） | passed |
+| `chatClient.test.ts`（新） | 14 passed |
+| `AiDock.test.tsx` | 20 passed |
+| `test_prompt_loader.py` | 10 passed（先红 3 条，见下） |
+| `aiGating.test.ts` | 22 passed（先红 2 条，见下） |
+| 前端全量（`--maxWorkers=4`） | 1311 passed / 86 文件，54.23s |
+| 后端全量 | 3350 passed / 6 skipped，1 条见 21.11 |
+| `tsc --noEmit` | 通过 |
+
+前端全量的数目对得上：基线 1295 + 新增 14（`chatClient.test.ts`）
++ 新增 2（`AiDock.test.tsx` 的两条 P0-1 守卫）= 1311。
+
+`aiGating.test.ts` 那 2 条同样是本批引入的回归，而且它比上面那条更值得记：
+门禁清单 `AI_TRIGGERS` 里只有 `sendMessage`，我把 `AiDock.tsx` 换成
+`streamMessage` 之后，扫描器**再也认不出本项目最主要的 AI 入口**，
+于是守卫从另一头报了警 —— 「门禁清单里有过期条目：AiDock.tsx 已不再发起
+AI 工作」，以及「扫描器扫到 4 个，少于清单里的 5 个」。
+
+这个失败方向值得说：它没有漏报成绿的。假如当初只写了「新入口必须登记」
+那一条，换个函数名就会让入口静默消失、门禁静默失效，而测试全绿。
+真正救回来的是另外两条 —— 反向的「清单不得有过期条目」和兜底的
+「扫描器不得空转」。修法是把 `streamMessage` 补进 `AI_TRIGGERS`（两者花
+一样的 token，都得在册），**不是**把 `AiDock.tsx` 从清单里删掉 —— 后者也能
+让测试变绿，代价是主入口从此不设防。
+
+`test_prompt_loader.py` 那 3 条是本批**自己引入的回归**，记在这里因为它暴露了
+一个容易重犯的耦合：给 `intent_dispatcher` 的 prompt 加 `{{requested_action}}`
+占位符之后，三条手工拼上下文的用例立刻炸在
+`Prompt 中有未解析的占位符：['requested_action', ...]` —— 加载器对未解析占位符
+是**硬失败**，不是留空。所以往任何 prompt 里加占位符，都要同步过一遍手工构造
+上下文的测试；生产路径不报是因为 `IntentDispatcherAgent.run` 给了空串默认值。
+
+**变异测试**（确认断言不是装饰）：
+
+| 人为改坏 | 结果 |
+|---|---|
+| `stream_complete` 调用去掉 `usage_sink` | 1 failed（tokens 断言，`assert 0 == 120`） |
+| 流中断时改成落库 | 3 failed |
+| 前端流末不清空 `streamingText` | 2 failed（含 P0-1 守卫） |
+| `TextDecoder` 去掉 `{ stream: true }` | 6 failed（按字节切块的那 6 条） |
+
+按字节切块那一组值得单说：它把中文切在一个字的三个字节中间，
+这是真实网络下的常态，而症状只是回复里多几个 `�` —— 没有测试的话只能靠人眼
+在真实对话里偶然撞见。
+
+### 21.10 `unclosed database` 警告的真正来源：不在我们的代码里
+
+这一条查错了两次方向，值得把过程留下。
+
+先用 AST 扫全部测试文件找「建库不关」，扫出 9 处，其中 7 处是**假阳性**
+（调用方在 `try/finally` 里关了，或文件自带注册表 + autouse fixture 兜住，
+如 `test_w27_fact_validation.py`）。又想过加一个全局 autouse 兜底，但它会
+**破坏 `test_phase11_novel30_acceptance.py`** —— 那个模块用 module 作用域共享
+一份 30 章语料，函数级的自动关闭会在第一个用例之后就把库关掉。
+
+两次都错在同一个假设上：**以为报告警告的位置就是泄漏的位置。**
+全量输出把 213 条警告全挂在
+`test_w23_workflow_graph.py::test_graph_contains_complete_w26_nodes` 名下，
+而那个文件里根本没有 `Database`。那只是 GC 恰好在此处运行的地方。
+
+改用 `-X tracemalloc=12` 重跑全量，分配点当场就出来了，一条不在我们代码里：
+
+```
+File "backend/tests/test_w23_planning_crew.py", line 345
+  adapter.plan_chapter(context={}, job_id="job_1", node_name="plan_chapter")
+File "backend/workflows/adapters.py", line 818
+  result = crew.kickoff()
+...
+File ".venv/Lib/site-packages/crewai/memory/storage/
+      kickoff_task_outputs_storage.py", line 89
+  with sqlite3.connect(self.db_path, timeout=30) as conn:
+```
+
+**是 crewai 自己的缺陷。** 那个文件里 5 处 `sqlite3.connect(...)`，
+全部写成 `with sqlite3.connect(...) as conn:`，而且整个文件**没有一处
+`.close()`**。这是 Python 里一个很经典的坑：`sqlite3.Connection.__exit__`
+只提交或回滚**事务**，它**不关闭连接**。所以每次 `crew.kickoff()` 写一次
+任务输出日志、读一次历史，就漏一个连接。
+
+结论有两层：
+
+1. **不是我们的测试卫生问题**，前面两轮排查的方向从一开始就不对。
+2. 真正的代价不是漏几个句柄（进程一退就没了），而是**213 条噪声会盖住
+   我们自己将来引入的泄漏** —— 信噪比才是要修的东西。
+
+处置**没有动手**，因为两条路都受约束：交接约束禁止改 `pytest.ini`，
+所以按模块精确过滤只能走 conftest；而「抑制一个真实存在的泄漏」本身需要
+拍板 —— 它确实是真的漏，只是漏在依赖里、且进程退出即回收。
+**留作下一批，连同上面这个已经钉准的分配点。**
+
+### 21.11 未完成项
+
+后端全量耗时也没动，仍是 5m59s。这个数字本身值得记一笔：先前记的
+16m37s 是错的 —— 那次测量时机器上还跑着别的活，实测重跑是 359.70s。
+拿争用下的读数当基线，会把优化目标定在一个不存在的问题上。
+
+带 `-X tracemalloc=12` 的那次全量跑了 **57m21s**（3441.86s，约 10 倍），
+并且多出一条失败：`test_token_estimation.py::test_large_text_completes_quickly`
+—— 一条卡墙钟的用例，在 tracemalloc 给每次分配都加钩子的情况下超时。
+**已单独复核：无 tracemalloc 时该文件 36 passed / 0.15s**，所以这条是仪器
+效应，不是回归。顺带一条经验：拿卡墙钟的用例当回归信号时，先确认测量本身
+没被自己的观测手段改变。

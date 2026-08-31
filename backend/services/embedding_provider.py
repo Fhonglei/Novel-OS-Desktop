@@ -50,7 +50,7 @@ logger = logging.getLogger("novel_os.embedding")
 
 #: embedding 槽位由哪个 agent_id 承载。
 #:
-#: 规格第 27 章的 30 个 Agent 里没有"embedding Agent"——向量化是确定性任务，
+#: 规格第 27 章的 31 个 Agent 里没有"embedding Agent"——向量化是确定性任务，
 #: 不是 Agent（规格 7.5 明令禁止把确定性任务做成 Agent）。所以这里直接按
 #: **槽位**解析，不假借某个 Agent 的身份。`ModelResolver.resolve()` 要求
 #: agent_id，因此走 `resolve_slot()`（见下）绕过 Agent 维度。

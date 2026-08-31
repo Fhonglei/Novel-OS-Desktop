@@ -78,31 +78,28 @@ export function ErrorsTab({ projectId, entries }: Props) {
       /* 这一页本身是排查工具，它也读不到时通常说明后端整体不可用。 */
       description={`${error} 这一页本身就是用来排查问题的，而它现在也读不到——通常说明后端整体不可用。`}
       nextStep="直接看运行数据目录下的 logs\\ 文件，那是不依赖后端的最后手段。"
-      action={<button type="button" onClick={() => void reload()}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={() => void reload()}>重试</button>}
     />;
   }
 
   if (runErrors.length === 0 && uiErrors.length === 0) {
-    return <div className="state-box">
-      <div
-        className="state-ico"
-        style={{
-          background: 'rgba(84,197,138,.1)',
-          borderColor: 'rgba(84,197,138,.3)',
-          color: 'var(--green)',
-        }}
-      ><Icon name="check" /></div>
-      <h3>没有错误</h3>
-      <p className="why">
-        {data !== null && data.run_count === 0
-          ? '还没有跑过任何模型调用，所以也没有调用层的错误。'
-          : '至今没有出现过失败的模型调用。'}
-      </p>
-      <p className="next">
-        这里收录 agent_runs 里带 error_type 的记录（model_error / schema_error /
-        blocked / timeout），以及界面操作失败。
-      </p>
-    </div>;
+    /*
+      与 ConsoleOverlay 同一个问题：手搓 `.state-box` 且用了裸类名 `.why` / `.next`，
+      那两段在 MkScope 之外拿不到任何样式。这里另外还有三条内联样式在拼那个绿图标，
+      而绿色这一档现在是 StateBlock 的 `ok` 态（`.state-ico.is-ok`）——
+      「没有错误」是好消息，中性灰会让人以为检查没跑。
+    */
+    return <StateBlock
+      description={data !== null && data.run_count === 0
+        ? '还没有跑过任何模型调用，所以也没有调用层的错误。'
+        : '至今没有出现过失败的模型调用。'}
+      // 保留原来的 sprite 勾图标；`ok` 态的默认图标是字符 ✓，和旁边的 SVG 不同粗细。
+      icon={<Icon name="check" />}
+      nextStep={'这里收录 agent_runs 里带 error_type 的记录'
+        + '（model_error / schema_error / blocked / timeout），以及界面操作失败。'}
+      title="没有错误"
+      type="ok"
+    />;
   }
 
   return <>

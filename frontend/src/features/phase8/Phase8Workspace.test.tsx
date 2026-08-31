@@ -13,7 +13,7 @@
  * 「按钮看起来灰的但点了照样发」是最难发现的一种门禁失效。
  */
 
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { Phase8Workspace } from '@/features/phase8/Phase8Workspace';
@@ -21,9 +21,21 @@ import { distillStyleProfile } from '@/services/phase8Client';
 import type { OperationController } from '@/hooks/useOperation';
 import type { ReadinessReport } from '@/types/models';
 
+/*
+ * 三个 fetch 都给默认返回值，不用裸 `vi.fn()`。
+ *
+ * 三屏现在是进屏即读（不再等用户点「读取 X」），所以每次 render 都会真的调到
+ * 这几个桩。裸 `vi.fn()` resolve 出 `undefined`，而它们的类型是
+ * `Promise<XxxResponse>`——读 `result.profile` 会抛，表现为一堆
+ * unhandled rejection：测试仍然「通过」，但组件的取数路径其实在报错。
+ */
 vi.mock('@/services/phase8Client', () => ({
-  confirmRevisionPatch: vi.fn(), distillStyleProfile: vi.fn(), fetchCraftReference: vi.fn(),
-  fetchRevisionPatches: vi.fn(), fetchStyleProfile: vi.fn(), rejectRevisionPatch: vi.fn(),
+  confirmRevisionPatch: vi.fn(),
+  distillStyleProfile: vi.fn(),
+  fetchCraftReference: vi.fn(async () => null),
+  fetchRevisionPatches: vi.fn(async () => ({ items: [], message: null })),
+  fetchStyleProfile: vi.fn(async () => ({ profile: null })),
+  rejectRevisionPatch: vi.fn(),
   saveCraftReference: vi.fn(),
 }));
 
@@ -140,5 +152,76 @@ describe('样本来源规矩（阶段 7）', () => {
     for (const name of [/用已生成章节/, /从正文蒸馏/, /用本章蒸馏/]) {
       expect(screen.queryByRole('button', { name })).toBeNull();
     }
+  });
+});
+
+/*
+ * 三屏此前是「打开 → 空态 + 一个『读取 X』按钮 → 点了才有内容」。
+ * 三个请求都是 GET，先点一次纯属白等一步；而那个空态和「这个项目确实没有档案」
+ * 长得几乎一样，看到的人分不清是没数据还是没读。设计稿三屏都是打开就有内容。
+ */
+describe('进屏即读，不用先点一下', () => {
+  it('文风档案：渲染就发请求', async () => {
+    const { fetchStyleProfile } = await import('@/services/phase8Client');
+    vi.mocked(fetchStyleProfile).mockClear();
+    renderWorkspace(bound, true);
+    await waitFor(() => expect(fetchStyleProfile)
+      .toHaveBeenCalledWith('project-1', expect.anything()));
+  });
+
+  it('修订记录：渲染就发请求，且用的是章节 id', async () => {
+    const { fetchRevisionPatches } = await import('@/services/phase8Client');
+    vi.mocked(fetchRevisionPatches).mockClear();
+    render(<Phase8Workspace
+      view="patches"
+      projectId="project-1"
+      chapterId="chapter-1"
+      operation={operation}
+      readiness={bound}
+      consentedToCloudTransmission
+      onOpenSettings={vi.fn()}
+    />);
+    await waitFor(() => expect(fetchRevisionPatches)
+      .toHaveBeenCalledWith('chapter-1', expect.anything()));
+  });
+
+  it('重渲染不重复发请求——键没变就不再读', async () => {
+    const { fetchStyleProfile } = await import('@/services/phase8Client');
+    vi.mocked(fetchStyleProfile).mockClear();
+    const { rerender } = renderWorkspace(bound, true);
+    await waitFor(() => expect(fetchStyleProfile).toHaveBeenCalledTimes(1));
+
+    rerender(<Phase8Workspace
+      view="style"
+      projectId="project-1"
+      chapterId="chapter-1"
+      operation={operation}
+      readiness={bound}
+      consentedToCloudTransmission={false}
+      onOpenSettings={vi.fn()}
+    />);
+    expect(fetchStyleProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it('没有章节 id 时不读修订记录，也不报错', async () => {
+    const { fetchRevisionPatches } = await import('@/services/phase8Client');
+    vi.mocked(fetchRevisionPatches).mockClear();
+    vi.mocked(operation.reportError).mockClear();
+    render(<Phase8Workspace
+      view="patches"
+      projectId="project-1"
+      chapterId=""
+      operation={operation}
+      readiness={bound}
+      consentedToCloudTransmission
+      onOpenSettings={vi.fn()}
+    />);
+
+    expect(fetchRevisionPatches).not.toHaveBeenCalled();
+    /*
+     * 用户什么都还没做，不该先看到一条错误。
+     * 「先选一章」由面板自己的空态说——那是说明，不是故障。
+     */
+    expect(operation.reportError).not.toHaveBeenCalled();
   });
 });

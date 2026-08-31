@@ -24,10 +24,12 @@
 import { useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
+import { StateBlock } from '@/components/StateBlock';
 import { RecycleBin } from '@/features/browser/RecycleBin';
 import { usePanelData } from '@/hooks/usePanelData';
 import {
   createRestorePoint,
+  downloadExport,
   exportProject,
   importArchive,
   inspectArchive,
@@ -42,6 +44,17 @@ interface ArchivePanelProps {
   /** 导入成功后刷新项目列表，让新项目立刻出现在顶栏。 */
   onProjectsChanged: () => void;
 }
+
+/**
+ * 还原点表的列宽。
+ *
+ * `.cx-r` 自带一套六列模板（那是上下文明细屏用的），这一屏是五列，
+ * 所以按设计稿的做法用行内 `grid-template-columns` 覆盖——稿里每一行
+ * 都是这么写的（`#scrArchive` 那几行写的是 `minmax(0,1.4fr) 110px …`）。
+ * 列头与数据行必须用同一个值，写成常量而不是抄两遍：抄两遍会错开一列，
+ * 而错开一列的表格看起来只是「有点歪」，不容易发现。
+ */
+const BACKUP_COLS = 'minmax(0,1.4fr) 150px 90px 88px 116px';
 
 function messageOf(caught: unknown, fallback: string): string {
   return caught instanceof Error ? caught.message : fallback;
@@ -146,13 +159,34 @@ export function ArchivePanel({ projectId, onProjectsChanged }: ArchivePanelProps
             · 设定 {countOf(exported.table_counts, 'bible_assets')} 条
           </strong>
         </div>
-        {/* 导入时要原样回传这个路径，所以给一个可复制的按钮。 */}
-        <button
-          type="button"
-          className="btn small"
-          style={{ marginTop: 8 }}
-          onClick={() => { setImportPath(exported.path); report('已把导出路径填入下方导入框。'); }}
-        >填入导入框</button>
+        {/*
+          用 `.archive-actions` 而不是稿的 `.acts`：`.acts` 在稿里只有带父级的三条
+          规则（`.ov-hd .acts` / `.errow .acts` / `.state-box .acts`），裸用匹配不上
+          任何规则，两个 inline-flex 按钮会直接贴在一起——JSX 又不会在元素间留空白
+          文本节点。样式守卫看不出这种情况：它只问「`.acts` 这个词在 CSS 里出现过没」。
+        */}
+        <div className="archive-actions" style={{ marginTop: 8 }}>
+          {/*
+            「下载」而不是只给路径：浏览器模式下上面那个 `D:\...` 点不开，
+            用户得自己去开资源管理器找。桌面模式下这个按钮同样有用
+            （省一次翻目录），所以不按运行模式区分显示——两边都留着。
+          */}
+          <button
+            type="button"
+            className="btn small"
+            disabled={busy === 'download'}
+            onClick={() => void run('download', async () => {
+              const name = await downloadExport(exported.archive_id);
+              report(`已开始下载 ${name}。浏览器会把它存到你的下载目录。`);
+            })}
+          >{busy === 'download' ? '下载中…' : '下载'}</button>
+          {/* 导入时要原样回传这个路径，所以给一个可复制的按钮。 */}
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => { setImportPath(exported.path); report('已把导出路径填入下方导入框。'); }}
+          >填入导入框</button>
+        </div>
       </div>}
     </div>
 
@@ -283,93 +317,121 @@ export function ArchivePanel({ projectId, onProjectsChanged }: ArchivePanelProps
         <button type="button" className="btn small" onClick={() => void backups.reload()}>重试</button>
       </div>}
 
+      {/*
+        用 StateBlock 而不是手搓 `.state-mini`。此前这里是手写的一份，外面还叠了
+        四条内联样式（边框、圆角、底色）并把 `.state-ico` 从 44px 压到 32px——
+        那等于在设计稿之外另立一套尺寸，而全项目其余 22 屏的空态都走这个组件。
+        自己搓的那份不会跟着设计稿的改动走，两套并存时先漂移的总是它。
+      */}
       {backups.data !== null && (backups.data.length === 0
-        ? <div className="state-mini" style={{
-            padding: '26px 16px',
-            border: '1px solid var(--ac-line)',
-            borderRadius: 8,
-            background: 'var(--ac-card)',
-          }}>
-            <div className="state-ico" style={{ width: 32, height: 32 }}>
-              <Icon name="restore" small />
+        ? <StateBlock
+            description="项目刚建好，还没有可回退的时点。"
+            icon={<Icon name="restore" small />}
+            nextStep="第一次章节生成前会自动建一个。"
+            size="mini"
+            title="还没有还原点"
+            type="empty"
+          />
+        : <div className="cx-tbl">
+            {/*
+              设计稿 `#scrArchive` 的还原点列表是 `.cx-tbl` 栅格表，不是堆叠列表。
+              列头照稿：还原点 / 建立时间 / 大小 / 校验 / 操作。
+
+              稿里那一行是 `<button>` 加一个 `›`（点开详情）。这里用 `<div>`：
+              这一行里已经有「校验」「恢复」两个按钮，button 里再放 button 会被
+              HTML 解析器自动闭合外层，整行结构被拆散——稿自己的回收站那几行
+              就是这么处理的（`.cx-r` 是 div，按钮放在最后一格）。
+
+              二次确认块留在行内、跨整行显示：恢复是这一屏唯一不可逆的操作，
+              把后果折到 `›` 详情页后面，等于让用户在看不到后果的地方点下去。
+            */}
+            <div className="cx-r head" style={{ gridTemplateColumns: BACKUP_COLS }}>
+              <span>还原点</span>
+              <span>建立时间</span>
+              <span>大小</span>
+              <span>校验</span>
+              <span />
             </div>
-            <strong>还没有还原点</strong>
-            <span>项目刚建好，还没有可回退的时点。第一次章节生成前会自动建一个。</span>
-          </div>
-        : <ul className="backup-list">
-            {backups.data.map(point => <li key={point.backup_id}>
-              <p className="backup-head">
-                <span className="asset-name">{point.label}</span>
-                <span className="chapter-meta">
-                  {point.created_at} · {formatBytes(point.bytes)}
+            {backups.data.map(point => <div key={point.backup_id}>
+              <div className="cx-r" style={{ gridTemplateColumns: BACKUP_COLS }}>
+                <span className="nm">{point.label}</span>
+                <span className="mono">{point.created_at}</span>
+                <span className="mono">{formatBytes(point.bytes)}</span>
+                <span>
+                  {point.integrity_check === 'ok'
+                    ? <span className="tag">已校验</span>
+                    : <span className="tag amber">校验异常</span>}
                 </span>
-                {point.integrity_check === 'ok'
-                  ? <span className="status-chip status-idle">已校验</span>
-                  : <span className="status-chip status-error">校验异常</span>}
-              </p>
+                <span className="archive-actions">
+                  <button
+                    className="btn small"
+                    disabled={busy === `verify-${point.backup_id}`}
+                    onClick={() => void run(`verify-${point.backup_id}`, async () => {
+                      const result = await verifyRestorePoint(point.backup_id);
+                      report(`校验完成：${result.integrity_check ?? '已通过'}`);
+                    })}
+                    type="button"
+                  >校验</button>
+                  {confirmingRestore !== point.backup_id && <button
+                    className="btn small danger"
+                    onClick={() => setConfirmingRestore(point.backup_id)}
+                    type="button"
+                  >恢复</button>}
+                </span>
+              </div>
 
-              <span className="archive-actions">
+              {/*
+                二次确认跨整行，不塞进最后那一格：后果有三句话，挤进 84px 宽的
+                单元格里会被压成一条竖线。恢复不可逆，这几句必须能读完。
+              */}
+              {confirmingRestore === point.backup_id && <div className="restore-confirm">
+                <span className="op-error">
+                  恢复会把项目整体退回那个时点，<b>包括 Canon</b>：
+                  设定、伏笔状态、已提交章节全部回到那时的样子，此后的改动都会丢失。
+                </span>
+                {/*
+                  恢复前先自动建一个当前状态的还原点。
+                  这是这个界面唯一的不可逆操作，而「恢复错了想回来」是很常见的
+                  第二个动作——没有这一步的话回不来。
+                */}
+                <span className="hint">
+                  恢复前会自动建一个「恢复前自动备份」还原点，
+                  所以恢复错了还能回到现在这个状态。
+                </span>
+                {/*
+                  按钮直接放在 `.restore-confirm` 下，不套 `.acts`：
+                  设计稿的 `.acts` 只在 `.ov-hd` / `.errow` / `.state-box` 三个父级下
+                  有定义，套在这里一条规则都匹配不上，而这一块本身就是 flex + gap。
+                */}
                 <button
-                  type="button"
-                  className="btn-sm"
-                  disabled={busy === `verify-${point.backup_id}`}
-                  onClick={() => void run(`verify-${point.backup_id}`, async () => {
-                    const result = await verifyRestorePoint(point.backup_id);
-                    report(`校验完成：${result.integrity_check ?? '已通过'}`);
+                  className="btn danger"
+                  disabled={busy === `restore-${point.backup_id}`}
+                  onClick={() => void run(`restore-${point.backup_id}`, async () => {
+                    /*
+                      顺序不能反：先建当前状态的还原点，再恢复。
+                      反过来的话恢复已经发生，当前状态已经没了。
+                    */
+                    const safety = await createRestorePoint(
+                      projectId, '恢复前自动备份',
+                    );
+                    const result = await restoreBackup(point.backup_id);
+                    report(
+                      `${result.message ?? '还原点已恢复。'}`
+                      + ` 恢复前的状态已存为「${safety.label}」，需要时可以从它回来。`,
+                    );
+                    setConfirmingRestore(null);
+                    onProjectsChanged();
                   })}
-                >校验</button>
-
-                {/* 恢复不可逆，走二次确认。 */}
-                {confirmingRestore === point.backup_id
-                  ? <span className="restore-confirm">
-                      <span className="op-error">
-                        恢复会把项目整体退回那个时点，<b>包括 Canon</b>：
-                        设定、伏笔状态、已提交章节全部回到那时的样子，此后的改动都会丢失。
-                      </span>
-                      {/*
-                        恢复前先自动建一个当前状态的还原点。
-                        这是这个界面唯一的不可逆操作，而「恢复错了想回来」是很常见的
-                        第二个动作——没有这一步的话回不来。
-                      */}
-                      <span className="hint">
-                        恢复前会自动建一个「恢复前自动备份」还原点，
-                        所以恢复错了还能回到现在这个状态。
-                      </span>
-                      <button
-                        type="button"
-                        className="btn-danger"
-                        disabled={busy === `restore-${point.backup_id}`}
-                        onClick={() => void run(`restore-${point.backup_id}`, async () => {
-                          /*
-                            顺序不能反：先建当前状态的还原点，再恢复。
-                            反过来的话恢复已经发生，当前状态已经没了。
-                          */
-                          const safety = await createRestorePoint(
-                            projectId, '恢复前自动备份',
-                          );
-                          const result = await restoreBackup(point.backup_id);
-                          report(
-                            `${result.message ?? '还原点已恢复。'}`
-                            + ` 恢复前的状态已存为「${safety.label}」，需要时可以从它回来。`,
-                          );
-                          setConfirmingRestore(null);
-                          onProjectsChanged();
-                        })}
-                      >{busy === `restore-${point.backup_id}` ? '恢复中…' : '确认恢复'}</button>
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => setConfirmingRestore(null)}
-                      >取消</button>
-                    </span>
-                  : <button
-                      type="button"
-                      className="btn-sm btn-danger"
-                      onClick={() => setConfirmingRestore(point.backup_id)}
-                    >恢复</button>}
-              </span>
-            </li>)}
-          </ul>)}
+                  type="button"
+                >{busy === `restore-${point.backup_id}` ? '恢复中…' : '确认恢复'}</button>
+                <button
+                  className="btn small"
+                  onClick={() => setConfirmingRestore(null)}
+                  type="button"
+                >取消</button>
+              </div>}
+            </div>)}
+          </div>)}
 
       {/*
         还原的后果写在列表下面而不是只写在确认区里：用户在决定「要不要建

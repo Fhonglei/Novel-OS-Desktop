@@ -1,5 +1,9 @@
 /**
- * 模型中心的页面清单（图 2 左栏七项菜单）。
+ * 模型中心的页面清单（设计稿模型配置屏左栏八项菜单）。
+ *
+ * 顺序与项数必须与 ui-mockup-redesign.html 的 `#scrModels` 左栏一致：
+ * 模型管理 / 模型路由 / 模型验真 / 备用策略 / API 管理 / 调用统计 /
+ * 记忆系统 / 红线管理。改顺序请同时改稿，别只改一边。
  *
  * ## 为什么单独一个文件
  *
@@ -25,10 +29,11 @@ export type ModelCenterPage =
   | 'models'
   | 'assignment'
   | 'verify'
-  | 'usage'
   | 'fallback'
   | 'api'
-  | 'memory';
+  | 'usage'
+  | 'memory'
+  | 'redline';
 
 export interface ModelCenterPageMeta {
   id: ModelCenterPage;
@@ -69,11 +74,6 @@ export const MODEL_CENTER_PAGES: ModelCenterPageMeta[] = [
       + '工作量独立，所以单独做。',
   },
   {
-    id: 'usage',
-    label: '调用统计',
-    hint: 'token、费用、按 Agent 与按天的分布',
-  },
-  {
     id: 'fallback',
     label: '备用策略',
     hint: '主模型调用失败时，可以换哪些模型重试',
@@ -84,9 +84,26 @@ export const MODEL_CENTER_PAGES: ModelCenterPageMeta[] = [
     hint: 'Provider、Base URL、API Key 与连接测试',
   },
   {
+    id: 'usage',
+    label: '调用统计',
+    hint: 'token、费用、按 Agent 与按天的分布',
+  },
+  {
     id: 'memory',
     label: '记忆系统',
     hint: '向量化用哪个模型，语义检索是否可用',
+  },
+  {
+    /*
+     * 红线管理（设计稿左栏第八项）。
+     *
+     * 与设定页的「红线」分类看同一批数据，但这一页回答的是「红线这套机制
+     * 现在生不生效」——它必须和 redline_checker 的槽位绑定状态放在一起。
+     * 详见 RedlinePage.tsx 的文件头。
+     */
+    id: 'redline',
+    label: '红线管理',
+    hint: '绝对不能出现的内容，以及检测是否真的生效',
   },
 ];
 

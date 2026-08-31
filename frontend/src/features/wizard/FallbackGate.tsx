@@ -139,7 +139,7 @@ export function FallbackGate({ jobId, onRetried }: Props) {
       <div className="actions">
         <button
           type="button"
-          className="btn-primary"
+          className="btn primary"
           disabled={busy || picked === null}
           onClick={() => { if (picked !== null) void retry(picked); }}
         >{busy ? '正在重试…' : '用选中的模型重试本节点'}</button>
@@ -147,7 +147,7 @@ export function FallbackGate({ jobId, onRetried }: Props) {
           「先不换」不是取消按钮：任务已经停在失败状态，不点这里它也不会动。
           它的作用是让用户明确地离开这个决定，而不是把闸门一直挂在屏幕上。
         */}
-        <button type="button" disabled={busy} onClick={() => setPicked(null)}>
+        <button type="button" className="btn" disabled={busy} onClick={() => setPicked(null)}>
           先不换
         </button>
       </div>

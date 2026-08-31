@@ -120,13 +120,10 @@
   letter-spacing: .04em;
 }
 
-.step-duration {
-  margin-left: auto;
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-}
+/*
+ * `.step-duration` 已删：dock 的消息按稿是对话气泡，头部只有角色与章节，
+ * 没有耗时位。耗时归时间线，而 Agent 中心的节点（`.node`）照稿只给状态点。
+ */
 
 .step-body {
   margin-top: 3px;
@@ -142,27 +139,13 @@
   font-size: 10.5px;
 }
 
-/* 证据。展开后是原样载荷，不做美化——verbatim 才是它的价值。 */
-.step-evidence {
-  margin-top: var(--s2);
-}
-
-.step-evidence summary {
-  color: var(--ink-3);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.step-evidence pre {
-  max-height: 240px;
-  margin: var(--s1) 0 0;
-  padding: var(--s2);
-  border-radius: var(--r-sm);
-  background: var(--input);
-  color: var(--ink-2);
-  overflow: auto;
-  white-space: pre-wrap;
-}
+/*
+ * `.step-evidence` 及其 summary / pre 已删：dock 消息里不再挂折叠的证据块。
+ *
+ * 原样载荷的查看点没有消失，只是不在这儿了：章节向导第 3 步的 `.job-output`
+ * 直接 JSON.stringify 后端返回的 Job 对象，控制台的错误页给完整错误体。
+ * 「verbatim 才是它的价值」这条判断仍然成立，那两处都没做美化。
+ */
 
 /* -------------------------------------------------- 提案卡 */
 

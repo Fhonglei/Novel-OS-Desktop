@@ -1,43 +1,49 @@
 /*
- * 数据统计屏（阶段 9）。
+ * 数据统计屏 + 首页指标卡。
  *
- * 只放这一屏独有的东西：指标卡、日产出柱图、口径说明块。
- * 说明类文案复用 controls.css 的 .notice / .warning / .hint，
- * 分节外壳复用 settings.css 的 .section-card —— 那两处已经定了措辞与间距的
- * 观感，这里再造一套只会让同一类信息在不同屏长得不一样。
+ * ## 这个文件为什么剩这么点
+ *
+ * 统计屏（`StatsPanel`）套在 `.mk` 作用域里，分节、说明块、比例条、指标卡
+ * 全部用 mockup.css 的现成类：`.sec` / `.sec-h` / `.sec-desc` / `.note` /
+ * `.dim` + `.mini-bar` / `.metric*`。此前这里维护着一套自造的近似品
+ * （`.section-card` / `.dist-row` / `.dist-fill`），每一处只差一两像素、
+ * 一档灰，叠起来就是「整屏都不对」，而且没有任何测试能发现两边在分叉。
+ *
+ * ## 加东西之前先 grep mockup.css
+ *
+ * 设计稿里有的类，直接用类名，别照着它的数值再写一遍。
  */
+
+/* ── 指标卡：给不在 `.mk` 作用域里的首页用 ────────────────────────── */
 
 /*
- * 屏外壳。分节之间只靠间距分隔，不加分割线——.section-card 自己带发丝边框，
- * 再叠一条横线就是 anti-cheap 点名的那种硬灰线。
+ * `HomeDashboard` 没有套 `.mk`（它是首页外壳，不是覆盖屏），所以这四格的
+ * 样式只能从这里来。数值对齐 mockup.css 第 897-903 行，改那边要同步改这里。
+ *
+ * 统计屏走 `.mk .metric*`（0,2,0）压过下面这些（0,1,0），不受影响。
  */
-.stats-panel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-}
-
-/* ── 指标卡 ────────────────────────────────────────────────────────── */
-
 .metric-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: var(--s2);
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
 }
 
 .metric {
-  padding: var(--s3) var(--s4);
+  padding: 15px 16px;
   border: 1px solid var(--border);
   border-radius: var(--r);
-  background: var(--bg);
+  background: var(--panel-2);
   /*
    * 固定最小高度：四张卡里只有一部分带副注，不定高时同一行的卡片会高低不齐。
    * 骨架态也套这个类，所以加载时占住的高度与真值一致，不产生布局跳动。
    */
-  min-height: 84px;
+  min-height: 90px;
 }
 
 .metric-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   color: var(--ink-2);
   font-size: 11px;
 }
@@ -47,13 +53,34 @@
  * 比例字体下不同数字宽度不同，列就歪了。负号也靠等宽才不会挤到边上。
  */
 .metric-value {
-  margin-top: var(--s2);
+  margin-top: 8px;
   color: var(--ink-1);
-  font: 650 22px/1.15 var(--mono);
-  letter-spacing: -.03em;
+  font: 650 23px var(--mono);
+  letter-spacing: -.04em;
 }
 
-/* 算不出来的值。压暗并缩小，让它读起来像一句说明而不是一个数。 */
+.metric-note {
+  margin-top: 4px;
+  color: var(--up);
+  font-size: 11px;
+}
+
+/* 设计稿的两个修饰符。裸 .metric-note 是绿色，中性说明必须写 neutral。 */
+.metric-note.neutral { color: var(--ink-2); }
+.metric-note.warn { color: var(--warn); }
+
+/*
+ * 首页历史写法。等价于 .warn，保留是因为 HomeDashboard 还在用；
+ * 那一屏对齐设计稿时一并换掉，别在新代码里再写 is-warn。
+ */
+.metric-note.is-warn { color: var(--warn); }
+
+/*
+ * 算不出来的值。压暗并缩小，让它读起来像一句说明而不是一个数。
+ * 设计稿没有这个态（演示数据总是有值的），所以这两个修饰符留在这里。
+ * 写在 .metric-value 之后 + stats.css 在 mockup.css 之后引入，
+ * 因此在 `.mk` 里也生效——mockup 的 font 简写会重置字号，靠顺序压回来。
+ */
 .metric-value.is-empty {
   color: var(--ink-3);
   font-size: 13px;
@@ -68,19 +95,30 @@
   letter-spacing: 0;
 }
 
-.metric-note {
-  margin-top: var(--s1);
-  color: var(--ink-3);
-  font-size: 11px;
-  line-height: 1.5;
+/* ── 统计屏独有 ────────────────────────────────────────────────── */
+
+.stats-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
 }
 
-/* 需要用户处理的副注（未解决的阻断项）。黄色=要处理，不是坏了。 */
-.metric-note.is-warn { color: var(--warn); }
-
-/* ── 日产出柱图 ────────────────────────────────────────────────────── */
+/*
+ * `.dim` 的标签列。设计稿写的是 `<label>`，但那里不关联任何控件，
+ * 用 label 是错的语义，所以标记换成 span、样式在这里等价补一条。
+ * 数值与 mockup.css 第 262 行一致。
+ */
+.mk .dim-lbl {
+  flex: none;
+  width: 56px;
+  color: var(--ink-2);
+  font-size: 11px;
+}
 
 /*
+ * 日产出柱图。设计稿的统计屏没有柱图，mockup.css 里也只有 `.mini-bar`
+ * 那种单条比例条，没有可复用的多柱图形类，所以这一族是本项目独有的。
+ *
  * 为什么是柱图而不是折线：产出是逐日离散事件，中间没写的日子不该被折线
  * 连成「那天也在产出」。柱子缺一根就是那天没写，这个信息不该被插值抹掉。
  */
@@ -89,7 +127,7 @@
   align-items: flex-end;
   gap: 2px;
   height: 96px;
-  padding: var(--s2) 0;
+  padding: 8px 0;
   overflow-x: auto;
 }
 
@@ -104,7 +142,7 @@
 
 .output-bar {
   border-radius: 2px 2px 0 0;
-  background: var(--accent-brand);
+  background: var(--accent);
   /* 一天写了 1 个字也要看得见，否则柱子高度为 0 与「那天没写」无法区分。 */
   min-height: 2px;
 }
@@ -125,77 +163,4 @@
   justify-content: space-between;
   color: var(--ink-3);
   font-size: 10.5px;
-}
-
-/* ── 分布条 ────────────────────────────────────────────────────────── */
-
-.dist-row {
-  display: grid;
-  grid-template-columns: 76px 1fr 52px;
-  align-items: center;
-  gap: var(--s2);
-  padding: 3px 0;
-}
-
-.dist-label {
-  color: var(--ink-2);
-  font-size: 11.5px;
-}
-
-.dist-track {
-  height: 6px;
-  border-radius: 3px;
-  background: var(--panel-3);
-  overflow: hidden;
-}
-
-.dist-fill {
-  height: 100%;
-  border-radius: 3px;
-  background: var(--accent);
-}
-
-/* 三档严重度各自的填充色。文字标签仍在左列，颜色只是辅助线索。 */
-.dist-fill.is-blocker { background: var(--down); }
-.dist-fill.is-major { background: var(--warn); }
-.dist-fill.is-minor { background: var(--ink-3); }
-
-.dist-count {
-  color: var(--ink-2);
-  font-family: var(--mono);
-  font-size: 11.5px;
-  text-align: right;
-}
-
-/* ── 口径与「算不出来」清单 ────────────────────────────────────────── */
-
-.stats-unavailable {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.stats-unavailable li {
-  padding: var(--s2) var(--s3);
-  border: 1px solid var(--border);
-  border-left: 2px solid var(--ink-3);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-}
-
-.stats-unavailable .metric-name {
-  display: block;
-  margin-bottom: 2px;
-  color: var(--ink-2);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.stats-unavailable .metric-reason {
-  color: var(--ink-3);
-  font-size: 11px;
-  line-height: 1.6;
 }

@@ -91,7 +91,7 @@ export function RetrievalTest({
       </label>
       <button
         type="button"
-        className="btn-primary btn-sm"
+        className="btn primary small"
         disabled={!semanticEnabled || running || query.trim() === ''}
         title={semanticEnabled ? undefined : '需要先绑定 embedding 槽位'}
         onClick={() => void run()}
@@ -109,7 +109,7 @@ export function RetrievalTest({
       description={degradedReason ?? '向量检索能力还没绑定 embedding 模型。'}
       nextStep="导入资料、按标签检索、全文检索都不受影响。只有「按语义找相关资料」这一项需要 embedding。"
       action={onOpenModelSettings !== undefined
-        ? <button type="button" className="btn-sm" onClick={onOpenModelSettings}>
+        ? <button type="button" className="btn primary small" onClick={onOpenModelSettings}>
             去绑定 embedding 模型
           </button>
         : undefined}
@@ -121,7 +121,7 @@ export function RetrievalTest({
       title="检索测试请求失败"
       description={`${failed} 资料与索引都没有被改动。`}
       nextStep="可以直接重试。"
-      action={<button type="button" className="btn-sm" onClick={() => void run()}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={() => void run()}>重试</button>}
     />}
 
     {result !== null && <div className="kb-test-result">

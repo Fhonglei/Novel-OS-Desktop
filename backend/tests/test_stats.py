@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -293,6 +293,35 @@ def test_version_outside_window_does_not_inflate_first_day(
     assert daily[0]["words"] == 200
 
 
+def test_window_endpoints_span_the_whole_window(
+    client: TestClient, db: Database, project_id: str
+) -> None:
+    """窗口两端要随数据下发，且是闭区间。
+
+    前端拿这两个日期铺格子——一天一格，共 WINDOW_DAYS 格，有产出的天才画柱子。
+    没有这两个字段时前端只能 map `daily_output`，于是「只有一天有产出」画出来
+    是一根撑满整幅的柱子（实测 1576×80 的通幅紫色块）。
+
+    端点必须由服务端算：窗口按服务端本地日期取，前端自己 `new Date()` 一旦时区
+    或跨零点错开一天，柱子就与轴标错位。
+    """
+    volume_id = make_volume(db, project_id)
+    chapter_id = make_chapter(db, project_id, volume_id, number=1, status="committed")
+    add_version(db, chapter_id, version_number=1, word_count=500, days_ago=1)
+
+    writing = fetch(client, project_id)["writing"]
+    start = date.fromisoformat(writing["window_start"])
+    end = date.fromisoformat(writing["window_end"])
+
+    assert end == datetime.now().astimezone().date()
+    # 闭区间：两端都算在内，所以差值是 WINDOW_DAYS - 1。
+    assert (end - start).days == WINDOW_DAYS - 1
+    assert writing["window_days"] == WINDOW_DAYS
+    # 有产出的天必须落在窗口内，否则前端按日期填格子会丢柱子。
+    for item in writing["daily_output"]:
+        assert start <= date.fromisoformat(item["day"]) <= end
+
+
 def test_streak_counts_back_from_today(
     client: TestClient, db: Database, project_id: str
 ) -> None:
@@ -495,6 +524,38 @@ def test_unavailable_metrics_are_explained_not_hidden(
     assert "调用统计" in reasons
     # 「这是一个决定不是遗漏」必须说出来，否则读起来像没做完。
     assert "决定" in reasons
+
+
+def test_notes_carry_no_markdown_markup(
+    client: TestClient, db: Database, project_id: str
+) -> None:
+    """下发给界面的说明文案里不能有 markdown 标记。
+
+    前端把这些字段当**纯文本**渲染（没有也不该有 markdown 解析器），所以
+    `**强调**` 会带着星号原样显示在屏幕上。实测踩过一次：统计屏上写着
+    「字数一律指\\*\\*已经落到正文的字数\\*\\*」。
+
+    这类缺陷前端测试抓不到——断言写的是 `/已经落到正文的字数/` 这种子串匹配，
+    星号在两侧，正则照样命中。只有把它当后端的输出契约来守才拦得住。
+
+    强调一律用「」，那是这份代码库其余中文文案的写法。
+    """
+    volume_id = make_volume(db, project_id)
+    make_chapter(db, project_id, volume_id, number=1, status="drafting")
+    data = fetch(client, project_id)
+
+    notes = [
+        data["message"],
+        data["writing"]["note"],
+        data["writing"]["streak_note"],
+        data["review"]["note"],
+        data["revision"]["note"],
+        *[item["reason"] for item in data["unavailable"]],
+    ]
+    for note in notes:
+        assert "**" not in note, f"说明文案里有 markdown 星号：{note}"
+        # 反引号同理：屏幕上会显示成一个孤立的撇号。
+        assert "`" not in note, f"说明文案里有 markdown 反引号：{note}"
 
 
 def test_production_never_writes_agent_source() -> None:

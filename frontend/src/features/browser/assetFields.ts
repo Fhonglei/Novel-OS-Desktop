@@ -18,6 +18,8 @@
  * 阶段 2 不做解析，所以不列——留一个空行比显示一串 id 更诚实。
  */
 
+import { enumLabel } from '@/features/browser/assetFormFields';
+
 /** 一个可显示字段：payload 键 → 中文标签。 */
 export interface AssetField {
   key: string;
@@ -55,19 +57,30 @@ export const ENUM_LABELS: Record<string, string> = {
   reinforced: '已强化',
   paid_off: '已回收',
   abandoned: '已放弃',
-  // NarrativeLineType / NarrativeLineState
+  /*
+   * NarrativeLineType / NarrativeLineState。
+   *
+   * 这里原来有三个后端不存在的键：`character_arc`（后端是 `character`）、
+   * `stalled`（后端是 `paused`），以及漏掉的 `open` / `hidden` / `faction` /
+   * `foreshadow` / `payoff`。写错的键不会报错，只会让那个取值原样显示英文。
+   *
+   * 人物线与红线的「针对某角色」在后端都是 `character`，扁平表装不下两个——
+   * 所以叙事线与红线的枚举现在走 `enumLabel()` 的分组表，这里不再重复它们，
+   * 免得又出现「两处都有、以后只改一处」。
+   */
   main: '主线',
   sub: '支线',
-  character_arc: '人物线',
   romance: '感情线',
   not_started: '未开始',
   active: '推进中',
-  stalled: '停滞',
+  paused: '暂停',
   resolved: '已收束',
-  // RedlineScope
+  /*
+   * RedlineScope。`character` 刻意不放这里：它与叙事线的人物线同名，
+   * 两者都走分组表。放回来就会重新盖掉人物线。
+   */
   global: '全书',
   volume: '本卷',
-  character: '针对角色',
   plot: '针对情节',
   // RelationType
   family: '血亲',
@@ -181,12 +194,31 @@ export const PROFILE_FIELDS: Record<string, AssetField[]> = {
  *
  * 返回 `null` 表示「这个字段没填」，调用方据此跳过整行——显示一行
  * 「外貌：」后面空着，比不显示这一行更像是出了故障。
+ *
+ * ## `scope` 为什么要传
+ *
+ * 不传时枚举值走下面那张扁平的 `ENUM_LABELS`，而它跨枚举撞键：叙事线的
+ * `character`（人物线）与红线的 `character`（针对某角色）是同一个键，
+ * 后写的那个赢，于是人物线一直显示成「针对某角色」。
+ *
+ * 传了 `scope`（资产类型 + 字段名）就按该字段自己的选项表翻译，撞不了。
+ * 参数可选是为了不动 `character_relation` 那种还没有录入表单的类型的调用，
+ * 它们继续走扁平表——那些类型的取值目前没有冲突。
  */
-export function formatFieldValue(raw: unknown): string | null {
+export function formatFieldValue(
+  raw: unknown,
+  scope?: { assetType: string; key: string },
+): string | null {
   if (raw === null || raw === undefined || raw === '') return null;
   if (typeof raw === 'boolean') return raw ? '是' : '否';
   if (typeof raw === 'number') return String(raw);
-  if (typeof raw === 'string') return ENUM_LABELS[raw] ?? raw;
+  if (typeof raw === 'string') {
+    if (scope !== undefined) {
+      const scoped = enumLabel(scope.assetType, scope.key, raw);
+      if (scoped !== null) return scoped;
+    }
+    return ENUM_LABELS[raw] ?? raw;
+  }
   if (Array.isArray(raw)) {
     const parts = raw
       .map(item => (typeof item === 'string' ? ENUM_LABELS[item] ?? item : String(item)))

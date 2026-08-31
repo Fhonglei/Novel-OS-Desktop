@@ -16,6 +16,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { MkScope } from '@/components/MkScope';
 import { PaneDivider } from '@/components/PaneDivider';
+import { useEditorDisplay } from '@/hooks/useEditorDisplay';
 import { DEFAULT_PROSE, useProsePreferences } from '@/hooks/useProsePreferences';
 import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
 import { AiDock } from '@/features/dock/AiDock';
@@ -117,6 +118,12 @@ export function DesktopShell(props: DesktopShellProps) {
    * 各自 useProsePreferences() 会各持一份 state，于是在设置里改完手稿不动。
    */
   const prose = useProsePreferences();
+  /*
+   * 显示开关同理，而且它多一条：手稿工具条上那个「行号」钮与设置页「编辑器 ·
+   * 显示」里的复选框是同一个值的两个入口。原先行号是 ManuscriptPane 自己的
+   * useState，于是关掉行号切一次章节又回来了，设置页也改不到它。
+   */
+  const editorDisplay = useEditorDisplay();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [bibleSection, setBibleSection] = useState('characters');
   const [selection, setSelection] = useState<ManuscriptSelection | null>(null);
@@ -267,6 +274,7 @@ export function DesktopShell(props: DesktopShellProps) {
         readinessLoading={props.readiness.loading}
         readinessError={props.readiness.error}
         onOpenSettings={() => openOverlay('settings')}
+        onOpenPrefs={() => openOverlay('prefs')}
         operation={operation.operation}
         theme={theme.theme}
         onToggleTheme={theme.toggleTheme}
@@ -330,6 +338,8 @@ export function DesktopShell(props: DesktopShellProps) {
             projectId={props.projectId}
             prose={prose.preferences}
             onProseChange={prose.setPreferences}
+            display={editorDisplay.display}
+            onDisplayChange={editorDisplay.toggle}
             hasVolumes={novelTree.tree.length > 0}
             /*
               新建项目走顶栏浮层，不走左栏卷章树：项目还不存在时，
@@ -474,6 +484,7 @@ export function DesktopShell(props: DesktopShellProps) {
                   consented={props.cloudTransmission.consented}
                   providerType={props.studioProviderType}
                   hasSelection={selection !== null}
+                  selection={selection}
                   seed={dockSeed}
                   onSeedConsumed={() => setDockSeed(null)}
                   onPendingCountChange={setPendingCount}
@@ -512,6 +523,7 @@ export function DesktopShell(props: DesktopShellProps) {
       <StatusLine
         draftWords={draftWords}
         todayDelta={null}
+        showWordCount={editorDisplay.display.wordCount}
         saveState={saveInfo.state}
         savedAt={saveInfo.savedAt}
         saveError={saveInfo.error}
@@ -527,6 +539,8 @@ export function DesktopShell(props: DesktopShellProps) {
       />
 
       <OverlayRouter
+        display={editorDisplay.display}
+        onDisplayChange={editorDisplay.toggle}
         view={props.overlay}
         onClose={() => openOverlay(null)}
         projectId={props.projectId}
@@ -536,6 +550,14 @@ export function DesktopShell(props: DesktopShellProps) {
         cloudTransmission={props.cloudTransmission}
         onRefreshStudioProvider={props.onRefreshStudioProvider}
         onProjectsChanged={() => void novelTree.reloadProjects()}
+        onProjectCreated={projectId => {
+          props.onProjectIdChange(projectId);
+          /*
+            切项目要清空章节，与顶栏那个选择器同一个理由：
+            上个项目的章节留着，手稿会继续显示别的项目的正文。
+          */
+          props.onChapterIdChange('');
+        }}
         onPatchesChanged={() => setPatchesChangedAt(count => count + 1)}
         theme={theme}
         prose={prose.preferences}
@@ -555,6 +577,13 @@ export function DesktopShell(props: DesktopShellProps) {
             words: draftWords,
           }}
         onOpenView={openOverlay}
+        /*
+          跳到设定页的某个分类。模型中心的红线管理页用它把「添加/编辑」
+          导到设定页的红线分类——红线是 Canon 资产，改动必须走那条带
+          变更原因的通路（最高原则 11、12）。
+          与上面 LeftRail 的 onOpenRedlines 是同一套做法，不另起一份。
+        */
+        onOpenBibleSection={id => { setBibleSection(id); openOverlay('bible'); }}
       />
 
       <CommandPalette
@@ -598,6 +627,14 @@ function buildCommands(options: {
   }
 
   return [
+    /*
+      新建项目不走 needsProject——它就是用来「还没有项目」时用的那一条。
+      排在最前：命令面板刚打开时第一条最容易被找到，而这是新用户的第一步。
+    */
+    {
+      id: 'coldstart', group: '写作', label: OVERLAY_TITLES.coldstart,
+      run: () => openOverlay('coldstart'),
+    },
     needsProject('wizard', '写作', 'wizard'),
     needsProject('canon', '写作', 'canon'),
     needsProject('bible', '写作', 'bible'),

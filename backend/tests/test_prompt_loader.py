@@ -23,6 +23,11 @@ class TestLoadPrompt:
                 "user_message": "测试消息",
                 "recent_turns": "",
                 "context_packet": "",
+                #: 迁移 019 之后 intent_dispatcher 的 prompt 多了这个占位符
+                #: （界面档位「回答/写正文」作为先验传进去）。加载器对未解析的
+                #: 占位符是硬失败，所以这里必须给 —— 生产路径上
+                #: `IntentDispatcherAgent.run` 的默认值是空串。
+                "requested_action": "",
                 "intent_catalog": "- casual_chat: 闲聊",
                 "output_schema": "{}",
             },
@@ -43,6 +48,11 @@ class TestLoadPrompt:
                 "user_message": "这是用户消息",
                 "recent_turns": "历史对话",
                 "context_packet": "上下文包",
+                #: 迁移 019 之后 intent_dispatcher 的 prompt 多了这个占位符
+                #: （界面档位「回答/写正文」作为先验传进去）。加载器对未解析的
+                #: 占位符是硬失败，所以这里必须给 —— 生产路径上
+                #: `IntentDispatcherAgent.run` 的默认值是空串。
+                "requested_action": "",
                 "intent_catalog": "意图清单",
                 "output_schema": "输出 Schema",
             },
@@ -71,6 +81,11 @@ class TestLoadPrompt:
                 "user_message": "测试",
                 "recent_turns": "",
                 "context_packet": "",
+                #: 迁移 019 之后 intent_dispatcher 的 prompt 多了这个占位符
+                #: （界面档位「回答/写正文」作为先验传进去）。加载器对未解析的
+                #: 占位符是硬失败，所以这里必须给 —— 生产路径上
+                #: `IntentDispatcherAgent.run` 的默认值是空串。
+                "requested_action": "",
                 "intent_catalog": "清单",
                 "output_schema": "{}",
             },

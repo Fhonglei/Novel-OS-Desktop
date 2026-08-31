@@ -115,18 +115,21 @@ def novel(db: Database) -> dict:
                 status="planned" if is_target else "committed",
             )
 
-    # 摘要经生产路径写入。卷摘要与 postcommit 一致：本卷已提交章节摘要的
-    # 顺序拼接，尾部 4000 字——这里逐章调用，最后一次调用的结果即全卷。
+    # 摘要经生产路径写入。卷摘要直接调 postcommit 那支拼接函数，不在测试里
+    # 手抄一份：手抄的那份会在生产改了之后悄悄留在旧行为上，于是 fixture 造出
+    # 的上下文和真实运行时的上下文不是一回事，而断言全在 fixture 这一侧。
+    from services.postcommit_service import PostcommitService
+
     for volume_number, first, last in VOLUME_LAYOUT:
-        parts: list[str] = []
+        labelled: list[tuple[int, str]] = []
         for number in range(first, last + 1):
             if number == TARGET_CHAPTER or number == CHAPTER_WITHOUT_SUMMARY:
                 continue  # 目标章未提交；CHAPTER_WITHOUT_SUMMARY 刻意留空。
-            parts.append(_summary_text(number))
+            labelled.append((number, _summary_text(number)))
             state.save_chapter_summary(
                 chapters[number],
                 _summary_text(number),
-                volume_summary="\n".join(parts)[-4000:],
+                volume_summary=PostcommitService._compose_volume_summary(labelled),
             )
 
     # 第 30 章要有红线与章节目标：它们不可裁剪，是裁剪次序断言的锚点。
@@ -280,9 +283,8 @@ class TestVolumeSummaryTier:
         """9a 段落必须带章号区间，且不得暗示它是模型综述。
 
         注入顺序是反时序的（最近在前），所以模型不能靠段落先后判断时序，
-        必须靠文本里的时间标记。同时 `volumes.summary` 是章节摘要的确定性拼接
-        并按尾部 4000 字截断，审计里 `is_model_generated=False`——
-        措辞说成「综述」会让用户高估它的完整性。
+        必须靠文本里的时间标记。同时 `volumes.summary` 是章节摘要的确定性拼接，
+        超预算时整章整章地从最早处丢——措辞说成「综述」会让用户高估它的完整性。
         """
         packet = build(builder, novel)
         sections = [s for s in rolling(packet) if s.source_id.startswith("volume:")]

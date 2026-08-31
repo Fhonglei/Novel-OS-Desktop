@@ -1,153 +1,50 @@
 /*
- * 控制台：后台任务、token 用量，以及底部控制台外壳。
+ * 控制台：界面操作日志，以及底部控制台外壳。
  *
- * 这三块此前一共十八个类名没有样式。后果最重的是用量分区：它渲染的是
- * `<dl>` 与 `<ul>`，没有栅格时「输入 / 输出 / 合计 / 费用」四组数字纵向
- * 排成一条，token 数与金额左右不对齐——而这一屏唯一的用途就是比大小。
+ * 原本还包着后台任务与 token 用量两块。它们已迁到设计稿的类名，这里只留
+ * 迁移去向的注释——留着是因为「往哪找」比「删干净」有用，两块的类名与稿上
+ * 的名字（`.job` / `.usage-card` / `.cx-r`）看不出对应关系。
  *
  * ## 为什么单独一个文件
  *
  * `panels.css` 已经承载了审校、Canon、归档、Phase 8 四块面板件。控制台的
- * 三块与它们没有共用件，混进去只会让那个文件继续变成第二个「什么都在里面」
+ * 几块与它们没有共用件，混进去只会让那个文件继续变成第二个「什么都在里面」
  * 的样式表——那正是 global.css 分层要避免的东西。
  */
 
 /* ============================================================================
  * 后台任务（JobsTab）
- * ========================================================================= */
-
-.jobs-tab {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-}
-
-.job-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s1);
-}
-
-/*
- * 任务类型是内部标识符（`chapter_generation` 这类），等宽显示。
- * 不翻译成中文：它要和后端日志里的字符串对得上，翻译会让排障时对不上号。
- */
-.job-type {
-  color: var(--ink-1);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  font-weight: 600;
-}
-
-/*
- * 暂停 / 继续 / 取消三个按钮推到行尾。
  *
- * 不藏进右键菜单，也不 hover 才出现：一个只能看不能停的任务列表，在任务
- * 跑飞时用户唯一的选择变成杀进程，而那会丢掉 checkpoint。
- */
-.job-actions {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  gap: var(--s1);
-  margin-left: auto;
-}
-
-/* 错误详情铺满整行，不挤在按钮旁边。 */
-.job-list .op-error { flex: 1 0 100%; overflow-wrap: anywhere; }
+ * `.jobs-tab` `.job-list` `.job-type` `.job-actions` 及
+ * `.job-list .op-error` 已删：这一页迁到设计稿的 `.job` 六列栅格
+ * （mockup.css 699-707，`.job.head` 是表头行），筛选走 `.chipf`。
+ * 任务类型仍是等宽的内部标识符，由稿的 `.job .slug` 给——那条判断没变：
+ * 它要和后端日志里的字符串对得上，翻译会让排障时对不上号。
+ * 暂停 / 继续 / 取消也仍在行内直接可点，没有藏进 hover 或右键菜单。
+ *
+ * `.job-list .op-error` 那条 `flex:1 0 100%` 是随容器一起失效的：它靠
+ * `.job-list` 是 flex 才能撑满一行，而现在错误段是 `.job` 的**兄弟**
+ * （JobsTab 收起态那一段），外层是普通 div，不需要占位规则。
+ * ========================================================================= */
 
 /* ============================================================================
  * token 用量（UsageTab）
  * ========================================================================= */
 
-.usage-tab {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-}
-
 /*
- * 总计。数字等宽右对齐不是审美问题：这一屏的用途是比大小
- * （product-ui.md §2）。
- */
-.usage-totals {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
-  gap: var(--s2);
-  margin: 0;
-}
-
-.usage-totals > div {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  padding: var(--s2);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-}
-
-.usage-totals dt {
-  color: var(--ink-3);
-  font-size: 10px;
-}
-
-.usage-totals dd {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s1);
-  margin: 0;
-  color: var(--ink-1);
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-}
-
-/*
- * 分组明细（按 Agent / 按天 / 最近调用）。
+ * `.usage-tab` `.usage-totals`（含 `> div` / dt / dd）`.usage-list`
+ * `.usage-agent` `.usage-tokens` `.usage-cost` 已删。
  *
- * 一行多段，段与段之间靠间距；token 与金额两列定宽右对齐，让多行之间
- * 能竖着比。剩下的元信息（槽位、耗时、时间）走 `.chapter-meta` 的灰调。
+ * 迁向分两处，别混起来找：
+ *   - 控制台这一页用稿的 `.usage-grid` + `.usage-card`（mockup.css 714-718），
+ *     最近调用表用 `.cx-tbl` / `.cx-r`（744-754）。
+ *   - 设置页的用量总计另有一套 `.mc-usage-totals`（settings.css 1211），
+ *     是活的。它和这里删掉的 `.usage-totals` 只差一个前缀，grep 子串会把
+ *     两者混为一谈——这正是当初以为这块还活着的原因。
+ *
+ * 「数字等宽右对齐是为了比大小，不是审美」这条判断没丢：`.usage-card b`
+ * 用 `var(--mono)`，`.cx-r` 的 token 与费用列是定宽栅格列。
  */
-.usage-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.usage-list li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s2);
-  padding: 3px 0;
-  border-bottom: 1px solid var(--border);
-  font-size: 11px;
-}
-
-.usage-list li:last-child { border-bottom: 0; }
-
-/* Agent id 与日期是这一行的主键，占据剩余宽度。 */
-.usage-agent {
-  flex: 1;
-  min-width: 92px;
-  color: var(--ink-2);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  overflow-wrap: anywhere;
-}
-
-.usage-tokens,
-.usage-cost {
-  flex: none;
-  color: var(--ink-1);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-
-.usage-tokens { min-width: 88px; }
-.usage-cost { min-width: 56px; }
 
 /* ============================================================================
  * 界面操作日志（ConsoleOverlay 的「运行日志」分区）

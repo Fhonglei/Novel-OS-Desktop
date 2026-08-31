@@ -82,7 +82,7 @@ function statusStub(overrides: Partial<MemorySystemStatus> = {}): MemorySystemSt
 
 function renderSection(status: MemorySystemStatus) {
   mocked.fetchMemoryStatus.mockResolvedValue(status);
-  return render(<MemorySection badge="6" />);
+  return render(<MemorySection />);
 }
 
 beforeEach(() => {
@@ -152,7 +152,7 @@ describe('MemorySection', () => {
     await screen.findByText('语义检索未启用');
     expect(screen.getByText(/勾上「支持 embedding」/)).toBeTruthy();
     // 没有可选模型时不该出现下拉框。
-    expect(screen.queryByLabelText(/选择模型/)).toBeNull();
+    expect(screen.queryByLabelText(/选择 embedding 模型/)).toBeNull();
   });
 
   it('下拉框只列 embedding 模型，且带维度便于分辨', async () => {
@@ -186,7 +186,7 @@ describe('MemorySection', () => {
     }));
     mocked.bindEmbeddingModel.mockResolvedValue(statusStub());
 
-    const select = await screen.findByLabelText(/选择模型/) as HTMLSelectElement;
+    const select = await screen.findByLabelText(/选择 embedding 模型/) as HTMLSelectElement;
     fireEvent.change(select, { target: { value: 'm-embed' } });
 
     await waitFor(() => expect(mocked.bindEmbeddingModel).toHaveBeenCalledWith('m-embed'));
@@ -201,7 +201,7 @@ describe('MemorySection', () => {
       degraded_reason: '未绑定。',
     }));
 
-    const select = await screen.findByLabelText(/选择模型/) as HTMLSelectElement;
+    const select = await screen.findByLabelText(/选择 embedding 模型/) as HTMLSelectElement;
     fireEvent.change(select, { target: { value: '' } });
 
     await waitFor(() => expect(mocked.bindEmbeddingModel).toHaveBeenCalledWith(null));
@@ -336,7 +336,7 @@ describe('MemorySection', () => {
 
   it('读取失败时给出错误与重试', async () => {
     mocked.fetchMemoryStatus.mockRejectedValue(new Error('后端未启动'));
-    render(<MemorySection badge="6" />);
+    render(<MemorySection />);
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('后端未启动');

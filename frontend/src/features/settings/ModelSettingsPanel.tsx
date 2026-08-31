@@ -10,29 +10,51 @@
  *   - 连接测试不传 model_config_id，后端取「第一个启用的模型」，
  *     于是「测试通过」和「他要用的那个模型可用」是两件事。
  *
- * 现在按操作顺序编号分段：
- *   1 Provider 与凭据 → 2 获取模型列表并选择 → 3 该 Provider 下的模型
- *   → 4 连接测试 → 5 槽位与 Agent 绑定 → 6 记忆系统 → 配置检查
- *   → 8 云端传输告知
- * 编号是真序号：配置检查卡会指回前面每一项的实际值。
+ * 现在按操作顺序分页：
+ *   Provider 与凭据 → 获取模型列表并选择 → 该 Provider 下的模型
+ *   → 连接测试 → 槽位与 Agent 绑定 → 记忆系统 → 配置检查 → 云端传输告知
  *
- * 记忆系统单独占第 6 步而不是并进第 5 步的绑定矩阵：embedding 的判断依据
- * 与聊天模型完全不同（只看维度与最大输入长度），且换模型要重建向量库。
+ * 记忆系统单独一页而不是并进绑定矩阵：embedding 的判断依据与聊天模型完全
+ * 不同（只看维度与最大输入长度），且换模型要重建向量库。
+ *
+ * ## 外壳与类名一律取设计稿的（`#scrModels`）
+ *
+ * 此前这一屏自带整套模态外壳：`settings-backdrop` / `settings-panel` /
+ * `settings-header` / `settings-scroll` / `settings-actionbar`，且自己
+ * `role="dialog" aria-modal`。于是全项目有三套覆盖层外壳——设计稿的
+ * `.ov-*`、`OverlayHost` 的一套、还有这一套——三者的标题行高度、底色、
+ * 内边距各不相同，切到这一屏时整个头部会跳一下。
+ *
+ * 现在它只渲染内容，外壳交给 `OverlayHost`（那里已经照 `.ov-h` 搭好了
+ * 图标 + 页名 + 竖线 + 工作对象 + 右端状态 + 关闭）。`open` / `onClose`
+ * 两个 prop 一并去掉：覆盖层由 `OverlayRouter` 按 view 装卸，组件在场
+ * 就等于它可见，再留一个 `open` 只是多一个会和真实显隐不同步的状态。
+ *
+ * 分段用设计稿的 `.sec` / `.sec-h` / `.sec-desc`，不再用自造的
+ * `.section-card` / `.section-head` / `.section-body`。段前的数字圆标
+ * （① ② ③）一并去掉：设计稿没有，而且它暗示「必须按序做完」，
+ * 实际上这八页是可以任意顺序来回改的。
+ *
+ * 「添加模型」「测试全部」这类动作放在页标题右侧（设计稿 `.ov-hd .acts`），
+ * 不再堆在底部动作条里——底部那条离用户正在看的内容有一整屏远。
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { BindingMatrix } from '@/features/settings/BindingMatrix';
 import { ConfigCheck } from '@/features/settings/ConfigCheck';
 import { MemorySection } from '@/features/settings/MemorySection';
 import { FallbackPage } from '@/features/settings/FallbackPage';
 import { ModelCenterRail } from '@/features/settings/ModelCenterRail';
+import { ReadinessNote } from '@/features/settings/ReadinessNote';
 import { TemplatePanel } from '@/features/settings/TemplatePanel';
 import type { SlotRecommendation } from '@/features/settings/recommendedTemplate';
 import {
   DEFAULT_MODEL_CENTER_PAGE, pageMetaOf, type ModelCenterPage,
 } from '@/features/settings/modelCenterPages';
+import { RedlinePage } from '@/features/settings/RedlinePage';
 import { UsagePage } from '@/features/settings/UsagePage';
 import { EMPTY_MODEL_FORM, ModelSection, type ModelFormState } from '@/features/settings/ModelSection';
 import {
@@ -52,8 +74,6 @@ import type {
 } from '@/types/models';
 
 interface ModelSettingsPanelProps {
-  open: boolean;
-  onClose: () => void;
   readiness: ReadinessReport | null;
   readinessLoading?: boolean;
   readinessError?: string | null;
@@ -63,11 +83,16 @@ interface ModelSettingsPanelProps {
   consented: boolean;
   onGrantConsent: () => void;
   onRevokeConsent: () => void;
+  /** 红线管理页要的：红线是项目级 bible 资产，不是全局配置。 */
+  projectId: string;
+  /** 红线的增删改回设定页做（理由见 RedlinePage.tsx 文件头）。 */
+  onOpenBibleRedlines: () => void;
 }
 
 export function ModelSettingsPanel({
-  open, onClose, readiness, readinessLoading = false, readinessError = null,
+  readiness, readinessLoading = false, readinessError = null,
   onRefreshReadiness, onRefreshStudioProvider, consented, onGrantConsent, onRevokeConsent,
+  projectId, onOpenBibleRedlines,
 }: ModelSettingsPanelProps) {
   const [providers, setProviders] = useState<ProviderView[]>([]);
   const [models, setModels] = useState<ModelConfig[]>([]);
@@ -78,6 +103,14 @@ export function ModelSettingsPanel({
   const [providerForm, setProviderForm] = useState<ProviderFormState>(EMPTY_PROVIDER_FORM);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [modelForm, setModelForm] = useState<ModelFormState>(EMPTY_MODEL_FORM);
+  /**
+   * 正在编辑的模型配置 id。`null` = 新建。
+   *
+   * 与 Provider 那边的 `editingId` 分开存：两段表单在同一屏上可以各自处于
+   * 不同状态（改着一个 Provider 的同时点开一个模型来看），共用一个变量
+   * 会让点开其中一个把另一个也切进编辑态。
+   */
+  const [editingModelId, setEditingModelId] = useState<string | null>(null);
 
   const [discovered, setDiscovered] = useState<DiscoveredModel[]>([]);
   const [discoverLoading, setDiscoverLoading] = useState(false);
@@ -87,6 +120,22 @@ export function ModelSettingsPanel({
   const [testTargetId, setTestTargetId] = useState('');
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
   const [testing, setTesting] = useState(false);
+
+  /**
+   * 「测试全部」的进度与逐条结果。
+   *
+   * 不复用 `testResult`（那是单个模型的结论）：批量测的价值全在「哪几个过了、
+   * 哪几个没过」，只留最后一个结果等于把前面几条的答案扔了。
+   *
+   * `done` 单独记而不是用 `results.length`：一条测完就更新一次，
+   * 用户能看着它往前走——串行发 N 次上游请求可能要几十秒，
+   * 一个不动的「正在测试…」会让人以为卡死了。
+   */
+  const [batch, setBatch] = useState<{
+    total: number;
+    done: number;
+    results: { model: ModelConfig; result: ConnectionTestResult | null; error: string | null }[];
+  } | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -157,11 +206,16 @@ export function ModelSettingsPanel({
     }
   }
 
-  useEffect(() => { if (open) void reload(); }, [open]);
+  /*
+    挂载即读。以前这里是 `if (open) …`，因为面板常驻在树上、由 open 控制
+    显隐；现在覆盖层由 OverlayRouter 按 view 装卸，组件在场就等于它可见，
+    再留一个 open 只是多一个可能和真实显隐不同步的状态。
+  */
+  useEffect(() => { void reload(); }, []);
 
   // 用量与模型配置分开取：它查的是 agent_runs，与 providers/models 无关，
   // 且失败时不该让整屏配置读不出来。
-  useEffect(() => { if (open) void loadUsage(); }, [open, loadUsage]);
+  useEffect(() => { void loadUsage(); }, [loadUsage]);
 
   // 切 Provider 时清掉上一个 Provider 的列表与测试结果，
   // 留着会让用户以为当前 Provider 已经拉过、已经测过。
@@ -172,7 +226,7 @@ export function ModelSettingsPanel({
     setModelForm(EMPTY_MODEL_FORM);
     setTestResult(null);
     setTestTargetId('');
-    if (!open || !selectedProviderId) return;
+    if (!selectedProviderId) return;
     // 读缓存列表，纯读库不发上游请求。有缓存就先让用户能选。
     void listDiscoveredModels(selectedProviderId).then(items => {
       if (items.length > 0) {
@@ -182,7 +236,7 @@ export function ModelSettingsPanel({
     }).catch(() => {
       // 缓存读不到不是错误路径：用户点「获取模型列表」仍能重新拉。
     });
-  }, [open, selectedProviderId]);
+  }, [selectedProviderId]);
 
   useEffect(() => {
     // 测试目标默认指向第一个启用的模型，但必须显式展示是哪一个。
@@ -190,8 +244,6 @@ export function ModelSettingsPanel({
       ? current
       : (testable[0]?.model_config_id ?? ''));
   }, [testable]);
-
-  if (!open) return null;
 
   async function refreshAll() {
     await reload();
@@ -271,8 +323,67 @@ export function ModelSettingsPanel({
     }
   }
 
+  /**
+   * 把一条已保存的配置读回表单。
+   *
+   * wire ID 放进 `manualWireModelId` 而不是 `wireModelId`：后者的语义是
+   * 「从上游列表里选中的那一项」，而列表可能根本没拉过（编辑不需要拉），
+   * 塞进去会让选择器显示一个它自己列表里不存在的选中值。
+   * 编辑态两个字段都只用于只读显示，放哪个都不会发出去，
+   * 但语义得对——下一个人会按语义读它。
+   */
+  function beginEditModel(model: ModelConfig) {
+    setEditingModelId(model.model_config_id);
+    setModelForm({
+      wireModelId: '',
+      manualWireModelId: model.wire_model_id,
+      displayName: model.display_name ?? '',
+      contextWindow: String(model.context_window),
+      maxOutputTokens: model.max_output_tokens === null ? '' : String(model.max_output_tokens),
+      supportsStructured: model.supports_structured,
+      supportsStreaming: model.supports_streaming,
+      supportsEmbedding: model.supports_embedding,
+      embeddingDimensions: model.embedding_dimensions === null
+        ? '' : String(model.embedding_dimensions),
+    });
+    /*
+      表单在这一页的下半段，卡片在上半段：不滚过去的话点了 ⚙ 看起来毫无反应。
+      `?.()` 是因为 jsdom 没实现 scrollIntoView（同 ModelSection 里那张 add 卡）。
+    */
+    document.getElementById('model-add')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }
+
+  function cancelEditModel() {
+    setEditingModelId(null);
+    setModelForm(EMPTY_MODEL_FORM);
+  }
+
   async function submitModel(event: React.FormEvent) {
     event.preventDefault();
+    /*
+      编辑态走 PATCH，不走 POST。分支放在这里而不是拆成两个函数：
+      表单只有一份，提交路径拆开就会有一边漏掉新加的字段
+      （能力那三个开关就是这么漏了很久的——它们在 state 里、在请求体里，
+      但界面上一个输入都没有）。
+    */
+    if (editingModelId !== null) {
+      await mutate('保存模型配置', async () => {
+        await updateModel(editingModelId, {
+          display_name: modelForm.displayName || null,
+          context_window: Number(modelForm.contextWindow),
+          max_output_tokens: modelForm.maxOutputTokens ? Number(modelForm.maxOutputTokens) : null,
+          supports_structured: modelForm.supportsStructured,
+          supports_streaming: modelForm.supportsStreaming,
+          supports_embedding: modelForm.supportsEmbedding,
+          embedding_dimensions: modelForm.embeddingDimensions
+            ? Number(modelForm.embeddingDimensions) : null,
+        });
+        setEditingModelId(null);
+        setModelForm(EMPTY_MODEL_FORM);
+        return '模型配置已更新。';
+      });
+      return;
+    }
     const fromList = modelForm.wireModelId !== '';
     const wireModelId = fromList ? modelForm.wireModelId : modelForm.manualWireModelId.trim();
     if (!selectedProviderId || wireModelId === '') return;
@@ -317,6 +428,47 @@ export function ModelSettingsPanel({
     }
   }
 
+  /**
+   * 逐个测当前 Provider 下所有已启用的模型。
+   *
+   * ## 串行，不并发
+   *
+   * 每一次都是真发给上游的请求。并发打出去很容易撞上游的速率限制，
+   * 于是「测试全部」自己制造一批 429，然后用户以为是模型不可用。
+   *
+   * ## 一条失败不停整批
+   *
+   * 失败恰恰是要看的结果。抛出去中断整批，用户只知道「有一个不行」，
+   * 不知道剩下几个行不行——还得再点一次，再撞一次同一个失败。
+   *
+   * 测完统一刷一次 readiness 与列表：每条刷一次会让这一屏闪 N 下。
+   */
+  async function testAll() {
+    if (!selectedProviderId || testable.length === 0) return;
+    const targets = [...testable];
+    setBatch({ total: targets.length, done: 0, results: [] });
+    setErrorMessage(null);
+    for (const model of targets) {
+      let entry: { model: ModelConfig; result: ConnectionTestResult | null; error: string | null };
+      try {
+        entry = {
+          model,
+          result: await testProvider(selectedProviderId, { modelConfigId: model.model_config_id }),
+          error: null,
+        };
+      } catch (error) {
+        entry = { model, result: null, error: messageOf(error, '请求没有发出或没有响应。') };
+      }
+      setBatch(current => (current === null ? null : {
+        ...current,
+        done: current.done + 1,
+        results: [...current.results, entry],
+      }));
+    }
+    await onRefreshReadiness();
+    await reload();
+  }
+
   const selectedProvider = providers.find(item => item.provider_id === selectedProviderId) ?? null;
   const testTarget = testable.find(item => item.model_config_id === testTargetId) ?? null;
 
@@ -358,275 +510,438 @@ export function ModelSettingsPanel({
     return failed;
   }
 
-  return <div className="settings-backdrop" role="presentation">
-    <section className="settings-panel" role="dialog" aria-modal="true" aria-label="模型设置">
-      <header className="settings-header">
-        <div className="settings-title">
-          <h2>模型设置</h2>
-          <span className="hint">左栏选一项来配置。底部的配置检查会逐条给出结论。</span>
-        </div>
-        <button type="button" onClick={onClose}>关闭设置</button>
-      </header>
+  return <MkScope>
+    <div className="ov-split">
+      <ModelCenterRail
+        page={page}
+        onPageChange={setPage}
+        /* Set 用 size，不是 length——写成 length 会静默传 undefined。 */
+        unboundRequiredCount={unboundRequired.size}
+      />
 
-      <div className="settings-scroll mc-layout">
-        <ModelCenterRail
-          page={page}
-          onPageChange={setPage}
+      <div className="ov-main">
+        {/*
+          页标题 + 该页的主要动作（设计稿 `.ov-hd`）。动作跟着标题走，
+          因为它们作用的对象就是这一页；此前它们在整屏底部的动作条上，
+          离用户正在看的内容有一整屏远。
+        */}
+        <div className="ov-hd">
+          <div>
+            <h1>{pageMeta.label}</h1>
+            <p>{pageMeta.hint}</p>
+          </div>
+          <div className="acts">
+            {page === 'models' && <>
+              {/*
+                「添加模型」滚到本页下方的添加段（设计稿把它放在这里）。
+                它不另开一个弹窗：添加要先选 wire model ID，而那个选择器
+                连着「获取模型列表」的结果，搬进弹窗就得把整条状态也搬一份。
+                jsdom 里没有 scrollIntoView，所以可选调用——不然测试会
+                以 TypeError 的形式失败，看起来像产品缺陷。
+              */}
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  const target = document.getElementById('model-add');
+                  target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                }}
+              >
+                <Icon name="plus" small />
+                添加模型
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy || testing || batch !== null || testable.length === 0}
+                title={testable.length === 0
+                  ? '这个 Provider 下没有已启用的模型可测'
+                  : `会逐个向上游发 ${testable.length} 次最小请求`}
+                onClick={() => void testAll()}
+              >测试全部</button>
+            </>}
+            <button
+              type="button"
+              className="btn"
+              disabled={loading || busy}
+              onClick={() => void refreshAll()}
+            >重新读取</button>
+          </div>
+        </div>
+
+        {/*
+          就绪自检条（设计稿 `.note.red` / `.note.warn`）。放在主区最上方：
+          模型配置这一屏最该先回答的问题是「现在到底能不能用」，而不是
+          「有哪些模型」。已经在 MkScope 里，不用再各自包一层。
+
+          这一段原先写在这里，现在抽成 `ReadinessNote`。抽出去换到了三件事：
+
+          1. 槽位名从技术名换成「中文标签（技术名）」。原先直接 join 出的是
+             `extraction_structured、continuity_check`——用户在这一屏读不懂，
+             而他要据此去路由表里找。
+          2. 「一个模型都没有」单独一档，判据是模型数而不是「未绑定数 == 7」。
+             写死那个数字会在槽位数变化时变成一条永不出现的分支，而那时它
+             恰恰最该出现。
+          3. 加载中不画。原先 `readiness === null` 与「正在读」不可分，于是
+             每次打开这一页都先闪一条横幅——用户学会的是「顶部那条不用看」。
+        */}
+        <ReadinessNote
+          readiness={readiness}
+          loading={readinessLoading}
+          error={readinessError}
+          /*
+            模型数用来判「首次启动」。传全部模型的长度，不是当前 Provider 那份：
+            在另一个 Provider 下加过模型的人不是首次启动。
+          */
+          modelCount={models.length}
+          onGoto={setPage}
+        />
+
+        {loading && <p className="notice" role="status">正在读取模型配置…</p>}
+        {errorMessage !== null && <p className="error-note" role="alert">{errorMessage}</p>}
+        {notice !== null && <p className="success-note" role="status">{notice}</p>}
+
+        {/*
+          未实现的页面只说明为什么还没做，不给任何控件。
+          理由逐条写在 modelCenterPages.ts 里——一个没有解释的置灰项，
+          用户会当成功能坏了。
+        */}
+        {pageMeta.pending !== undefined && <p className="note warn">{pageMeta.pending}</p>}
+
+        {page === 'api' && <ProviderSection
           providers={providers}
           selectedProviderId={selectedProviderId}
-          onSelectProvider={setSelectedProviderId}
+          form={providerForm}
+          editingId={editingId}
+          disabled={busy}
+          onFormChange={setProviderForm}
+          onSelect={setSelectedProviderId}
+          onSubmit={submitProvider}
+          onEdit={provider => {
+            setEditingId(provider.provider_id);
+            setSelectedProviderId(provider.provider_id);
+            setProviderForm({
+              displayName: provider.display_name,
+              providerType: provider.provider_type,
+              baseUrl: provider.base_url,
+              apiKey: '',
+              enabled: provider.enabled,
+            });
+          }}
+          onCancelEdit={() => { setEditingId(null); setProviderForm(EMPTY_PROVIDER_FORM); }}
+          onDelete={provider => {
+            if (!window.confirm(
+              `确认删除 Provider「${provider.display_name}」？`
+              + '它的模型配置与相关绑定会一起被移除，绑定过它的槽位会变成未绑定。',
+            )) return;
+            void mutate('删除 Provider', async () => {
+              const result = await deleteProvider(provider.provider_id);
+              if (provider.provider_id === selectedProviderId) setSelectedProviderId('');
+              return result.message;
+            });
+          }}
           enabledModelCount={providerId => models.filter(
             model => model.provider_id === providerId && model.enabled,
           ).length}
-          usage={usage}
-        />
+        />}
 
-        <div className="settings-column settings-wide">
-          {/*
-            就绪自检条（设计稿 `.note.red` / `.note.warn`，`mk` 是设计稿样式的
-            作用域标记）。放在主区最上方：模型配置这一屏最该先回答的问题是
-            「现在到底能不能用」，而不是「有哪些模型」。
+        {/*
+          「测试全部」的逐条结果。排在模型卡片**之前**：批量测完最想知道的是
+          「哪几个没过」，而卡片是按配置顺序排的，让用户自己去卡片里找不行。
+        */}
+        {page === 'models' && batch !== null && <BatchTestResults
+          batch={batch}
+          onDismiss={() => setBatch(null)}
+        />}
 
-            三种严重度对应三种处境，文案各说各的下一步：
-              · 读不到 readiness → 不能假设 AI 功能正常（最危险，因为看起来没事）
-              · 全部未绑定 → 新装状态，引导去绑
-              · 部分未绑定 → 指名哪几个槽位、哪些功能已停用
-          */}
-          {readinessError !== null
-            ? <MkScope><p className="note warn" role="alert">
-                <b>无法确认就绪状态。</b>
-                读不到槽位绑定，因此不能判断哪些功能可用。在确认之前，不要假设 AI 功能正常。
-              </p></MkScope>
-            : readiness !== null && !readiness.ready && <MkScope><p className="note red" role="alert">
-                <b>就绪自检：{readiness.unbound_required_slots.length} 个必需槽位未绑定。</b>
-                {readiness.unbound_required_slots.join('、')} 没有绑定模型
-                {readiness.blocked_features.length > 0
-                  && <>，「{readiness.blocked_features.join('」「')}」已停用</>}。
-                系统不会替你选模型，也不回退到任何内置模型。
-                <button
-                  type="button"
-                  className="btn small"
-                  style={{ marginLeft: 8 }}
-                  onClick={() => setPage('assignment')}
-                >前往模型路由</button>
-              </p></MkScope>}
+        {page === 'models' && <ModelSection
+          hasProvider={selectedProviderId !== ''}
+          /*
+            比 `hasProvider` 多给出「是哪一个」：添加区顶部那条上下文用它显示
+            当前 Provider 名与 Base URL，下拉换 Provider 也直接走这里，
+            不必再跳去「API 管理」点「选中并操作」。
+          */
+          selectedProvider={selectedProvider}
+          onSelectProvider={setSelectedProviderId}
+          discovered={discovered}
+          discoverLoading={discoverLoading}
+          discoverError={discoverError}
+          discoverFetched={discoverFetched}
+          onDiscover={() => void runDiscover()}
+          form={modelForm}
+          onFormChange={setModelForm}
+          onSubmit={submitModel}
+          disabled={busy}
+          testing={testing}
+          onVerifyBeforeSave={wireModelId => void runTest({ wireModelId })}
+          verifyResult={testResult}
+          /*
+            传全部模型，不是当前 Provider 那一份。
+            稿上这一页的三张卡分属「我的 Provider A」「我的 Provider B」「本机」
+            （稿 2229/2239/2249）——它是「我一共配了哪些模型」的总览，不是
+            某个 Provider 的下级页面。按 Provider 过滤会让用户在这一页看不到
+            自己刚在另一个 Provider 下加的模型，然后以为没保存成功。
 
-          {loading && <p className="notice" role="status">正在读取模型配置…</p>}
-          {errorMessage !== null && <p className="error-note" role="alert">{errorMessage}</p>}
-          {notice !== null && <p className="success-note" role="status">{notice}</p>}
+            下面的添加/编辑表单仍然是 Provider 作用域的（加模型必须选一个
+            Provider），两者不矛盾：上面是看全部，下面是往选中的那个里加。
+          */
+          models={models}
+          /* 卡上「提供商」那一行要它把 provider_id 换成名字。 */
+          providers={providers}
+          /*
+            加载与失败态交给卡片区自己画（稿 2202-2224 给这一区画了骨架卡与
+            state-box）。页顶那两行 notice/error-note 仍然留着：它们是整屏级的，
+            管的是别的页面；这里给的是这一区自己的那一份。
+          */
+          loading={loading}
+          error={errorMessage}
+          onRetry={() => void reload()}
+          onGotoProviders={() => setPage('api')}
+          /* 「已绑 N 个槽位 · M 个 Agent」要这两份数据才算得出来。 */
+          bindings={bindings}
+          agents={agents}
+          onToggleEnabled={(model, enabled) => void mutate(
+            enabled ? '启用模型' : '停用模型',
+            async () => {
+              await updateModel(model.model_config_id, { enabled });
+              return `模型 ${model.wire_model_id} 已${enabled ? '启用' : '停用'}。`;
+            },
+          )}
+          onDelete={model => {
+            if (!window.confirm(
+              `确认删除模型配置「${model.wire_model_id}」？绑定过它的槽位会变成未绑定。`,
+            )) return;
+            void mutate('删除模型配置', async () => {
+              const result = await deleteModel(model.model_config_id);
+              /*
+                删掉的正好是在编辑的那一条时要退出编辑态：否则表单还开着，
+                点「保存修改」会对一个已经不存在的 id 发 PATCH，
+                拿回一个 404，而用户看到的是「保存失败」——像是他改错了什么。
+              */
+              if (editingModelId === model.model_config_id) cancelEditModel();
+              return result.message;
+            });
+          }}
+          /*
+            卡上那个 ↗ 复用面板已有的单模型测试路径，不新写一条：
+            `runTest` 里带着刷新 readiness 与重读列表两步，另写一份就会漏掉，
+            表现是「测完了但就绪自检还是旧的」。
+          */
+          onTest={model => void runTest({ modelConfigId: model.model_config_id })}
+          onEdit={beginEditModel}
+          editingId={editingModelId}
+          onCancelEdit={cancelEditModel}
+        />}
 
-          {/*
-            未实现的页面只说明为什么还没做，不给任何控件。
-            理由逐条写在 modelCenterPages.ts 里——一个没有解释的置灰项，
-            用户会当成功能坏了。
-          */}
-          {pageMeta.pending !== undefined && <section className="section-card">
-            <div className="section-head">
-              <h3>{pageMeta.label}</h3>
-            </div>
-            <div className="section-body">
-              <p className="warning">{pageMeta.pending}</p>
-            </div>
-          </section>}
+        {/*
+          连接测试归 API 管理：它测的是「这个 Provider 加这条凭据能不能通」。
+          但它必须显式说出测的是**哪一条模型配置**——上一轮的 503 故障有一半
+          来自「测试通过」与「他要用的那个模型可用」是两件事。
+        */}
+        {page === 'api' && <TestSection
+          provider={selectedProvider}
+          testable={testable}
+          testTargetId={testTargetId}
+          testTarget={testTarget}
+          testing={testing}
+          result={testResult}
+          disabled={busy}
+          onTargetChange={setTestTargetId}
+          onRun={() => void runTest({ modelConfigId: testTargetId })}
+        />}
 
-          {page === 'api' && <ProviderSection
-            providers={providers}
-            selectedProviderId={selectedProviderId}
-            form={providerForm}
-            editingId={editingId}
-            disabled={busy}
-            onFormChange={setProviderForm}
-            onSelect={setSelectedProviderId}
-            onSubmit={submitProvider}
-            onEdit={provider => {
-              setEditingId(provider.provider_id);
-              setSelectedProviderId(provider.provider_id);
-              setProviderForm({
-                displayName: provider.display_name,
-                providerType: provider.provider_type,
-                baseUrl: provider.base_url,
-                apiKey: '',
-                enabled: provider.enabled,
-              });
-            }}
-            onCancelEdit={() => { setEditingId(null); setProviderForm(EMPTY_PROVIDER_FORM); }}
-            onDelete={provider => {
-              if (!window.confirm(
-                `确认删除 Provider「${provider.display_name}」？`
-                + '它的模型配置与相关绑定会一起被移除，绑定过它的槽位会变成未绑定。',
-              )) return;
-              void mutate('删除 Provider', async () => {
-                const result = await deleteProvider(provider.provider_id);
-                if (provider.provider_id === selectedProviderId) setSelectedProviderId('');
-                return result.message;
-              });
-            }}
-            enabledModelCount={providerId => models.filter(
-              model => model.provider_id === providerId && model.enabled,
-            ).length}
-          />}
+        {/*
+          推荐模板在「模型管理」页，不在这一页（稿 2321 就在 mpModels 里）。
+          此前放在这里、排在绑定矩阵之前，理由是「用户来这一页时九个槽位全空，
+          模板给一个起点」——那个理由本身没错，但稿把它放在模型管理页有更强的
+          道理：加完模型的下一步就是配槽位，模板正好接在「刚加了模型」后面，
+          而这一页的用途是逐个核对与微调。
 
-          {page === 'models' && <ModelSection
-            hasProvider={selectedProviderId !== ''}
-            discovered={discovered}
-            discoverLoading={discoverLoading}
-            discoverError={discoverError}
-            discoverFetched={discoverFetched}
-            onDiscover={() => void runDiscover()}
-            form={modelForm}
-            onFormChange={setModelForm}
-            onSubmit={submitModel}
-            disabled={busy}
-            testing={testing}
-            onVerifyBeforeSave={wireModelId => void runTest({ wireModelId })}
-            verifyResult={testResult}
-            models={providerModels}
-            /* 「已绑 N 个槽位 · M 个 Agent」要这两份数据才算得出来。 */
-            bindings={bindings}
-            agents={agents}
-            onToggleEnabled={(model, enabled) => void mutate(
-              enabled ? '启用模型' : '停用模型',
-              async () => {
-                await updateModel(model.model_config_id, { enabled });
-                return `模型 ${model.wire_model_id} 已${enabled ? '启用' : '停用'}。`;
-              },
-            )}
-            onDelete={model => {
-              if (!window.confirm(
-                `确认删除模型配置「${model.wire_model_id}」？绑定过它的槽位会变成未绑定。`,
-              )) return;
-              void mutate('删除模型配置', async () => {
-                const result = await deleteModel(model.model_config_id);
-                return result.message;
-              });
-            }}
-          />}
+          反馈路径也通：应用之后，模型管理页顶部那条就绪自检会跟着变
+          （未绑定数减少 / 整条消失），用户不用切页就知道生效了。
+        */}
 
-          {/*
-            连接测试归 API 管理：它测的是「这个 Provider 加这条凭据能不能通」。
-            但它必须显式说出测的是**哪一条模型配置**——上一轮的 503 故障有一半
-            来自「测试通过」与「他要用的那个模型可用」是两件事。
-          */}
-          {page === 'api' && <TestSection
-            provider={selectedProvider}
-            testable={testable}
-            testTargetId={testTargetId}
-            testTarget={testTarget}
-            testing={testing}
-            result={testResult}
-            disabled={busy}
-            onTargetChange={setTestTargetId}
-            onRun={() => void runTest({ modelConfigId: testTargetId })}
-          />}
-
-          {/*
-            推荐模板排在绑定矩阵**之前**：用户来这一页最可能的状态是九个槽位
-            全空，而九行下拉是让他做九个还不理解的决定。模板给一个可检查、
-            可改的起点。它自己带预览，不会直接写库。
-          */}
-          {page === 'assignment' && <TemplatePanel
-            models={models}
-            disabled={busy}
-            onApply={applyTemplate}
-          />}
-
-          {page === 'assignment' && <section className="section-card" aria-labelledby="binding-heading">
-            <div className="section-head">
-              <span className="section-badge">5</span>
-              <h3 id="binding-heading">能力槽位与 Agent 绑定</h3>
-              <p className="section-desc">
-                九个能力槽位，三十个 Agent。Agent 默认继承所属槽位的模型，需要时可单独覆盖。
-                系统不提供任何内置默认模型。
-              </p>
-            </div>
-            <div className="section-body">
-              <BindingMatrix
-                models={models}
-                bindings={bindingsBySlot}
-                agents={agents}
-                unboundRequired={unboundRequired}
-                disabled={busy}
-                onBindSlot={(slot, modelConfigId) => void mutate('绑定槽位', async () => {
-                  await bindCapabilitySlot(slot, {
-                    model_config_id: modelConfigId,
-                    context_budget: bindingsBySlot.get(slot)?.context_budget ?? null,
-                  });
-                  return null;
-                })}
-                onBindAgent={(agentId, modelConfigId) => void mutate('更新 Agent 覆盖', async () => {
-                  await bindAgent(agentId, { model_config_id: modelConfigId });
-                  return null;
-                })}
-              />
-            </div>
-          </section>}
-
-          {/*
-            记忆系统单独一页而不是挤进任务分配：embedding 的判断依据与聊天模型
-            完全不同（只看维度与最大输入长度），且换模型要重建向量库。
-          */}
-          {page === 'memory' && <MemorySection disabled={busy} />}
-
-          {page === 'fallback' && <FallbackPage models={models} disabled={busy} />}
-
-          {page === 'usage' && <UsagePage
-            usage={usage}
-            loading={usageLoading}
-            error={usageError}
-            onReload={() => void loadUsage()}
-          />}
-
-          {/*
-            配置检查与云端传输告知不属于任何一页——它们是整屏的结论与前置条件。
-            常驻在内容区底部：藏进某一页会让用户在别的页面上看不到
-            「现在还缺什么」，而那正是他最需要知道的事。
-          */}
-          <ConfigCheck
-            readiness={readiness}
-            readinessLoading={readinessLoading}
-            readinessError={readinessError}
-            providers={providers}
+        {page === 'assignment' && <section className="sec" aria-labelledby="binding-heading">
+          <h3 className="sec-h" id="binding-heading">能力槽位与 Agent 绑定</h3>
+          <p className="sec-desc">
+            九个能力槽位，三十个 Agent。Agent 默认继承所属槽位的模型，需要时可单独覆盖。
+            系统不提供任何内置默认模型。
+          </p>
+          <BindingMatrix
             models={models}
             bindings={bindingsBySlot}
+            agents={agents}
+            unboundRequired={unboundRequired}
+            disabled={busy}
+            onBindSlot={(slot, modelConfigId) => void mutate('绑定槽位', async () => {
+              await bindCapabilitySlot(slot, {
+                model_config_id: modelConfigId,
+                context_budget: bindingsBySlot.get(slot)?.context_budget ?? null,
+              });
+              return null;
+            })}
+            onBindAgent={(agentId, modelConfigId) => void mutate('更新 Agent 覆盖', async () => {
+              await bindAgent(agentId, { model_config_id: modelConfigId });
+              return null;
+            })}
           />
+        </section>}
 
-          <section className="section-card" aria-labelledby="consent-heading">
-            <div className="section-head">
-              <h3 id="consent-heading">云端传输告知</h3>
-              <p className="section-desc">
-                调用云端模型时，正文与设定内容会发送给该 Provider 的服务商。
-                本地数据不会上传到我方任何服务器。
-              </p>
-            </div>
-            <div className="section-body">
-              <div className="actions">
-                <span className={`status-chip ${consented ? 'status-ready' : 'status-connecting'}`}>
-                  {consented ? '已同意云端传输' : '尚未同意云端传输'}
-                </span>
-                {consented
-                  ? <button type="button" onClick={onRevokeConsent}>撤回云端传输同意</button>
-                  : <button type="button" className="btn-primary" onClick={onGrantConsent}>
-                    我已知悉并同意云端传输
-                  </button>}
-              </div>
-              {!consented && <p className="warning">
-                未同意前，需要把内容发给云端服务商的功能会保持禁用，不会静默发送。
-              </p>}
-            </div>
-          </section>
-        </div>
-      </div>
+        {/*
+          记忆系统单独一页而不是挤进任务分配：embedding 的判断依据与聊天模型
+          完全不同（只看维度与最大输入长度），且换模型要重建向量库。
+        */}
+        {page === 'memory' && <MemorySection disabled={busy} />}
 
-      <div className="settings-actionbar">
-        <span className="hint">改动即时生效并已写入本地数据库，不需要额外保存。</span>
-        <span className="spacer" />
-        <button type="button" disabled={loading || busy} onClick={() => void refreshAll()}>
-          重新读取配置
-        </button>
-        <button type="button" className="btn-primary" onClick={onClose}>完成</button>
+        {page === 'fallback' && <FallbackPage models={models} disabled={busy} />}
+
+        {page === 'usage' && <UsagePage
+          usage={usage}
+          loading={usageLoading}
+          error={usageError}
+          onReload={() => void loadUsage()}
+        />}
+
+        {/*
+          红线管理（设计稿左栏第八项）。与设定页的红线分类看同一批数据，
+          但这一页回答「机制生不生效」——所以它必须同时显示
+          redline_checker 的槽位状态。详见 RedlinePage.tsx 文件头。
+        */}
+        {page === 'redline' && <RedlinePage
+          projectId={projectId}
+          readiness={readiness}
+          onOpenBibleRedlines={onOpenBibleRedlines}
+        />}
+
+        {/*
+          逐条配置检查只在**模型管理**页出现，不再每页都挂一份。
+
+          它是这一屏的结论表，而结论已经由顶部那条就绪自检说了；把整张表跟在
+          每一页后面，等于在「调用统计」「红线管理」这些无关页面的底部塞进一屏
+          长表格，用户以为那是当前页的内容。设计稿也只有顶部那一条。
+        */}
+        {/*
+          推荐模板（稿 2321-2329）。排在添加段之后、配置检查之前：
+          它要有模型才有意义（模板给的是「哪个槽位配哪一类模型」），
+          所以跟在「加模型」后面；而配置检查是这一页的结论，留在最后。
+        */}
+        {page === 'models' && <TemplatePanel
+          models={models}
+          disabled={busy}
+          onApply={applyTemplate}
+        />}
+
+        {page === 'models' && <ConfigCheck
+          readiness={readiness}
+          readinessLoading={readinessLoading}
+          readinessError={readinessError}
+          providers={providers}
+          models={models}
+          bindings={bindingsBySlot}
+        />}
+
+        <section className="sec" aria-labelledby="consent-heading">
+          <h3 className="sec-h" id="consent-heading">云端传输告知</h3>
+          <p className="sec-desc">
+            调用云端模型时，正文与设定内容会发送给该 Provider 的服务商。
+            本地数据不会上传到我方任何服务器。
+          </p>
+          <div className="actions">
+            {/*
+              这一屏最后一个 `.status-chip` 也换成设计稿的 `.st-txt`。
+
+              未同意用 `.wait`（琥珀）而不是 `.err`（红）：没同意不是错误，
+              是一个还没做的选择——而且默认就该是没同意。红色会催着用户点同意，
+              这件事上不该催。它也不是 `.none`：需要云端的功能确实处于禁用状态，
+              灰色说不出「有东西被拦着」。
+            */}
+            <span className={`st st-txt ${consented ? 'done' : 'wait'}`}>
+              <i className={`dot ${consented ? '' : 'wait'}`} aria-hidden="true" />
+              {consented ? '已同意云端传输' : '尚未同意云端传输'}
+            </span>
+            {consented
+              ? <button type="button" className="btn small" onClick={onRevokeConsent}>
+                撤回云端传输同意
+              </button>
+              : <button type="button" className="btn primary small" onClick={onGrantConsent}>
+                我已知悉并同意云端传输
+              </button>}
+          </div>
+          {!consented && <p className="note warn" style={{ marginTop: 10 }}>
+            未同意前，需要把内容发给云端服务商的功能会保持禁用，不会静默发送。
+          </p>}
+        </section>
+
+        {/*
+          「改动即时生效」这句留着，但不再单独占一条底部动作条。
+          它是一句一次性的说明，不值得一条常驻的横条；关闭由标题行的
+          × 负责（设计稿 `.ov-h` 右端那一枚）。
+        */}
+        <p className="note" style={{ marginTop: 4 }}>
+          改动即时生效并已写入本地数据库，不需要额外保存。
+        </p>
       </div>
-    </section>
-  </div>;
+    </div>
+  </MkScope>;
+}
+
+/**
+ * 「测试全部」的逐条结果。
+ *
+ * ## 为什么一条一行，而不是一句「N 个通过」
+ *
+ * 「7 个通过、2 个失败」这句话对用户没有用：他要修的是那两个，而这句话
+ * 不说是哪两个。所以每个模型一行，wire ID 原样写出来（原则 15、16），
+ * 失败的那行直接带上原因。
+ *
+ * 进度也照实显示。串行发 N 次上游请求可能要几十秒，一个不动的
+ * 「正在测试…」会让人以为卡死了。
+ */
+function BatchTestResults({ batch, onDismiss }: {
+  batch: {
+    total: number;
+    done: number;
+    results: { model: ModelConfig; result: ConnectionTestResult | null; error: string | null }[];
+  };
+  onDismiss: () => void;
+}) {
+  const running = batch.done < batch.total;
+  const failed = batch.results.filter(item => item.result?.success !== true).length;
+
+  return <section className="sec" aria-labelledby="batch-test-heading">
+    <h3 className="sec-h" id="batch-test-heading">
+      连接测试结果
+      {running
+        ? <span className="count amber">{batch.done}/{batch.total}</span>
+        : <span className={failed > 0 ? 'count red' : 'count'}>
+          {failed > 0 ? `${failed} 个失败` : '全部通过'}
+        </span>}
+      {!running && <button type="button" className="btn small" onClick={onDismiss}>收起</button>}
+    </h3>
+
+    {running && <p className="sec-desc" role="status">
+      正在逐个向上游发最小请求，第 {batch.done + 1} / {batch.total} 个。
+      串行发送以免撞上游的速率限制。
+    </p>}
+
+    <ul className="batch-test-list">
+      {batch.results.map(item => {
+        const ok = item.result?.success === true;
+        /* 没拿到 result 说明请求本身没发出去，与「上游拒绝」不是一回事。 */
+        const reason = item.error ?? item.result?.message ?? '';
+        return <li key={item.model.model_config_id} className={ok ? '' : 'is-bad'}>
+          <span className={`st st-txt ${ok ? 'done' : 'err'}`}>
+            <i className={`dot ${ok ? '' : 'err'}`} aria-hidden="true" />
+            {ok ? '通过' : '失败'}
+          </span>
+          <code className="wire">{item.model.wire_model_id}</code>
+          {item.result?.latency_ms !== null && item.result !== null
+            && <span className="tag num">{item.result.latency_ms}ms</span>}
+          {!ok && <span className="batch-test-why">{reason}</span>}
+        </li>;
+      })}
+    </ul>
+  </section>;
 }
 
 /**
@@ -648,18 +963,16 @@ function TestSection({
   onTargetChange: (value: string) => void;
   onRun: () => void;
 }) {
-  return <section className="section-card" aria-labelledby="test-heading">
-    <div className="section-head">
-      <span className="section-badge">4</span>
-      <h3 id="test-heading">连接测试</h3>
-      <p className="section-desc">
-        真发一次最小请求并检查响应有内容，不只探测主机可达。测的是下面选中的这一个模型。
-      </p>
-    </div>
+  return <section className="sec" aria-labelledby="test-heading">
+    <h3 className="sec-h" id="test-heading">连接测试</h3>
+    <p className="sec-desc">
+      真发一次最小请求并检查响应有内容，不只探测主机可达。测的是下面选中的这一个模型。
+    </p>
 
     <div className="section-body">
       {provider === null
-        ? <p className="empty">请先在左栏供应商列表里选中一个 Provider。</p>
+        /* 「左栏供应商列表」已经不存在了：Provider 选择就在这一页上方。 */
+        ? <p className="empty">请先在上面的 Provider 列表里选中一个。</p>
         : testable.length === 0
           ? <p className="empty">这个 Provider 下没有已启用的模型配置，无法测试。先到「模型管理」添加一个。</p>
           : <>
@@ -678,7 +991,7 @@ function TestSection({
               </label>
               <button
                 type="button"
-                className="btn-primary"
+                className="btn primary"
                 style={{ alignSelf: 'end' }}
                 disabled={disabled || testing || testTargetId === ''}
                 onClick={onRun}
@@ -708,7 +1021,8 @@ function TestResultCard({ result }: { result: ConnectionTestResult }) {
     <p className="test-verdict">
       <span aria-hidden="true">{result.success ? '✓' : '✕'}</span>
       连接测试{result.success ? '成功' : '失败'}
-      {result.error_type && <span className="tag tag-bad">{result.error_type}</span>}
+      {/* 同 ModelSection：.red 给颜色，.tag-mono 给等宽，两边各管一半。 */}
+      {result.error_type && <span className="tag red tag-mono">{result.error_type}</span>}
       {result.latency_ms !== null && <span className="tag num">{result.latency_ms}ms</span>}
     </p>
 

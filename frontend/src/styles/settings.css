@@ -26,89 +26,30 @@
  * 不只是体积：读样式表的人会以为屏幕上有这些东西。
  */
 
-/* ------------------------------------------------ 模态外壳 */
+/* ------------------------------------------------ 模态外壳（已交给 OverlayHost） */
 
 /*
- * 模型设置是**全屏模态**，不是页面里的一段。
+ * 这一屏原来自带整套外壳：`.settings-backdrop` / `.settings-panel` /
+ * `.settings-header` / `.settings-title` / `.settings-scroll` /
+ * `.settings-column` / `.settings-wide` / `.settings-actionbar`，
+ * 连 `role="dialog" aria-modal` 都自己声明。
  *
- * 它自己带 `role="dialog" aria-modal="true"`（所以 OverlayRouter 刻意不把它
- * 套进 OverlayHost，避免两层嵌套的 aria-modal 被读出两个对话框）。既然声明
- * 了 modal，就必须真的挡住背后的手稿——否则辅助技术说「这是模态」而视觉上
- * 用户还能看到并点到下面的正文，两种通道给出的信息互相矛盾。
- */
-/*
- * 模型配置是**整页**，与其余覆盖层同一形态（设计稿 `.screen`）。
+ * 现在两个设置页都走 OverlayHost + 设计稿的 `.ov-hd` / `.ov-split` / `.ov-main`
+ * （ModelSettingsPanel.tsx:22-38 记了这次归并的理由：三套覆盖层外壳并存时，
+ * 嵌套的 aria-modal 会被读屏念成两个对话框）。所以这八条全部删掉。
  *
- * 之前是 1180px 居中面板。设计稿这一页要放：左八项导航 + 就绪自检条 +
- * 三张模型卡横排 + 嵌入模型流程图，1180px 里三张卡挤成三条。
- * 顶栏保留可见——覆盖层是「换一块工作区」，不是「弹出一个东西」。
+ * 有两条踩过的坑随外壳一起交给稿了，记在这里免得再踩：
+ *
+ * 1. 内容区**不限宽**。这里曾写 `max-width: 860px`，理由是「字段拉到 1400px
+ *    就填不动了」——顾虑本身没错，但稿的 `.ov-main` 没有限宽，内容要占满
+ *    `210px + minmax(0,1fr)` 的第二列。限宽下 1680 宽的窗口右边空掉 37%，
+ *    是「界面看着不对」里最扎眼的一处。之所以不会重现那个顾虑：这一屏的内容
+ *    是卡片与表格，标签与控件的距离由卡片内部栅格决定，不随外层变宽。
+ *
+ * 2. 内边距是 `18px 22px 26px`，不是 `--s4`（16px）。每侧差 6px 看着不显眼，
+ *    但和 `.section-card` 的内边距叠加后正好把模型卡网格挤过 7 列的临界宽度
+ *    （1426px），卡片尺寸整体变样。像素级对齐在这里不是洁癖。
  */
-.settings-backdrop {
-  position: fixed;
-  inset: var(--nav-h) 0 0;
-  z-index: var(--z-overlay);
-  display: flex;
-  flex-direction: column;
-  background: var(--ac-bg);
-}
-
-.settings-panel {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  width: 100%;
-  min-height: 0;
-  border: 0;
-  border-radius: 0;
-  background: var(--ac-bg);
-  overflow: hidden;
-}
-
-.settings-header {
-  display: flex;
-  align-items: center;
-  gap: var(--s3);
-  padding: var(--s3);
-  border-bottom: 1px solid var(--border);
-}
-
-.settings-title {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-/* 滚动只发生在这一层：头部与底部动作条必须钉住，否则「完成」会滚出屏幕。 */
-.settings-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.settings-column {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-  min-width: 0;
-  padding: var(--s4);
-}
-
-/*
- * 表单列限宽：字段拉到 1400px 就填不动了，眼睛丢失标签与输入的关联。
- * 但表格类内容（调用统计的按 Agent 表）需要宽度，所以限的是内容区的
- * 最大宽度而不是每张卡——卡自己在这个宽度内铺满。
- */
-.settings-wide { max-width: 860px; }
-
-.settings-actionbar {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  padding: var(--s3);
-  border-top: 1px solid var(--border);
-}
 
 /* ------------------------------------------------ 分段卡 */
 
@@ -119,14 +60,32 @@
  * 三段时，没有边界的话读不出某个输入框属于哪一段——而那正好是上一轮
  * 503 故障的一半来源（用户以为在配 A，实际改的是 B）。
  */
+/*
+ * 顶层分区。对齐设计稿的 `.sec`——**纯间距，没有边框、底色与内边距**。
+ *
+ * 这里原来是一张带边框带底色的卡片（`border:1px solid var(--border)`
+ * `background:var(--panel-2)` `padding:var(--s3)`）。后果是「卡片套卡片」：
+ * 模型卡本身已经是卡片（`.mcard` 有边框有底色），外面再套一层框，
+ * 视觉层级比稿多一级，整屏看起来比稿闷。
+ *
+ * 稿的惯例是分层的，值得记住：
+ *   · **顶层分区** = `.sec`（只有 `margin-bottom:22px`）+ `.sec-h` 一行标题，
+ *     内容直接摊在页面底色上；
+ *   · **带边框的盒子**只用在分区**内部**的小组（例如 prompts 页 ROLE 块的
+ *     `.ctx-grp`，与卡片网格里的 `.mcard`）。
+ *
+ * 顺带修掉一个几何问题：多这一层 12px 内边距会把模型卡网格的可用宽度从
+ * 1426 挤到 1412，而 `.mcards` 是 `repeat(auto-fill,minmax(196px,1fr))`——
+ * 1426 = 7×196+6×9 刚好是 7 列的临界值，少 14px 就掉到 6 列，
+ * 每张卡从 196px 变成 228px。所以「卡片比稿宽一圈」的根因就在这一层。
+ *
+ * 设计稿是 UI 的唯一依据。要把边框加回来，请先改稿。
+ */
 .section-card {
   display: flex;
   flex-direction: column;
   gap: var(--s3);
-  padding: var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--panel-2);
+  margin-bottom: 22px;
 }
 
 .section-head {
@@ -141,24 +100,14 @@
 .section-head .section-desc { flex: 0 0 100%; }
 
 /*
- * 步骤序号。配置检查那张卡用 ✓ 代替数字。
+ * `.section-badge`（段前的紫色数字圆标）已删。
  *
- * 紫底紫字，用 --accent 而不是 --accent-brand：soft 底合成后 --accent-brand
- * 连图形阈值都不到（见 tokens.css）。
+ * 不是换了类名，是这个元素被刻意去掉了：它暗示「必须按序做完」，而这八页
+ * 可以任意顺序来回改（MemorySection.tsx:98-104 记了同一个决定）。
+ *
+ * tokens.css:112 的注释仍拿它当「紫底紫字最紧一格」的例子。那条推导不受
+ * 影响——`.tag-accent` 和 `.home-hero-next` 还在，紫底紫字的对比度约束照旧。
  */
-.section-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 17px;
-  height: 17px;
-  border-radius: 50%;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-}
 
 .section-desc {
   color: var(--ink-3);
@@ -203,96 +152,116 @@
   font-size: 11.5px;
 }
 
+/*
+ * 字段少、且组里有跨全行块的表单固定三列。
+ *
+ * `.form-grid` 的 `auto-fit minmax(200px,1fr)` 本来会把空轨道折叠掉，但模型
+ * 表单里「模型能力」那个 fieldset 是 `grid-column:1/-1`——它把每一条轨道都占住，
+ * 于是宽屏下开出的五六个轨道一个也折叠不掉，三个输入框挤在左边 60%，
+ * 右边空一大片。这不是「留白」，是布局漏出来的。
+ *
+ * 只作用于加了这个类的表单。`.form-grid` 还被 Provider 那张表共用，那边同样有
+ * 跨行块（`ProviderSection.tsx` 的 323/339/343 三处 `gridColumn:'1/-1'`），
+ * 所以严格说也吃这个亏——但它有四个字段，在实际容器宽度下排成 3+1，
+ * 右边空的那一格不明显。改成固定列只会把它变成同样的 3+1 或强行 2+2，
+ * 换不来什么，所以没动。真要动的时候，问题和修法与这里同源。
+ */
+.form-grid-fixed3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+/*
+ * 「选 wire model ID」与「填参数」的分界。
+ *
+ * 这两半的性质不同：上半段选错了下面全白填（wire ID 原样进请求体的 model
+ * 字段），下半段只是描述这条配置。此前它们直接接在一起，从列表到输入框
+ * 是一条不断的控件流，看不出哪里是一段的结束。
+ */
+.form-section-label {
+  margin-top: var(--s1);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--border);
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+/* 窄屏交回 auto-fit：三列各 200px 以下就该换行了。 */
+@media (max-width: 760px) {
+  .form-grid-fixed3 { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+}
+
 /* ------------------------------------------------ Provider 列表 */
 
-.provider-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-}
-
 /*
- * 「当前操作对象 / 选中并操作」是同一控件的两个状态——卡片高亮就够了，
- * 不需要两个控件。
+ * Provider 列表换成了设计稿的 `.rtbl` 栅格表（稿 2433-2444），不再是卡片。
+ * 随之删掉的是 `.provider-list` / `.provider-card`(.is-selected) /
+ * `.provider-top` / `.provider-ident` / `.provider-name`——那一套是卡片的
+ * 内部布局，表格里每一格由 `.rrow` 的列模板定位，这些规则没有作用对象了。
+ *
+ * 留着两条，它们在表格里仍然有事做（见各自注释）：`.provider-url`、
+ * `.provider-facts`。
  */
-.provider-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  padding: var(--s2);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--bg);
-  font-size: 12px;
-}
-
-.provider-card.is-selected { border-color: var(--accent); }
-
-.provider-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: var(--s2);
-}
-
-.provider-ident {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.provider-name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s1);
-  color: var(--ink-1);
-  font-size: 12.5px;
-  font-weight: 600;
-}
 
 /*
- * Base URL 用等宽字并整串显示，不省略中间。
+ * Base URL 用等宽字并整串显示，不省略、不截断。
  *
  * 「两边都带 /v1 会拼出 /v1/v1/messages」是本项目最高频的误诊来源
- * （规格 25.1.1）。截断这一串等于把唯一的线索藏起来。
+ * （规格 25.1.1）。这一条在表格里比在卡片里更要紧：`.rtbl` 是
+ * `overflow:hidden`，而 URL 是一串没有空格的字符——不给 `overflow-wrap`
+ * 就会被格子切断，切掉的正是那个多出来的 `/v1`。
  */
 .provider-url {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10.5px;
   overflow-wrap: anywhere;
-}
-
-.provider-actions {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  gap: var(--s1);
+  /* 表格行的字号由 `.rrow` 给（11px），这里只收一点：它是长串标识符。 */
+  font-size: 10.5px;
 }
 
 /*
- * 凭据与测试结果的事实行。三段并排，`<b>` 承载值。
+ * 「模型」那一格：启用数在上，总数在下。
  *
- * 这里给的是**值**而不是「已配置」：用户要能不点开就核对尾四位、
- * 启用了几个模型、最近一次测试是什么时候。
+ * 给的是**值**而不是「已配置」：用户要能不点开就核对启用了几个。
+ * 竖排是因为这一列只有 78px——横排会把「共 N 个」挤到看不见。
  */
 .provider-facts {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--s1) var(--s4);
-  padding-top: var(--s1);
-  border-top: 1px solid var(--border);
-  color: var(--ink-3);
-  font-size: 10.5px;
+  flex-direction: column;
+  gap: 0;
+  line-height: 1.35;
 }
 
 .provider-facts b {
-  color: var(--ink-2);
+  color: var(--text, var(--ink-2));
   font-variant-numeric: tabular-nums;
-  font-weight: 600;
+  font-weight: 650;
+}
+
+/*
+ * 状态列改成两行：结论一行、上次测试时间一行。
+ *
+ * `.route-st`（mockup.css）给的是单行横排 + nowrap，那在模型路由页是对的——
+ * 整张表行高一致才扫得动。但这一格右边紧挨着三个操作钮，时间戳横着放会把
+ * 它们顶掉；竖排之后列宽只要 108px 就够，还和左边 `.provider-facts`
+ * 的两行结构对上了。
+ *
+ * 覆盖靠加载顺序：global.css 里 settings.css(30) 在 mockup.css(21) 之后。
+ */
+.provider-test-st {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  line-height: 1.35;
+}
+
+/* 结论那一行自己横排一次，让状态圆点贴着文字。 */
+.provider-test-verdict {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* 操作列三个钮。`.rrow` 是栅格，这一格自己再横排一次。 */
+.provider-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
 }
 
 /* provider_type 是枚举值，等宽显示，与显示名区分开。 */
@@ -304,56 +273,15 @@
 /* ------------------------------------------------ 模型行 */
 
 /*
- * 一个 Key 挂多个模型，每个独立启停。
- * 两列：左边身份（显示名 + 标签 + wire ID），右边开关与删除。
- */
-.model-rows {
-  display: flex;
-  flex-direction: column;
-}
-
-.model-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--s2);
-  padding: var(--s2) 0;
-  border-bottom: 1px solid var(--border);
-  font-size: 12px;
-}
-
-.model-row:last-child { border-bottom: 0; }
-
-/*
- * 停用的模型压暗但完整可读。
+ * 模型列表那一段的 `.model-rows` / `.model-row` 家族已删——那一段换成了设计稿的
+ * `.mcards` / `.mcard` 卡片栅格，这几条再没有任何元素命中。
  *
- * 不隐藏也不折叠：停用的模型不参与绑定与解析，用户需要看得见它还在，
- * 否则会以为自己删过了，然后再加一条重复的。
+ * 其中 `.model-row.is-off { opacity: .6 }` 不是顺手删的，它是**换类名时丢掉的
+ * 一个视觉信号**：停用卡曾经靠它压暗，改用 `.mcard` 之后停用与启用只差
+ * `.mcard.on` 那条紫边框，而紫边框在扫一眼时读作「选中」而不是「停用」。
+ * 这一条已按 `.mk .mcard.is-off` 补回 mockup-tokens.css，别在这里再加一份：
+ * 两份 opacity 叠上去会把停用卡压到读不清。
  */
-.model-row.is-off { opacity: .6; }
-
-.model-row-main {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.model-row-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s1);
-  color: var(--ink-1);
-  font-size: 12px;
-}
-
-.model-row-actions {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--s2);
-}
 
 /*
  * wire ID 用等宽字，它是发给上游的标识符。
@@ -366,12 +294,14 @@
   overflow-wrap: anywhere;
 }
 
-/* 「列表选取」是正常情况，给中性绿；「手填 ID」走 .tag-warn。 */
-.tag-ok {
-  border-color: transparent;
-  background: var(--up-soft);
-  color: var(--up);
-}
+/*
+ * `.tag-ok` 已删：「列表选取 / 手填 ID」不再是标签，成了模型卡里的一行
+ * `.minfo`（ModelSection.tsx:323）。
+ *
+ * 这次改动比换个类名重要：标签只有颜色差别，绿和琥珀两个 6px 高的色块，
+ * 用户看不出「哪个是好的」；`.minfo` 是「来源：手填 ID」这样的名值对，
+ * 直接把话说出来。规格 23.1 要的就是这个。
+ */
 
 /* ------------------------------------------------ 启停开关 */
 
@@ -542,14 +472,16 @@
   overflow-wrap: anywhere;
 }
 
-/* 上游给的错误分类。等宽 + 红，与「耗时」那种中性标签区分。 */
-.tag-bad {
-  border-color: transparent;
-  background: var(--down-soft);
-  color: var(--down);
-  font-family: var(--mono);
-  font-size: 10px;
-}
+/*
+ * `.tag-bad` 已删。上游错误分类那个标签现在写成 `tag red tag-mono`
+ * （ModelSection.tsx:792、ModelSettingsPanel.tsx:1025）：颜色交给稿的 `.red`，
+ * 等宽仍留给 `.tag-mono`，两边各管一半。
+ *
+ * 必须这么拆，不能合成一个项目类：这两处都在 MkScope 里，`.mk .tag`
+ * 是 0,2,0，会压过任何裸类的 `color` / `background`（见 OverlayHost.tsx:32-34
+ * 的实测对照）。`.tag-mono` 能叠是因为它只动 font-family/font-size，
+ * 而 `.mk .tag` 不声明这两项——抢不走。
+ */
 
 /* ------------------------------------------------ 槽位绑定矩阵 */
 
@@ -568,90 +500,21 @@
   gap: var(--s1);
 }
 
-.slot-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s1);
-  padding: var(--s2);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--bg);
-}
-
 /*
- * 未绑定必需槽位：整行给警示底与左色条。
+ * 槽位行与 Agent 行的那十八个类名（`.slot-group` / `.slot-line` /
+ * `.slot-ident` / `.slot-name` / `.slot-key` / `.slot-bound` /
+ * `.slot-bound-value` / `.slot-agent-count` / `.slot-tail` / `.agent-row` /
+ * `.agent-ident` / `.agent-name` / `.agent-key` / `.agent-resolved` …）
+ * 全部删掉：模型路由已改成设计稿的 `.rtbl` 两级栅格表（`BindingMatrix`），
+ * 这些类名一处都不再用。
  *
- * 不是静默失败，也不是回退到内置模型（规格 3.2、18.5）——这一行必须能在
- * 九行里被一眼扫到，因为它挡住了功能。
+ * `.agent-rows` 也在其中，它必须删：这里那份是 `display:flex`，而稿里是
+ * `display:none` + `.on{display:block}`（mockup.css:454-455）。两份并存时
+ * 折叠会失效——「点了收起但 Agent 明细还在」，而且查起来会先怀疑 JS。
+ *
+ * 留着不会报错，但下一个人对着这一屏找样式，会在这里读到一套完整的、
+ * 看起来就是它在管的规则——然后发现一条都没匹配上。
  */
-.slot-group.is-unbound {
-  border-color: var(--warn);
-  background: var(--warn-soft);
-}
-
-/* 可选槽位留空是降级而不是错误，所以只压暗，不上警示色。 */
-.slot-group.is-optional-empty { opacity: .8; }
-
-.slot-line {
-  display: grid;
-  grid-template-columns: minmax(120px, 1fr) minmax(0, 1.4fr) auto;
-  align-items: center;
-  gap: var(--s2);
-}
-
-.slot-ident {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.slot-name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s1);
-  color: var(--ink-1);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-/* 槽位标识符是英文枚举值，等宽显示便于和配置文档比对。 */
-.slot-key {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10px;
-}
-
-.slot-bound {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.slot-bound-value {
-  color: var(--ink-1);
-  font-size: 11.5px;
-  overflow-wrap: anywhere;
-}
-
-/* 「未绑定」三个字必须和一个真的模型名长得不一样。 */
-.slot-bound-value.is-empty { color: var(--warn); }
-
-.slot-agent-count {
-  color: var(--ink-3);
-  font-size: 10.5px;
-}
-
-.slot-tail {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--s1);
-}
-
-.slot-tail select { max-width: 180px; }
 
 /* 可选槽位留空时的降级说明。不能静默降级（规格 3.2）。 */
 .slot-note {
@@ -659,65 +522,6 @@
   font-size: 11px;
   line-height: 1.5;
 }
-
-/* --------------------------------- 槽位下的 Agent 明细 */
-
-.agent-rows {
-  display: flex;
-  flex-direction: column;
-  padding-left: var(--s3);
-  border-left: 1px solid var(--border);
-}
-
-.agent-row {
-  display: grid;
-  grid-template-columns: minmax(110px, 1fr) minmax(0, 1.6fr) auto;
-  align-items: center;
-  gap: var(--s2);
-  padding: 4px 0;
-}
-
-.agent-row + .agent-row { border-top: 1px solid var(--border); }
-
-/* 报错的那一行要把说明铺满整宽，不挤在第三列里。 */
-.agent-row .warning { grid-column: 1 / -1; }
-
-.agent-ident {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.agent-name {
-  color: var(--ink-2);
-  font-size: 11.5px;
-}
-
-.agent-key {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10px;
-}
-
-/*
- * 当前解析结果。`<b>` 里是 wire model ID——那一串才是真正发给上游的东西，
- * 所以给它等宽字。
- */
-.agent-resolved {
-  min-width: 0;
-  color: var(--ink-3);
-  font-size: 10.5px;
-  overflow-wrap: anywhere;
-}
-
-.agent-resolved b {
-  color: var(--ink-2);
-  font-family: var(--mono);
-  font-weight: 600;
-}
-
-.agent-row select { max-width: 160px; }
 
 /* ------------------------------------------------ 检查卡 */
 
@@ -816,6 +620,96 @@
   font-size: 11px;
 }
 
+/* ------------------------------------------------ 添加模型区的 Provider 上下文 */
+
+/*
+ * 「正在往哪个 Provider 里加模型」。存在理由见 ModelSection.tsx 里这一段的注释：
+ * 在这之前这一页只知道「有没有选 Provider」，不知道是哪个。
+ *
+ * 做成一条带底色的横条而不是普通一行文字：它是这一整段表单的**作用域声明**，
+ * 下面填的每一个字段都归它管。看着和字段同级的话，就成了「又一个要填的东西」。
+ */
+.provider-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input);
+}
+
+.provider-context .lbl {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.provider-context-name {
+  color: var(--ink-1);
+  font-weight: 650;
+}
+
+.provider-context-pick { min-width: 148px; }
+
+/*
+ * Base URL 占满剩下的宽度并且**整串显示**。
+ *
+ * 不省略中间、不截断：要在这里看出来的正是尾巴上那个多余的 `/v1`
+ * （规格 25.1.1，本项目最高频的误诊来源）。省略号会把它藏掉，
+ * 那这一行就白放了。
+ */
+.provider-context-url {
+  flex: 1 1 220px;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+/* 推到最右：它是这一条里唯一会离开当前页的动作，不该混在信息中间。 */
+.provider-context-manage { margin-left: auto; }
+
+/*
+ * 选定的 wire model ID。
+ *
+ * 做成有底色、带左侧强调边的一条，而不是一行灰色 hint：这是整段表单里唯一
+ * 「错了后面全白填」的字段——原样进请求体的 `model`，错一个字符上游就找不到
+ * 渠道并返回 503（规格 25.1.1，本项目最高频的故障）。旁边那些参数填错了
+ * 随时能改，它不能。视觉重量得对得上这个差别。
+ */
+.picker-chosen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0;
+  padding: 7px 10px;
+  border-left: 2px solid var(--accent);
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: var(--accent-soft);
+}
+
+.picker-chosen-label {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+/* ID 本身是这一条的主角：等宽、正常字色、可整串换行不截断。 */
+.picker-chosen-id {
+  color: var(--ink-1);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.picker-chosen-note {
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
 /* ------------------------------------------------ 模型选择器 */
 
 /*
@@ -852,7 +746,13 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-height: 220px;
+  /*
+   * 220px 只露得下五行（每项两行、约 42px），而中转站动辄返回七八个甚至
+   * 上百个 ID——一进来就得在一个小窗口里滚着找。放到 320px 大约八行，
+   * 常见的「一个 Provider 七八个模型」一屏看完，同时仍然限高：
+   * 上百个 ID 时不会把下面的表单和提交钮顶出屏幕（限高的原始理由）。
+   */
+  max-height: 320px;
   padding: var(--s1);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
@@ -860,12 +760,34 @@
   overflow-y: auto;
 }
 
+/*
+ * 一行一个模型：wire ID 在前，归属跟在后面。
+ *
+ * 原来是两行（ID 一行、归属一行），每项约 42px——列表限高 320px 只露得下八个。
+ * 中转站常返回几十上百个 ID，而用户是来找某一个的：同样的高度里能多看一倍，
+ * 找到的概率就翻一倍。归属信息（`归属 claude · 已配置过`）比 ID 次要，
+ * 降到同一行的次要位置正好表达这个主次。
+ *
+ * `flex-wrap` 兜窄屏：放不下时归属自己掉到第二行，回到原来的两行样子，
+ * 不至于把 ID 压缩掉——ID 是要被逐字符核对的那一串，任何时候都不能截。
+ */
 .picker-option {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-direction: row;
+  flex-wrap: wrap;
+  /*
+   * `baseline` 让两段文字（11px 与 10px）坐在同一条基线上。
+   * 用 center 的话小字会浮在中间，一列扫下来两种字号各自晃。
+   */
+  align-items: baseline;
+  /*
+   * 交叉轴靠左由 row 方向天然满足，但 `text-align` 那条仍然留着：实测这一列
+   * 曾整列居中，而源码与构建产物里都找不到改它的规则。两条路都钉死，
+   * 不管哪一条被别处改掉，这一列都还是左对齐。
+   */
+  gap: 2px 10px;
   width: 100%;
-  padding: 3px var(--s2);
+  padding: 4px var(--s2);
   border-color: transparent;
   border-radius: var(--r-sm);
   background: transparent;
@@ -875,6 +797,30 @@
 .picker-option.is-selected {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/*
+ * 两行文字显式左对齐。
+ *
+ * `.picker-option` 上本来就有 `text-align:left`，按继承这两行该跟着左对齐，
+ * 但实测（浏览器模式 127.0.0.1:8791，2026-08-28）渲染出来整列居中，而遍查
+ * 源码与构建产物都找不到把它改成 center 的规则——祖先链上的 `.section-body`
+ * `.model-picker` `.picker-list` 全是无 align-items 的 flex column。
+ *
+ * 根因未查明，所以把对齐直接落在文字所在的元素上：直接设置优先于继承，
+ * 中间哪一环被改掉都定得住。查明之后可以回来删掉这一条。
+ *
+ * 居中在这里不只是难看：这一列是要被逐字符核对的 wire ID（手打这一串是
+ * 本轮 503 故障的根因），每行起点都在不同位置，眼睛没法竖着扫下来比对。
+ */
+/*
+ * 两段都显式左对齐。`.picker-option` 上已经有 `text-align:left`，按继承本该
+ * 跟着走，但实测这一列曾整列居中，遍查源码与构建产物都找不到改它的规则。
+ * 直接落在文字所在的元素上，优先于继承——中间哪一环被改掉都定得住。
+ */
+.picker-wire,
+.picker-meta {
+  text-align: left;
 }
 
 /* wire ID 是这一行的主体，等宽显示；它就是要被逐字符核对的那一串。 */
@@ -946,32 +892,16 @@
   text-transform: uppercase;
 }
 
-.memory-facts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2) var(--s5);
-  margin: 0;
-}
-
-.memory-facts > div {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.memory-facts dt {
-  color: var(--ink-3);
-  font-size: 10.5px;
-}
-
-.memory-facts dd {
-  margin: 0;
-  color: var(--ink-1);
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.memory-facts dd .hint { font-size: 12px; }
+/*
+ * `.memory-facts`（及其 dt/dd 子规则）与 `.memory-knowledge` 一族已删：
+ * 记忆系统那一页的名—值行换成了设计稿的 `.set-row` / `.set-ctl` / `.set-val`
+ * （稿 2478-2482），不再是 `<dl>` 与 `<ul>`。
+ *
+ * 一并删掉是必须的，不是顺手清理：`.memory-facts` 那份是
+ * `display:flex;flex-wrap:wrap` 的横向卡片流，而 `.set-row` 是
+ * 「左标题右值」的两列栅格。两份留着并存，哪天有人把 `.memory-facts`
+ * 套回外层，里面的 `.set-row` 就会被压成一排小方块。
+ */
 
 /* wire ID 与路径用等宽：它们是要逐字符和服务商文档比对的东西。 */
 .memory-wire {
@@ -983,241 +913,27 @@
 
 .memory-failed { color: var(--down); }
 
-.memory-knowledge {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: var(--s1) var(--s4);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.memory-knowledge li {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--s2);
-  padding: 3px 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.memory-knowledge-label {
-  color: var(--ink-2);
-  font-size: 12px;
-}
-
-.memory-knowledge-count {
-  color: var(--ink-1);
-  font-size: 12.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
+/* `.memory-knowledge` 一族已删，原因同上（见 .memory-facts 那条注释）。 */
 
 /* --------------------------------------------------- 模型中心（图 2） */
 
 /*
- * 左栏菜单 + 内容区。
+ * `.mc-layout` / `.mc-rail*` / `.mc-menu*` / `.mc-provider-*` / `.mc-usage`
+ * 一族已删——整个左栏换成了设计稿的 `.ov-split` + `.ov-nav`：
  *
- * 改版前这一屏是单列纵向滚动的八个编号分段：Provider、模型、槽位、Agent
- * 全在一条线上，用户看不出先做哪一步、现在缺什么。现在按七项菜单分页，
- * 左栏常驻 Provider 选择——它是模型管理与 API 管理两页共同的轴。
+ * - 布局与导航：`ModelCenterRail.tsx` 只渲染 `ov-nav` / `ov-nav-item` /
+ *   `ov-nav-item on` / `count` / `warn-i`。老的 `.mc-menu-item.is-active`
+ *   连状态类名都对不上（稿用裸 `on`），所以选中态其实一直没生效过。
+ * - Provider 列表搬到了内容区，成了 `ProviderSection.tsx:170` 的 `.rtbl` 栅格
+ *   （`role="table"`）。这一步顺带解决了老左栏的一个信息缺陷：0 个模型的
+ *   Provider 在窄栏里只显示名字，用户会以为它已经可用。
+ * - 「本月用量」不在左栏了（`ModelCenterRail.test.tsx:15` 记了这次移动），
+ *   独立成调用统计页。
+ *
+ * 保留 `.mc-usage-totals`（UsagePage.tsx:129）与 `.mc-table-caption`
+ * （TemplatePanel.tsx:170）。别把 `.mc-usage-totals` 和已删的 `.mc-usage`
+ * 混起来看：前者是统计页的指标格，后者是老左栏的三项横排。
  */
-/*
- * 左导航 210px（设计稿 `.ov-split`），整页高度铺满。
- * `align-items: stretch` 而不是 start：整页之后左导航要一直拉到底，
- * 否则内容短的页面下面会露出一块背景，看起来像没画完。
- */
-.mc-layout {
-  display: grid;
-  grid-template-columns: 210px minmax(0, 1fr);
-  gap: 0;
-  align-items: stretch;
-  min-height: 0;
-}
-
-.mc-rail {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-  align-self: stretch;
-  padding: 12px 10px;
-  border-right: 1px solid var(--ac-line);
-  background: var(--ac-panel);
-  overflow: auto;
-}
-
-.mc-menu {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  list-style: none;
-}
-
-.mc-menu-item {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  width: 100%;
-  padding: 5px 8px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  text-align: left;
-}
-
-.mc-menu-item:hover:not(:disabled) { background: var(--panel-2); }
-
-.mc-menu-item.is-active {
-  background: var(--accent-soft);
-}
-
-.mc-menu-label {
-  display: flex;
-  align-items: center;
-  gap: var(--s1);
-  color: var(--ink-1);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.mc-menu-item.is-active .mc-menu-label { color: var(--accent); }
-
-/* 未实现的项标出来但仍可点——点开会说明为什么还没做。 */
-.mc-menu-tag {
-  padding: 0 4px;
-  border-radius: var(--r-sm);
-  background: var(--warn-soft);
-  color: var(--warn);
-  font-size: 9.5px;
-  font-weight: 400;
-}
-
-.mc-menu-hint {
-  color: var(--ink-3);
-  font-size: 10.5px;
-  line-height: 1.4;
-}
-
-.mc-rail-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s1);
-  padding-top: var(--s3);
-  border-top: 1px solid var(--border);
-}
-
-.mc-rail-title {
-  color: var(--ink-3);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: .06em;
-}
-
-.mc-rail-empty {
-  color: var(--ink-3);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
-.mc-rail-note {
-  color: var(--ink-3);
-  font-size: 10px;
-  line-height: 1.45;
-}
-
-.mc-provider-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  list-style: none;
-}
-
-.mc-provider-list button {
-  display: flex;
-  align-items: center;
-  gap: var(--s1);
-  width: 100%;
-  min-height: 24px;
-  padding: 3px 6px;
-  border-color: transparent;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--ink-2);
-  font-size: 11.5px;
-  text-align: left;
-}
-
-.mc-provider-list button:hover:not(:disabled) { background: var(--panel-2); }
-
-.mc-provider-list button.is-active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.mc-provider-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/*
- * 「0 个模型」要能看出来。只显示名字的话，用户会以为这个 Provider 已经可用，
- * 而实际它下面还没有任何模型条目。
- */
-.mc-provider-count {
-  flex: 0 0 auto;
-  color: var(--ink-3);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.mc-provider-count.has-no-model { color: var(--warn); }
-
-.mc-provider-off {
-  flex: 0 0 auto;
-  color: var(--warn);
-  font-size: 9.5px;
-}
-
-/* 左栏底部用量。三项横排，数字等宽。 */
-.mc-usage {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--s1);
-  margin: 0;
-}
-
-.mc-usage > div {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.mc-usage dt {
-  color: var(--ink-3);
-  font-size: 9.5px;
-}
-
-.mc-usage dd {
-  margin: 0;
-  color: var(--ink-1);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-/* 金额偏低时常驻标记，不靠 hover——用户不会去 hover 一个他不知道有问题的数字。 */
-.mc-usage-partial {
-  margin-left: 3px;
-  color: var(--warn);
-  font-size: 9px;
-  font-weight: 400;
-}
 
 /* --------------------------------------------------- 调用统计页 */
 
@@ -1250,21 +966,20 @@
   font-weight: 600;
 }
 
-.mc-usage-table { margin-top: var(--s2); }
-
+/*
+ * `.mc-usage-table` 与 `.mc-slot-cell` 已删：调用统计的两张表换成了设计稿的
+ * `.rtbl` 栅格（`UsagePage.tsx`），不再是 `<table>`，这两条没有作用对象了。
+ * 留着的话下次有人照它写 `<table className="mc-usage-table">`，会掉进
+ * 「列宽静默失效」那个坑——`.rrow` 的列模板作用不到 `<tr>` 上。
+ *
+ * `.mc-table-caption` 留着：TemplatePanel 的推荐预览表还在用它。
+ */
 .mc-table-caption {
   padding-bottom: var(--s1);
   color: var(--ink-2);
   font-size: 11px;
   font-weight: 600;
   text-align: left;
-}
-
-/* 槽位名是英文标识符，等宽显示便于比对配置。 */
-.mc-slot-cell {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10.5px;
 }
 
 /* --------------------------------------------------- 备用策略页 */
@@ -1277,23 +992,14 @@
  */
 .fb-notice { line-height: 1.6; }
 
-.fb-slot-picker {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  color: var(--ink-2);
-  font-size: 11.5px;
-}
-
-.fb-slot-picker select { flex: 1; min-width: 0; }
-
-.fb-primary {
-  color: var(--ink-2);
-  font-size: 11.5px;
-}
-
-/* 主模型未绑定时用警示色：此时候选无从谈起。 */
-.fb-unbound { color: var(--warn); }
+/*
+ * `.fb-slot-picker` / `.fb-primary` / `.fb-unbound` 已删：这三行换成了设计稿
+ * 这一页通用的 `.set-row` + `.set-ctl`（稿 2407-2414）。
+ *
+ * 「主模型未绑定」原来靠 `.fb-unbound` 的警示色表达，现在是 `.pick.unset`
+ * 的虚线框——同一屏别处（路由表未绑定的槽位）就是这个画法，
+ * 一个界面里「这里还没填」只该有一种长相。
+ */
 
 .fb-list {
   display: flex;
@@ -1371,21 +1077,7 @@
   color: var(--ink-1);
 }
 
-.fb-add {
-  display: flex;
-  align-items: flex-end;
-  gap: var(--s2);
-}
-
-.fb-add label {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-direction: column;
-  gap: 2px;
-  color: var(--ink-2);
-  font-size: 11px;
-}
+/* `.fb-add` 与 `.fb-add label` 已删：那一行也换成了 `.set-row`（同上）。 */
 
 /* ============================================================================
  * 通用设置（GeneralSettingsPanel）。九分类，左导航 + 右宽内容区。
@@ -1394,115 +1086,31 @@
  * 用户在两处之间切换时不该感到是两个软件。
  * ========================================================================== */
 
-.settings-split {
-  display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
-  min-height: 0;
-  height: 100%;
-}
-
-.settings-rail {
-  border-right: 1px solid var(--border);
-  background: var(--panel-2);
-  padding: var(--s2);
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.settings-rail button {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  width: 100%;
-  height: 30px;
-  padding: 0 var(--s2);
-  border: 0;
-  border-radius: var(--r);
-  background: transparent;
-  color: var(--ink-2);
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.settings-rail button:hover { background: var(--panel-3); color: var(--ink-1); }
-
-.settings-rail button.is-active {
-  background: var(--accent-soft);
-  color: var(--ink-1);
-  font-weight: 600;
-  box-shadow: inset 2px 0 var(--accent);
-}
-
-/* 未接入的分页在菜单上就标出来，不用点进去才知道。 */
-.settings-rail .tag { margin-left: auto; font-size: 9.5px; }
-
-.settings-body { overflow: auto; min-width: 0; padding: var(--s4) var(--s5) var(--s6); }
-
 /*
- * 设置行。左边说明、右边控件；`stack` 变体把控件挪到下一行——
- * 单选组横排会把说明挤没。
+ * 这一屏的外壳与行式布局整套换成了设计稿，本文件里对应的规则全删：
+ *
+ * | 删掉的 | 稿上的 | 位置 |
+ * |---|---|---|
+ * | `.settings-split` / `-rail` / `-body` | `.ov-split` / `.ov-nav` / `.ov-main` | mockup.css:388-403 |
+ * | `.settings-rail button.is-active` | `.ov-nav-item.on` | 状态类名也变了 |
+ * | `.setting-row` / `.stack` / `.is-off` | `.set-row` / `.stack` / `.off` | mockup.css:461-467 |
+ * | `.setting-label` / `.setting-desc` | `.set-row .lbl` / `.desc` | 变成后代选择器 |
+ * | `.control-row` / `.control-num` | `.set-ctl` | mockup.css:466 |
+ * | `.key-list` / `.key-row` | `.set-keys` / `.set-key` | mockup.css:485-487 |
+ *
+ * 迁移记录在 GeneralSettingsPanel.tsx:599 与 :619。
+ *
+ * 顺带记一条已经失效的旧设计：`.setting-row.is-off` 只压整行 `opacity`，
+ * 稿的 `.set-row.off` 是分别压 `.lbl` / `.set-ctl` / `.desc`（mockup.css:467）。
+ * 后者才对——整行半透明会把行的下边框也压淡，视觉上像少了一条分隔线。
+ *
+ * `.radio-col` / `.radio-opt` 早前也是同批删的：单选项走稿的 `.set-opt`。
+ * 那两条留着的代价不只是多几行，它们带着一条
+ * `.radio-opt input{width:13px;height:13px}`，看起来像在管勾选框尺寸，
+ * 改 controls.css 那条全局输入规则时会被当成活规则一起推理。
  */
-.setting-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--s5);
-  padding: var(--s3) 0;
-  border-bottom: 1px solid var(--border);
-}
 
-.setting-row:last-child { border-bottom: 0; }
-.setting-row.stack { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
-
-/* 置灰整行：控件本身仍要 disabled，这里只管观感。 */
-.setting-row.is-off { opacity: .55; }
-
-.setting-label { color: var(--ink-1); font-size: 12.5px; }
-
-.setting-desc {
-  margin: var(--s1) 0 0;
-  color: var(--ink-3);
-  font-size: 11px;
-  line-height: 1.55;
-}
-
-.control-row { display: flex; align-items: center; gap: var(--s2); }
-.control-num { width: 78px; text-align: right; font-family: var(--mono); }
-
-.radio-col { display: flex; flex-direction: column; gap: var(--s2); }
-
-.radio-opt {
-  display: flex;
-  align-items: baseline;
-  gap: var(--s2);
-  color: var(--ink-2);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.radio-opt input { accent-color: var(--accent-fill); width: 13px; height: 13px; margin: 0; flex: none; }
-.radio-opt input:checked + span { color: var(--ink-1); }
-/* 单选项里的补充说明跟在标签后面，不换行占一整行。 */
-.radio-opt .setting-desc { margin: 0; }
-
-.key-list { display: flex; flex-direction: column; gap: 1px; margin-bottom: var(--s3); }
-
-.key-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--s4);
-  padding: var(--s2);
-  border-radius: var(--r);
-  color: var(--ink-2);
-  font-size: 12px;
-}
-
-.key-row:hover { background: var(--panel-2); }
-
+/* `<kbd>` 是元素选择器，快捷键页仍在用（GeneralSettingsPanel.tsx:608）。 */
 kbd {
   display: inline-flex;
   align-items: center;
@@ -1515,12 +1123,18 @@ kbd {
   font: 10.5px var(--mono);
 }
 
-@media (max-width: 820px) {
-  .settings-split { grid-template-columns: 1fr; grid-auto-rows: min-content; }
-  .settings-rail { border-right: 0; border-bottom: 1px solid var(--border); flex-direction: row; flex-wrap: wrap; }
-  .settings-rail button { width: auto; }
-  .setting-row { grid-template-columns: minmax(0, 1fr); gap: var(--s2); }
-}
+/*
+ * 原来这里有个 `@media (max-width: 820px)`，把左导航横过来、设置行改成堆叠。
+ * 一并删掉，不是因为类名换了，而是它三重不可能生效：
+ *
+ * 1. `tauri.conf.json:19` 的 `minWidth` 是 1100，窗口到不了 820；
+ * 2. 稿自己最窄的断点是 1180（mockup.css:945），820 在设计上不存在；
+ * 3. `GeneralSettingsPanel.tsx:192` 把 `gridTemplateColumns` 写成了行内样式，
+ *    行内样式压过任何选择器——就算断点触发，改列模板那两条也赢不了。
+ *
+ * 第 3 点值得记住：这一屏的列宽（198px）不在 CSS 里，想改得去改 tsx。
+ * 照着 CSS 找半天找不到的坑就是这个。
+ */
 
 /* ============================================================================
  * 绑定矩阵的解析优先级说明与三级来源标记（交接文档阶段 5）
@@ -1555,57 +1169,83 @@ kbd {
 }
 
 /*
- * 三级来源标记。
+ * 三级来源标记 `.agent-resolved-by`（含三个 `.is-*` 变体）与 `.agent-blocked`
+ * 一并删掉：改用设计稿的 `.src-pill`（mockup.css:456-459）。
  *
- * 临时指定用警示色——它是最容易被忘掉的一级，而且只对当前任务有效；
- * 单独绑定用强调色（=有人动过手）；继承槽位用中性灰（=默认状态）。
- * 三档的区别决定用户去哪一级改，所以不能只靠一句话里的括号。
+ * 稿那三个变体 slot / agent / run 与三级解析来源正好一一对应，颜色分工
+ * 也一致（灰＝继承、紫＝Agent 自己绑的、青＝本轮临时压着的）。
+ * 第四种「解析不出」稿没画，补在 mockup-tokens.css 的 `.src-pill.blocked`。
  */
-.agent-resolved-by {
-  margin-left: var(--s1);
-  padding: 0 5px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
+
+/*
+ * 模型卡上的「谁在用它」改用设计稿的 `.mbound`（mockup.css:430，紫色 + layers
+ * 图标），`.model-usage` 那两条已删。
+ *
+ * 换掉的理由不只是类名：原来那条是琥珀色，而琥珀在这一屏别处表示「有问题」
+ * （`.st-txt.wait`、就绪自检那条 note）。「它被绑在哪」是正常状态，
+ * 染成警示色会让人以为这张卡有毛病。
+ *
+ * 删模型前必须能看到这个数：删掉一个还绑着三个槽位的模型，那三个槽位会变成
+ * 未绑定、相关功能立刻阻断，而用户在点删除的那一刻完全看不到这个后果。
+ * 这一点没变，只是换了呈现。
+ */
+
+/*
+ * 「测试全部」的逐条结果。
+ *
+ * 一个模型一行：结论、wire ID、耗时、失败原因。设计稿没有这个件——它是
+ * 稿上「测试全部」按钮点下去之后的结果，稿只画了按钮。所以这里不抄类名，
+ * 但沿用稿里同类信息的排版数值（`.mcard .wire` 的 10px 等宽 + faint，
+ * `.mcard .st` 的 gap:5px），避免同一种东西在两处长得不一样。
+ *
+ * 行与行之间用发丝线分隔而不是留白：N 行等宽 ID 堆在一起，没有分隔线时
+ * 很难看出哪个耗时属于哪个 ID。
+ */
+.batch-test-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.batch-test-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.batch-test-list li:last-child { border-bottom: 0; }
+
+.batch-test-list .st {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  min-width: 44px;
   font-size: 10px;
   white-space: nowrap;
 }
 
-.agent-resolved-by.is-run_override {
-  border-color: var(--warn-line);
-  background: var(--warn-soft);
-  color: var(--warn);
-  font-weight: 600;
-}
-
-.agent-resolved-by.is-agent_binding {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.agent-resolved-by.is-capability_slot { color: var(--ink-3); }
-
-/* 解析不出模型＝阻断。用错误色，并且这句话本身说明后果。 */
-.agent-blocked {
-  color: var(--down);
-  font-size: 11px;
-  line-height: 1.6;
+/* wire ID 原样、等宽、可断行（原则 15、16：它是发给上游的那一串）。 */
+.batch-test-list .wire {
+  flex: 1;
+  min-width: 0;
+  font: 10px var(--mono);
+  color: var(--ink-3);
+  word-break: break-all;
 }
 
 /*
- * 模型卡上的「谁在用它」。
+ * 失败原因整行铺开。
  *
- * 删模型前必须能看到这个数：删掉一个还绑着三个槽位的模型，那三个槽位会变成
- * 未绑定、相关功能立刻阻断，而用户在点删除的那一刻完全看不到这个后果。
+ * 挤在同一行末尾会被 flex 压成十几个字符宽然后省略掉——而原因正是
+ * 用户点「测试全部」要看的东西，省略它等于这一行只剩「失败」两个字。
  */
-.model-usage {
-  display: block;
-  margin-top: 2px;
-  color: var(--warn);
-  font-size: 10px;
+.batch-test-list .batch-test-why {
+  flex: 0 0 100%;
+  color: var(--down);
+  font-size: 10.5px;
   line-height: 1.5;
 }
-
-/* 没人用它的时候是中性信息，不该染成警示色。 */
-.model-usage.is-idle { color: var(--ink-3); }

@@ -88,6 +88,51 @@ describe('StateBlock', () => {
     expect(container.querySelector('.state-loading')).toBeNull();
   });
 
+  it('默认骨架是三条横条，不带列表形态的方块', () => {
+    const { container } = render(<StateBlock type="loading" title="读取报告……" />);
+    expect(container.querySelectorAll('.state-loading > .skeleton-line')).toHaveLength(3);
+    expect(container.querySelector('.skeleton-row')).toBeNull();
+    expect(container.querySelector('.skeleton-dot')).toBeNull();
+  });
+
+  it('rows 骨架每行是「方块 + 标题条 + 副标题条」', () => {
+    const { container } = render(
+      <StateBlock type="loading" skeleton="rows" title="正在读取角色设定……" />,
+    );
+
+    const rows = container.querySelectorAll('.skeleton-row');
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.querySelector('.skeleton-dot')).not.toBeNull();
+      expect(row.querySelectorAll('.skeleton-line')).toHaveLength(2);
+      expect(row.querySelector('.skeleton-line.is-sub')).not.toBeNull();
+    }
+    // 直接子元素里没有裸横条，否则 bits.css 的错落宽度会跟行内宽度打架。
+    expect(container.querySelectorAll('.state-loading > .skeleton-line')).toHaveLength(0);
+  });
+
+  it('rows 骨架的行宽写死，重渲染后不变——随机宽度会让骨架自己在抖', () => {
+    const widthsOf = (root: HTMLElement) =>
+      [...root.querySelectorAll<HTMLElement>('.skeleton-line')].map(line => line.style.width);
+
+    const first = render(<StateBlock type="loading" skeleton="rows" title="读取……" />);
+    const before = widthsOf(first.container);
+    first.unmount();
+
+    const second = render(<StateBlock type="loading" skeleton="rows" title="读取……" />);
+    expect(widthsOf(second.container)).toEqual(before);
+    // 三行不等宽，否则看起来像表格而不像列表。
+    expect(new Set(before).size).toBeGreaterThan(1);
+  });
+
+  it('rows 骨架同样整组不进可访问树', () => {
+    const { container } = render(
+      <StateBlock type="loading" skeleton="rows" title="正在读取 Agent 清单……" />,
+    );
+    expect(container.querySelector('.state-loading')!.getAttribute('aria-hidden')).toBe('true');
+    expect(screen.getByRole('status').textContent).toContain('正在读取 Agent 清单……');
+  });
+
   it('icon 属性覆盖默认图标', () => {
     const { container } = render(<StateBlock type="empty" title="空" icon="📖" />);
     expect(container.querySelector('.state-ico')!.textContent).toBe('📖');

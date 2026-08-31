@@ -185,9 +185,10 @@ export function CandBar({ projectId, chapterId, readOnly }: Props) {
         需要重新审校一轮。审校结论是针对某一稿的内容做的，换了稿就不再适用。
       </p>
       <div className="candidate-confirm-actions">
+        {/* 与 CandidateCards 共用 `.candidate-confirm-actions` 容器，档位必须一致。 */}
         <button
           type="button"
-          className="btn-primary"
+          className="btn primary small"
           disabled={busy}
           onClick={() => {
             if (job === null || confirming === null) return;
@@ -200,12 +201,14 @@ export function CandBar({ projectId, chapterId, readOnly }: Props) {
               .finally(() => setBusy(false));
           }}
         >确认换稿</button>
-        <button type="button" disabled={busy} onClick={() => setConfirming(null)}>
+        <button type="button" className="btn small" disabled={busy} onClick={() => setConfirming(null)}>
           取消
         </button>
       </div>
     </div>}
 
+    {/* 「知道了」内联在 `<p>` 的文字流里，刻意保持 `.btn-sm`：`.btn` 是块级
+        按钮片，塞进这一行会把行高顶开（同 AiDock 的「去设置」）。 */}
     {error !== null && <p className="op-error" role="alert">
       {error}
       <button type="button" className="btn-sm" onClick={() => setError(null)}>知道了</button>

@@ -138,16 +138,20 @@ def novel(db: Database) -> dict:
                 status="planned" if is_target else "committed",
             )
 
+    # 卷摘要直接调生产那支拼接函数，不在测试里手抄——手抄的那份会在生产改了
+    # 之后留在旧行为上，于是 fixture 造的上下文和真实运行时的不是一回事。
+    from services.postcommit_service import PostcommitService
+
     for _volume_number, first, last in VOLUME_LAYOUT:
-        parts: list[str] = []
+        labelled: list[tuple[int, str]] = []
         for number in range(first, last + 1):
             if number == TARGET_CHAPTER:
                 continue
-            parts.append(_summary(number))
+            labelled.append((number, _summary(number)))
             state.save_chapter_summary(
                 chapters[number],
                 _summary(number),
-                volume_summary="\n".join(parts)[-4000:],
+                volume_summary=PostcommitService._compose_volume_summary(labelled),
             )
 
     # 红线与章节目标：不可裁剪项，UntrimmableBudgetError 的断言锚点。

@@ -62,8 +62,22 @@ def test_provider_failures_retry_three_times_without_output(behavior, status, er
     assert len(provider.calls) == 3
 
 
-def test_cost_and_audit_record_preserve_real_usage(tmp_path):
-    db = make_test_db(tmp_path)
+@pytest.fixture
+def db(tmp_path):
+    """临时库，用完即关。
+
+    这一条原先在测试体里直连 `make_test_db` 而不关——Windows 上未关闭的 SQLite
+    连接会让临时目录删不掉，而 pytest 的 basetemp 是固定的
+    `.tmp/pytest`（见 pytest.ini 的说明），删不掉就会攒。
+    """
+    database = make_test_db(tmp_path)
+    try:
+        yield database
+    finally:
+        database.close()
+
+
+def test_cost_and_audit_record_preserve_real_usage(db):
     provider = FakeProvider(FakeProviderConfig(structured_response=_intent_payload(), input_tokens=2_000_000, output_tokens=500_000, cached_tokens=77))
     envelope = IntentDispatcherAgent(
         provider,

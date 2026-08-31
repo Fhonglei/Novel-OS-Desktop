@@ -86,6 +86,25 @@ export function StyleProfilePanel({
       </p>
 
       {/* ---------------- 当前档案 ---------------- */}
+      {/*
+        稿在这里画了「当前风格描述」——一段由模型蒸馏出的散文式描述
+        （2898-2907），下面才是「统计特征」。
+
+        后端没有这个字段：`schemas/style_profile.py` 的 `StyleProfile` 只有
+        统计量（句长、对白占比、修饰密度……）加 `source_note`，没有任何
+        存放描述文本的地方。所以这一档如实说明，不编一段描述填进去——
+        那段文字会被用户当成模型对自己文风的判断来读，而它会是假的。
+
+        标题仍然照稿摆出来：用户需要知道「散文式描述」这件事存在且暂时没有，
+        否则他会以为下面那些数字就是全部。
+      */}
+      <div className="sec-h" style={{ marginBottom: 4 }}>当前风格描述</div>
+      <p className="sec-desc">
+        稿上这里是一段模型蒸馏出的散文描述。后端的文风档案目前只存统计量，
+        没有存放这段文字的字段，所以先给下面的统计特征——写作类 Agent 实际
+        读的也是那些数。
+      </p>
+
       {!loaded
         ? <StateBlock
             type="empty"
@@ -185,7 +204,8 @@ export function StyleProfilePanel({
       </div>
 
       <div className="ctx-grp">
-        <h4>谁在读它</h4>
+        {/* 标题用稿上的「使用情况」（2941）。原先叫「谁在读它」，说的是同一件事。 */}
+        <h4>使用情况</h4>
         {/*
           设计稿写「读它的 Agent 6 个」并列了六个名字。真实的 Agent 清单在
           `/api/models/agents`，这个组件没有它，而写死一个数字就是编造

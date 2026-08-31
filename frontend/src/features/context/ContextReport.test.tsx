@@ -148,6 +148,33 @@ describe('裁剪必须可见（规格 11.4）', () => {
     expect(screen.getByText('预算充足')).toBeTruthy();
   });
 
+  /*
+   * 真浏览器里实测到过「10 类来源里命中的 0 类全部完整注入」。
+   * 那句话字面没错，但配上绿色和「没有内容被裁剪」会读成「该注入的都注进去了」，
+   * 实际是一条都没注入——恰好相反。所以这一档单独走空态。
+   */
+  it('一类都没命中时不许报「没有内容被裁剪」', async () => {
+    mockedFetch.mockResolvedValue({
+      packet: packetStub(), breakdown: breakdownStub(),
+    });
+    renderReport();
+
+    expect(await screen.findByText('没有内容被注入')).toBeTruthy();
+    expect(screen.queryByText('没有内容被裁剪')).toBeNull();
+    // 别只报坏消息，给出下一步该去查什么。
+    expect(screen.getByText(/标签与 Canon 绑定是否为空/)).toBeTruthy();
+  });
+
+  it('有命中且未裁剪时才是「没有内容被裁剪」', async () => {
+    mockedFetch.mockResolvedValue({
+      packet: packetStub(), breakdown: breakdownStub({ redline: 6 }),
+    });
+    renderReport();
+
+    expect(await screen.findByText('没有内容被裁剪')).toBeTruthy();
+    expect(screen.queryByText('没有内容被注入')).toBeNull();
+  });
+
   it('整条丢弃时状态变「已裁剪」，并逐条列出被裁的来源', async () => {
     mockedFetch.mockResolvedValue({
       packet: packetStub({ truncated_sources: [truncatedStub()] }),

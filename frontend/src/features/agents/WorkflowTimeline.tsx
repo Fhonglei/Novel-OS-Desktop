@@ -63,7 +63,7 @@ export function WorkflowTimeline({ workflow, onRetry }: {
       type="error"
       title="读不到工作流时间线"
       description={`${error} 任务记录在本地数据库里，读取失败不代表任务丢了。`}
-      action={<button type="button" onClick={onRetry}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={onRetry}>重试</button>}
     />;
   }
   if (job === null) {

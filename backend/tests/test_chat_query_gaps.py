@@ -79,16 +79,48 @@ def test_lorebook_query(query, state, project_id):
     assert result["lorebook_entries"][0]["title"] == "青云峰规则"
 
 
+def _capture_responder(service):
+    """把回复 Agent 换成记录器，返回 (调用参数列表, 假信封工厂)。
+
+    这几条测试关心的是**路由**：哪个意图查了哪个服务、查到的东西有没有
+    交到回复 Agent 手上。回复文本本身由模型生成，断言它等于某个字符串
+    就等于把模型输出写死 —— 迁移 019 之前那些断言之所以成立，
+    正是因为当时的回复是模板。
+    """
+    from unittest.mock import Mock
+
+    calls: list[dict] = []
+
+    def fake_run(**kwargs):
+        calls.append(kwargs)
+        envelope = Mock()
+        output = Mock()
+        output.reply = "（模型回复）"
+        output.grounded_in = []
+        output.answered_from_data = False
+        envelope.output = output
+        return envelope
+
+    service._responder_agent.run = fake_run
+    return calls
+
+
 def test_chat_setting_query_uses_story_bible_lorebook(db, state, project_id):
     from schemas.chat import IntentType
     from services.chat_service import ChatService
 
     state.create_lorebook_entry(project_id=project_id, title="门规", content="弟子须先报备")
     service = ChatService(db, state)
+    calls = _capture_responder(service)
     intent = type("Intent", (), {"intent": IntentType.ASK_SETTING})()
     response = service._handle_query(project_id, intent, "门规")
-    assert "查询结果的占位符" not in response["content"]
-    assert response["content"] == "查询完成。"
+
+    assert response["content"] == "（模型回复）"
+    # 关键断言：查到的那条 Lorebook 真的喂给了回复 Agent。
+    # 喂不进去，模型就只能凭空作答——那正是「不许编」要防的情况。
+    assert len(calls) == 1
+    assert "门规" in calls[0]["retrieved_data"]
+    assert "弟子须先报备" in calls[0]["retrieved_data"]
 
 
 def test_chat_routes_foreshadow_and_timeline_to_correct_services(db, state, project_id):
@@ -96,12 +128,19 @@ def test_chat_routes_foreshadow_and_timeline_to_correct_services(db, state, proj
     from services.chat_service import ChatService
 
     service = ChatService(db, state)
+    calls = _capture_responder(service)
     service._query_service.query_foreshadows = lambda _: {"summary": "伏笔路由正确"}
     service._query_service.query_timeline = lambda _: {"summary": "时间线路由正确"}
     foreshadow = type("Intent", (), {"intent": IntentType.QUERY_FORESHADOW})()
     timeline = type("Intent", (), {"intent": IntentType.QUERY_TIMELINE})()
-    assert service._handle_query(project_id, foreshadow, "伏笔")["content"] == "伏笔路由正确"
-    assert service._handle_query(project_id, timeline, "时间线")["content"] == "时间线路由正确"
+
+    service._handle_query(project_id, foreshadow, "伏笔")
+    service._handle_query(project_id, timeline, "时间线")
+
+    # 路由正确的证据是各自的查询结果进了对应那一次调用的 retrieved_data。
+    assert len(calls) == 2
+    assert "伏笔路由正确" in calls[0]["retrieved_data"]
+    assert "时间线路由正确" in calls[1]["retrieved_data"]
 
 def test_timeline_uses_timeline_event_not_truth_events(query, state, project_id):
     state.create_asset(project_id=project_id, asset_type="timeline_event", name="宗门大比", payload={"description": "宗门大比开始", "timeline_position": 2}, status="candidate")

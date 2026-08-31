@@ -63,9 +63,11 @@ class ScriptedOutlineProvider(ModelProvider):
             usage=TokenUsage(input_tokens=10, output_tokens=20),
         )
 
-    async def stream_complete(self, request: CompletionRequest):  # pragma: no cover
+    async def stream_complete(self, request: CompletionRequest, usage_sink=None):  # pragma: no cover
         response = await self.complete(request)
         yield response.text
+        if usage_sink is not None:
+            usage_sink(response.usage)
 
     async def test_connection(self) -> dict[str, Any]:  # pragma: no cover
         return {"ok": True, "models": ["test-model"], "latency_ms": 1}

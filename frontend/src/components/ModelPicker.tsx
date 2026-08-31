@@ -65,9 +65,14 @@ export function ModelPicker({
           onChange={event => setQuery(event.target.value)}
         />
       </label>
+      {/*
+        `.btn primary` 而不是 `.btn-primary`：这两套是并存的按钮体系，
+        前者 34px 高、后者走裸 `button` 的 26px。这个钮和「先验证这个模型」
+        「添加模型配置」「管理 Provider」同处一段，用另一套就会矮一截。
+      */}
       <button
         type="button"
-        className="btn-primary"
+        className="btn primary"
         style={{ alignSelf: 'end' }}
         disabled={disabled || loading}
         onClick={onDiscover}
@@ -93,8 +98,27 @@ export function ModelPicker({
       disabled={disabled}
     />}
 
-    {value !== '' && <p className="hint">
-      已选 wire model ID：<code>{value}</code>　这一串会原样进请求体的 model 字段。
+    {/*
+      选定结果单独成块，不再是一行 `.hint` 灰字。
+
+      这一串是整段表单里唯一「填错了后面全白填」的字段——它原样进请求体的
+      `model`，错一个字符上游就找不到渠道并返回 503（本项目最高频的故障）。
+      而下面那些参数（显示名、上下文窗口）填错了随时能改。
+      两者此前是同一个视觉层级，选中结果甚至比旁边的说明文字还轻。
+    */}
+    {/*
+      `aria-label` 不只是为了测试能定位：这一页同时存在另一个 `role="status"`
+      （「已取回 N 个模型」那条），两个 live region 不给名字的话，读屏在它们
+      先后更新时报出的是两段没有出处的话。
+    */}
+    {value !== '' && <p
+      className="picker-chosen"
+      role="status"
+      aria-label="已选 wire model ID"
+    >
+      <span className="picker-chosen-label">已选 wire model ID</span>
+      <code className="picker-chosen-id">{value}</code>
+      <span className="picker-chosen-note">原样进请求体的 model 字段</span>
     </p>}
   </div>;
 }

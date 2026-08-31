@@ -9,40 +9,99 @@
 ## 职责边界
 
 本服务处理确认闸门的**执行阶段**：检查 status=confirmed 后执行实际写入。
-创建 action_request、确认、拒绝等状态流转由 State Manager 直接完成
-（state_manager.py 的 create_action_request / confirm_action_request /
-reject_action_request），本服务不重复。
+创建 action_request、确认、拒绝等状态流转由 State Manager 完成
+（`create_action_request` / `confirm_action_request` / `reject_action_request`），
+本服务不重复。单据在 `append_chat_message` 写操作卡的同一事务里创建。
 
 全部 10 类操作的写库路径一律走 State Manager，不直接操作 Repository。
+
+## 触发工作流的四类操作走 job，不同步跑
+
+`start_chapter_creation` / `start_review_workflow` / `start_polish_workflow` /
+`start_rewrite_workflow` 委托给 `ChapterOperationsService`——与
+`/api/chapters/{id}/generate`、`/review`、`/api/selection/polish`、`/rewrite`
+完全同一条通路，只是入口从「用户点按钮」换成「用户批准对话里的卡」。
+
+为什么不在这里同步跑工作流：那四个端点都返回 202 + job_id，因为一轮生成是
+分钟级的。在确认接口里同步跑会让 HTTP 连接挂住几分钟，前端超时后用户以为
+失败了，而工作流其实还在跑——然后他再点一次，于是同一章跑两遍。
+
+`result_ref` 返回 job_id，前端据此去任务面板看进度。
+
+## 曾经的骨架实现
+
+这 10 个方法里有 7 个原先返回「触发成功（W7 骨架，Phase 8 实现）」却什么都
+不做。那比报错更坏：前端照实报「操作已执行」，用户以为审校跑了、以为设定存了。
+Phase 7/8 的实现早已存在（`ChapterOperationsService`、`chapter_goal_items`），
+骨架只是没人回来接线。现在全部接到真实通路；接不上的一律**如实报错**，
+不再返回假成功。
 """
+
+from __future__ import annotations
 
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from database.connection import Database
 from database.state_manager import CanonWriteError, StateManager
 from schemas.bible import AssetPayloadError, validate_payload
+from schemas.chapter_operations import (
+    GenerateBlueprintRequest,
+    GenerateChapterRequest,
+    ReviewChapterRequest,
+    SelectionOperation,
+    SelectionOperationRequest,
+)
+
+if TYPE_CHECKING:  # pragma: no cover - 仅为类型标注
+    from services.chapter_operations_service import ChapterOperationsService
+    from services.postcommit_service import PostcommitService
 
 logger = logging.getLogger("novel_os.chat_action_service")
+
+#: `instruction` 的长度上限，与 `schemas.chapter_operations` 的三个 DTO 一致。
+#: 抄一份常量而不是引用私有字段：DTO 用 `Field(max_length=...)`，取不到那个
+#: 数字而不写死，就只能等 pydantic 抛校验错——那个错误文案面向开发者。
+#: 两边一致由 `test_chat_action_service.py` 钉住。
+MAX_INSTRUCTION_CHARS = 5000
 
 
 class ChatActionService:
     """10 类写操作的确认闸门执行层。
 
     使用模式：
-    1. Agent 输出卡片，调用方创建 action_request (status=pending)
+    1. Agent 输出卡片，`append_chat_message` 在同一事务里建 action_request
+       (status=pending)
     2. 前端展示确认界面，用户点确认/拒绝
     3. 调用 state_manager.confirm_action_request() 或 reject_action_request()
     4. 确认后调用本服务的 execute_action(request_id) 执行实际写入
     5. 拒绝后 execute_action() 会抛异常
+
+    ## 两个可选依赖为什么可选
+
+    `chapter_operations` 与 `postcommit` 由路由从 `app.state` 注入。做成可选是
+    因为另外六类操作（提案、目标、Canon 界面）完全不需要它们，强制注入会让
+    只测提案路径的用例也得先搭出一整套 job 执行器。
+
+    **没注入时不是降级运行，而是如实报错**：对应操作会抛 `CanonWriteError`
+    说明缺什么。规格 18.5 的纪律——不得静默失败、不得回退到内置实现。
     """
 
-    def __init__(self, db: Database, state_manager: StateManager) -> None:
+    def __init__(
+        self,
+        db: Database,
+        state_manager: StateManager,
+        *,
+        chapter_operations: ChapterOperationsService | None = None,
+        postcommit: PostcommitService | None = None,
+    ) -> None:
         self._db = db
         self._sm = state_manager
+        self._ops = chapter_operations
+        self._postcommit = postcommit
 
     def execute_action(self, request_id: str) -> dict[str, Any]:
         """执行一条已确认的操作请求。
@@ -103,15 +162,25 @@ class ChatActionService:
             elif action_type == "create_chapter_goal_draft":
                 result = self._execute_create_chapter_goal_draft(payload)
             elif action_type == "create_blueprint_draft":
-                result = self._execute_create_blueprint_draft(payload)
+                result = self._execute_create_blueprint_draft(
+                    row["project_id"], payload
+                )
             elif action_type == "start_chapter_creation":
-                result = self._execute_start_chapter_creation(payload)
+                result = self._execute_start_chapter_creation(
+                    row["project_id"], payload
+                )
             elif action_type == "start_review_workflow":
-                result = self._execute_start_review_workflow(payload)
+                result = self._execute_start_review_workflow(
+                    row["project_id"], payload
+                )
             elif action_type == "start_polish_workflow":
-                result = self._execute_start_polish_workflow(payload)
+                result = self._execute_start_selection_workflow(
+                    row["project_id"], payload, SelectionOperation.POLISH
+                )
             elif action_type == "start_rewrite_workflow":
-                result = self._execute_start_rewrite_workflow(payload)
+                result = self._execute_start_selection_workflow(
+                    row["project_id"], payload, SelectionOperation.REWRITE
+                )
             elif action_type == "extract_memory_patch":
                 result = self._execute_extract_memory_patch(payload)
             elif action_type == "open_canon_confirm_ui":
@@ -130,18 +199,22 @@ class ChatActionService:
             return {"success": True, **result}
 
         except Exception as e:
-            # 执行失败，记录到 result_note
+            #: 失败**不转 executed**，只记原因，状态留在 confirmed。
+            #:
+            #: 原先这里调的是 `mark_action_request_executed`。`executed` 是终态，
+            #: 于是一次失败就把这条批准永久烧掉：用户再点一次得到「已执行过，
+            #: 不可重复执行」，而那件事一次都没成。骨架实现从不失败，所以这条
+            #: 路径以前走不到；接上真实工作流后它是常见路径（这一章还没有正文、
+            #: 必需槽位没绑模型、上游超时），必须可重试。
             error_msg = f"执行失败：{e}"
-            self._sm.mark_action_request_executed(
-                request_id,
-                result_ref=None,
-                result_note=error_msg,
-            )
+            self._sm.record_action_request_failure(request_id, result_note=error_msg)
             logger.error("操作请求 %s 执行失败：%s", request_id, e, exc_info=True)
             return {
                 "success": False,
                 "result_ref": None,
                 "result_note": error_msg,
+                #: 明确告诉前端「这条还能再点」，免得它按 success=False 就把钮禁掉。
+                "retryable": True,
             }
 
     # ========================================================================
@@ -209,108 +282,207 @@ class ChatActionService:
     def _execute_create_chapter_goal_draft(
         self, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        """创建章节目标草案。
+        """把章节目标写进这一章的目标清单。
 
-        payload 应包含：
-        - chapter_id: str
-        - goal_text: str
+        payload：`chapter_id`、`goal_text`。
+
+        走 `StateManager.add_goal_item` 而不是直接 INSERT：`chapter_goal_items`
+        在 `CHAPTER_CANON_TABLES` 里，架构守卫钉住了「只能经 State Manager 写」。
+        章节不存在、目标为空都由那一层报中文错误，这里不重复判断。
         """
-        # TODO(后续 Phase): 保存章节目标草案
+        chapter_id = self._require_chapter_id(payload)
+        goal_text = str(payload.get("goal_text") or "").strip()
+        if not goal_text:
+            raise CanonWriteError(
+                "章节目标内容为空，没有可保存的东西。请把这一章要达成什么写清楚再确认。"
+            )
+        item_id = self._sm.add_goal_item(chapter_id, goal_text)
         return {
-            "result_ref": None,
-            "result_note": "章节目标草案创建成功（W7 骨架）",
+            "result_ref": item_id,
+            "result_note": f"章节目标草案已保存到这一章的目标清单：{goal_text[:40]}",
         }
 
     def _execute_create_blueprint_draft(
-        self, payload: dict[str, Any]
+        self, project_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        """创建 Chapter Blueprint 草案。
+        """发起 Chapter Blueprint 生成任务。
 
-        payload 应包含：
-        - chapter_id: str
-        - blueprint_content: str | dict
+        payload：`chapter_id`、`blueprint_content`（str 或 dict，可空）。
+
+        ## 为什么是「生成」而不是「直接存下这段文字」
+
+        Blueprint 是结构化对象（`schemas.writing.ChapterBlueprint`：场景序列、
+        出场角色、伏笔动作……），而这里拿到的 `blueprint_content` 是用户在对话里
+        写的自然语言。把一段散文塞进 Blueprint 的某个字段，后续生成节点读到的
+        就是个残缺对象——错误会推迟到生成时才炸，且看不出成因。
+
+        所以把它当成**生成指令**交给 Blueprint 工作流：产出的仍是合法结构化
+        对象，用户的要求也没丢。要精确改某几个字段，走
+        `PUT /api/chapters/{id}/blueprint`（那条路径要 job_id + 完整对象）。
         """
-        # TODO(后续 Phase): 保存 blueprint 草案
+        chapter_id = self._require_chapter_id(payload)
+        raw = payload.get("blueprint_content")
+        instruction = (
+            raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+        ) if raw else None
+        accepted = self._chapter_ops().generate_blueprint(
+            chapter_id,
+            GenerateBlueprintRequest(
+                project_id=project_id,
+                instruction=self._bounded_instruction(instruction),
+            ),
+        )
         return {
-            "result_ref": None,
-            "result_note": "Blueprint 草案创建成功（W7 骨架）",
+            "result_ref": accepted.job.job_id,
+            "result_note": (
+                f"Blueprint 草案生成任务已排队（任务 {accepted.job.job_id}）。"
+                "进度在任务面板里看，完成后可在向导里逐字段修改再定稿。"
+            ),
         }
 
     def _execute_start_chapter_creation(
-        self, payload: dict[str, Any]
+        self, project_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        """触发创作模式。
+        """发起章节正文生成任务。
 
-        payload 应包含：
-        - chapter_id: str
-        - goal: str | None
+        payload：`chapter_id`、`goal`（可空）、`blueprint_job_id`（可空）。
+
+        与 `POST /api/chapters/{id}/generate` 同一条通路。`generate_chapter` 会
+        先过 `_assert_generation_ready()`——必需槽位没绑模型时在这里就报错，
+        不会先起一个注定失败的任务（规格 18.5、3.2）。
         """
-        # TODO(后续 Phase): 触发创作模式，实际是 Phase 7 的事
+        chapter_id = self._require_chapter_id(payload)
+        blueprint_job_id = payload.get("blueprint_job_id")
+        accepted = self._chapter_ops().generate_chapter(
+            chapter_id,
+            GenerateChapterRequest(
+                project_id=project_id,
+                instruction=self._bounded_instruction(payload.get("goal")),
+                blueprint_job_id=str(blueprint_job_id) if blueprint_job_id else None,
+            ),
+        )
         return {
-            "result_ref": None,
-            "result_note": "创作模式触发成功（W7 骨架，Phase 7 实现）",
+            "result_ref": accepted.job.job_id,
+            "result_note": (
+                f"章节生成任务已排队（任务 {accepted.job.job_id}）。"
+                "生成结果先落草稿，需要你确认后才会成为正式内容。"
+            ),
         }
 
     def _execute_start_review_workflow(
-        self, payload: dict[str, Any]
+        self, project_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        """触发审校工作流。
+        """发起审校任务。
 
-        payload 应包含：
-        - chapter_id: str
+        payload：`chapter_id`、`scope`（可空，full / quick，默认 full）。
+        与 `POST /api/chapters/{id}/review` 同一条通路。
         """
-        # TODO(后续 Phase): 触发审校工作流，实际是 Phase 8 的事
+        chapter_id = self._require_chapter_id(payload)
+        scope = payload.get("scope")
+        accepted = self._chapter_ops().review_chapter(
+            chapter_id,
+            #: scope 缺省交给 DTO 的默认值（full），别在这里再写一遍 "full"：
+            #: 默认值改了两处会不一致。
+            ReviewChapterRequest(
+                project_id=project_id, **({"scope": scope} if scope else {})
+            ),
+        )
         return {
-            "result_ref": None,
-            "result_note": "审校工作流触发成功（W7 骨架，Phase 8 实现）",
+            "result_ref": accepted.job.job_id,
+            "result_note": (
+                f"审校任务已排队（任务 {accepted.job.job_id}）。"
+                "审校只产出意见，不会改动正文。"
+            ),
         }
 
-    def _execute_start_polish_workflow(
-        self, payload: dict[str, Any]
+    def _execute_start_selection_workflow(
+        self, project_id: str, payload: dict[str, Any], operation: SelectionOperation
     ) -> dict[str, Any]:
-        """触发润色工作流。
+        """发起选区润色 / 重写任务。
 
-        payload 应包含：
-        - chapter_id: str
-        - span_start: int
-        - span_end: int
-        - instruction: str | None
+        payload：`chapter_id`、`span_start`、`span_end`、`instruction`（可空）。
+
+        ## 字段名要翻译
+
+        卡片契约用 `span_start` / `span_end`（与 `RevisionPatch` 一致），
+        `SelectionOperationRequest` 用 `selection_start` / `selection_end`。
+        名字不同是两边各自的历史，这里显式翻译；直接把 payload 展开进 DTO 会
+        因为 `extra="forbid"` 报错，而那个错误看起来像「参数非法」而不是
+        「字段名对不上」。
+
+        润色与重写只差 `operation`，合成一个方法：两份复制粘贴的实现迟早只改
+        一边。选区越界、章节没有正文由 `operate_selection` 报中文错误。
         """
-        # TODO(后续 Phase): 触发润色工作流，实际是 Phase 8 的事
+        chapter_id = self._require_chapter_id(payload)
+        span_start = payload.get("span_start")
+        span_end = payload.get("span_end")
+        if not isinstance(span_start, int) or not isinstance(span_end, int):
+            raise CanonWriteError(
+                "这条操作没有记下要改哪一段（缺少选区起止位置），无法执行。"
+                "请在中栏重新选中要改的文字，再发起一次。"
+            )
+        action_name = "润色" if operation is SelectionOperation.POLISH else "重写"
+        accepted = self._chapter_ops().operate_selection(
+            operation,
+            SelectionOperationRequest(
+                project_id=project_id,
+                chapter_id=chapter_id,
+                selection_start=span_start,
+                selection_end=span_end,
+                instruction=self._bounded_instruction(payload.get("instruction")),
+            ),
+        )
         return {
-            "result_ref": None,
-            "result_note": "润色工作流触发成功（W7 骨架，Phase 8 实现）",
-        }
-
-    def _execute_start_rewrite_workflow(
-        self, payload: dict[str, Any]
-    ) -> dict[str, Any]:
-        """触发重写选区工作流。
-
-        payload 应包含：
-        - chapter_id: str
-        - span_start: int
-        - span_end: int
-        - instruction: str | None
-        """
-        # TODO(后续 Phase): 触发重写工作流，实际是 Phase 8 的事
-        return {
-            "result_ref": None,
-            "result_note": "重写工作流触发成功（W7 骨架，Phase 8 实现）",
+            "result_ref": accepted.job.job_id,
+            "result_note": (
+                f"{action_name}任务已排队（任务 {accepted.job.job_id}），"
+                f"范围是第 {span_start}–{span_end} 字。"
+                f"{action_name}结果作为候选给出，替换前你还要再确认一次。"
+            ),
         }
 
     def _execute_extract_memory_patch(
         self, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        """触发 MemoryPatch 提取（规格 18.4）。
+        """执行这一章的 MemoryPatch 提取（规格 18.4）。
 
-        payload 应包含：
-        - chapter_id: str
+        payload：`chapter_id`。
+
+        ## 为什么是「跑那一项后处理」而不是新起一条提取流程
+
+        提取本身早已实现，在 `PostcommitService._handle_memory_patch`：它调注入
+        的提取器、校验结果、按指纹去重、写 `memory_patches`。再写一份等于同一
+        件事有两套实现，而两套实现迟早不一致——尤其去重逻辑，不一致就会让同一章
+        的事实变更出现两份候选。
+
+        所以这里只做一件事：把这一章已入队的 `memory_patch` 任务立刻跑一次。
+
+        **提取出的是候选，不是 Canon。** 写库止于 `memory_patches` 表，是否落
+        Canon 由用户在确认界面逐条决定（最高原则 12、13）。
+
+        任务不存在时如实报错，不报「触发成功」：那说明这一章还没提交，
+        后处理任务是在提交时入队的。
         """
-        # TODO(后续 Phase): 触发 Memory Agent 提取事实变更
+        chapter_id = self._require_chapter_id(payload)
+        result = self._postcommit_service().run_task_of_type(
+            chapter_id=chapter_id, task_type="memory_patch"
+        )
+        if result is None:
+            raise CanonWriteError(
+                "这一章没有待执行的事实变更提取任务。提取任务在章节提交时入队，"
+                "所以请先提交这一章；已经提取过的话，请直接到设定变更确认界面查看。"
+            )
+        if result.status != "completed":
+            raise CanonWriteError(
+                f"事实变更提取没有成功（{result.error or '原因未记录'}）。"
+                "修好后可以再点一次确认重试。"
+            )
         return {
-            "result_ref": None,
-            "result_note": "MemoryPatch 提取触发成功（W7 骨架）",
+            "result_ref": result.task_id,
+            "result_note": (
+                "本章事实变更已提取为候选，等待你在设定变更确认界面逐条确认。"
+                "提取结果不会自动写入正式设定。"
+            ),
         }
 
     def _execute_open_canon_confirm_ui(
@@ -329,3 +501,60 @@ class ChatActionService:
             "result_ref": payload.get("chapter_id"),
             "result_note": "确认界面打开请求已记录（前端处理）",
         }
+
+    # ========================================================================
+    # 公共辅助
+    # ========================================================================
+
+    @staticmethod
+    def _require_chapter_id(payload: dict[str, Any]) -> str:
+        """取出 payload 里的 chapter_id，缺了就报中文错误。
+
+        单据的 payload 在离开 pending 后被触发器冻结，所以这里拿到的就是用户
+        当初批准的那份。缺 chapter_id 说明造卡那一层出了问题，不能继续——
+        拿空串去调下游，报出来的会是「章节 不存在」这种读不懂的话。
+        """
+        chapter_id = str(payload.get("chapter_id") or "").strip()
+        if not chapter_id:
+            raise CanonWriteError(
+                "这条操作没有记下是哪一章，无法执行。"
+                "请在左栏点开目标章节后重新发起一次。"
+            )
+        return chapter_id
+
+    @staticmethod
+    def _bounded_instruction(raw: Any) -> str | None:
+        """把自由文本收成合法 `instruction`；空值返回 `None`。
+
+        超长**不截断**。截断会悄悄改掉用户交代的要求（尾部往往正是「不要写成
+        第一人称」这类约束），生成结果看起来正常却不是他要的。宁可当场说清。
+        """
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        if len(text) > MAX_INSTRUCTION_CHARS:
+            raise CanonWriteError(
+                f"这条要求太长了（{len(text)} 字，上限 {MAX_INSTRUCTION_CHARS} 字）。"
+                "请精简后重新发起——自动截掉一部分会改变你的要求，所以不做截断。"
+            )
+        return text
+
+    def _chapter_ops(self) -> ChapterOperationsService:
+        """取章节操作服务；没注入就如实报错，不静默跳过。"""
+        if self._ops is None:
+            raise CanonWriteError(
+                "章节工作流服务未就绪，无法发起这项任务。"
+                "请重启应用；若持续出现，请到控制台查看后端启动日志。"
+            )
+        return self._ops
+
+    def _postcommit_service(self) -> PostcommitService:
+        """取提交后处理服务；没注入就如实报错。"""
+        if self._postcommit is None:
+            raise CanonWriteError(
+                "提交后处理服务未就绪，无法提取事实变更。"
+                "请重启应用；若持续出现，请到控制台查看后端启动日志。"
+            )
+        return self._postcommit

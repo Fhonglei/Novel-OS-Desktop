@@ -68,9 +68,23 @@ class StatsWriting(BaseModel):
     #: 已提交章节 / 全部章节。一章都没有时为 None。
     chapter_completion_ratio: float | None
     avg_chapter_words: int | None
-    #: 统计窗口内每一天的产出，只含有产出记录的那些天。
+    #: 统计窗口内每一天的产出，**只含有产出记录的那些天**。
+    #:
+    #: 不补零：「那天净写了 0 字」（改了又删回去）与「那天没碰过正文」在库里是
+    #: 两件事，补零会把后者伪装成前者。前端要画满窗口的话，用下面两个端点
+    #: 自己铺格子。
     daily_output: list[StatsDailyOutput]
     window_days: int
+    #: 窗口的两端（本地日期，YYYY-MM-DD，含首含尾）。
+    #:
+    #: 为什么必须由后端给：窗口是拿**服务端的本地今天**算的，前端自己算
+    #: `new Date()` 在跨零点或时区不一致时会错开一天，于是柱子对不上轴标。
+    #:
+    #: 也是柱图能正确表达「缺一根就是那天没写」的前提——只画 daily_output
+    #: 里存在的那些天，缺口永远不会出现（实测：只有一天有产出时，那一根
+    #: 柱子被 flex 撑满整幅，画面上是一个通幅的紫色实心块）。
+    window_start: str
+    window_end: str
     #: 窗口内日均。除数是**有产出的天数**而不是窗口长度——见 service 里的说明。
     avg_daily_words: int | None
     active_day_count: int

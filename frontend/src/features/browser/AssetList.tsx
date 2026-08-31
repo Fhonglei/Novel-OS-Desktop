@@ -65,6 +65,12 @@ const ROLE_LABEL: Record<string, string> = {
   minor: '龙套',
 };
 
+/**
+ * 「待确认」这一档的 key。
+ * 与 `ROLE_LABEL` 共用一个筛选位，所以取一个不可能撞上 role_type 的名字。
+ */
+const PENDING_TIER = '@candidate';
+
 /** 分组顺序：戏份重的在前。这也是用户扫列表时的心理顺序。 */
 const ROLE_ORDER: string[] = [
   'protagonist', 'deuteragonist', 'antagonist', 'supporting', 'minor',
@@ -106,10 +112,19 @@ interface AssetListProps {
    * 且即时响应。跨八类检索要等后端有端点。
    */
   query?: string;
+  /**
+   * 外部触发重取。值变化就重新拉这一类。
+   *
+   * 录入表单保存成功后由上层加一。不能靠 `assetType` 变化来带出刷新——
+   * 新建的那条就在当前分类里，分类根本没变，列表会一直显示旧数据，
+   * 而用户刚看到「保存成功」。
+   */
+  reloadToken?: number;
 }
 
 export function AssetList({
   projectId, assetType, label, emptyHint, selectedId, onSelect, query = '',
+  reloadToken = 0,
 }: AssetListProps) {
   const [items, setItems] = useState<AssetView[]>([]);
   const [loading, setLoading] = useState(false);
@@ -123,6 +138,21 @@ export function AssetList({
    * 布尔量第二次的值没变，effect 不会再跑。
    */
   const [refreshAt, setRefreshAt] = useState(0);
+  /**
+   * 筛选胶囊选中的那一档。`null` = 全部。
+   *
+   * 设计稿 `#scrBible` 的 `.bb-filters` 是「全部 42 / 主角 3 / 重要 11 /
+   * 配角 28 / 本章出场 4 / 有待确认变更 1」。这里**只做有真数据的那几档**：
+   *
+   * - 角色定位（`payload.role_type`）：有，五档，用项目自己的词表
+   *   （主角/主要配角/反派/配角/龙套），不硬凑成设计稿的三档。
+   * - 待确认（`status === 'candidate'`）：有。
+   * - 「本章出场」：**没有**。`AssetView` 里没有按章出场的数据，
+   *   设计稿那个 4 是静态演示值。做一个永远算不出来的筛选比没有更糟。
+   */
+  const [tier, setTier] = useState<string | null>(null);
+  /* 换分类时清掉筛选：在「角色」筛了主角，切到「地点」那一档没有任何意义。 */
+  useEffect(() => { setTier(null); }, [assetType]);
 
   useEffect(() => {
     if (!projectId) {
@@ -145,7 +175,7 @@ export function AssetList({
       })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [projectId, assetType, label, refreshAt]);
+  }, [projectId, assetType, label, refreshAt, reloadToken]);
 
   if (!projectId) {
     return <StateBlock
@@ -157,7 +187,8 @@ export function AssetList({
   }
   if (loading && items.length === 0) {
     // 骨架屏而不是转圈：它占住最终高度，不产生布局跳动。
-    return <StateBlock type="loading" title={`正在读取${label}……`} />;
+    /* rows 骨架：设定列表每条是「首字方块 + 名字 + 摘要」，见稿 3573。 */
+    return <StateBlock type="loading" title={`正在读取${label}……`} skeleton="rows" />;
   }
   if (error !== null && items.length === 0) {
     return <StateBlock
@@ -166,7 +197,7 @@ export function AssetList({
       /* 明确「数据有没有丢」：设定在本地 SQLite 里，读取失败不等于数据没了。 */
       description={`${error} ${label}数据没有丢——它在本地数据库里，这次只是没读出来。`}
       nextStep="重试通常就能恢复。若一直失败，看一眼后端是否还在运行。"
-      action={<button type="button" onClick={() => setRefreshAt(count => count + 1)}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={() => setRefreshAt(count => count + 1)}>重试</button>}
     />;
   }
   if (items.length === 0) {
@@ -174,16 +205,13 @@ export function AssetList({
       type="empty"
       title={`还没有${label}`}
       description={emptyHint}
-      nextStep={`两条路都不会自动改设定：AI 只输出提案，写入 Canon 前一定要你确认。手动添加暂未接通——${label}的新建与编辑界面还没做，当前只能查看已有内容。`}
-      action={
-        /*
-          「从正文提取」对应 extraction_structured 槽位。前端尚未接通这条链路，
-          所以显示为暂不可用并说明需要什么，不写「将读取 /api/…」这类假承诺。
-        */
-        <button type="button" disabled title="需要先在设置里绑定「结构化提取」槽位，并接通提取入口">
-          从正文提取（暂不可用）
-        </button>
-      }
+      /*
+       * 两个入口都在受控模式（设定页三栏）的工具条上，非受控模式（窄栏）没有。
+       * 在窄栏里指路「上面那一排」，用户会去找一个不存在的按钮。
+       */
+      nextStep={onSelect !== undefined
+        ? `上面那一排有两个入口：「新建${label}」自己填，「从正文提取」让 AI 读一章已确认的正文抽出来。两条路都不会自动改设定——AI 只输出提案，写入 Canon 前一定要你确认。`
+        : `到设定页可以新建${label}，也可以从已确认的正文里提取。AI 只输出提案，写入 Canon 前一定要你确认。`}
     />;
   }
 
@@ -203,6 +231,37 @@ export function AssetList({
     return byStatus !== 0 ? byStatus : a.name.localeCompare(b.name, 'zh-Hans-CN');
   });
   const pending = sorted.filter(item => item.status === 'candidate').length;
+
+  /*
+   * 胶囊上的数字从 `sorted` 数（也就是搜索之后），不是从 `items` 数。
+   * 否则「搜『剑』→ 主角 3」，点下去只出来 1 条，那个 3 就是在骗人。
+   */
+  const tiers: Array<{ key: string; label: string; count: number }> = [
+    ...(assetType === 'character'
+      ? ROLE_ORDER
+          .map(role => ({
+            key: role,
+            label: ROLE_LABEL[role] ?? role,
+            count: sorted.filter(item => roleOf(item) === role).length,
+          }))
+          // 空档不列。一部小说通常没有全部五档，列一排 0 是噪音。
+          .filter(entry => entry.count > 0)
+      : []),
+    ...(pending > 0 ? [{ key: PENDING_TIER, label: '待确认', count: pending }] : []),
+  ];
+  /*
+   * 只剩一档时整排不显示：唯一的胶囊等于「全部」，点了也筛不掉任何东西。
+   * 八类里有七类没有 role_type，那些分类下这一排本来就只会剩「待确认」。
+   */
+  const showFilters = tiers.length > 1;
+  const activeTier = showFilters && tier !== null && tiers.some(entry => entry.key === tier)
+    ? tier
+    : null;
+  const shown = activeTier === null
+    ? sorted
+    : activeTier === PENDING_TIER
+      ? sorted.filter(item => item.status === 'candidate')
+      : sorted.filter(item => roleOf(item) === activeTier);
 
   /*
    * 搜索把结果过滤空了 ≠ 这一类是空的。分开说，否则用户以为设定丢了。
@@ -225,15 +284,19 @@ export function AssetList({
    * 这件事在每一组里都仍然最先看到。
    */
   const isCharacter = assetType === 'character';
-  const groups = isCharacter
+  /*
+   * 已经筛到某一档时不再分组：组标题会与选中的胶囊说同一件事，
+   * 而且「主角」这一档下只可能有一个「主角」组，那个标题是纯噪音。
+   */
+  const groups = isCharacter && activeTier === null
     ? ROLE_ORDER
         .map(role => ({
           role,
-          items: sorted.filter(item => roleOf(item) === role),
+          items: shown.filter(item => roleOf(item) === role),
         }))
         // 空组不显示：一部小说通常没有全部五类，列五个空标题是噪音。
         .filter(group => group.items.length > 0)
-    : [{ role: '', items: sorted }];
+    : [{ role: '', items: shown }];
 
   const controlledMode = onSelect !== undefined;
 
@@ -245,6 +308,26 @@ export function AssetList({
   if (controlledMode) {
     return <div className="mk">
       {error !== null && <p className="error-note" role="alert">{error}</p>}
+
+      {/*
+        设计稿 `.bb-filters` 那一排。数字都是当场算的，没有写死的档。
+        用 `aria-pressed` 而不是 `aria-current`：这是开关，不是「你在这一页」。
+      */}
+      {showFilters && <div className="bb-filters">
+        <button
+          aria-pressed={activeTier === null}
+          className={`chipf${activeTier === null ? ' on' : ''}`}
+          onClick={() => setTier(null)}
+          type="button"
+        >全部 {sorted.length}</button>
+        {tiers.map(entry => <button
+          aria-pressed={activeTier === entry.key}
+          className={`chipf${activeTier === entry.key ? ' on' : ''}`}
+          key={entry.key}
+          onClick={() => setTier(activeTier === entry.key ? null : entry.key)}
+          type="button"
+        >{entry.label} {entry.count}</button>)}
+      </div>}
 
       <div className="bb-listhead">
         <span>{label}</span>
@@ -416,7 +499,9 @@ function RolePicker({ asset, onSaved }: { asset: AssetView; onSaved: () => void 
       {ROLE_ORDER.map(role => <button
         key={role}
         type="button"
-        className={`btn-sm ${role === current ? 'is-active' : ''}`}
+        /* 尺寸由 `.role-picker-options button` 给（照稿的分段筛选片），
+           不再挂 `.btn-sm`——那是按钮体系的遗留类，见 controls.css 文件头。 */
+        className={role === current ? 'is-active' : ''}
         aria-pressed={role === current}
         disabled={saving}
         onClick={() => void pick(role)}

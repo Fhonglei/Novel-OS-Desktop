@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -507,6 +508,74 @@ class TestPersistentIndexProperties:
         assert delete_index_directory(chroma_dir) is True
         # 目录已不存在时再删一次必须安全返回 True。
         assert delete_index_directory(chroma_dir) is True
+
+    def test_close_forces_a_cyclic_gc_to_release_the_handle(self) -> None:
+        """`close()` 必须在停掉 chroma system 之后强制一次循环 GC。
+
+        ## 为什么是结构守卫，而不是行为断言
+
+        这一条是从上面那个 idempotent 测试的偶发失败挖出来的：单跑会
+        `PermissionError: [WinError 32]`，整文件跑又能过。
+
+        根因：`_system.stop()` 只丢引用，底层 `sqlite3.Connection` 被引用环持着，
+        要等**循环 GC** 才终结，句柄在那之前一直占着。修复是在 `close()` 末尾
+        强制 `gc.collect()`。实测 30 次冷循环：不加 GC 时「只 delete 不存在 id」
+        路径 20/30 成功、有 upsert 的 29/30；加了都是 30/30。
+
+        行为断言在进程内**原理上钉不住**，试过三种都不行：
+
+        1. 循环 N 轮开-关-删——循环自身的分配 churn 会触发分代 GC，把引用环收掉。
+           换句话说，让断言变灵敏的手段同时消除了缺陷。移除修复后 10 轮全绿。
+        2. `gc.disable()` 后再循环——同样全绿。pytest 已经跑过的 GC 足够。
+        3. 数 `gc.get_objects()` 里活着的 `sqlite3.Connection`——恒为 0：
+           它是不支持 GC 协议的 C 类型，根本不出现在那个列表里。
+
+        冷子进程能复现（8 次里 2 次 HELD），但那样的守卫漏检率 10%、且每轮都要
+        重新 import chromadb。一个偶尔假绿的守卫正是本项目要避免的东西——
+        「绿灯来自运气」和缺陷本身一样危险。
+
+        所以钉实现：这类抓不住的约定本项目一贯用静态守卫
+        （见 `test_architecture_guards.py` 的同类做法）。
+
+        ## 为什么这不是「测试抖动」
+
+        `delete_index_directory` 服务的是「重建索引」与「还原点恢复」
+        （规格 24.3 第 11 项）。漏在生产里的表现是用户点重建偶发
+        「另一个程序正在使用此文件」，重试往往又好了——这类最难查。
+        """
+        import ast
+        import inspect
+
+        source = inspect.getsource(ChromaVectorIndex.close)
+        tree = ast.parse(textwrap.dedent(source))
+
+        stop_line: int | None = None
+        collect_line: int | None = None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "stop":
+                stop_line = node.lineno
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "collect"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "gc"
+            ):
+                collect_line = node.lineno
+
+        assert stop_line is not None, "close() 不再停掉 chroma system 了？先确认改动意图。"
+        assert collect_line is not None, (
+            "ChromaVectorIndex.close() 里没有 gc.collect()。\n"
+            "没有它，chroma.sqlite3 的句柄要等环境凑巧触发循环 GC 才释放，"
+            "「重建索引」与「还原点恢复」会偶发「另一个程序正在使用此文件」。"
+            "实测不加时 20/30 成功，加了 30/30。理由见本测试的 docstring。"
+        )
+        assert collect_line > stop_line, (
+            f"gc.collect() 在第 {collect_line} 行，早于第 {stop_line} 行的 stop()。"
+            "必须在停掉 system 之后收，否则收的时候引用还在，等于没收。"
+        )
 
     def test_chroma_telemetry_is_disabled(self, chroma_dir) -> None:
         """规格 9.8：不得向外发送遥测。Chroma 默认开启 posthog 上报。"""

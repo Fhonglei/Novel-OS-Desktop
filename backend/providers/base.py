@@ -14,7 +14,7 @@ OpenAI 兼容）在 Phase 2 落地。
 from __future__ import annotations
 
 import abc
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -133,8 +133,22 @@ class ModelProvider(abc.ABC):
         """执行一次非流式调用。"""
 
     @abc.abstractmethod
-    async def stream_complete(self, request: CompletionRequest) -> AsyncIterator[str]:
-        """执行一次流式调用，逐块产出文本增量。"""
+    async def stream_complete(
+        self,
+        request: CompletionRequest,
+        usage_sink: Callable[[TokenUsage], None] | None = None,
+    ) -> AsyncIterator[str]:
+        """执行一次流式调用，逐块产出文本增量。
+
+        `usage_sink` 是可选回调，拿到本次调用的真实 token 用量。
+
+        ## 为什么用回调而不是返回值
+
+        这是个异步生成器，没法在产出文本之余再返回一个值。而 usage 只在**最后
+        一个 chunk** 里出现（`stream_options.include_usage`），调用方拿不到它就只能
+        往 `agent_runs` 写 0 —— 那会让成本统计（规格 3.6）悄悄失真：流式调用越多，
+        账面越便宜。宁可多一个回调参数。
+        """
 
     @abc.abstractmethod
     async def test_connection(self) -> dict[str, Any]:

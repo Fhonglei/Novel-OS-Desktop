@@ -332,19 +332,47 @@ class TestExplicitPostcommitEndpoints:
             body = response.json()
             assert len(body["executed"]) == 10
             assert body["limit"] == 10
-            # 三项失败可重试：第 2 项 memory_patch 与第 9 项 near_term_outline
-            # 未注入提取器，第 7 项 vector_outbox 因 embedding 槽位未绑定而失败。
+            # 三项失败可重试，但失败的原因各不相同：
             #
-            # vector_outbox 这一项曾经是「成功」——那时 PostcommitService 用的是
+            # 第 2 项 memory_patch 现在**已注入提取器**，卡在更靠后的一步——
+            # extraction_structured 槽位没绑模型。这条断言的失败点从「功能没实现」
+            # 移到了「模型没配」，是往前走了一格：前者用户无从下手，后者点两下设置
+            # 就能解决，所以下面断言的是槽位名而不是笼统的「未配置」。
+            #
+            # 第 9 项 near_term_outline 同样已接线（大纲导演），卡在
+            # planning_reasoning 未绑模型。
+            # 第 7 项 vector_outbox 因 embedding 槽位未绑定而失败。
+            #
+            # 第 1 项 summary 也已接线（摘要 Agent），同样卡在
+            # extraction_structured 未绑模型。它曾经是「成功」——那时写进
+            # chapters.summary 的是**正文前 500 字**，而那个字段会被
+            # ContextBuilder 第 9b 档当成「第 N 章摘要」喂给后续章节。
+            # 现在未绑模型时失败：缺失会被记成 no_data（用户看得见有个洞），
+            # 而节选会被当成有内容注入，那个洞就此不可见。
+            #
+            # 四项失败的原因现在是同一类：**都只缺一个槽位的模型绑定**，没有一项
+            # 是「后端还没做」。这条断言组的意义就在这里——它挡住「某一项悄悄退回
+            # 未接线状态」，那种退化在 UI 上和「没配模型」长得一模一样。
+            #
+            # vector_outbox 这一项曾经也是「成功」——那时 PostcommitService 用的是
             # InMemoryVectorIndex，它接受任何写入。现在注入的是真实的落盘索引 +
             # 用户绑定的 embedding 模型，未绑定时必须失败：标成完成而向量并不存在，
             # 之后绑了模型也不会补回来，那是真正难查的失忆。
-            assert body["pending_remaining"] == 3
+            assert body["pending_remaining"] == 4
             by_type = {item["task_type"]: item for item in body["executed"]}
-            assert by_type["summary"]["status"] == "completed"
+            assert by_type["summary"]["status"] == "failed"
             assert by_type["memory_patch"]["status"] == "failed"
             assert by_type["near_term_outline"]["status"] == "failed"
+            #: 三项的失败必须停在「槽位没绑模型」这一步。停在更早的
+            #: 「未注入执行器」说明接线掉了，而两者在界面上无法区分。
+            assert "extraction_structured" in (by_type["summary"]["error"] or "")
+            assert "extraction_structured" in (by_type["memory_patch"]["error"] or "")
+            assert "planning_reasoning" in (
+                by_type["near_term_outline"]["error"] or ""
+            )
+            #: 确定性那几项不需要模型，必须照跑——失败隔离的证据。
             assert by_type["health_report"]["status"] == "completed"
+            assert by_type["pacing_data"]["status"] == "completed"
             # 未绑定 embedding：失败且原因可读，不是静默跳过。
             assert by_type["vector_outbox"]["status"] == "failed"
             assert "未绑定" in (by_type["vector_outbox"]["error"] or "")
@@ -357,12 +385,17 @@ class TestExplicitPostcommitEndpoints:
             assert audits.status_code == 200
             audit_items = audits.json()["items"]
             assert len(audit_items) == 10
-            summary = next(item for item in audit_items if item["task_type"] == "summary")
+            #: 成功侧取 pacing_data：它是确定性项，不依赖任何槽位，所以
+            #: 「成功的审计带 written」这条契约不会被模型配置状态带走。
+            #: （原先取的是 summary，但那一项现在需要摘要 Agent。）
+            done = next(item for item in audit_items if item["task_type"] == "pacing_data")
             failed = next(item for item in audit_items if item["task_type"] == "memory_patch")
-            assert summary["outcome"] == "success"
-            assert summary["written"]["chapters.summary"]["chapter_id"] == chapter_id
+            assert done["outcome"] == "success"
+            assert done["written"]["chapter_metrics"]["chapter_id"] == chapter_id
             assert failed["outcome"] == "failed"
-            assert "未配置" in failed["error_message"]
+            #: 错误里要点出是哪个槽位没绑，用户才知道去设置里绑哪一个。
+            assert "extraction_structured" in failed["error_message"]
+            assert "模型设置" in failed["error_message"]
 
     def test_run_endpoint_rejects_unbounded_limit(self, tmp_path: Path) -> None:
         with _client(tmp_path) as client:

@@ -96,7 +96,9 @@ export function ReviewDock({ projectId, onOpenCanon }: Props) {
       <p className="hint">
         章节写完后在这里确认哪些变更能成为正式事实。冲突项默认不勾选，也不会自动提交。
       </p>
-      <button type="button" className="btn-primary" onClick={onOpenCanon}>
+      {/* dock 是窄栏，取 `.btn small` 档（29px）而不是 34px：与同处 dock 的
+          提案卡、编辑部面板保持同一档，稿里 dock 内的钮也都是 small。 */}
+      <button type="button" className="btn small primary" onClick={onOpenCanon}>
         打开 Canon 变更确认
       </button>
     </section>

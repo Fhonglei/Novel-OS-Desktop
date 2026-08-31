@@ -207,6 +207,10 @@ def test_chat_agent_not_configured_maps_to_chinese_503(client: TestClient, proje
             raise AgentNotConfiguredError("对话 Agent 工厂未配置，无法执行模型调用。")
         def run_structurer(self, **kwargs):
             raise AgentNotConfiguredError("对话 Agent 工厂未配置，无法执行模型调用。")
+        def run_responder(self, **kwargs):
+            # 迁移 019 起只读意图的回复也过模型。缺这个方法时拿到的是
+            # AttributeError（500），而不是这条测试要验的中文 503。
+            raise AgentNotConfiguredError("对话 Agent 工厂未配置，无法执行模型调用。")
     client.app.state.chat_agent_factory = BrokenFactory()
     session = client.post("/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}).json()["session_id"]
     response = client.post(f"/api/chat/sessions/{session}/messages", json={"content": "测试", "tags": []})

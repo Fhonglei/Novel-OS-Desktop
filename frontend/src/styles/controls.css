@@ -2,9 +2,22 @@
  * 控件。八个状态一次定义，全界面复用（product-ui.md §5）：
  * 默认 / hover / focus-visible / active / disabled / loading / empty / error。
  *
- * 「一个意图一个变体」是硬规矩：主操作只有 .btn-primary，破坏性只有
- * .btn-danger，其余全是默认按钮。同一个动作在两处长得不一样，
- * 用户就得重新学一遍。
+ * 「一个意图一个变体」仍是硬规矩，但**承载它的是 `mockup.css` 的 `.btn` 那套**，
+ * 不是本文件里的 `.btn-primary` / `.btn-danger` / `.btn-sm` / `.btn-quiet`。
+ *
+ * 设计稿里 `btn-primary` 出现 0 次，只有 `.btn` / `.btn.primary` / `.btn.small`
+ * 等；本文件这几个类是迁进设计稿之前的产物。动作区已经全部统一到 `.btn`：
+ *
+ *   主操作 34px `.btn primary`／29px `.btn primary small`
+ *   次操作 34px `.btn`／29px `.btn small`
+ *   破坏性 `.btn danger`（透明底红边红字）
+ *
+ * 34px 用在覆盖层与页面级动作条（稿 2065 / 2141 / 2847），29px 用在 dock、
+ * 卡片、状态块内部（稿 1197 / 1534 / 1563）。
+ *
+ * 下面这几个类**只剩紧凑区在用**，它们各自有非尺寸的理由（内联在文字流里、
+ * 被 20px 的容器规则压过、纸面色板未实算），理由都写在对应调用点的注释里。
+ * 新增按钮请用 `.btn` 那套；只有当你也能写出那样一条具体理由时才用这几个。
  */
 
 button {
@@ -39,24 +52,14 @@ button:disabled {
 }
 
 /*
- * 主按钮用 --accent-fill 而不是 --accent：--accent 是为「紫底紫字」提亮过的
- * 浅紫，当填充配白字对比度不够；而品牌紫本色配白字也只有 4.35:1，同样不过
- * 正文 AA。--accent-fill 是 #7854f5，白字 4.79:1。
- * 理由与实算值见 tokens.css 文件头，复算跑 scripts/check-contrast.py。
+ * `.btn-primary` 已删除：动作区全部统一到 `.btn primary`（见本文件头），
+ * 最后一处调用点是 Composer 的发送键，输入框改成 30px 之后也转过去了。
+ *
+ * 它的配色理由仍然有效，只是承载者换成了 `mockup.css` 的 `.btn.primary`：
+ * 主按钮用 --accent-fill 而不是 --accent——后者是为「紫底紫字」提亮过的浅紫，
+ * 当填充配白字对比度不够；品牌紫本色配白字也只有 4.35:1，同样不过正文 AA。
+ * 实算值见 tokens.css 文件头，复算跑 scripts/check-contrast.py。
  */
-.btn-primary {
-  border-color: transparent;
-  background: var(--accent-fill);
-  color: var(--on-accent);
-  font-weight: 600;
-}
-
-/* hover 往暗走而不是往亮走：按钮上压白字，提亮会让对比度不过 AA。 */
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-fill-hover);
-  color: var(--on-accent);
-}
-
 .btn-danger {
   border-color: var(--down-soft);
   background: var(--down-soft);
@@ -102,8 +105,26 @@ button:disabled {
   color: var(--accent);
 }
 
-input, select, textarea {
-  min-height: 26px;
+/*
+ * 文本类输入 30px，照稿（`.set-sel` / `.set-num` 都是 `height:30px`）。
+ *
+ * 原先是 26px，比稿矮 4px。这 4px 不只是"差一点"：按钮档位是 34/29px，
+ * 26px 的输入框放在任何「输入框 + 按钮」同行里都对不齐，而稿的 30px 配
+ * `.btn small` 的 29px 只差 1px。Composer 的发送键、检索测试的开始检索键
+ * 都因为这个偏离而卡着不能统一到 `.btn` 那套。
+ *
+ * **勾选框与单选框必须排除在外。** 它们不是"矮一点的输入框"，是固定尺寸的
+ * 记号（稿里 14×14 / 13×13）。原先那条 `input, select, textarea` 一把抓，
+ * 把没有作用域覆盖的勾选框也拉到了 26px 高——ColdstartWizard 的「每章必须有
+ * 钩子」、GoalChecklist 的逐项勾选就是这么被拉长的。
+ *
+ * 用 `:where()` 而不是 `:not()` 直接写在选择器里，是为了**不提特异度**：
+ * `:where()` 计 0，于是 `.set-opt input`(0,1,1) 这类作用域规则仍然干净胜出。
+ * controls.css 排在 mockup.css 之后，若这里写成 `input[type=checkbox]`(0,1,1)
+ * 就会与稿的作用域规则平手而后来者胜，静默把稿的 13px 改掉。
+ */
+input:where(:not([type='checkbox'], [type='radio'])), select, textarea {
+  min-height: 30px;
   padding: 3px 7px;
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
@@ -112,6 +133,20 @@ input, select, textarea {
   font-family: inherit;
   font-size: 12px;
   transition: border-color .12s ease-out, box-shadow .12s ease-out;
+}
+
+/*
+ * 勾选框与单选框：固定 14×14，照稿的 `.canon-h input[type=checkbox]`。
+ * 同样用 `:where()` 压掉特异度，让 `.set-opt input` / `.radio-opt input`
+ * 这些写了 13px 的作用域规则继续说话。
+ */
+input:where([type='checkbox'], [type='radio']) {
+  width: 14px;
+  height: 14px;
+  min-height: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent-fill);
 }
 
 input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) {
@@ -150,7 +185,7 @@ label {
   gap: var(--s1);
 }
 
-.field > span, .field-label {
+.field > span {
   color: var(--ink-3);
   font-size: 11.5px;
 }
@@ -254,12 +289,10 @@ label {
 }
 
 /*
- * 动作条里的弹性占位，把后面的按钮推到右边。
- *
- * 此前无定义，于是「完成」这个主操作贴在说明文字后面，而不是在动作条
- * 右端——一屏上只允许一个主操作，它的位置必须固定，用户才不用每次去找。
+ * `.spacer` 已删除。它做的是「动作条里的弹性占位，把主操作推到右端」，
+ * 现在由设计稿的 `.sp`（mockup.css）承担——同一件事，稿自己的名字。
+ * 一屏只允许一个主操作，它的位置必须固定，这条约束没变。
  */
-.spacer { flex: 1; }
 
 /* ============================================================================
  * 语义色底块里的次级文字：--ink-3 要升一档到 --ink-2
@@ -294,11 +327,16 @@ label {
  * 两个类。所以这条规则会盖过单类的 `.hint { color: var(--ink-3) }`，
  * 符合预期。
  */
+/*
+ * `.slot-group.is-unbound` 与 `.slot-key` / `.slot-agent-count` / `.agent-key`
+ * / `.agent-resolved` 已从列表里去掉：模型路由改成了设计稿的 `.rtbl` 栅格表，
+ * 那几个类名不再存在。新表未绑定行的底色是 `rgba(238,124,136,.06)`
+ * （mockup-tokens.css），比这里的 `--warn-soft` 淡得多，稿自己的 `--faint`
+ * 在那个底上仍然读得清，所以不需要在这里给它补一条对比度规则。
+ */
 :is(
-  .slot-group.is-unbound,
   .foreshadow-list .is-overdue,
   .stall-alert,
-  .conflict-row,
   /* 冲突提案卡的卡头铺 warn-soft（panels.css）。 */
   .canon-card.is-conflict .canon-card-h,
   .log-list .log-row.is-failed,
@@ -306,7 +344,7 @@ label {
   /* 知识库里失败的切块整行铺 down-soft（knowledge.css）。 */
   .kb-chunk.is-failed
 ) :is(
-  .hint, .chapter-meta, .slot-key, .slot-agent-count, .agent-key, .agent-resolved,
+  .hint, .chapter-meta,
   .canon-src, .log-clock, .log-node, .log-meta, .log-retry,
   .gate-node, .source-count, .source-tokens,
   .kb-chunk-seq

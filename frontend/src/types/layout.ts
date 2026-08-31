@@ -14,7 +14,7 @@ export type SidePane = 'left' | 'right';
  * 右坞的五个模式（设计稿 `.dock-tabs`：助手 / 审阅 / 编辑部 / 上下文 / 日志）。
  *
  * assistant 放运行流与对话，inspector 放本章 Findings、Canon、伏笔，
- * editorial 放 30 个 Agent 的实时状态，context 放本次生成的上下文摘要，
+ * editorial 放 31 个 Agent 的实时状态，context 放本次生成的上下文摘要，
  * log 放本章的 AI 调用时间线。
  * 改版前右栏是七个全折叠的抽屉，等于纯家具：七个空标题条平铺，
  * 没有任何一个能在不点开的情况下告诉用户「这里有没有东西」。

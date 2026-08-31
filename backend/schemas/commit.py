@@ -17,6 +17,62 @@ class MemoryPatchUpdate(BaseModel):
     confidence: float | None = Field(default=None, ge=0, le=1)
 
 
+class MemoryPatchNote(BaseModel):
+    """新增 / 移除 / 冲突里的一条。
+
+    ## 为什么这三类的结构比 `updates` 松
+
+    `updates` 会被 `commit_service` 投影成可勾选的 Canon 变更行，勾上就写
+    `fact_assertions`——所以它的每个字段都有确定去处，缺一个就写不进去。
+
+    这三类不进那条路：新增实体要用户到 Story Bible 里建（`entity_id` 还不
+    存在），移除与冲突是给用户看的提示。它们的用途是「让作者知道本章还牵动了
+    什么」，因此只要求说得清楚，不要求可直接写库。
+
+    仍然给出显式模型而不是任由 `dict`：Agent 拿到的是这个 schema，字段名不
+    固定的话每次输出的键都可能不同，界面就没法稳定显示。
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    #: 这条讲的是什么实体。新增时可能库里还没有，所以用名字而不是 id。
+    entity_name: str = Field(min_length=1, max_length=200)
+    #: 已登记实体才有 id；新增的留空。填了就必须是真实 `bible_assets.asset_id`。
+    entity_id: str | None = Field(default=None, max_length=200)
+    #: 一句话说清是什么事。中文，面向作者（规格 23.1）。
+    description: str = Field(min_length=1, max_length=2_000)
+    #: 正文里的依据。作者要能回去核对，所以要求引原文而不是概述。
+    source: str | None = Field(default=None, max_length=2_000)
+
+
+class MemoryPatchProposal(BaseModel):
+    """Memory Extractor 的产出（规格 5.4、17.3、18.4）。
+
+    ## 这是候选，不是 Canon
+
+    落库止于 `memory_patches` 表。哪几条真的写进正式设定，由用户在设定变更
+    确认界面逐条勾（最高原则 12、13）。Agent 无从、也不该决定这件事。
+
+    ## `updates` 的 `entity_id` 必须是已登记资产
+
+    `commit_service` 应用一条更新时会先查 `bible_assets`，查不到就整条拒绝并
+    提示「请先在 Story Bible 中创建该实体」。因此 prompt 里给了实体清单，
+    要求只在清单内选——凭名字编一个 id 的结果是那条更新永远写不进去，而
+    用户在界面上看到的是一条可勾选的行，勾了才报错。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: 新出现的实体或事实。用户需自行到 Story Bible 建条目，不自动创建。
+    adds: list[MemoryPatchNote] = Field(default_factory=list, max_length=50)
+    #: 既有实体的字段级变化。只有这一类会被投影成可勾选的 Canon 变更行。
+    updates: list[MemoryPatchUpdate] = Field(default_factory=list, max_length=50)
+    #: 本章明确不再成立的事实（角色死亡、物品损毁、关系断绝等）。
+    removes: list[MemoryPatchNote] = Field(default_factory=list, max_length=50)
+    #: 与既有设定相抵触之处。带冲突的更新行在界面上默认不勾选。
+    conflicts: list[MemoryPatchNote] = Field(default_factory=list, max_length=50)
+
+
 class MemoryPatchView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

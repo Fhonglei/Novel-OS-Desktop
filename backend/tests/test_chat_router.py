@@ -45,6 +45,12 @@ def client(token: str, temp_data_dir: Path) -> Generator[TestClient, None, None]
     from agents.intent_dispatcher import IntentDispatcherAgent
 
     class FakeChatAgentFactory:
+        def __init__(self) -> None:
+            #: 流式路径写进来的审计信封。实例属性而不是类属性 ——
+            #: 类属性会在同一个类的多个实例之间共享，那种串场在测试里
+            #: 表现为「上一条用例的记录出现在这一条里」。
+            self.recorded: list = []
+
         def run_intent(self, **kwargs):
             return IntentDispatcherAgent(fake_provider, model_id="fake/test-model").run(**kwargs)
 
@@ -56,6 +62,44 @@ def client(token: str, temp_data_dir: Path) -> Generator[TestClient, None, None]
                 "open_questions": [],
             }))
             return SettingStructurerAgent(provider, model_id="fake/test-model").run(**kwargs)
+
+        def run_responder(self, **kwargs):
+            """对话回复 Agent（迁移 019）。
+
+            只读意图的回复现在由它生成，不再是模板字符串 ——
+            所以这个 Fake 工厂缺了它，凡是走只读意图的路由测试都会
+            拿到 `AttributeError` 而不是回复。
+            """
+            from agents.conversation_responder import ConversationResponderAgent
+            provider = FakeProvider(FakeProviderConfig(structured_response={
+                "reply": "这是测试回复。",
+                "grounded_in": [],
+                "answered_from_data": False,
+            }))
+            return ConversationResponderAgent(provider, model_id="fake/test-model").run(**kwargs)
+
+        def build_responder(self):
+            """流式路径要的是「造好交给我自己驱动」（见 `ChatAgentFactory`）。
+
+            `supports_streaming=True`：真实工厂这一位来自用户在模型配置里
+            勾的选项。这里给 True 才能覆盖真正的流式分支；False 分支由
+            `test_stream_falls_back_when_model_has_no_streaming` 单独覆盖。
+            """
+            from agents.conversation_responder import ConversationResponderAgent
+            from services.chat_agent_factory import ResponderBuild
+            provider = FakeProvider(FakeProviderConfig(structured_response={
+                "reply": "这是流式测试回复。",
+                "grounded_in": [],
+                "answered_from_data": False,
+            }))
+            return ResponderBuild(
+                agent=ConversationResponderAgent(provider, model_id="fake/test-model"),
+                supports_streaming=True,
+            )
+
+        def record(self, envelope):
+            """流式路径流完之后自己写审计。这里记下来供断言检查。"""
+            self.recorded.append(envelope)
 
     app.state.chat_agent_factory = FakeChatAgentFactory()
     with TestClient(app) as test_client:
@@ -281,72 +325,97 @@ def test_send_message_session_not_found(client: TestClient):
 # ========================================================================
 
 
-def test_stream_response_fake_chunks(client: TestClient, project_id: str):
-    """接口 6：GET /stream — SSE 流式推送（fake 分段）。"""
+def _read_sse(resp) -> list[tuple[str, dict]]:
+    """把 SSE 响应读成 (事件名, 数据) 列表。
+
+    不能按 `line.split(":", 1)` 之后就完事 —— 数据里的 JSON 自带冒号，
+    所以只取第一个冒号之后的全部内容。
+    """
+    events: list[tuple[str, dict]] = []
+    event_type = ""
+    for line in resp.iter_lines():
+        if line.startswith("event:"):
+            event_type = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            events.append((event_type, json.loads(line.split(":", 1)[1].strip())))
+    return events
+
+
+def test_stream_response_emits_real_deltas(client: TestClient, project_id: str):
+    """接口 6：POST /stream —— 真实流式，逐段推送模型的增量输出。
+
+    这一条替代了原先的 `test_stream_response_fake_chunks`。原实现是
+    `GET /stream` 重播**已经落库**的最后一条 assistant 消息，按空格切片；
+    中文没有空格，所以它连「假装分段」都没做到，`content.split()` 只得到
+    一整块。同时那个重播正是审计 P0-1（每条回复渲染两次）的根因。
+    """
     create_resp = client.post(
         "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
     )
     session_id = create_resp.json()["session_id"]
 
-    # 先发一条消息，让会话有 assistant 回复
-    # 不用 mock，让真实流程跑通（Phase 5 用的都是 fake agent，可以跑）
-    send_resp = client.post(
-        f"/api/chat/sessions/{session_id}/messages",
+    with client.stream(
+        "POST",
+        f"/api/chat/sessions/{session_id}/stream",
         json={"content": "你好", "tags": []},
-    )
-    assert send_resp.status_code == 200
-    msg_data = send_resp.json()
-    assert msg_data["intent"] in ["casual_chat", "unknown"]  # IntentDispatcher 的 fake 结果
-
-    # 调试：查看数据库里到底有几条消息
-    list_resp = client.get(f"/api/chat/sessions/{session_id}/messages")
-    messages = list_resp.json()
-    print(f"Messages in DB: {len(messages)}")
-    for m in messages:
-        print(f"  - {m['role']}: {m.get('content', '')[:50]}")
-
-    # 现在调用 stream 接口
-    stream_resp = client.get(f"/api/chat/sessions/{session_id}/stream")
-    if stream_resp.status_code != 200:
-        print(f"Stream Status: {stream_resp.status_code}")
-        print(f"Stream Error: {stream_resp.json()}")
-    assert stream_resp.status_code == 200
-
-    # 验证 SSE 流
-    with client.stream("GET", f"/api/chat/sessions/{session_id}/stream") as resp:
-        if resp.status_code != 200:
-            print(f"Status: {resp.status_code}")
-            # 不调用 .text（会触发 ResponseNotRead），直接跳过
+    ) as resp:
         assert resp.status_code == 200
         assert resp.headers["content-type"] == "text/event-stream; charset=utf-8"
+        events = _read_sse(resp)
 
-        events = []
-        for line in resp.iter_lines():
-            if line.startswith("event:"):
-                event_type = line.split(":", 1)[1].strip()
-            elif line.startswith("data:"):
-                data_str = line.split(":", 1)[1].strip()
-                data = json.loads(data_str)
-                events.append((event_type, data))
+    kinds = [kind for kind, _ in events]
+    assert "error" not in kinds, f"流式失败：{events}"
 
-        # 应该有多个 data 事件 + 一个 done 事件
-        assert len(events) > 0
-        assert events[-1][0] == "done"
-        assert "message_id" in events[-1][1]
+    deltas = [payload["text"] for kind, payload in events if kind == "delta"]
+    #: 真分段的证据：Fake Provider 按 `stream_chunk_size` 切，
+    #: 所以这里必须**多于一段**。只有一段说明退回了「整段推一次」。
+    assert len(deltas) > 1, f"没有真正分段：{deltas}"
+    assert "".join(deltas) == "这是流式测试回复。"
 
-        # 至少有一个 data 事件
-        data_events = [e for e in events if e[0] == "data"]
-        assert len(data_events) > 0
+    assert kinds[-1] == "done"
+    done = events[-1][1]
+    assert done["content"] == "这是流式测试回复。"
+    assert done["message_id"]
+
+    #: 落库发生在流的末尾：done 之后历史里才有这条回复。
+    messages = client.get(f"/api/chat/sessions/{session_id}/messages").json()
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[-1]["content"] == "这是流式测试回复。"
 
 
-def test_stream_response_no_messages(client: TestClient, project_id: str):
-    """会话无消息时返回 404。"""
+def test_stream_records_usage_for_the_streaming_call(
+    client: TestClient, project_id: str
+):
+    """流式调用也要写 `agent_runs`，且 tokens 不能是 0（规格 3.6）。
+
+    usage 只在最后一个 chunk 上，而那个 chunk 通常没有文本 —— 顺手只取文本
+    就会把它丢掉，于是流式调用的成本恒为 0：用得越多，账面越便宜。
+    """
     create_resp = client.post(
         "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
     )
     session_id = create_resp.json()["session_id"]
 
-    resp = client.get(f"/api/chat/sessions/{session_id}/stream")
+    with client.stream(
+        "POST",
+        f"/api/chat/sessions/{session_id}/stream",
+        json={"content": "你好", "tags": []},
+    ) as resp:
+        events = _read_sse(resp)
+
+    assert events[-1][0] == "done"
+    recorded = client.app.state.chat_agent_factory.recorded
+    assert len(recorded) == 1
+    assert recorded[0].status.value == "ok"
+    assert recorded[0].tokens_out > 0, "流式 usage 没被记下来"
+
+
+def test_stream_response_unknown_session(client: TestClient, project_id: str):
+    """会话不存在时返回 404，而不是开一条流再在里面报错。"""
+    resp = client.post(
+        "/api/chat/sessions/nonexistent/stream",
+        json={"content": "你好", "tags": []},
+    )
     assert resp.status_code == 404
 
 
@@ -485,5 +554,75 @@ def test_send_message_empty_content(client: TestClient, project_id: str):
 
     resp = client.post(
         f"/api/chat/sessions/{session_id}/messages", json={"content": "", "tags": []}
+    )
+    assert resp.status_code == 422
+
+
+# ========================================================================
+# 界面档位不得混进检索标签
+# ========================================================================
+
+
+def test_action_tag_does_not_reach_lorebook_search(
+    client: TestClient, project_id: str, monkeypatch
+):
+    """旧前端发来的 `intent:prose` 要被识别成档位，不能当检索标签。
+
+    `tags` 的去向是 `build_for_chat` → `find_by_tags`，那是按标签检索设定条目。
+    界面控件的值混在里面，现在没造成错检索只是因为碰巧没有 Lorebook 条目叫
+    `intent:prose` —— 「碰巧没撞上」不是设计，用户自己建一个同名标签就撞上了。
+    """
+    create_resp = client.post(
+        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
+    )
+    session_id = create_resp.json()["session_id"]
+
+    #: `ChatService` 每次请求现构（见 `_chat_service`），所以 `app.state` 上
+    #: 没有实例可打补丁 —— 打在类上，这一请求里造出来的那个实例才会被套住。
+    from services.context_builder import ContextBuilder
+
+    seen: list[list[str]] = []
+    original = ContextBuilder.build_for_chat
+
+    def spy(self, *, tags=None, **kwargs):
+        seen.append(list(tags or []))
+        return original(self, tags=tags, **kwargs)
+
+    monkeypatch.setattr(ContextBuilder, "build_for_chat", spy)
+
+    resp = client.post(
+        f"/api/chat/sessions/{session_id}/messages",
+        json={"content": "接着往下写", "tags": ["intent:prose", "势力甲"]},
+    )
+
+    assert resp.status_code == 200
+    assert seen[0] == ["势力甲"]
+
+
+def test_requested_action_field_is_accepted(client: TestClient, project_id: str):
+    """新前端改发字段，两个合法值都要收。"""
+    create_resp = client.post(
+        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
+    )
+    session_id = create_resp.json()["session_id"]
+
+    for action in ("answer", "prose"):
+        resp = client.post(
+            f"/api/chat/sessions/{session_id}/messages",
+            json={"content": "接着往下写", "tags": [], "requested_action": action},
+        )
+        assert resp.status_code == 200, action
+
+
+def test_unknown_requested_action_is_rejected(client: TestClient, project_id: str):
+    """档位只有两档。收下第三个值意味着后面某处要替它兜底，而那处不存在。"""
+    create_resp = client.post(
+        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
+    )
+    session_id = create_resp.json()["session_id"]
+
+    resp = client.post(
+        f"/api/chat/sessions/{session_id}/messages",
+        json={"content": "写", "tags": [], "requested_action": "写正文"},
     )
     assert resp.status_code == 422

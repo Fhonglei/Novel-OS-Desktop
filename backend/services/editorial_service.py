@@ -127,6 +127,7 @@ _DUTIES: dict[str, str] = {
     "roundtable_host": "组织多 Agent 讨论并收敛结论",
     "setting_structurer": "自然语言转结构化设定提案",
     "intent_dispatcher": "判断用户输入意图",
+    "conversation_responder": "把查到的数据与你的话组织成回复",
     "agent_router": "根据章节难度决定启用哪些 Agent",
 }
 

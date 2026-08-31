@@ -15,6 +15,30 @@ export interface ProjectSummary {
   chapter_count: number;
 }
 
+/**
+ * 项目级创作参数（规格 29.2 的十项），新建项目时可一并提交。
+ *
+ * 全部可选，而且**没填的字段要整个缺席**，不能传 null：后端用「字段在不在」
+ * 区分「用数据库默认值」与「显式设成这个值」。字段名与后端
+ * `schemas/project.py::CreationParams` 一一对应，取值范围也在那边校验——
+ * 前端只做能当场告诉用户的那几条（见冷启动向导）。
+ */
+export interface CreationParamsInput {
+  /** 题材。影响审校权重与节奏标准（规格 29.4）。 */
+  genre?: string;
+  target_total_words?: number;
+  chapter_target_words?: number;
+  /** 允许偏差比例。0.2 表示 ±20%，不是 20。 */
+  chapter_word_tolerance?: number;
+  scenes_per_chapter_min?: number;
+  scenes_per_chapter_max?: number;
+  hook_required?: boolean;
+  pov_mode?: string;
+  revision_max_rounds?: number;
+  candidate_count?: number;
+  chapter_token_budget?: number;
+}
+
 /** 卷。`volume_number` 用于排序与显示「第 N 卷」。 */
 export interface VolumeSummary {
   volume_id: string;

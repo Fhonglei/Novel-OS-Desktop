@@ -109,18 +109,30 @@ describe('设定列表的四种空态', () => {
     expect(screen.queryByText('还没有地点')).toBeNull();
   });
 
-  it('确实没有数据时给三段式空态，并说明手动添加还没接通', async () => {
+  it('确实没有数据时给三段式空态，并指到两个真入口', async () => {
     mockedFetchAssets.mockResolvedValue([]);
     renderList();
 
     expect(await screen.findByText('还没有角色')).toBeTruthy();
     /*
-     * 「从正文提取」是禁用的，且禁用原因挂在 title 上。
-     * 画一个点了没反应的按钮比置灰更糟（规格 18.5）。
+     * 空态里不再画按钮：两个入口（新建 / 从正文提取）都在设定页的工具条上，
+     * 空态只负责指路。此前这里有一个 disabled 的「从正文提取（暂不可用）」，
+     * 那条链路已经接通，留着就是在说一个不再成立的事。
      */
-    const extract = screen.getByRole('button', { name: /从正文提取/ }) as HTMLButtonElement;
-    expect(extract.disabled).toBe(true);
-    expect(extract.title).toContain('结构化提取');
+    expect(screen.queryByRole('button', { name: /从正文提取/ })).toBeNull();
+  });
+
+  it('窄栏空态不指「上面那一排」——那一排只在设定页有', async () => {
+    /*
+     * 非受控模式（坞与左栏）没有工具条。在窄栏里指路一个不存在的按钮，
+     * 用户会翻来翻去找它。
+     */
+    mockedFetchAssets.mockResolvedValue([]);
+    renderList();
+
+    const text = await screen.findByText(/AI 只输出提案/);
+    expect(text.textContent).toContain('到设定页');
+    expect(text.textContent).not.toContain('上面那一排');
   });
 });
 
@@ -248,6 +260,207 @@ describe('人物按角色定位分组（K-1）', () => {
     const names = [...container.querySelectorAll('.asset-name')]
       .map(node => node.textContent);
     expect(names).toEqual(['待确认主角', '已确认主角']);
+  });
+});
+
+/**
+ * 筛选胶囊（设计稿 `.bb-filters`）。
+ *
+ * 设计稿那一排是「全部 42 / 主角 3 / 重要 11 / 配角 28 / 本章出场 4 /
+ * 有待确认变更 1」。这里只做**有真数据**的档：角色定位（`payload.role_type`，
+ * 项目自己的五档）与待确认（`status === 'candidate'`）。
+ *
+ * 「本章出场」故意没做：`AssetView` 里没有按章出场的数据，设计稿那个 4 是
+ * 静态演示值。这一条守的就是「别照抄出一个永远算不出来的筛选」。
+ */
+describe('筛选胶囊', () => {
+  function character(name: string, role: string, status: AssetStatus = 'canon'): AssetView {
+    return assetStub({ name, status, payload: { role_type: role } });
+  }
+
+  /** 受控模式（设定页三栏）才有这一排；坞与左栏是窄栏，走原来的形态。 */
+  function renderControlled(items: AssetView[]) {
+    mockedFetchAssets.mockResolvedValue(items);
+    return render(<AssetList
+      assetType="character"
+      label="角色"
+      onSelect={() => { /* 只为切到受控模式 */ }}
+      projectId="proj-1"
+      selectedId={null}
+    />);
+  }
+
+  it('按角色定位列胶囊，数字是当场算的', async () => {
+    const { container } = renderControlled([
+      character('姬夜璃', 'protagonist'),
+      character('宿敌', 'antagonist'),
+      character('侍从甲', 'supporting'),
+      character('侍从乙', 'supporting'),
+    ]);
+    await waitFor(() => expect(screen.getByText('姬夜璃')).toBeTruthy());
+
+    const chips = [...container.querySelectorAll('.chipf')].map(node => node.textContent);
+    // 顺序沿用 ROLE_ORDER：戏份重的在前，与分组标题同一个心理顺序。
+    expect(chips).toEqual(['全部 4', '主角 1', '反派 1', '配角 2']);
+  });
+
+  it('点一档只留那一档，并且不再显示分组标题', async () => {
+    const { container } = renderControlled([
+      character('姬夜璃', 'protagonist'),
+      character('侍从甲', 'supporting'),
+    ]);
+    await waitFor(() => expect(screen.getByText('侍从甲')).toBeTruthy());
+
+    await userEvent.click(screen.getByRole('button', { name: '主角 1' }));
+    expect(screen.getByText('姬夜璃')).toBeTruthy();
+    expect(screen.queryByText('侍从甲')).toBeNull();
+    /*
+     * 只剩「主角」这一档时，一个写着「主角」的组标题在说选中的胶囊已经说过的话。
+     * 列表头那一行（分类名 + 条数）不算分组标题，所以按 `.n` 之外的组标题数。
+     */
+    const heads = [...container.querySelectorAll('.bb-listhead')]
+      .map(node => node.textContent ?? '');
+    expect(heads.filter(text => text.includes('主角'))).toHaveLength(0);
+  });
+
+  it('再点一次同一档回到全部', async () => {
+    // 胶囊是开关。没有「取消筛选」按钮时，再点一次是唯一的退路。
+    renderControlled([
+      character('姬夜璃', 'protagonist'),
+      character('侍从甲', 'supporting'),
+    ]);
+    await waitFor(() => expect(screen.getByText('侍从甲')).toBeTruthy());
+
+    await userEvent.click(screen.getByRole('button', { name: '主角 1' }));
+    expect(screen.queryByText('侍从甲')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '主角 1' }));
+    expect(screen.getByText('侍从甲')).toBeTruthy();
+  });
+
+  it('待确认单独一档，可以只看待办', async () => {
+    // 最高原则 17：候选设定是待办。能一键筛出来，比混在列表里更难漏。
+    renderControlled([
+      character('姬夜璃', 'protagonist'),
+      character('待确认配角', 'supporting', 'candidate'),
+    ]);
+    await waitFor(() => expect(screen.getByText('姬夜璃')).toBeTruthy());
+
+    await userEvent.click(screen.getByRole('button', { name: '待确认 1' }));
+    expect(screen.getByText('待确认配角')).toBeTruthy();
+    expect(screen.queryByText('姬夜璃')).toBeNull();
+  });
+
+  it('数字从搜索之后的结果算，不是从全类算', async () => {
+    /*
+     * 「搜『侍从』→ 主角 1」，点下去一条都没有，那个 1 就是在骗人。
+     * 胶囊数与点下去看到的条数必须是同一个数。
+     */
+    mockedFetchAssets.mockResolvedValue([
+      character('姬夜璃', 'protagonist'),
+      character('侍卫长', 'protagonist'),
+      character('侍从甲', 'supporting'),
+    ]);
+    const { container } = render(<AssetList
+      assetType="character"
+      label="角色"
+      onSelect={() => { /* 受控模式 */ }}
+      projectId="proj-1"
+      query="侍"
+      selectedId={null}
+    />);
+    await waitFor(() => expect(screen.getByText('侍从甲')).toBeTruthy());
+
+    const chips = [...container.querySelectorAll('.chipf')].map(node => node.textContent);
+    // 主角是 1（侍卫长）不是 2：姬夜璃被搜索排除了，就不该算进这个数。
+    expect(chips).toEqual(['全部 2', '主角 1', '配角 1']);
+  });
+
+  it('搜索把结果收窄到只剩一档时，整排跟着收起', async () => {
+    /*
+     * 与上一条同一套数据、不同搜索词。搜「侍从」只剩配角一档，
+     * 此时那一排唯一的胶囊等于「全部」——留着是装饰，不如收起。
+     */
+    mockedFetchAssets.mockResolvedValue([
+      character('姬夜璃', 'protagonist'),
+      character('侍从甲', 'supporting'),
+      character('侍从乙', 'supporting'),
+    ]);
+    const { container } = render(<AssetList
+      assetType="character"
+      label="角色"
+      onSelect={() => { /* 受控模式 */ }}
+      projectId="proj-1"
+      query="侍从"
+      selectedId={null}
+    />);
+    await waitFor(() => expect(screen.getByText('侍从甲')).toBeTruthy());
+    expect(container.querySelectorAll('.chipf')).toHaveLength(0);
+  });
+
+  it('只剩一档时整排不显示', async () => {
+    // 唯一的胶囊等于「全部」，点了也筛不掉任何东西，那一排是纯装饰。
+    const { container } = renderControlled([
+      character('侍从甲', 'supporting'),
+      character('侍从乙', 'supporting'),
+    ]);
+    await waitFor(() => expect(screen.getByText('侍从甲')).toBeTruthy());
+    expect(container.querySelectorAll('.chipf')).toHaveLength(0);
+  });
+
+  it('没有「本章出场」这一档', async () => {
+    /*
+     * 设计稿有，数据没有。`AssetView` 里没有按章出场的字段，
+     * 照抄会做出一个永远算不出来的筛选——宁可缺一档，不要一档假的。
+     */
+    renderControlled([
+      character('姬夜璃', 'protagonist'),
+      character('侍从甲', 'supporting'),
+    ]);
+    await waitFor(() => expect(screen.getByText('姬夜璃')).toBeTruthy());
+    expect(screen.queryByText(/本章出场/)).toBeNull();
+  });
+
+  it('换分类时清掉筛选', async () => {
+    /*
+     * 在「角色」筛了主角，切到「地点」——role_type 在那一类里不存在，
+     * 筛选留着就是一个空列表，而用户明明录入过地点。
+     */
+    mockedFetchAssets.mockResolvedValue([
+      character('姬夜璃', 'protagonist'),
+      character('侍从甲', 'supporting'),
+    ]);
+    const view = render(<AssetList
+      assetType="character"
+      label="角色"
+      onSelect={() => { /* 受控模式 */ }}
+      projectId="proj-1"
+      selectedId={null}
+    />);
+    await waitFor(() => expect(screen.getByText('侍从甲')).toBeTruthy());
+    await userEvent.click(screen.getByRole('button', { name: '主角 1' }));
+    expect(screen.queryByText('侍从甲')).toBeNull();
+
+    mockedFetchAssets.mockResolvedValue([
+      assetStub({ name: '北境', status: 'canon', asset_type: 'location' }),
+    ]);
+    view.rerender(<AssetList
+      assetType="location"
+      label="地点"
+      onSelect={() => { /* 受控模式 */ }}
+      projectId="proj-1"
+      selectedId={null}
+    />);
+    await waitFor(() => expect(screen.getByText('北境')).toBeTruthy());
+  });
+
+  it('非受控模式没有这一排——窄栏放不下', async () => {
+    mockedFetchAssets.mockResolvedValue([
+      character('姬夜璃', 'protagonist'),
+      character('侍从甲', 'supporting'),
+    ]);
+    const { container } = renderList();
+    await waitFor(() => expect(screen.getByText('姬夜璃')).toBeTruthy());
+    expect(container.querySelectorAll('.chipf')).toHaveLength(0);
   });
 });
 

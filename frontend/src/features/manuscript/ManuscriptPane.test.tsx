@@ -45,6 +45,7 @@ import {
   selectProse, setProse,
 } from '@/test/proseSurface';
 import type { OperationState } from '@/types/ui';
+import { DEFAULT_EDITOR_DISPLAY } from '@/hooks/useEditorDisplay';
 import { DEFAULT_PROSE } from '@/hooks/useProsePreferences';
 
 const getChapter = vi.fn();
@@ -274,6 +275,12 @@ function Bench({
   // 计数器，就能测手稿区收到信号后的行为，不必把整个覆盖层拉进来。
   const [patchTick, setPatchTick] = useState(0);
   const [prose, setProse] = useState(DEFAULT_PROSE);
+  /*
+   * 显示开关同样由外壳层持有，这里给一份受控的。
+   * 用真的 state 而不是常量：行号那个钮现在写的是这一份，用常量会让
+   * 「点行号 → aria-pressed 变化」那条用例永远失败。
+   */
+  const [display, setDisplay] = useState(DEFAULT_EDITOR_DISPLAY);
   const [saveInfo, setSaveInfo] = useState<{
     state: SaveState; savedAt: string | null; error: string | null;
   }>({ state: 'clean', savedAt: null, error: null });
@@ -284,6 +291,8 @@ function Bench({
       /* 排版偏好现在由外壳层持有，测试里给一份受控的。 */
       prose={prose}
       onProseChange={setProse}
+      display={display}
+      onDisplayChange={key => setDisplay(current => ({ ...current, [key]: !current[key] }))}
       hasVolumes={hasVolumes}
       onCreateProject={onCreateProject}
       onCreateVolume={onCreateVolume}

@@ -28,6 +28,7 @@ import { NAV_DESTINATIONS } from '@/layouts/navDestinations';
 import { OverlayHost } from '@/layouts/OverlayHost';
 import type { CloudTransmissionConsentController } from '@/hooks/useCloudTransmissionConsent';
 import type { OperationController } from '@/hooks/useOperation';
+import type { EditorDisplay } from '@/hooks/useEditorDisplay';
 import type { ProsePreferences } from '@/hooks/useProsePreferences';
 import type { ReadinessController } from '@/hooks/useReadiness';
 import type { ThemeController } from '@/hooks/useTheme';
@@ -37,6 +38,7 @@ const AgentCenterOverlay = lazy(() => import('@/features/agents/AgentCenterOverl
 const ArchivePanel = lazy(() => import('@/features/archive/ArchivePanel').then(m => ({ default: m.ArchivePanel })));
 const BibleOverlay = lazy(() => import('@/features/browser/BibleOverlay').then(m => ({ default: m.BibleOverlay })));
 const ChapterWizard = lazy(() => import('@/features/wizard/ChapterWizard').then(m => ({ default: m.ChapterWizard })));
+const ColdstartWizard = lazy(() => import('@/features/coldstart/ColdstartWizard').then(m => ({ default: m.ColdstartWizard })));
 const ConsoleOverlay = lazy(() => import('@/features/console/ConsoleOverlay').then(m => ({ default: m.ConsoleOverlay })));
 const ContextReport = lazy(() => import('@/features/context/ContextReport').then(m => ({ default: m.ContextReport })));
 const GeneralSettingsPanel = lazy(() => import('@/features/settings/GeneralSettingsPanel').then(m => ({ default: m.GeneralSettingsPanel })));
@@ -64,24 +66,127 @@ interface Props {
   onRefreshStudioProvider: () => Promise<void>;
   onProjectsChanged: () => void;
   /**
+   * 冷启动向导建好了项目：刷新列表**并选中它**。
+   *
+   * 与 `onProjectsChanged` 分开，是因为「列表里多了一项」和「现在在这个项目里」
+   * 是两件事。建完不选中的话，向导后两步（卷纲、设定）操作的是刚建的项目，
+   * 而顶栏显示的还是上一个——两边不是同一个项目，用户会以为卷纲生成到了别处。
+   */
+  onProjectCreated: (projectId: string) => void;
+  /**
    * 修订记录里确认 / 拒绝了补丁。
    *
    * 确认补丁会让服务端改写 draft_content，手稿区必须重载正文，
    * 否则下一次自动保存会把刚应用的补丁覆盖回去。
    */
   onPatchesChanged: () => void;
-  /** 通用设置要的几样：主题档位、排版偏好、项目概况。 */
+  /** 通用设置要的几样：主题档位、排版偏好、显示开关、项目概况。 */
   theme: ThemeController;
   prose: ProsePreferences;
   onProseChange: (patch: Partial<ProsePreferences>) => void;
   onResetProse: () => void;
+  /**
+   * 编辑器显示元素的开关。
+   *
+   * 与 `prose` 同一个理由要从上面传下来而不是这里自己 `useEditorDisplay()`：
+   * 手稿区也读同一份，各持一份 state 会导致在设置里勾掉行号、手稿不动。
+   */
+  display: EditorDisplay;
+  onDisplayChange: (key: keyof EditorDisplay) => void;
   project: { name: string; chapters: number; totalChapters: number; words: number } | null;
   /** 设置页里跳到别的覆盖层（例如归档）。 */
   onOpenView: (view: OverlayView) => void;
+  /**
+   * 跳到设定页的某个分类。
+   *
+   * 与 onOpenView('bible') 的差别是它同时定位分类——模型中心的红线管理页
+   * 要把「添加红线」导到设定页的**红线**分类，落在默认的「角色」上等于
+   * 把用户丢在一个和他刚点的按钮无关的页面。
+   */
+  onOpenBibleSection: (sectionId: string) => void;
 }
 
 /** 哪些覆盖层要宽版。两栏内容需要，单栏表单不需要。 */
-const WIDE_VIEWS: OverlayView[] = ['settings', 'bible', 'wizard', 'archive', 'prefs'];
+/* coldstart 也是两栏（左步骤、右表单），窄版会把 216px 的步骤栏挤没。 */
+const WIDE_VIEWS: OverlayView[] = [
+  'settings', 'bible', 'wizard', 'archive', 'prefs', 'coldstart',
+];
+
+/**
+ * 标题行里「当前在处理什么」（设计稿 `.ov-h .work`）。
+ *
+ * 只写路由这一层确实知道、且**不用再发一次请求**的事实。屏自己知道的细节
+ * （多少个 Agent、多少条补丁）不在这里编——写不出来就返回 null，那一格
+ * 连竖分隔线一起不渲染。宁可空着，也不要在标题上放一个可能过期的数。
+ */
+function headerWork(
+  view: OverlayView,
+  context: { chapterLabel: string | null; projectName: string | null },
+): string | null {
+  switch (view) {
+    /* 这几屏都是围着当前章节转的，标题上写清是哪一章。 */
+    case 'wizard':
+    case 'patches':
+    case 'canon':
+    case 'context':
+      return context.chapterLabel;
+    /* 项目级的屏写项目名：设定与知识库都是整本共用的。 */
+    case 'bible':
+    case 'knowledge':
+    case 'stats':
+    case 'archive':
+    case 'style':
+      return context.projectName;
+    default:
+      return null;
+  }
+}
+
+/**
+ * 标题行右端的状态（设计稿 `.ov-h .r.sp`）。
+ *
+ * 与 `headerWork` 同一条规矩：只写这一层已经拿在手上的事实，写不出来就
+ * 返回 undefined，那一格不渲染。
+ *
+ * 目前只有模型配置屏有：readiness 是全局的，但「就绪」这个词只在那一屏
+ * 有明确含义——别的屏的「状态」各不相同（章节的保存状态、任务的运行状态），
+ * 各自的内容各自加，不在这里塞一个所有屏共用的通用状态。
+ *
+ * 圆点用设计稿的 `.dot.err` 而不是项目自己的 `.dot-error`：这一格渲染在
+ * `.ov-h` 里，而那一行已经在 MkScope 内，两套类名混用会让同一个圆点在
+ * 不同覆盖层里是两种颜色。
+ */
+function headerStatus(view: OverlayView, readiness: ReadinessController): React.ReactNode {
+  /*
+    偏好设置屏（设计稿 `#scrSet` 的 `.set-save`）：一句「已自动保存」。
+    它是真话——主题走 useTheme、布局与排版走 usePersistentLayout，两者都在每次
+    改动时写 localStorage，没有「保存」按钮可按。没有这句话时，一屏全是开关却
+    找不到保存按钮，用户会怀疑改动没生效。
+
+    设计稿在这里还放了个「恢复默认」，这边不搬：本项目那个按钮只重置排版
+    （`onResetProse`），摆在标题行会读成「把所有偏好恢复默认」，范围说大了。
+    它留在面板里「恢复默认排版」那一行，名字自带范围。
+  */
+  if (view === 'prefs') {
+    return <span><i className="dot" aria-hidden="true" /> 已自动保存</span>;
+  }
+  if (view !== 'settings') return undefined;
+  if (readiness.error !== null) {
+    return <span><i className="dot wait" aria-hidden="true" /> 就绪状态未知</span>;
+  }
+  const report = readiness.readiness;
+  if (report === null) return undefined;
+  /*
+    `ready` 的含义是「必需槽位都绑好了」，可选槽位可能仍是空的。
+    所以这里写「必需槽位已全部绑定」而不是「九个槽位已就绪」——
+    后者会让用户以为向量检索与 AI 味检测也配好了。
+  */
+  if (report.ready) return <span><i className="dot" aria-hidden="true" /> 必需槽位已全部绑定</span>;
+  return <span>
+    <i className="dot err" aria-hidden="true" />
+    {' '}{report.unbound_required_slots.length} 个必需槽位未绑定
+  </span>;
+}
 
 export function OverlayRouter(props: Props) {
   const chapter = useChapterContext();
@@ -90,35 +195,27 @@ export function OverlayRouter(props: Props) {
 
   if (view === null) return null;
 
-  /*
-    模型设置自带整套模态外壳（settings-backdrop / role="dialog"），
-    套进 OverlayHost 会得到两层嵌套的 aria-modal，屏幕阅读器会读出
-    两个对话框。所以它走自己的路径，由 open/onClose 控制。
-  */
-  if (view === 'settings') {
-    /*
-      它自带整套模态外壳，Suspense 只能包在外面；chunk 未到时 fallback
-      渲染在页面流里而不是模态里，本地加载一帧内完成，可以接受。
-    */
-    return <Suspense fallback={OVERLAY_LOADING}>
-      <ModelSettingsPanel
-        open
-        onClose={onClose}
-        readiness={props.readiness.readiness}
-        readinessLoading={props.readiness.loading}
-        readinessError={props.readiness.error}
-        onRefreshReadiness={props.readiness.refresh}
-        onRefreshStudioProvider={props.onRefreshStudioProvider}
-        consented={props.cloudTransmission.consented}
-        onGrantConsent={props.cloudTransmission.grant}
-        onRevokeConsent={props.cloudTransmission.revoke}
-      />
-    </Suspense>;
-  }
-
   const width = WIDE_VIEWS.includes(view) ? 'wide' : 'default';
 
-  return <OverlayHost view={view} onClose={onClose} width={width}>
+  /*
+    标题行的「当前对象」。章节名取自已经在手上的聚合上下文，项目名取自
+    已经传进来的概况——两者都不额外发请求，所以标题行不会比内容先亮后跳。
+  */
+  const identity = chapter.context?.identity ?? null;
+  const work = headerWork(view, {
+    chapterLabel: identity === null
+      ? null
+      : `第 ${identity.volume_number} 卷 · 第 ${identity.chapter_number} 章 ${identity.title}`,
+    projectName: props.project?.name ?? null,
+  });
+
+  return <OverlayHost
+    view={view}
+    onClose={onClose}
+    width={width}
+    work={work}
+    status={headerStatus(view, props.readiness)}
+  >
     <Suspense fallback={OVERLAY_LOADING}>
     {view === 'bible' && <BibleOverlay
       projectId={projectId}
@@ -149,6 +246,9 @@ export function OverlayRouter(props: Props) {
       onPatchesChanged={props.onPatchesChanged}
       onOpenCanon={() => props.onOpenView('canon')}
       onOpenKnowledge={() => props.onOpenView('knowledge')}
+      /* 与 Canon 那边的 onEditDraft 同一个约定：关掉覆盖层就是回手稿，
+         手稿一直在底下没被卸载。版本对比与回退在那里。 */
+      onOpenManuscript={onClose}
     />}
 
     {view === 'canon' && <CanonConfirmPanel
@@ -166,6 +266,15 @@ export function OverlayRouter(props: Props) {
     {view === 'archive' && <ArchivePanel
       projectId={projectId}
       onProjectsChanged={props.onProjectsChanged}
+    />}
+
+    {view === 'coldstart' && <ColdstartWizard
+      onClose={onClose}
+      onCreated={project => {
+        props.onProjectsChanged();
+        props.onProjectCreated(project.project_id);
+      }}
+      onOpenModels={() => props.onOpenView('settings')}
     />}
 
     {view === 'context' && <ContextReport
@@ -203,11 +312,41 @@ export function OverlayRouter(props: Props) {
       onOpenModelSettings={() => props.onOpenView('settings')}
     />}
 
+    {/*
+      模型配置。它曾经走一条自己的路径，因为自带整套模态外壳
+      （settings-backdrop + role="dialog" aria-modal），套进 OverlayHost
+      会得到两层嵌套的对话框。那套外壳已经删了——现在它和别的屏一样只渲染
+      内容，外壳统一由 OverlayHost 出，标题行的图标、竖线、工作对象、
+      右端状态与关闭键因此才和其余覆盖层完全一致。
+    */}
+    {view === 'settings' && <ModelSettingsPanel
+      readiness={props.readiness.readiness}
+      readinessLoading={props.readiness.loading}
+      readinessError={props.readiness.error}
+      onRefreshReadiness={props.readiness.refresh}
+      onRefreshStudioProvider={props.onRefreshStudioProvider}
+      consented={props.cloudTransmission.consented}
+      onGrantConsent={props.cloudTransmission.grant}
+      onRevokeConsent={props.cloudTransmission.revoke}
+      /*
+        红线管理页要用：红线是项目级的 bible 资产，不是全局配置。
+        没选项目时那一页显示「先选一个项目」，不是空表格。
+      */
+      projectId={projectId}
+      /*
+        红线的增删改都回设定页做（理由见 RedlinePage.tsx 文件头）。
+        'redlines' 是 bibleSections.ts 里红线分类的 id，不是 asset_type。
+      */
+      onOpenBibleRedlines={() => props.onOpenBibleSection('redlines')}
+    />}
+
     {view === 'prefs' && <GeneralSettingsPanel
       theme={props.theme}
       prose={props.prose}
       onProseChange={patch => props.onProseChange(patch)}
       onResetProse={props.onResetProse}
+      display={props.display}
+      onDisplayChange={props.onDisplayChange}
       project={props.project}
       onOpenArchive={() => props.onOpenView('archive')}
     />}

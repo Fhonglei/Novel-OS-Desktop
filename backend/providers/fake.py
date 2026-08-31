@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -148,7 +148,11 @@ class FakeProvider(ModelProvider):
             raw_meta={"provider": self.provider_type, "behavior": behavior.value},
         )
 
-    async def stream_complete(self, request: CompletionRequest) -> AsyncIterator[str]:
+    async def stream_complete(
+        self,
+        request: CompletionRequest,
+        usage_sink: Callable[[TokenUsage], None] | None = None,
+    ) -> AsyncIterator[str]:
         self.calls.append(request)
         self._raise_for_behavior()
 
@@ -165,6 +169,18 @@ class FakeProvider(ModelProvider):
             if self.config.stream_chunk_delay > 0:
                 await asyncio.sleep(self.config.stream_chunk_delay)
             yield text[start : start + size]
+
+        #: 与真实 Provider 一致：usage 在文本流完之后才给。
+        #: Fake 也要走这条路，否则「流式的 usage 有没有被记下来」这件事
+        #: 在测试里永远是绿的，而线上恒为 0。
+        if usage_sink is not None:
+            usage_sink(
+                TokenUsage(
+                    input_tokens=self.config.input_tokens,
+                    output_tokens=self.config.output_tokens,
+                    cached_tokens=self.config.cached_tokens,
+                )
+            )
 
     async def test_connection(self) -> dict[str, Any]:
         self._raise_for_behavior()

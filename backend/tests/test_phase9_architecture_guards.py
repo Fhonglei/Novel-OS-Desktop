@@ -292,6 +292,12 @@ class TestPostcommitTaskContract:
         能力槽位备用候选新增 015（`capability_fallbacks`）。它**不是**自动降级链，
         只是给确认闸门看的候选清单——resolver 一行不改，见该迁移的文件头。
 
+        对话回复 Agent 新增 019（`conversation_responder`，第 31 个 Agent）。
+        补的是规格 3.1 与第 27 章之间的缺口：`conversation_reasoning` 槽位
+        职责有四项，而名册里绑到它的只有 `intent_dispatcher`，其契约里没有
+        字段能放一段回复——于是闲聊、问设定、剧情讨论的回复长期是代码里的
+        固定字符串。只 `INSERT OR IGNORE` 一行，不改任何表结构。
+
         013 与 014 都刻意只用 `CREATE TABLE IF NOT EXISTS` + `INSERT OR IGNORE`
         + 条件 `UPDATE`，不用 `ALTER TABLE ADD COLUMN`：后者不幂等，而
         `runner.py` 在「脚本成功但版本记录失败」时会重跑整个脚本。
@@ -322,6 +328,7 @@ class TestPostcommitTaskContract:
             "016_knowledge_documents.sql",
             "017_job_type_continue_summarize.sql",
             "018_chapter_recycle_bin.sql",
+            "019_conversation_responder.sql",
         ]
 
     @pytest.mark.parametrize(

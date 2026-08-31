@@ -557,12 +557,14 @@
 
 .version-confirm-actions { display: flex; gap: var(--s2); }
 
-.version-confirm-actions .btn-primary {
+/* 纸面色板，与 `.sheet-empty .empty-actions` 同理（见那一处的长注释）。 */
+.version-confirm-actions .btn.primary {
   background: var(--sheet-accent);
+  border-color: var(--sheet-accent);
   color: var(--sheet);
 }
 
-.version-confirm-actions button:not(.btn-primary) {
+.version-confirm-actions .btn:not(.primary) {
   border-color: var(--sheet-edge);
   background: transparent;
   color: var(--sheet-ink-2);
@@ -809,12 +811,22 @@
   gap: var(--s2);
 }
 
-.sheet-empty .empty-actions .btn-primary {
+/*
+ * 纸面空态的按钮走**纸面色板**，不是界面色板。
+ *
+ * 选择器跟着按钮类名从 `.btn-primary` 改到 `.btn.primary`（全局统一到设计稿
+ * 那套时改的），但这两条覆盖必须留着：`--sheet-accent` (#6b3fe8) 是为纸底
+ * #faf9f6 单独实算过 5.70:1 的紫，与界面档的 `--accent-fill` (#6d55d8) 是
+ * 两个不同的值。少了这层覆盖，`.btn.primary` 会把界面紫铺到纸上，那个对比度
+ * 没有在纸底上算过。
+ */
+.sheet-empty .empty-actions .btn.primary {
   background: var(--sheet-accent);
+  border-color: var(--sheet-accent);
   color: var(--sheet);
 }
 
-.sheet-empty .empty-actions button:not(.btn-primary) {
+.sheet-empty .empty-actions .btn:not(.primary) {
   border-color: var(--sheet-edge);
   background: transparent;
   color: var(--sheet-ink-2);
@@ -865,8 +877,15 @@
   box-shadow: var(--shadow-lg);
 }
 
+/*
+ * 26px 照稿（`.sel-bar button{height:26px}`），原先写的 22px 比稿矮 4px。
+ *
+ * 这条浮条**刻意不走 `.btn` 那套**（其余动作区都统一到它了）：稿在这里
+ * 用的就是裸 `button` 加一条自己的高度规则，因为浮条压在正文上方，
+ * 34/29px 的按钮片会盖掉更多行文字。「问一句」保持 `.btn-quiet` 同理。
+ */
 .selection-bar button {
-  min-height: 22px;
+  min-height: 26px;
   padding: 2px 7px;
   border-color: transparent;
   background: transparent;
@@ -888,7 +907,7 @@
 }
 
 /* ============================================================================
- * AI 工具栏（纸顶）
+ * AI 工具栏
  *
  * ## 三类命令视觉上分组
  *
@@ -896,50 +915,16 @@
  * `job` 类要等几十秒并产出待确认补丁，`insert` 类是本地即时插入，
  * `panel` 类只是打开面板。混在一排等权按钮里，用户会以为点「插入设定」
  * 也要等模型。
+ *
+ * 这一栏已迁到设计稿：外壳是 `.ed-toolbar`、按钮是 `.tool`、分隔是
+ * `.toolbar-sep`（都在 mockup.css）。原来本文件里的 `.ai-toolbar` /
+ * `.ai-tool-group` / `.ai-tool-label` / `.ai-tool` 已随之删除。分组不再靠
+ * 带文字的标签，而是靠 `.toolbar-sep` 那道竖线——它正好落在「要等模型的」
+ * 与「本地即时的」之间（见 AiToolbar.tsx 的渲染顺序），上面那条约束仍然成立。
+ *
+ * 也**不再用纸面令牌**：`.ed-toolbar` 的底色是界面色系（`#0d1320` /
+ * 浅色 `--surface-2`），不是纸。
  * ========================================================================= */
-
-.ai-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s1) var(--s3);
-  margin-bottom: var(--s3);
-  padding-bottom: var(--s2);
-  border-bottom: 1px solid var(--sheet-edge);
-}
-
-.ai-tool-group {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-/* 分组标签。小、安静，只承担「这几个是一类」。 */
-.ai-tool-label {
-  margin-right: var(--s1);
-  color: var(--sheet-ink-3);
-  font-size: 10px;
-  letter-spacing: .04em;
-  white-space: nowrap;
-}
-
-/*
- * 工具按钮用纸面令牌，不用界面令牌：这一行在纸上，跟着纸的色系走。
- * 与 .sheet-toolbar 同一套外观——它们在同一张纸的同一个区域。
- */
-.ai-tool {
-  min-height: 22px;
-  padding: 2px 8px;
-  border-color: transparent;
-  background: transparent;
-  color: var(--sheet-ink-2);
-  font-size: 11.5px;
-}
-
-.ai-tool:hover:not(:disabled) {
-  background: var(--sheet-accent-soft);
-  color: var(--sheet-accent);
-}
 
 /*
  * 受阻的命令（续写 / 总结，卡在 jobs.job_type 的 CHECK 约束上）。
@@ -947,14 +932,25 @@
  * 不压透明度到禁用那么低：它**仍然可点**，点开是一段说明。压得和禁用一样
  * 会让用户不去点它，于是永远看不到那段说明——而「为什么还没有」正是这里
  * 唯一能给的东西。
+ *
+ * 选择器从 `.ai-tool.is-blocked` 改成 `.tool.is-blocked`。这不是重命名，
+ * 是修一处**真的失效了**的状态样式：组件迁到稿之后渲染的是
+ * `class="tool is-blocked"`（AiToolbar.tsx），而样式还挂在没人用的
+ * `.ai-tool` 上。后果是受阻命令不压暗，且 hover 显示 `.tool:hover` 的
+ * 紫色——与一个真能用的命令手感完全一样，只剩「未通」徽标一个线索。
+ * styleCoverage.test.ts 的「状态修饰选择器」一节已把它钉住。
+ *
+ * hover 用 `--warn` 而不是 `--sheet-warn`：两者在两个主题下取值恰好相同
+ * （见 tokens.css 纸面色板改为跟随主题那段），但这一栏归界面色系，
+ * 写界面令牌才不会在下次改纸面色板时被连带改掉。
  */
-.ai-tool.is-blocked {
-  color: var(--sheet-ink-3);
+.tool.is-blocked {
+  color: var(--ink-3);
 }
 
-.ai-tool.is-blocked:hover {
-  background: var(--sheet-warn-soft);
-  color: var(--sheet-warn);
+.tool.is-blocked:hover {
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .ai-tool-tag {
@@ -1113,6 +1109,21 @@
   display: flex;
   flex-wrap: wrap;
   gap: 2px;
+}
+
+/* 同 `.role-picker-options button`：高度照稿写在容器上，不再靠 `.btn-sm`。 */
+.insert-picker-kinds button {
+  min-height: 22px;
+  padding: 2px 7px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.insert-picker-kinds button:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--ink-1);
 }
 
 .insert-picker-kinds button.is-active {

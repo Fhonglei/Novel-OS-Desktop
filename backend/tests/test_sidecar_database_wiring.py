@@ -109,14 +109,18 @@ class TestDatabaseLifecycle:
     def test_thirty_agents_seeded_on_first_start(
         self, token: str, temp_data_dir: Path
     ) -> None:
-        """规格第 27 章的 30 个 agent_id 由迁移预置。"""
+        """Agent 注册表由迁移预置：规格第 27 章的 30 个 + 迁移 019 的第 31 个。
+
+        数字写死是故意的：这条测试验的是「首次启动就把种子插进去了」，
+        换成 COUNT 对 COUNT 会在种子一个都没插的情况下也通过。
+        """
         paths = RuntimePaths.resolve(str(temp_data_dir))
         app = create_app(launch_token=token, paths=paths)
 
         with TestClient(app) as client:
             client.get("/health", headers={TOKEN_HEADER: token})
             db = app.state.db
-            assert db.query_scalar("SELECT COUNT(*) FROM agents") == 30
+            assert db.query_scalar("SELECT COUNT(*) FROM agents") == 31
             # 系统不得指定默认模型：9 个槽位全部未绑定（规格第 3 章）。
             assert db.query_scalar(
                 "SELECT COUNT(*) FROM capability_bindings WHERE model_config_id IS NULL"

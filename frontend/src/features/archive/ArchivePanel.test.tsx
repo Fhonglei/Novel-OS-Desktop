@@ -18,6 +18,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ArchivePanel } from '@/features/archive/ArchivePanel';
 import {
   createRestorePoint,
+  downloadExport,
   exportProject,
   importArchive,
   inspectArchive,
@@ -28,6 +29,7 @@ import {
 
 vi.mock('@/services/inspectorClient', () => ({
   exportProject: vi.fn(),
+  downloadExport: vi.fn(),
   inspectArchive: vi.fn(),
   importArchive: vi.fn(),
   createRestorePoint: vi.fn(),
@@ -38,6 +40,7 @@ vi.mock('@/services/inspectorClient', () => ({
 
 const mocked = {
   exportProject: vi.mocked(exportProject),
+  downloadExport: vi.mocked(downloadExport),
   inspectArchive: vi.mocked(inspectArchive),
   importArchive: vi.mocked(importArchive),
   createRestorePoint: vi.mocked(createRestorePoint),
@@ -101,6 +104,78 @@ describe('导出', () => {
     fireEvent.click(screen.getByRole('button', { name: '填入导入框' }));
     const input = screen.getByPlaceholderText('导出目录内的归档文件路径') as HTMLInputElement;
     expect(input.value).toBe('D:/Novel-OS-Desktop-Data/exports/novel-os-p1.zip');
+  });
+
+  it('下载按 archive_id 请求，不传路径', async () => {
+    /*
+     * 这一条守的是安全边界，不是功能：后端刻意只接受 archive_id，
+     * 因为拼客户端给的路径去读盘就是路径穿越入口，而这台机器上导出目录
+     * 旁边放着全部书稿与加密密钥。前端要是图省事传 path，后端就得重新
+     * 接收路径参数，那道边界就白设了。
+     */
+    mocked.exportProject.mockResolvedValue({
+      path: 'D:/Novel-OS-Desktop-Data/exports/我的小说-a1b2c3d4.novel-os-export.zip',
+      archive_id: 'a1b2c3d4e5f60718293a4b5c6d7e8f90', bytes: 1_500_000,
+      table_counts: { chapters: 12, bible_assets: 48 }, content_digest: 'abc',
+    });
+    mocked.downloadExport.mockResolvedValue('我的小说-a1b2c3d4.novel-os-export.zip');
+
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: '导出' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '下载' })).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: '下载' }));
+    await waitFor(() => expect(mocked.downloadExport).toHaveBeenCalledWith(
+      'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    ));
+    // 只传了 id，没有第二个参数——传路径会让后端不得不重新接收路径。
+    expect(mocked.downloadExport.mock.calls[0]).toHaveLength(1);
+  });
+
+  it('下载成功后回显浏览器实际保存的文件名', async () => {
+    /*
+     * 回显真实文件名而不是「下载完成」：用户接着要去下载目录里找它。
+     * 名字来自响应头，可能与导出目录里的不完全一致（浏览器去重会加后缀），
+     * 所以显示后端/浏览器给的那个，不要前端自己拼一个。
+     */
+    mocked.exportProject.mockResolvedValue({
+      path: 'D:/exports/长夜-9f8e7d6c.novel-os-export.zip',
+      archive_id: '9f8e7d6c5b4a39281706f5e4d3c2b1a0', bytes: 900,
+      table_counts: {}, content_digest: 'd',
+    });
+    mocked.downloadExport.mockResolvedValue('长夜-9f8e7d6c.novel-os-export.zip');
+
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: '导出' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '下载' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '下载' }));
+
+    await waitFor(() => expect(
+      screen.getByText(/长夜-9f8e7d6c\.novel-os-export\.zip/),
+    ).toBeTruthy());
+  });
+
+  it('下载失败时透出后端原话，不吞错', async () => {
+    /*
+     * 导出件被手动删掉是正常情况（导出目录用户可以随手整理），
+     * 后端为此专门写了「重新导出一次即可」。吞掉这句话，用户就只看到
+     * 一个失败状态，不知道下一步该干什么。
+     */
+    mocked.exportProject.mockResolvedValue({
+      path: 'D:/exports/x-11112222.novel-os-export.zip',
+      archive_id: '11112222333344445555666677778888', bytes: 900,
+      table_counts: {}, content_digest: 'd',
+    });
+    mocked.downloadExport.mockRejectedValue(
+      new Error('下载失败：找不到这个导出件。它可能已经被手动删除或移走了。重新导出一次即可。'),
+    );
+
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: '导出' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '下载' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '下载' }));
+
+    await waitFor(() => expect(screen.getByText(/重新导出一次即可/)).toBeTruthy());
   });
 });
 
@@ -225,6 +300,46 @@ describe('还原点', () => {
     await waitFor(() => expect(screen.getByText('改大纲之前')).toBeTruthy());
     expect(screen.getByText(/2\.3 MB/)).toBeTruthy();
     expect(screen.getByText('已校验')).toBeTruthy();
+  });
+
+  /**
+   * 走设计稿的 `.cx-tbl` 栅格表，不是堆叠列表。
+   *
+   * 只断结构与列头：列宽是行内样式，钉住数值等于把 CSS 抄进测试，
+   * 设计稿调一次列宽这里就红一次。而「有没有列头」「列头是不是这五个」
+   * 是回退成堆叠列表时一定会变的那一层。
+   */
+  it('还原点走栅格表，列头与设计稿一致', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    const { container } = renderPanel();
+
+    await waitFor(() => expect(screen.getByText('改大纲之前')).toBeTruthy());
+    expect(container.querySelector('.cx-tbl')).toBeTruthy();
+    const head = container.querySelector('.cx-r.head');
+    expect(head).toBeTruthy();
+    expect([...head!.querySelectorAll('span')].map(n => n.textContent))
+      .toEqual(['还原点', '建立时间', '大小', '校验', '']);
+    // 列头与数据行必须同宽，否则表格错开一列。
+    const row = container.querySelector('.cx-r:not(.head)') as HTMLElement;
+    expect(row.style.gridTemplateColumns)
+      .toBe((head as HTMLElement).style.gridTemplateColumns);
+  });
+
+  it('恢复的二次确认跨整行，不塞进操作格里', async () => {
+    /*
+     * 后果有三句话。塞进最后那一格（一百多 px 宽）会被压成一条竖线，
+     * 而这是这一屏唯一不可逆的操作——这几句必须能读完。
+     */
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    const { container } = renderPanel();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '恢复' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }));
+
+    const confirm = container.querySelector('.restore-confirm');
+    expect(confirm).toBeTruthy();
+    // 不在栅格行内部：在行里就是在某一格里。
+    expect(confirm!.closest('.cx-r')).toBeNull();
   });
 
   /**

@@ -39,6 +39,11 @@ export function ContextBar({ onOpenDetail }: Props) {
       onClick={chapter.togglePinned}
     >{chapter.pinned ? '已锁定' : '锁定'}</button>
 
+    {/*
+      刻意留在 `.btn-quiet`，没跟着全局统一到 `.btn` 那套：下面的内联样式
+      已经把它压到 20px（这条是上下文摘要行，不是动作区），而 `.btn` 是 34px、
+      `.btn small` 是 29px，套上去就得靠内联样式逐条覆盖掉，等于两套打架。
+    */}
     <button
       type="button"
       className="btn-quiet"

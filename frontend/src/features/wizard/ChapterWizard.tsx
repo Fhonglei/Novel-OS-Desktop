@@ -204,7 +204,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
 
   /*
     这里不再自己渲染标题。
-    OverlayHost 已经在 `.overlay-head` 里渲染了 `OVERLAY_TITLES.wizard`
+    OverlayHost 已经在 `.ov-h` 里渲染了 `OVERLAY_TITLES.wizard`
     —— 也是「章节生成向导」四个字，字字相同。两个 h2 叠在一起，读屏软件
     会连念两遍标题，视觉上也是同一句话重复。
   */
@@ -254,8 +254,14 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         <textarea rows={6} value={chapterGoal} placeholder="这一章要发生什么、要推进哪条线、要留下什么钩子。"
           onChange={event => setChapterGoal(event.target.value)} />
       </label>
+      {/*
+        本文件的动作行统一到 `.btn` 那套（主 `.btn primary`、次 `.btn`），
+        34px 档而非 small：稿里覆盖层的「下一步」「确认」就是 `.btn primary`
+        （2065 / 2141 / 2847），只有 dock 与卡片内部才降到 small。
+        整行一起转是必须的——只换主钮会让它比同行的裸钮高 8px。
+      */}
       <div className="actions">
-        <button type="button" className="btn-primary" onClick={() => markDone(1, 2)}>确认目标，下一步</button>
+        <button type="button" className="btn primary" onClick={() => markDone(1, 2)}>确认目标，下一步</button>
       </div>
     </div>}
 
@@ -265,11 +271,11 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         <p className="hint">会创建一个后台任务，可在步骤 3 读取它的产物。</p>
       </div>
       <div className="actions">
-        <button type="button" className="btn-primary" disabled={Boolean(blocked)} title={blocked || undefined}
+        <button type="button" className="btn primary" disabled={Boolean(blocked)} title={blocked || undefined}
           onClick={() => void createBlueprint()}>生成 Blueprint</button>
-        <button type="button" disabled={!jobId || !blueprint} title="Blueprint 编辑暂不可用"
+        <button type="button" className="btn" disabled={!jobId || !blueprint} title="Blueprint 编辑暂不可用"
           onClick={() => void saveGeneratedBlueprint()}>保存调整</button>
-        <button type="button" onClick={() => markDone(2, 3)}>完成 Blueprint，下一步</button>
+        <button type="button" className="btn" onClick={() => markDone(2, 3)}>完成 Blueprint，下一步</button>
       </div>
     </div>}
 
@@ -279,11 +285,11 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         <p className="hint">原样显示后端返回的任务对象，不做美化——这里是用来核对的。</p>
       </div>
       <div className="actions">
-        <button type="button" disabled={!jobId} onClick={() => void refreshJob()}>读取 Job 产物</button>
+        <button type="button" className="btn primary" disabled={!jobId} onClick={() => void refreshJob()}>读取 Job 产物</button>
       </div>
       {job ? <pre className="job-output">{JSON.stringify(job, null, 2)}</pre> : <p className="empty">当前 Job 无此产物</p>}
       <div className="actions">
-        <button type="button" onClick={() => markDone(3, 4)}>完成计划查看，下一步</button>
+        <button type="button" className="btn primary" onClick={() => markDone(3, 4)}>完成计划查看，下一步</button>
       </div>
     </div>}
 
@@ -294,7 +300,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
       <p className="hint">本轮支持快速生成；精写模式暂不可用。</p>
       <p className="hint">候选数量只读来自项目设置，修改请前往设置。</p>
       <div className="actions">
-        <button type="button" className="btn-primary" onClick={() => markDone(4, 5)}>确认选项，下一步</button>
+        <button type="button" className="btn primary" onClick={() => markDone(4, 5)}>确认选项，下一步</button>
       </div>
     </div>}
 
@@ -304,11 +310,11 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         <p className="hint">生成过程中的取消只是发出请求，服务端确认后状态才会变。</p>
       </div>
       <div className="actions">
-        <button type="button" className="btn-primary" disabled={!canGenerate || operation.busy} title={blocked}
+        <button type="button" className="btn primary" disabled={!canGenerate || operation.busy} title={blocked}
           onClick={() => void runGenerate()}>开始生成</button>
-        <button type="button" disabled={!jobId} onClick={() => void controlJob(() => pauseJob(jobId))}>暂停</button>
-        <button type="button" disabled={!jobId} onClick={() => void controlJob(() => resumeJob(jobId))}>恢复</button>
-        <button type="button" className="btn-danger" disabled={!jobId || cancelRequested}
+        <button type="button" className="btn" disabled={!jobId} onClick={() => void controlJob(() => pauseJob(jobId))}>暂停</button>
+        <button type="button" className="btn" disabled={!jobId} onClick={() => void controlJob(() => resumeJob(jobId))}>恢复</button>
+        <button type="button" className="btn danger" disabled={!jobId || cancelRequested}
           onClick={() => void (async () => {
             try {
               await cancelJob(jobId);
@@ -327,7 +333,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
           * 按钮是亮的，点下去在服务端才失败。暂停 / 恢复 / 取消不加这道门禁，
           * 它们是控制操作而非模型调用——恰恰在未就绪时更需要能取消。
           */}
-        <button type="button" disabled={!jobId || blocked !== ''} title={blocked || undefined}
+        <button type="button" className="btn" disabled={!jobId || blocked !== ''} title={blocked || undefined}
           onClick={() => void controlJob(() => rerunNode(jobId, 'current'), '已请求重跑当前节点。')}>重跑节点</button>
       </div>
       <p className="hint">状态：{jobStatus}</p>
@@ -348,7 +354,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         <h3>审校结果与候选</h3>
       </div>
       <div className="actions">
-        <button type="button" className="btn-primary" disabled={!jobId} onClick={() => void loadResults()}>
+        <button type="button" className="btn primary" disabled={!jobId} onClick={() => void loadResults()}>
           读取 Findings 与候选
         </button>
       </div>

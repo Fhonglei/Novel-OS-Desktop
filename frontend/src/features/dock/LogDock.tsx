@@ -159,7 +159,10 @@ export function LogDock({ chapterId, refreshKey = 0 }: LogDockProps) {
     return <div className="log-dock">
       <div className="error-note" role="alert">
         <p>{error}</p>
-        <button type="button" className="btn-sm" onClick={() => void reload()}>重试</button>
+        {/* `.btn small` 与 UsageTab / EditorialDock 的同款「错误+重试」对齐。
+            注意下面筛选行的「刷新」刻意仍是 `.btn-sm`：那一行被
+            `.log-filters button` 覆写成 22px，是筛选片而非动作钮。 */}
+        <button type="button" className="btn small" onClick={() => void reload()}>重试</button>
       </div>
     </div>;
   }

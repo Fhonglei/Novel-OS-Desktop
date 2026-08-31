@@ -35,10 +35,10 @@ import { AiDock } from '@/features/dock/AiDock';
 import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
 import {
   confirmAction, createSession, deleteSession, executeAction,
-  listMessages, listSessions, rejectAction, sendMessage,
+  listMessages, listSessions, rejectAction, streamMessage,
 } from '@/services/chatClient';
 import { chapterContextStub } from '@/test/chapterContextFixture';
-import type { ChatMessage } from '@/types/chat';
+import type { ChatMessage, MessageSendResponse } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 
 vi.mock('@/services/chatClient', () => ({
@@ -52,6 +52,7 @@ vi.mock('@/services/chatClient', () => ({
   ]),
   rejectAction: vi.fn(async () => ({ ok: true })),
   sendMessage: vi.fn(),
+  streamMessage: vi.fn(),
 }));
 
 vi.mock('@/services/chapterContextClient', () => ({
@@ -63,7 +64,10 @@ const READY: ReadinessReport = {
   blocked_features: [], degraded_features: [], provider_issues: [],
 };
 
-const SENT = {
+//: 标注类型而不是让它自行推断：不标的话 `clarifying_question: null` 会被
+//: 推成 `null` 类型，测试里 `{ ...SENT, clarifying_question: '…' }` 就编译不过。
+//: 标上还多一层好处 —— 这个字面量得对得上真实响应结构，字段改了这里会红。
+const SENT: MessageSendResponse = {
   message_id: 'm1', intent: 'casual_chat', confidence: 1, content: '',
   cards: [], needs_clarification: false, clarifying_question: null,
 };
@@ -77,12 +81,20 @@ const WITH_CARD: ChatMessage[] = [
   },
 ];
 
-/** 门禁用例要改 readiness / consented / providerType，所以这三项可覆写。 */
+/**
+ * 门禁用例要改 readiness / consented / providerType，选区用例要改 selection，
+ * 所以这四项可覆写。
+ *
+ * `selection` 默认 null，与 `hasSelection={false}` 保持一致：两者不一致
+ * （说有选区却给不出偏移）在真实调用里造不出来，测试里也不该造得出来。
+ */
 function renderDock(overrides: {
   readiness?: ReadinessReport | null;
   consented?: boolean;
   providerType?: ProviderType | null;
+  selection?: { start: number; end: number } | null;
 } = {}) {
+  const selection = overrides.selection ?? null;
   return render(
     <ChapterContextProvider chapterId="chapter-1" onChapterIdChange={vi.fn()}>
       <AiDock
@@ -90,7 +102,8 @@ function renderDock(overrides: {
         readiness={overrides.readiness === undefined ? READY : overrides.readiness}
         consented={overrides.consented ?? true}
         providerType={overrides.providerType === undefined ? 'local' : overrides.providerType}
-        hasSelection={false}
+        hasSelection={selection !== null}
+        selection={selection}
         seed={null}
         onSeedConsumed={vi.fn()}
         onPendingCountChange={vi.fn()}
@@ -117,10 +130,28 @@ async function send(user: ReturnType<typeof userEvent.setup>, content: string) {
   await user.click(screen.getByRole('button', { name: '发送' }));
 }
 
+/**
+ * 让 `streamMessage` 按真实顺序回调：先若干 `delta`，最后一个 `done`。
+ *
+ * 真实实现是「一次请求里边生成边推」，`done` 的载荷与旧 `sendMessage` 的
+ * 响应同构。所以这些用例的期望值没变，只是抵达方式变了。
+ */
+function mockStream(
+  result: typeof SENT = SENT,
+  deltas: string[] = [],
+): void {
+  vi.mocked(streamMessage).mockImplementation(
+    async (_sessionId, _content, _tags, onEvent) => {
+      for (const text of deltas) onEvent({ type: 'delta', text });
+      onEvent({ type: 'done', result });
+    },
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(listMessages).mockResolvedValue([]);
-  vi.mocked(sendMessage).mockResolvedValue(SENT);
+  mockStream();
   /*
    * createSession 也给一个完整对象，即使这几条用例都不该走到它。
    *
@@ -141,6 +172,49 @@ beforeEach(() => {
   vi.mocked(listSessions).mockResolvedValue([
     { session_id: 's1', project_id: 'p1', mode: 'chat', created_at: '2026-08-21T10:00:00' },
   ] as never);
+});
+
+describe('带卡片的回复，正文不能被藏起来', () => {
+  it('回复正文与操作卡同时渲染', async () => {
+    /*
+     * 原先的渲染条件是 `cards.length === 0`——有卡片就不画正文。
+     *
+     * 那在「讨论剧情」还只回一句「要围绕这个话题生成几个剧情方向吗？」的时候
+     * 说得通：那句话跟卡片标题重复。但后端迁移 019 起讨论会回实质意见
+     * （讨论是只读的，不该被确认闸门挡住，规格 4.2），继续藏就等于
+     * 用户问「这一章的冲突怎么写」、界面上只给他一个按钮。
+     */
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue(WITH_CARD as never);
+    renderDock();
+    await openSession(user);
+
+    await waitFor(() => expect(screen.getByText('保存方案')).toBeTruthy());
+    expect(screen.getByText('好，我拟了一条。')).toBeTruthy();
+  });
+
+  it('卡片没有 note 时不重复回复正文', async () => {
+    /*
+     * 卡片 body 原先在缺 note 时回落到 `message.content`。正文一旦改成
+     * 始终渲染，那个回落就变成同一段话在气泡里出现两次。
+     */
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u1', role: 'user', content: '这一章冲突怎么写', cards: [] },
+      {
+        message_id: 'm1', role: 'assistant', content: '有三个方向可以走。',
+        cards: [{
+          card_type: 'generate_plot_options', title: '生成剧情方案',
+          note: null, request_id: 'request-9',
+        }],
+      },
+    ] as never);
+    renderDock();
+    await openSession(user);
+
+    await waitFor(() => expect(screen.getByText('生成剧情方案')).toBeTruthy());
+    expect(screen.getAllByText('有三个方向可以走。')).toHaveLength(1);
+  });
 });
 
 describe('未经确认不得执行操作（原则 12、17）', () => {
@@ -237,7 +311,7 @@ describe('未经确认不得执行操作（原则 12、17）', () => {
 describe('失败路径不吞信息', () => {
   it('发送失败后输入内容留在框里，并显示中文原因', async () => {
     const user = userEvent.setup();
-    vi.mocked(sendMessage).mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    vi.mocked(streamMessage).mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
     renderDock();
     await openSession(user);
 
@@ -259,12 +333,12 @@ describe('失败路径不吞信息', () => {
     await waitFor(() => expect(
       (screen.getByLabelText('输入消息') as HTMLTextAreaElement).value,
     ).toBe(''));
-    expect(sendMessage).toHaveBeenCalled();
+    expect(streamMessage).toHaveBeenCalled();
   });
 
   it('后端反问时仍清空输入框：那条消息已经送达', async () => {
     const user = userEvent.setup();
-    vi.mocked(sendMessage).mockResolvedValue({
+    mockStream({
       ...SENT, needs_clarification: true, clarifying_question: '你指的是哪一章？',
     });
     renderDock();
@@ -352,7 +426,7 @@ describe('回复不重复渲染（审计 P0-1 回归守卫）', () => {
   it('带操作卡的回复：卡与「批准并继续」各只出现一次', async () => {
     const user = userEvent.setup();
     /*
-     * 关键设定：sendMessage 成功后，listMessages 返回的历史里**已经含**那条
+     * 关键设定：流走完（done）之后，listMessages 返回的历史里**已经含**那条
      * assistant 回复（真实后端就是这样——回复先落库，再被读回来）。
      * 所以正确实现是整体替换；一旦改成 append，同一条就会渲染两次。
      */
@@ -396,6 +470,60 @@ describe('回复不重复渲染（审计 P0-1 回归守卫）', () => {
     });
     expect(screen.getAllByText('这一章节奏如何')).toHaveLength(1);
   });
+
+  it('流式增量不得残留：done 之后正文仍只出现一次', async () => {
+    const user = userEvent.setup();
+    /*
+     * 这一条是 P0-1 在流式下的形状，也是它最容易复发的地方。
+     *
+     * 流式必然要有一个「正在生成」的临时气泡，而落库后同一段文字又会从
+     * `listMessages()` 回来。把攒下来的增量写进 `messages`（或者忘了清空
+     * 那个临时状态），屏幕上立刻是同一段话两遍 —— 与当初 SSE 重播导致的
+     * 缺陷一模一样。
+     */
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u8', role: 'user', content: '写一句开头', cards: [] },
+      { message_id: 'm8', role: 'assistant', content: '春风又绿江南岸。', cards: [] },
+    ] as never);
+    //: 增量拼起来正好等于最终落库的那段话，也就是最容易重复的情形。
+    mockStream(SENT, ['春风', '又绿', '江南岸。']);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '写一句开头');
+
+    await waitFor(() => {
+      expect(screen.getAllByText('春风又绿江南岸。')).toHaveLength(1);
+    });
+  });
+
+  it('生成中断时不留下半截回复', async () => {
+    const user = userEvent.setup();
+    /*
+     * 后端在 error 时不落 assistant 消息，所以历史里只有用户那条。前端
+     * 必须把临时气泡也丢掉 —— 留着它等于在界面上凭空造出一条后端没有的
+     * 回复，用户刷新一下它就消失了。
+     */
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u7', role: 'user', content: '接着写', cards: [] },
+    ] as never);
+    vi.mocked(streamMessage).mockImplementation(
+      async (_sessionId, _content, _tags, onEvent) => {
+        onEvent({ type: 'delta', text: '刚说到一半' });
+        onEvent({ type: 'error', error: '生成中断，这一轮没有存入历史。' });
+      },
+    );
+    renderDock();
+    await openSession(user);
+
+    await send(user, '接着写');
+
+    expect(await screen.findByText(/没有存入历史/)).toBeTruthy();
+    expect(screen.queryByText('刚说到一半')).toBeNull();
+    //: 失败时输入内容要留在框里，用户不必重打一遍。
+    expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).value)
+      .toBe('接着写');
+  });
 });
 
 /**
@@ -413,7 +541,7 @@ describe('回复不重复渲染（审计 P0-1 回归守卫）', () => {
  * `AiDock.submit()` 的最后一道判断）。只断言 `disabled` 的话，谁把禁用条件
  * 写错、但另两层还在，测试会红——而产品没坏；反过来，谁把 CSS 层的禁用留着
  * 却拆掉逻辑层，测试照绿——而产品坏了。所以每条都补一句
- * `expect(sendMessage).not.toHaveBeenCalled()`。
+ * `expect(streamMessage).not.toHaveBeenCalled()`。
  *
  * `createSession` 那句断言钉的是 `AiDock.submit()` 里的**顺序**：门禁判断
  * 必须在建会话之前。原先反了，被拦下时不发请求但会话已经建出来了，
@@ -453,7 +581,7 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
 
     await tryEveryEntry(user);
 
-    expect(sendMessage).not.toHaveBeenCalled();
+    expect(streamMessage).not.toHaveBeenCalled();
     // 顺序守卫：被拦下时连空会话都不该建出来。
     expect(createSession).not.toHaveBeenCalled();
   });
@@ -470,7 +598,7 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
 
     await tryEveryEntry(user);
 
-    expect(sendMessage).not.toHaveBeenCalled();
+    expect(streamMessage).not.toHaveBeenCalled();
     expect(createSession).not.toHaveBeenCalled();
   });
 
@@ -484,7 +612,7 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
 
     await tryEveryEntry(user);
 
-    expect(sendMessage).not.toHaveBeenCalled();
+    expect(streamMessage).not.toHaveBeenCalled();
     expect(createSession).not.toHaveBeenCalled();
   });
 
@@ -502,7 +630,7 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
      */
     await send(user, '本地模型应当能发');
 
-    await waitFor(() => expect(sendMessage).toHaveBeenCalled());
+    await waitFor(() => expect(streamMessage).toHaveBeenCalled());
     expect(screen.queryByText('请先在设置中同意云端传输告知。')).toBeNull();
   });
 });

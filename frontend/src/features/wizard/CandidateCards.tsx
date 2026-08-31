@@ -93,7 +93,7 @@ export function CandidateCards({ candidates, findingCount, selecting, onSelect }
             ? <span className="candidate-meta">当前进入审校的就是这一稿</span>
             : <button
                 type="button"
-                className="btn-primary"
+                className="btn primary small"
                 disabled={stale || selecting}
                 title={stale ? '这一稿已失效，不能选用' : undefined}
                 onClick={() => {
@@ -116,11 +116,11 @@ export function CandidateCards({ candidates, findingCount, selecting, onSelect }
           <div className="candidate-confirm-actions">
             <button
               type="button"
-              className="btn-primary"
+              className="btn primary small"
               disabled={selecting}
               onClick={() => { setPending(null); onSelect(candidate.candidate_id); }}
             >确认换稿</button>
-            <button type="button" disabled={selecting} onClick={() => setPending(null)}>
+            <button type="button" className="btn small" disabled={selecting} onClick={() => setPending(null)}>
               取消
             </button>
           </div>

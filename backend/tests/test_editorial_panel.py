@@ -1,6 +1,6 @@
 """AI 编辑部面板测试。
 
-规格依据：第 7 章（Agent 职责）、第 27 章（30 个 agent_id）、18.1（右栏面板）、
+规格依据：第 7 章（Agent 职责）、第 27 章（31 个 agent_id）、18.1（右栏面板）、
 3.2（未绑定不得静默）、7.5（确定性任务不做成 Agent）。
 
 ## 这组测试主要防什么
@@ -89,19 +89,25 @@ def test_agent_card_has_no_progress_percent() -> None:
 # ============================================================================
 
 
-def test_fresh_install_lists_all_thirty_agents(client: TestClient) -> None:
-    """30 个 Agent 全部列出，分四组（规格第 27 章）。"""
+def test_fresh_install_lists_every_registered_agent(client: TestClient) -> None:
+    """注册表里的每个 Agent 都要列出，分四组（规格第 27 章）。
+
+    总数对着**库里的实际行数**，不写死数字：这个面板的用途是让用户看到
+    编辑部的全貌，漏掉的那个正是他永远不会发现没配的那个。
+    """
     response = client.get("/api/editorial/status")
     assert response.status_code == 200, response.text
     body = response.json()
 
-    assert body["total_agents"] == 30
+    registered = client.app.state.db.query_scalar("SELECT COUNT(*) FROM agents")
+    assert body["total_agents"] == registered
     assert len(body["groups"]) == 4
     assert [group["group"] for group in body["groups"]] == [
         "planning", "writing", "review", "memory",
     ]
-    # 规格 27.1-27.4 的分组人数：8 / 8 / 7 / 7。
-    assert [len(group["agents"]) for group in body["groups"]] == [8, 8, 7, 7]
+    # 分组人数：8 / 8 / 7 / 8。前三组来自规格 27.1-27.3；
+    # memory 组是 27.4 的 7 个加上迁移 019 的 conversation_responder。
+    assert [len(group["agents"]) for group in body["groups"]] == [8, 8, 7, 8]
 
 
 def test_fresh_install_reports_unbound_not_idle(client: TestClient) -> None:
@@ -137,10 +143,14 @@ def test_every_agent_has_a_duty_sentence(client: TestClient) -> None:
 # ============================================================================
 
 
-def test_duties_cover_exactly_thirty_agents(client: TestClient) -> None:
+def test_duties_cover_exactly_every_registered_agent(client: TestClient) -> None:
     """职责表必须与 agents 表一一对应。
 
     多一个说明规格改了没同步，少一个会让面板出现空白职责。
+
+    数量写死一份：31 = 迁移 003 的 30 个 + 迁移 019 的 conversation_responder。
+    留着这个数字是为了让「种子整个没插进去」也能被抓到 —— 只比两个集合相等
+    的话，两边同时为空也算通过。
     """
     from database.connection import Database
 
@@ -148,7 +158,7 @@ def test_duties_cover_exactly_thirty_agents(client: TestClient) -> None:
     rows = database.query_all("SELECT agent_id FROM agents")
     registered = {row["agent_id"] for row in rows}
 
-    assert len(registered) == 30
+    assert len(registered) == 31
     assert set(_DUTIES) == registered
 
 
@@ -249,12 +259,13 @@ def test_bound_agents_report_model_and_never_run(client: TestClient) -> None:
     _bind_all_slots(client)
     body = client.get("/api/editorial/status").json()
 
-    assert body["bound_agents"] == 30
+    registered = client.app.state.db.query_scalar("SELECT COUNT(*) FROM agents")
+    assert body["bound_agents"] == registered
     cards = _all_cards(body)
     assert all(card["model_name"] == "test-model-id" for card in cards)
     assert all(card["activity"] == "never_run" for card in cards)
     assert all(card["elapsed_ms"] is None for card in cards)
-    assert "30 个 Agent 已就绪" in body["message"]
+    assert f"{registered} 个 Agent 已就绪" in body["message"]
 
 
 def test_disabled_provider_returns_agents_to_unbound(client: TestClient) -> None:

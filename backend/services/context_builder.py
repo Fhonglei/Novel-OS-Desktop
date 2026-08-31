@@ -633,9 +633,14 @@ class ContextBuilder:
         """9a：之前某一卷的卷摘要。
 
         措辞不得暗示这是模型综述。`volumes.summary` 是本卷已提交章节摘要的
-        确定性拼接，并按尾部 4000 字截断（`postcommit_service._handle_summary`），
-        对应的审计里 `is_model_generated=False`。说成「本卷综述」会让用户以为
-        这是一份经过归纳的整卷梗概，从而高估它的完整性。
+        确定性拼接：每段带 `【第 N 章】` 前缀，超预算时整章整章地从最早处丢
+        （`postcommit_service._compose_volume_summary`）。单章摘要本身可能是
+        模型写的，但**这一层的拼接不是**：它没有跨章归纳，也没有取舍。说成
+        「本卷综述」会让用户以为这是一份经过归纳的整卷梗概，从而高估它的完整性。
+
+        文案里那句「可能只保留了靠后部分」因此是可核对的：章号前缀让模型和用户
+        都能看出保留了哪几章。曾经这里是尾部硬截断，切口会落在某一章摘要中间，
+        于是首行是个残句而没有任何迹象表明它是残的。
         """
         first, last = volume.get("first_chapter"), volume.get("last_chapter")
         if first and last:

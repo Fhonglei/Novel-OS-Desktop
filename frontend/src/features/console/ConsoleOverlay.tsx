@@ -22,12 +22,34 @@
 import { useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
+import { StateBlock } from '@/components/StateBlock';
 import { ErrorsTab } from '@/features/console/ErrorsTab';
 import { JobsTab } from '@/features/console/JobsTab';
 import { UsageTab } from '@/features/console/UsageTab';
-import type { ConsoleEntry, OperationState } from '@/types/ui';
+import { usePanelData } from '@/hooks/usePanelData';
+import { fetchJobs } from '@/services/inspectorClient';
+import type { ConsoleEntry, ConsoleLevel, OperationState } from '@/types/ui';
 
 type ConsoleTab = 'log' | 'jobs' | 'tokens' | 'error';
+
+/**
+ * 日志行末尾的标记。
+ *
+ * 稿（3257-3266）用这一列表达**结果**，不是级别：`✓` 已完成、`→` 发生了但
+ * 还没有结果、`!` 降级但没中断。所以 `info` 走 `→` 而不是 `✓`——`useOperation`
+ * 推 `info` 的两处是「开始：X」和过程提示（`useOperation.ts:83`、`:139`），
+ * 两者都还没有结果。给它们打绿勾会让用户以为操作已经成功结束，而实际上
+ * 请求可能还在飞。
+ *
+ * `error` 单独给红色：稿里没有这一档（它那份示例日志没有失败条目），但实现
+ * 里有。错误和警告同色的话，「槽位未绑定」这种降级和「请求失败」这种中断
+ * 在一屏里长得一样。
+ */
+const LOG_MARK: Record<ConsoleLevel, { glyph: string; cls: string; title: string }> = {
+  info: { glyph: '→', cls: 'log-info', title: '进行中' },
+  warn: { glyph: '!', cls: 'log-warn', title: '警告' },
+  error: { glyph: '×', cls: 'log-err', title: '错误' },
+};
 
 interface Props {
   entries: ConsoleEntry[];
@@ -45,10 +67,53 @@ const TABS: { id: ConsoleTab; label: string }[] = [
   { id: 'error', label: '错误' },
 ];
 
+/**
+ * 「有事等你」的任务状态。徽标只数这些。
+ *
+ * 不数 completed / failed / cancelled：已经结束的任务不是新消息，
+ * 把它们算进来的话徽标会一直挂着一个越来越大的数字，然后被无视——
+ * 一个永远亮着的提示等于没有提示。
+ */
+const ACTIVE_JOB_STATUSES = new Set(['pending', 'running', 'paused', 'awaiting_user']);
+
 export function ConsoleOverlay({ entries, operation, onCancel, onClear, projectId }: Props) {
   const [tab, setTab] = useState<ConsoleTab>('log');
 
   const errorCount = entries.filter(entry => entry.level === 'error').length;
+
+  /*
+   * 后台任务徽标（设计稿 `#csJobs` 的 `.count`）。
+   *
+   * 为什么在这一层单独取一次，而不是让 JobsTab 把数报上来：徽标的全部价值
+   * 是**在打开那一页之前**就告诉你有任务在跑。JobsTab 只有被选中才挂载，
+   * 等它报数就永远晚一步——用户得先点进去，才知道自己该点进去。
+   *
+   * 代价是与 JobsTab 各发一次 `fetchJobs`。本机回环上的一个 GET，
+   * 换「不点开就知道有没有在跑的任务」，这个交换是值的。
+   *
+   * **为什么不用 `GET /api/jobs/unfinished`**（它名字看起来正是干这个的）：
+   * 那个端点是为崩溃恢复设计的（规格 9.2），口径与徽标要的不是一回事——
+   *   1. 它**不按项目过滤**，返回所有项目的未完成任务。控制台是看当前项目的，
+   *      别的书有任务在跑不该在这里报数。
+   *   2. 它的状态集是 `running/paused/awaiting_user`，**不含 `pending`**。
+   *      排队中的任务对用户是「有事在等」，漏掉它徽标就会在刚提交任务时
+   *      显示 0——那正是最该显示的时候。
+   * 所以这里按项目拉列表再自己筛状态。别把它「简化」成那个端点。
+   */
+  const jobs = usePanelData(
+    () => fetchJobs(projectId ? { projectId } : {}),
+    [projectId],
+    '读取后台任务数失败。',
+  );
+  /*
+   * 读不到就不显示徽标（而不是显示 0 或一个问号）。
+   *
+   * 徽标是「有 N 件事等你」的断言。读不到的时候显示 0 是在断言「没有事」，
+   * 那可能是假的；显示问号则是在一个装饰性元素上制造焦虑，而真正的错误
+   * 提示应该在「后台任务」页里给（那里有重试）。所以这里安静地不显示。
+   */
+  const activeJobCount = (jobs.data?.items ?? [])
+    .filter(job => ACTIVE_JOB_STATUSES.has(job.status)).length;
 
   return <section
     className="mk"
@@ -72,6 +137,15 @@ export function ConsoleOverlay({ entries, operation, onCancel, onClear, projectI
         */}
         {item.id === 'error' && errorCount > 0
           && <span className="count red">{errorCount}</span>}
+        {/*
+          后台任务徽标。数的是「还没结束」的任务，不是任务总数——
+          点进去看到的列表会更长（含已完成的），所以这里给 title 说清
+          这个数是什么，避免「徽标 1、列表 20」被当成对不上。
+        */}
+        {item.id === 'jobs' && activeJobCount > 0 && <span
+          className="count"
+          title={`${activeJobCount} 个任务还没结束（等待、运行中、已暂停或等你确认）`}
+        >{activeJobCount}</span>}
       </button>)}
     </div>
 
@@ -112,18 +186,25 @@ function ConsoleLog({ entries, onClear }: {
   const shown = onlyErrors ? entries.filter(entry => entry.level === 'error') : entries;
 
   if (entries.length === 0) {
-    return <div className="state-box">
-      <div className="state-ico"><Icon name="file" /></div>
-      <h3>还没有日志</h3>
-      <p className="why">
-        日志从第一次操作开始记。这里记录你在界面上做的操作与它们的结果。
-      </p>
-      <p className="next">
-        日志只记操作，不记正文，也不记明文 prompt。
-        后端节点事件（哪个节点在跑、跑了多久）目前没有历史查询接口，
-        所以不在这一页——任务的当前状态在「后台任务」页。
-      </p>
-    </div>;
+    /*
+      改用 StateBlock。此前这里手搓 `.state-box`，两段文字写的是设计稿的裸类名
+      `.why` / `.next`——而项目定义的是 `.state-why` / `.state-next`，裸名只在
+      `.mk` 作用域内有定义（mockup.css:1012）。这一屏不在 MkScope 里，所以那两段
+      **一点样式都没拿到**，和正文一个颜色一个字号。
+
+      样式覆盖守卫查不出这一类：`.why` 在 mockup.css 里确实有定义，守卫只问
+      「有没有定义」，不问「有没有匹配上这个元素」。bits.css 给子件加 state- 前缀
+      就是为了避免这种误用，绕过前缀等于把那层保护关掉。
+    */
+    return <StateBlock
+      description="日志从第一次操作开始记。这里记录你在界面上做的操作与它们的结果。"
+      icon={<Icon name="file" />}
+      nextStep={'日志只记操作，不记正文，也不记明文 prompt。'
+        + '后端节点事件（哪个节点在跑、跑了多久）目前没有历史查询接口，'
+        + '所以不在这一页——任务的当前状态在「后台任务」页。'}
+      title="还没有日志"
+      type="empty"
+    />;
   }
 
   return <>
@@ -151,17 +232,16 @@ function ConsoleLog({ entries, onClear }: {
     <div className="console-log logs" style={{ padding: '10px 16px' }}>
       {shown.length === 0
         ? <p className="empty">没有错误条目。点「全部」看其余日志。</p>
-        : shown.map(entry => <div key={entry.id} className={`log-row is-${entry.level}`}>
-            <span>{entry.time}</span>
-            <span>{entry.message}</span>
-            <span
-              className={entry.level === 'error' ? 'log-warn'
-                : entry.level === 'warn' ? 'log-warn' : 'log-ok'}
-              title={entry.level}
-            >
-              {entry.level === 'error' ? '×' : entry.level === 'warn' ? '!' : '✓'}
-            </span>
-          </div>)}
+        : shown.map(entry => {
+            const mark = LOG_MARK[entry.level];
+            return <div key={entry.id} className={`log-row is-${entry.level}`}>
+              <span>{entry.time}</span>
+              <span>{entry.message}</span>
+              {/* 标记是给眼睛扫的，含义交给 title；符号本身不进无障碍名。 */}
+              <span className={mark.cls} title={mark.title} aria-hidden="true">{mark.glyph}</span>
+              <span className="sr-only">{mark.title}</span>
+            </div>;
+          })}
     </div>
   </>;
 }

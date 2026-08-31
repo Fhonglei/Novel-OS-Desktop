@@ -9,8 +9,8 @@
     GET    /api/chat/sessions                   列出会话
     DELETE /api/chat/sessions/{id}              清空某模式历史
     GET    /api/chat/sessions/{id}/messages     取消息历史
-    POST   /api/chat/sessions/{id}/messages     发送消息
-    GET    /api/chat/sessions/{id}/stream       SSE 流式接收回复
+    POST   /api/chat/sessions/{id}/messages     发送消息（同步返回完整回复）
+    POST   /api/chat/sessions/{id}/stream       发送消息并 SSE 流式接收回复
     POST   /api/chat/intent                     调试：只跑意图分类
     POST   /api/chat/actions/{action_type}      执行 Action Card
     GET    /api/chat/coldstart/{project_id}     冷启动 8 步检测与引导（规格 29.1）
@@ -23,11 +23,20 @@
 但 Phase 5 的 `jobs` 表 `thread_id NOT NULL UNIQUE` 属 LangGraph（Phase 7），
 当前无 job 写入路径。且意图分发在 Phase 5 是秒级（mock Agent），不算耗时。
 
-**Phase 5 设计决定**：POST messages **同步执行**并立即返回完整响应
+**设计决定**：POST messages **同步执行**并立即返回完整响应
 （含 message_id / intent / content / cards），不创建 job 行。
-SSE stream 接口用 fake 分段推送已生成文本（Phase 5 无真实模型流）。
 
-Phase 7 接入真实模型后可改为异步 + job + 真实流式。
+## stream 是 POST，而且自己收消息
+
+原先 `GET /stream` 只是把**已经落库**的最后一条 assistant 消息重播一遍
+（按空格切片，中文根本切不开，等于没切）。那个设计还直接导致了审计 P0-1：
+前端先 `listMessages()` 拿到那条回复，又订阅重播把同样的内容累加一遍，
+于是每条回复显示两次。
+
+现在它是 `POST`：一次请求里完成「收下这句话 → 判意图 → 边生成边推」。
+理由是流式的产物**在请求期间才存在** —— 先 POST 再 GET 订阅的话，中间
+那段字没有任何地方存着，谁都拿不到。落库仍然发生在流的末尾，前端收到
+`done` 后重拉历史，「服务端持久化历史是唯一来源」这条不变。
 
 ## 分层约束
 
@@ -38,14 +47,13 @@ router 只做参数校验、调用 service、拼响应。
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from database.connection import Database
 from database.repositories import (
@@ -89,6 +97,50 @@ class MessageSendRequest(BaseModel):
     content: str = Field(min_length=1)
     tags: list[str] = Field(default_factory=list)
 
+    #: 用户在输入框旁边选的档位：「回答」还是「写正文」。
+    #:
+    #: ## 为什么要单列一个字段
+    #:
+    #: 前端原先把它塞进 `tags` 里发过来（`intent:prose`），而 `tags` 的去向是
+    #: `ContextBuilder.build_for_chat` → `LorebookRepository.find_by_tags` ——
+    #: 那是**按标签检索设定条目**的通道。一个界面档位混在内容检索标签里，
+    #: 只是因为没有 Lorebook 条目叫 `intent:prose` 才没造成错检索。
+    #:
+    #: 更要紧的是它到不了该到的地方：意图分发 Agent 收不到这个信号，于是用户
+    #: 选了「写正文」再说一句话，写不写正文仍然全凭措辞碰运气 —— 一个看起来
+    #: 能决定行为的控件其实决定不了任何事，比没有这个控件更糟。
+    requested_action: Literal["answer", "prose"] | None = None
+
+    #: 用户此刻在看哪一章。造审校卡、润色/重写卡、Canon 确认卡时必须有它——
+    #: 那四张卡的契约都要求 `chapter_id`（min_length=1）。为空表示前端没有
+    #: 当前章（刚建项目、或还没打开任何章节）。
+    chapter_id: str | None = None
+
+    #: 选区偏移，与 `findings.span_start`/`span_end` 同一套字符口径。
+    #: 只有润色/重写两张卡要。两者必须同时给，单给一个造不出合法选区。
+    span_start: int | None = Field(default=None, ge=0)
+    span_end: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def check_span(self) -> MessageSendRequest:
+        """选区要么都不给，要么给一对合法的。
+
+        半个选区宁可当场拒收：让它进到造卡那一层，结果是造出一张
+        `span_end <= span_start` 的卡，而那张卡要到用户点确认、执行时才报错。
+        错误离成因越远越难查。
+        """
+        if (self.span_start is None) != (self.span_end is None):
+            raise ValueError("选区必须同时给出起始与结束位置，只给一个无法定位。")
+        if (
+            self.span_start is not None
+            and self.span_end is not None
+            and self.span_end <= self.span_start
+        ):
+            raise ValueError(
+                f"选区结束位置（{self.span_end}）必须大于起始位置（{self.span_start}）。"
+            )
+        return self
+
 
 class MessageSendResponse(BaseModel):
     message_id: str
@@ -121,6 +173,65 @@ class ActionRejectRequest(BaseModel):
 
 
 # ========================================================================
+# 界面档位与检索标签的分离
+# ========================================================================
+
+#: 前端历史上用的档位标签前缀。新前端改发 `requested_action` 字段，
+#: 这个前缀留作兼容 —— 桌面端与浏览器端可能版本不同步，旧前端发来的
+#: `intent:prose` 不应该悄悄退化成「档位没生效」。
+_ACTION_TAG_PREFIX = "intent:"
+
+_ACTION_BY_TAG = {
+    f"{_ACTION_TAG_PREFIX}answer": "answer",
+    f"{_ACTION_TAG_PREFIX}prose": "prose",
+}
+
+
+def _action_from_tags(tags: list[str]) -> Literal["answer", "prose"] | None:
+    """从旧前端的标签里取出档位。
+
+    只认这两个已知值。多个都在时不猜 —— 返回 None 让意图分发按措辞判断，
+    这比挑一个更诚实。
+    """
+    matched = {_ACTION_BY_TAG[tag] for tag in tags if tag in _ACTION_BY_TAG}
+    if len(matched) != 1:
+        return None
+    action = matched.pop()
+    return "prose" if action == "prose" else "answer"
+
+
+def _lorebook_tags(tags: list[str]) -> list[str]:
+    """滤掉界面档位，只留下真正用于 Lorebook 检索的标签。
+
+    `tags` 的去向是 `find_by_tags`，那是内容检索。界面控件的值不该参与
+    检索匹配 —— 现在没造成错检索只是因为碰巧没有条目叫 `intent:prose`，
+    而「碰巧没撞上」不是设计。
+    """
+    return [tag for tag in tags if not tag.startswith(_ACTION_TAG_PREFIX)]
+
+
+def _sse_frame(event: dict[str, Any]) -> str:
+    """把服务层的事件字典编成一帧 SSE。
+
+    服务层产出的是普通 dict，不认识 SSE —— 帧格式是传输层的事，混进服务层
+    会让它没法被别的传输方式（WebSocket、测试直接迭代）复用。
+
+    `ensure_ascii=False` 不是为了好看：SSE 帧按行分割，而 JSON 转义后的
+    `\\uXXXX` 不含换行，两者都安全；但中文正文占三倍体积会让每帧变大三倍，
+    逐字推送时这个开销是实打实的。
+    """
+    kind = event.get("type", "delta")
+    if kind == "error":
+        payload = {"error": event.get("message", "生成失败")}
+    else:
+        payload = {key: value for key, value in event.items() if key != "type"}
+    return (
+        f"event: {kind}\n"
+        f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
+    )
+
+
+# ========================================================================
 # 依赖注入
 # ========================================================================
 
@@ -147,8 +258,23 @@ def _chat_service(request: Request) -> ChatService:
 
 
 def _chat_action_service(request: Request) -> ChatActionService:
+    """构造操作执行服务，并把两个下游服务从 `app.state` 接过来。
+
+    取的是 `main.py` 在启动时装好的那两个实例，不在这里新造：`ChapterOperationsService`
+    持有 job 执行器与就绪闸门，重新造一个会得到一个没有执行器的空壳——任务能排队
+    但永远不会开始跑，而那种失败在界面上看起来就是「任务一直排队中」。
+
+    取不到时**照样构造**，缺的能力在真正用到时报错（见 `_chapter_ops`）。
+    在这里就 503 会把六类不需要它们的操作（提案、章节目标、Canon 界面）也一起
+    挡掉，那是不必要的连带失败。
+    """
     db = _db(request)
-    return ChatActionService(db, StateManager(db))
+    return ChatActionService(
+        db,
+        StateManager(db),
+        chapter_operations=getattr(request.app.state, "chapter_operations_service", None),
+        postcommit=getattr(request.app.state, "postcommit_service", None),
+    )
 
 
 def _state_manager(request: Request) -> StateManager:
@@ -260,7 +386,8 @@ def build_chat_router() -> APIRouter:
         规格 26 首段说「耗时接口返回 job_id」，Phase 5 意图分发是秒级，
         不算耗时。Phase 7 接入真实模型后可改为异步 + job。
 
-        SSE stream 接口（接口 6）用 fake 分段推送已生成文本。
+        要流式显示的调用方用同路径的 `POST .../stream`。这一条保留：
+        测试、脚本与不关心逐字显示的调用方要的是「一次拿到完整结果」。
         """
         service = _chat_service(request)
         repo = _chat_repo(request)
@@ -275,58 +402,74 @@ def build_chat_router() -> APIRouter:
                 session_id=session_id,
                 project_id=session["project_id"],
                 user_input=body.content,
-                tags=body.tags,
+                tags=_lorebook_tags(body.tags),
+                requested_action=body.requested_action or _action_from_tags(body.tags),
+                chapter_id=body.chapter_id,
+                span=(
+                    (body.span_start, body.span_end)
+                    if body.span_start is not None and body.span_end is not None
+                    else None
+                ),
             )
         except (ModelResolutionError, AgentNotConfiguredError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         return MessageSendResponse(**result)
 
-    @router.get("/sessions/{session_id}/stream")
-    async def stream_response(session_id: str, request: Request) -> StreamingResponse:
-        """SSE 流式接收回复（规格 26.4 接口 6）。
+    @router.post("/sessions/{session_id}/stream")
+    async def stream_response(
+        session_id: str, body: MessageSendRequest, request: Request
+    ) -> StreamingResponse:
+        """发送消息并以 SSE 流式接收回复（规格 26.4 接口 6）。
 
-        Phase 5 实现：取最后一条 assistant 消息，fake 分段推送（按空格切片）。
-        Phase 7 接真实模型流时替换为订阅 job 的实时输出。
+        与 `POST .../messages` 是同一轮流程、同一批判断，只是回复边生成边推。
 
-        SSE 事件格式：
-        - event: data, data: {"type": "content", "text": "..."}
-        - event: card, data: {"card": {...}}
-        - event: done, data: {"message_id": "..."}
-        - event: error, data: {"error": "..."}
+        SSE 事件：
+        - `event: delta`，`data: {"text": "..."}` —— 回复的一小段。
+        - `event: done`，`data: {...}` —— 与 POST messages 的响应体同构。
+        - `event: error`，`data: {"error": "..."}` —— 这一轮没有存入历史。
+
+        ## 为什么 404 在流开始之前判
+
+        `StreamingResponse` 一旦返回，状态码就定了 200，之后只能在流里报错。
+        「会话不存在」是调用方的参数错误，应当拿到 404 —— 所以在构造响应
+        **之前**查一次。
         """
         repo = _chat_repo(request)
-        # list_messages 按 seq ASC 排序，取最后 10 条然后取尾部
-        messages = repo.list_messages(session_id, limit=10)
-        if not messages:
-            raise HTTPException(status_code=404, detail="会话无消息")
+        session = repo.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="会话不存在")
 
-        last_msg = messages[-1]  # 现在是真正的最后一条
-        if last_msg["role"] != "assistant":
-            raise HTTPException(status_code=400, detail="最后一条不是 assistant 消息")
+        service = _chat_service(request)
 
         async def event_generator():
-            try:
-                content = last_msg.get("content") or ""
-                # fake 分段：按空格切，每段间隔 50ms
-                chunks = content.split()
-                for chunk in chunks:
-                    yield f"event: data\ndata: {json.dumps({'type': 'content', 'text': chunk + ' '}, ensure_ascii=False)}\n\n"
-                    await asyncio.sleep(0.05)
+            async for event in service.stream_user_message(
+                session_id=session_id,
+                project_id=session["project_id"],
+                user_input=body.content,
+                tags=_lorebook_tags(body.tags),
+                requested_action=body.requested_action
+                or _action_from_tags(body.tags),
+                chapter_id=body.chapter_id,
+                span=(
+                    (body.span_start, body.span_end)
+                    if body.span_start is not None and body.span_end is not None
+                    else None
+                ),
+            ):
+                yield _sse_frame(event)
 
-                # 推送卡片
-                cards = repo.list_cards(last_msg["message_id"])
-                for card in cards:
-                    yield f"event: card\ndata: {json.dumps({'card': card}, ensure_ascii=False)}\n\n"
-
-                # 终止事件
-                yield f"event: done\ndata: {json.dumps({'message_id': last_msg['message_id']}, ensure_ascii=False)}\n\n"
-
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("SSE 流推送失败")
-                yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
-
-        return StreamingResponse(event_generator(), media_type="text/event-stream")
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            #: 反代或浏览器缓冲会把流攒成一整块再交付，那样逐字显示就没了。
+            #: 本项目只监听 127.0.0.1 没有反代，但 `X-Accel-Buffering`
+            #: 留着不亏；`no-cache` 是必须的，SSE 被缓存会直接读到旧内容。
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # ========================================================================
     # 调试接口

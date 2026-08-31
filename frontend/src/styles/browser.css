@@ -511,6 +511,27 @@ li:hover > .chapter-recycle,
   gap: 2px;
 }
 
+/*
+ * 高度写在容器上，照稿的分段筛选片（`.seg button{height:22px}`）。
+ *
+ * 原先这些片子是靠调用处挂 `.btn-sm` 拿到 22px 的，于是一个筛选片组
+ * 依赖了按钮体系里的遗留类；动作区统一到 `.btn` 那套之后，`.btn-sm`
+ * 只该留给有具体理由的紧凑位置。尺寸没变，只是换了承载的地方。
+ */
+.role-picker-options button {
+  min-height: 22px;
+  padding: 2px 7px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.role-picker-options button:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--ink-1);
+}
+
 .role-picker-options button.is-active {
   background: var(--accent-soft);
   color: var(--accent);
@@ -626,6 +647,30 @@ li:hover > .chapter-recycle,
  * 所以只有需要按需拉取的两组（相关知识、出处）是可折叠的按钮，
  * 其余组是静态标题。
  * ========================================================================= */
+
+/*
+ * 右栏里的按钮行。
+ *
+ * 稿的 `.acts` **没有裸规则**，只有三条带父级的（`.ov-hd .acts` /
+ * `.errow .acts` / `.state-box .acts`，mockup.css:417、727、1014）。
+ * `AssetForm` 与 `ExtractPanel` 挂在 `.ov-side` 里，一条都匹配不上，于是
+ * 两个按钮直接贴在一起——`.btn` 是 inline-flex 且无 margin，JSX 元素之间
+ * 也不留空白文本节点。
+ *
+ * 补一条同样带父级的规则而不是加裸 `.acts`：加裸的会同时命中另外三个父级
+ * 下的用法，把稿里刻意区分的 7px / 6px / 8px 间距和 `justify-content` 一起
+ * 冲掉。间距取 7px，与 `.ov-hd .acts` 一致——同一个覆盖层里的按钮行没有
+ * 理由疏密不同。
+ *
+ * 样式守卫查不出原来那个缺陷：它只问「`.acts` 这个词在 CSS 里出现过没」，
+ * `.ov-hd .acts` 就够它放行。见 bits.css 里 `.xp-foot` 那段。
+ */
+.ov-side .acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
 
 .bb-detail {
   display: flex;

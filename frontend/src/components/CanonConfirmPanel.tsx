@@ -82,6 +82,43 @@ const SEVERITY_LABEL: Record<ConflictView['severity'], string> = {
   minor: '次要',
 };
 
+/**
+ * 十项提交后闭环任务的中文名（规格第 16 章的十项，顺序与后端 `_handlers` 一致）。
+ *
+ * 原先这里直接显示后端的 `task_type`，也就是 `near_term_outline` 这类库里的
+ * 键名。用户看到一行「near_term_outline failed」既不知道失败的是什么，也不知道
+ * 该不该管——而这十项里有四项要模型槽位，失败是常态入口，不是异常边角。
+ *
+ * 用 `Record<string, string>` 而不是联合类型：`task_type` 在 `PostcommitTaskView`
+ * 里就是 `string`，后端新增第十一项时应该原样显示键名（能查），而不是编译不过。
+ */
+const TASK_LABEL: Record<string, string> = {
+  summary: '章节摘要',
+  memory_patch: '记忆补丁提取',
+  foreshadow_status: '伏笔状态',
+  narrative_line_status: '叙事线状态',
+  truth_events: '事实事件',
+  pacing_data: '节奏指标',
+  vector_outbox: '向量索引',
+  health_report: '健康快照',
+  near_term_outline: '近纲滚动更新',
+  author_preference: '作者偏好',
+};
+
+/**
+ * 四种任务状态的中文名。
+ *
+ * 与 Canon 的四种措辞刻意不同词：这里的「已完成」说的是后处理任务跑完了，
+ * 不是「写进 Canon 了」。近纲更新那一项跑完只产出待确认提案，用 Canon 的
+ * 「已确认」会直接说反（最高原则 12）。
+ */
+const TASK_STATUS_LABEL: Record<PostcommitTaskView['status'], string> = {
+  pending: '待执行',
+  running: '执行中',
+  completed: '已完成',
+  failed: '失败',
+};
+
 /** 冲突处理结果的中文名。 */
 const RESOLUTION_LABEL: Record<ConflictView['resolution'], string> = {
   open: '未处理',
@@ -224,7 +261,7 @@ export function CanonConfirmPanel({
       const response = await fetchPostcommitTasks(chapterId);
       setTasks(response.items);
       setPendingCount(response.pending_count);
-      onNotice(`任务「${task.task_type}」已重新排队。`);
+      onNotice(`任务「${TASK_LABEL[task.task_type] ?? task.task_type}」已重新排队。`);
     });
   }
 
@@ -270,7 +307,7 @@ export function CanonConfirmPanel({
             title="读取确认清单失败"
             description={`${failed} Canon 没有被改动——读取失败不会写入任何东西。`}
             nextStep="重试通常就能恢复。若一直失败，看一眼后端是否还在运行。"
-            action={<button type="button" onClick={() => void load()}>重试</button>}
+            action={<button type="button" className="btn primary small" onClick={() => void load()}>重试</button>}
           />
         : prepared === null
           ? <StateBlock
@@ -339,9 +376,11 @@ export function CanonConfirmPanel({
                 写入路径：Agent 提案 → 你确认 → State Manager → Canon
               </span>
               {blockedReason !== null && <span className="canon-foot-blocked">{blockedReason}</span>}
+              {/* `.btn primary` 34px：稿 2065 的这个底栏就是这一档
+                  （稿那行写的也是「确认写入 Canon（3 项）」，结构一一对应）。 */}
               <button
                 type="button"
-                className="btn-primary"
+                className="btn primary"
                 onClick={() => void submit()}
                 disabled={disabled || blockedReason !== null}
                 title={blockedReason ?? undefined}
@@ -356,7 +395,7 @@ export function CanonConfirmPanel({
                 ? <p className="empty">尚无任务记录。闭环任务在提交 Canon 之后才会产生。</p>
                 : <>
                   <p className="hint">
-                    尚有 {pendingCount} 项未完成（pending 或 failed）。
+                    尚有 {pendingCount} 项未完成（待执行或失败）。
                     闭环不会在后台自动运行，请显式触发执行或逐项重试。
                   </p>
                   <button
@@ -365,8 +404,10 @@ export function CanonConfirmPanel({
                     disabled={disabled || pendingCount === 0}
                   >执行一批后处理（最多 10 项）</button>
                   {tasks.map(task => <div className="task-row" key={task.task_id}>
-                    <span>{task.task_type}</span>
-                    <span className={`task-status task-${task.status}`}>{task.status}</span>
+                    <span>{TASK_LABEL[task.task_type] ?? task.task_type}</span>
+                    <span className={`task-status task-${task.status}`}>
+                      {TASK_STATUS_LABEL[task.status] ?? task.status}
+                    </span>
                     <span>尝试 {task.attempt_count}</span>
                     {task.last_error && <span className="task-error">{task.last_error}</span>}
                     {task.status === 'failed' && <button

@@ -539,9 +539,15 @@ class TestBindings:
 
 
 class TestAgentsEndpoint:
-    def test_lists_thirty_agents(self, client: TestClient) -> None:
+    def test_lists_every_registered_agent(self, client: TestClient) -> None:
+        """接口列出的数量必须等于注册表行数。
+
+        对着库里的实际行数而不是写死数字：这个接口是「哪些没配好」的唯一
+        来源，漏掉的那个正是用户永远不知道要去配的那个。
+        """
         agents = client.get("/api/agents").json()
-        assert len(agents) == 30
+        registered = client.app.state.db.query_scalar("SELECT COUNT(*) FROM agents")
+        assert len(agents) == registered
 
     def test_unbound_agents_return_200_with_errors(self, client: TestClient) -> None:
         """单个 Agent 未绑定不能让整个接口 500。"""

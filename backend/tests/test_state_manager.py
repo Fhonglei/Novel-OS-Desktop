@@ -662,8 +662,9 @@ class TestRepositories:
         # 迁移只插槽位行，不绑模型（系统不得指定默认模型）。
         assert len(unbound) == 9
 
-    def test_agent_repo_has_all_thirty_agents(self, db: Database) -> None:
+    def test_agent_repo_lists_every_seeded_agent(self, db: Database) -> None:
+        """31 = 迁移 003 的 30 个 + 迁移 019 的 conversation_responder。"""
         from database.repositories import AgentRepository
 
         agents = AgentRepository(db).list_all()
-        assert len(agents) == 30
+        assert len(agents) == 31

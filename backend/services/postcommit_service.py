@@ -70,6 +70,10 @@ class InMemoryVectorIndex:
 #: handler 从 task 字典里取审计草稿用的键。带下划线前缀表示它不是数据库列。
 _AUDIT_KEY = "_audit_draft"
 
+#: 章节摘要（规格第 16 章第 1 项）。返回 `ChapterSummary` 形状的字典，
+#: 至少要有非空的 `summary`。未注入时任务失败且可重试，**不写节选顶替**，
+#: 原因见 `_handle_summary`。
+ChapterSummarizer = Callable[[dict[str, Any]], dict[str, Any]]
 MemoryPatchExtractor = Callable[[dict[str, Any]], dict[str, Any]]
 #: 近纲滚动更新（规格第 16 章第 9 项）。返回值只作审计，提案由实现方
 #: 经既有 OutlineDirector 提案流程落库，绝不直接写大纲 Canon。
@@ -120,6 +124,7 @@ class PostcommitService:
         store: PostcommitStore | None = None,
         audit_store: PostcommitAuditStore | None = None,
         vector_index: VectorIndexAdapter | None = None,
+        summarizer: ChapterSummarizer | None = None,
         memory_patch_extractor: MemoryPatchExtractor | None = None,
         near_term_outline_updater: NearTermOutlineUpdater | None = None,
         handlers: dict[str, TaskHandler] | None = None,
@@ -128,6 +133,7 @@ class PostcommitService:
         self._store = store or PostcommitStore(db)
         self._audits = audit_store or PostcommitAuditStore(db)
         self._vector_index = vector_index or InMemoryVectorIndex()
+        self._summarizer = summarizer
         self._memory_patch_extractor = memory_patch_extractor
         self._near_term_outline_updater = near_term_outline_updater
         self._handlers: dict[str, TaskHandler] = {
@@ -236,6 +242,27 @@ class PostcommitService:
             parts.append("已无未完成任务")
         return "，".join(parts) + "。"
 
+    def run_task_of_type(
+        self, *, chapter_id: str, task_type: str
+    ) -> PostcommitRunResult | None:
+        """执行某一章的某一类后处理任务；没有这类待执行任务时返回 `None`。
+
+        给「用户在对话里点确认，要求现在就提取本章事实变更」这类定点触发用
+        （规格 4.3 的 `extract_memory_patch`）。不能用 `run_pending`：那会把这
+        一章排在前面的其它九类任务一并跑掉，而用户批准的只是其中一件事——
+        多做的那几件同样会改数据，属于超出批准范围（规格 4.3、4.4）。
+
+        返回 `None` 与「执行失败」是两件不同的事，调用方要能区分：前者意味着
+        这一章根本没有这类待执行任务（多半是章节还没提交，任务在提交时才入队），
+        后者意味着任务跑了但没成。混成一个返回值会让「没做」被报成「做成了」。
+        """
+        if task_type not in StateManager.POSTCOMMIT_TASK_TYPES:
+            raise ValueError(f"未知的提交后任务类型：{task_type}")
+        for task in self._runnable_tasks(chapter_id=chapter_id):
+            if task["task_type"] == task_type:
+                return self.run_task(task["task_id"])
+        return None
+
     def run_task(self, task_id: str) -> PostcommitRunResult:
         """执行一项任务；异常只落本任务的失败状态，不触碰已提交章节。
 
@@ -340,36 +367,59 @@ class PostcommitService:
         return dict(row)
 
     def _handle_summary(self, task: dict[str, Any]) -> None:
-        """1. 生成本地确定性摘要，并刷新卷摘要/滚动摘要的最小投影。
+        """1. 由摘要 Agent 生成章节摘要，并刷新卷摘要/滚动摘要的最小投影。
 
-        不调用模型：真实摘要模型应以注入 handler 覆盖本实现。这里仍写出可追溯的
-        章节摘要，保证任务不伪造外部模型调用。审计里的 `computed_by` 明确写
-        `deterministic_truncation`，不把它记成模型摘要。
+        ## 为什么这一项必须走模型
+
+        `chapters.summary` 有消费端：`ContextBuilder` 第 9b 档把它渲染成
+        「### 第 N 章 标题（摘要）」直接喂给后续章节（context_builder.py:623）。
+
+        这一项原先写的是**正文前 500 字**（`deterministic_truncation`），于是模型
+        读到的每一条「第 N 章摘要」其实都是那一章的开头——它永远不知道任何一章
+        是怎么收尾的。写到几十章之后表现为「设定莫名其妙变了」，而真正的原因在
+        这里。审计里那句 `is_model_generated=False` 拦不住它：审计行不进 prompt。
+
+        ## 未注入摘要器时失败，不写节选顶替
+
+        与第 2、9 项一致。曾经考虑过「写一段带『这只是开头节选』前缀的文本」，
+        但那比缺失更坏：`ContextBuilder` 对**缺失**的摘要有专门处理——记一条
+        `excluded_reason="no_data"` 进 manifest，用户看得见自己的记忆链上有个洞
+        （`test_context_rolling_summary.py` 钉住这条）。而节选会被当成有内容注入，
+        那个洞就此不可见了。
         """
         chapter = self._chapter(task)
         text = chapter["content"] or ""
         compact = " ".join(text.split())
-        summary = compact[:500] + ("…" if len(compact) > 500 else "")
-        if not summary:
+        if not compact:
             raise PostcommitExecutionError("正文为空，无法生成章节摘要。")
+        if self._summarizer is None:
+            raise PostcommitExecutionError(
+                "章节摘要需要摘要 Agent，当前未配置摘要器。"
+                "任务保留为 failed，为 extraction_structured 槽位绑定模型后可重试。"
+            )
+        summary = self._require_model_summary(chapter)
+        provenance: dict[str, Any] = {
+            "computed_by": "summarizer_agent",
+            "is_model_generated": True,
+        }
 
         # 卷摘要用已提交章节摘要的滚动拼接，不另造一份事实表。
         # 本章摘要还没落库，因此先算出「加上本章之后」的结果再一起写。
         previous = self._db.query_all(
             """
-            SELECT chapter_id, summary FROM active_chapters
+            SELECT chapter_id, chapter_number, summary FROM active_chapters
             WHERE volume_id = ? AND status = 'committed' AND summary IS NOT NULL
             ORDER BY chapter_number
             """,
             (chapter["volume_id"],),
         )
-        parts = [
-            str(row["summary"])
+        labelled = [
+            (int(row["chapter_number"]), str(row["summary"]))
             for row in previous
             if row["chapter_id"] != chapter["chapter_id"]
         ]
-        parts.append(summary)
-        volume_summary = "\n".join(parts)[-4000:]
+        labelled.append((int(chapter["chapter_number"]), summary))
+        volume_summary = self._compose_volume_summary(labelled)
 
         # 章节表属于 Canon 记录，写入必须经 State Manager（最高原则 11）。
         StateManager(self._db).save_chapter_summary(
@@ -379,12 +429,13 @@ class PostcommitService:
         self._record_task_note(
             task,
             {
-                "computed_by": "deterministic_truncation",
-                "is_model_generated": False,
+                **provenance,
                 "chapter_summary_chars": len(summary),
-                "chapter_summary_truncated": len(compact) > 500,
                 "volume_summary_chars": len(volume_summary),
-                "volume_summary_chapter_count": len(parts),
+                #: 卷里有几章有摘要，与卷摘要**实际保留**了几章。两者不等
+                #: 说明前面的章节被裁掉了，用户在审计里看得见裁了多少。
+                "volume_chapters_with_summary": len(labelled),
+                "volume_summary_chapter_count": volume_summary.count("【第"),
                 "source_chars": len(compact),
             },
             written={
@@ -400,6 +451,65 @@ class PostcommitService:
                 },
             },
         )
+
+    #: 卷摘要的字数上限。它进 ContextBuilder 第 9a 档（之前各卷的卷摘要），
+    #: 是最先被裁的一层，所以这里先自己收敛，别把预算问题推给下游。
+    VOLUME_SUMMARY_BUDGET = 4000
+
+    @classmethod
+    def _compose_volume_summary(cls, labelled: list[tuple[int, str]]) -> str:
+        """把各章摘要拼成卷摘要，**按章边界**裁，每段标章号。
+
+        ## 为什么不能直接尾切
+
+        原先这里是 `"\\n".join(parts)[-4000:]`。两个问题，都不报错：
+
+        1. **切口落在某一章摘要中间**，于是卷摘要的第一行是个残句。模型读到的
+           是一段没有开头的叙述，却没有任何迹象表明它是残的。
+        2. **各段没有章号**，拼起来是一堵散文。模型分不出哪句属于哪一章，也就
+           无法把「谁在哪里」定位到时间线上——而这正是卷摘要唯一的用处。
+
+        所以改成：每段带 `【第 N 章】` 前缀，超预算时**整章整章地从最早处丢**。
+        丢掉哪些是可见的——第 9a 档的渲染文案已经写明「可能只保留了靠后部分」
+        （`context_builder._render_volume_summary`），章号前缀让它变得可核对。
+
+        ## 单章摘要本身就超预算时才硬切
+
+        这时保留最后一章、切掉它的开头，并加 `…（前略）` 标出来。宁可标出来也
+        不能静默：一段不知道自己是残的文本，会被当成完整前情使用。
+        """
+        parts = [f"【第 {number} 章】{text.strip()}" for number, text in labelled]
+        # 从最新一章往前收，收满即止——越近的章节对续写越要紧。
+        kept: list[str] = []
+        used = 0
+        for part in reversed(parts):
+            extra = len(part) + (1 if kept else 0)
+            if used + extra > cls.VOLUME_SUMMARY_BUDGET:
+                break
+            kept.append(part)
+            used += extra
+        if kept:
+            return "\n".join(reversed(kept))
+        # 一章都放不下：只可能是最后一章的摘要本身超了预算。
+        tail = parts[-1][-cls.VOLUME_SUMMARY_BUDGET :] if parts else ""
+        return f"…（前略）{tail}" if tail else ""
+
+    def _require_model_summary(self, chapter: dict[str, Any]) -> str:
+        """调摘要 Agent 并校验产出。
+
+        产出空摘要时报错，不写任何顶替内容：宁可让 `ContextBuilder` 记一条
+        `no_data`（用户看得见），也不要往 `chapters.summary` 里塞一段不是摘要
+        的文本（会被当成有内容注入）。失败可重试。
+        """
+        raw = self._summarizer(chapter) if self._summarizer is not None else {}
+        if not isinstance(raw, dict):
+            raise PostcommitExecutionError("摘要器返回的不是对象。")
+        summary = str(raw.get("summary") or "").strip()
+        if not summary:
+            raise PostcommitExecutionError(
+                "摘要器没有给出摘要内容。任务保留为 failed，可以重试。"
+            )
+        return summary
 
     def _handle_memory_patch(self, task: dict[str, Any]) -> None:
         """2. 提取候选 MemoryPatch，绝不直接写 Canon。"""

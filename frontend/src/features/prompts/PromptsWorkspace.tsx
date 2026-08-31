@@ -29,6 +29,7 @@ import { useEffect, useState } from 'react';
 import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
+import { listAgents } from '@/services/modelsClient';
 import {
   createVersion, getPrompt, getVersion, listPrompts, setCurrentVersion,
 } from '@/services/promptsClient';
@@ -102,8 +103,18 @@ export function PromptsWorkspace() {
   const [notice, setNotice] = useState('');
   const [failed, setFailed] = useState<string | null>(null);
   const [listLoaded, setListLoaded] = useState(false);
-  /** 左栏搜索词。按 agent_id 过滤已载入的清单，不发新请求。 */
+  /** 左栏搜索词。按中文名与 agent_id 一起过滤已载入的清单，不发新请求。 */
   const [query, setQuery] = useState('');
+  /**
+   * agent_id → 中文名。
+   *
+   * `/api/prompts` 读的是模板目录名，只有 `agent_id`；中文名在 `agents` 表里，
+   * 由 `/api/agents` 给（`AgentCenter` 用的就是它）。所以要拼一次。
+   *
+   * 拼失败不影响这一屏：名字表拿不到就退回显示 agent_id，模板照样能编辑。
+   * 单独一个 state 而不是塞进 items，就是为了让这两条请求互不拖累。
+   */
+  const [names, setNames] = useState<Map<string, string>>(new Map());
 
   async function refresh() {
     const next = await listPrompts();
@@ -112,25 +123,60 @@ export function PromptsWorkspace() {
     if (!agent && next[0]) setAgent(next[0].agent_id);
   }
 
+  /** 有中文名就用中文名。`ai_style_detector` 读不出「这是查 AI 味的」。 */
+  function nameOf(agentId: string): string {
+    return names.get(agentId) ?? agentId;
+  }
+
   useEffect(() => {
     void refresh().catch(error => {
       setListLoaded(true);
       setFailed(errorDetail(error));
     });
+    /*
+     * 中文名单独拉一次，失败**不报错**：这一屏的功能是编 Prompt，
+     * 名字只是让左栏读得懂。为它弹一条错误提示会让人以为模板出了问题。
+     */
+    void listAgents()
+      .then(list => setNames(new Map(list.map(item => [item.agent_id, item.agent_name]))))
+      .catch(() => { /* 退回显示 agent_id */ });
     // 只在挂载时拉一次清单；换 Agent 由下面那个 effect 负责。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     if (!agent) return;
-    void getPrompt(agent).then(value => {
+    let stale = false;
+    void getPrompt(agent).then(async value => {
+      if (stale) return;
       setMeta(value);
       setVersion(value.current_version);
       setNewVersion(nextVersion(value));
-      setContent('');
       setNotice('');
       setFailed(null);
-    }).catch(error => setFailed(errorDetail(error)));
+      /*
+       * 顺手把当前版本的正文读进来，不让用户先点一下版本号。
+       *
+       * 此前这里是 `setContent('')`：切到一个 Agent，正文框是空的，
+       * 五段结构检查（ROLE/INPUT/RULES/OUTPUT）也因为 `content === ''` 全部不显示
+       * ——那一屏最重要的两样东西都要再点一次才出现。设计稿 `#scrPrompts`
+       * 打开就是有正文、有五段标记的。
+       *
+       * `stale` 挡住的是快速连点左栏：晚回来的响应会把后选的那个 Agent 的正文
+       * 覆盖成先选的那个，而屏幕标题显示的是后选的——正文和标题对不上。
+       */
+      try {
+        const body = await getVersion(agent, value.current_version);
+        if (!stale) setContent(body.content);
+      } catch {
+        /*
+         * 正文读不到不清空、也不报错：元数据已经在了，版本号列表能用，
+         * 用户点某个版本号仍会重试。这里弹错误只会盖住那条可用的路。
+         */
+        if (!stale) setContent('');
+      }
+    }).catch(error => { if (!stale) setFailed(errorDetail(error)); });
+    return () => { stale = true; };
   }, [agent]);
 
   async function load(value: string) {
@@ -185,24 +231,30 @@ export function PromptsWorkspace() {
       title="读不到 Prompt 模板清单"
       description={`${failed ?? '清单是空的。'} 模板随迁移种入库，正常情况下每个 Agent 都有一份。`}
       nextStep="看一眼后端是否还在运行；若数据库是新建的，检查迁移有没有跑完。"
-      action={<button type="button" onClick={() => void refresh()}>重试</button>}
+      action={<button type="button" className="btn primary small" onClick={() => void refresh()}>重试</button>}
     />;
   }
 
-  const shown = query.trim() === ''
+  /*
+   * 中文名与 agent_id 都参与匹配。只按 id 匹配的话，用户看着「剧情策划」
+   * 却搜不到它——屏幕上显示的词搜不出结果，是最容易被当成坏了的一种。
+   */
+  const needle = query.trim().toLowerCase();
+  const shown = needle === ''
     ? items
-    : items.filter(item => item.agent_id.toLowerCase().includes(query.trim().toLowerCase()));
+    : items.filter(item => item.agent_id.toLowerCase().includes(needle)
+      || nameOf(item.agent_id).toLowerCase().includes(needle));
 
   return <MkScope><div className="ov-split">
     {/*
       左栏改成带搜索的列表（设计稿 `.ov-nav` + `.ag-tree`）。
-      迁移前是一个 `<select>`：30 个 Agent 挤在一个下拉里，要找某一个只能
+      迁移前是一个 `<select>`：31 个 Agent 挤在一个下拉里，要找某一个只能
       逐条翻，而且看不出哪几个的版本不是 v1。
 
-      **不按组分树**：`listPrompts` 只返回 `agent_id` 与 `current_version`，
-      没有 `agent_group`。要分组就得再调一次 `/api/models/agents` 拼数据，
-      或者在前端写死一份分组表——后者必然与库里漂移（交接文档 3.3）。
-      平铺加搜索在 30 条这个量级够用。
+      **仍然不按组分树**，但理由变了。`/api/agents` 现在已经拉进来了（为了中文名），
+      `agent_group` 就在同一份数据里，分组不再需要写死表。不分组是因为平铺加搜索
+      在 30 条这个量级够用，而分组会把左栏拉长到要滚动才能看全。
+      需要按组浏览的场景有 Agent 中心，那一屏就是按组排的。
     */}
     <nav className="ov-nav" aria-label="Agent 列表">
       <div className="tree-search" style={{ margin: '0 0 10px' }}>
@@ -228,7 +280,7 @@ export function PromptsWorkspace() {
             >
               <span style={{
                 overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0,
-              }}>{item.agent_id}</span>
+              }}>{nameOf(item.agent_id)}</span>
               {/* 版本号常驻：改过 Prompt 的那几个要能一眼看出来。 */}
               <span className="count mono" style={{ marginLeft: 'auto' }}>
                 {item.current_version}
@@ -244,9 +296,15 @@ export function PromptsWorkspace() {
     <div className="ov-main" style={{ maxWidth: 860 }}>
       <div className="ov-hd">
         <div>
-          <h1>{agent}</h1>
+          {/*
+            标题用中文名（设计稿这里写的是「剧情策划」）。
+            但 agent_id 留在下面那行：模板存在 `prompts/<agent_id>/` 目录下，
+            报错信息与日志里也是 id。只显示中文名会让人对不上那些地方。
+          */}
+          <h1>{nameOf(agent)}</h1>
           <p className="mono">
-            当前 {meta?.current_version ?? '—'}
+            {agent}
+            {' · 当前 '}{meta?.current_version ?? '—'}
             {version !== '' && version !== meta?.current_version && ` · 正在看 ${version}`}
           </p>
         </div>
@@ -286,7 +344,15 @@ export function PromptsWorkspace() {
       <div className="sec-h">Prompt 正文</div>
       <label className="field">
         <span className="sr-only">Prompt 正文</span>
+        {/*
+          等宽必须显式加 `mono`（稿 mockup.css:50）。
+          迁到稿之前，等宽来自 panels.css 的 `.prompts textarea`；这一屏改成
+          `.ov-split` 之后外层没有 `.prompts` 了，那条规则静默失效，正文一直是
+          比例字体在显示。Prompt 是五段结构化文本，缩进与对齐要看得出来，
+          比例字体下 `## OUTPUT` 这类标记的层级会糊掉。
+        */}
         <textarea
+          className="mono"
           rows={18}
           value={content}
           aria-label="Prompt 正文"

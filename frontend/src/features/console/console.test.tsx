@@ -9,9 +9,10 @@
  *    判断「这功能很便宜」然后放开用——这比不显示金额更糟。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ConsoleOverlay } from '@/features/console/ConsoleOverlay';
 import { ErrorsTab } from '@/features/console/ErrorsTab';
 import { JobsTab } from '@/features/console/JobsTab';
 import { UsageTab } from '@/features/console/UsageTab';
@@ -307,5 +308,185 @@ describe('错误分页', () => {
     expect(await screen.findByText('读不到错误记录')).toBeTruthy();
     // 排查工具本身也读不到时，唯一的手段是直接看日志文件。
     expect(screen.getByText(/logs/)).toBeTruthy();
+  });
+});
+
+/**
+ * 标签徽标（设计稿 `#csJobs` / `#csErrors` 的 `.count`）。
+ *
+ * 徽标的全部价值是**不点开就知道有没有事**。所以这里的断言重心是
+ * 「该出现时出现、不该出现时不出现」，以及「数的是什么要说得清」——
+ * 一个含义不明的数字比没有数字更容易误导。
+ */
+describe('控制台标签徽标', () => {
+  const IDLE = {
+    status: 'idle' as const, label: null, error: null, notice: null, cancellable: false,
+  };
+
+  function renderConsole(options: {
+    jobs?: JobView[];
+    entries?: { id: string; level: 'info' | 'warn' | 'error'; message: string; time: string }[];
+  } = {}) {
+    mockedFetchJobs.mockResolvedValue(jobList(options.jobs ?? []));
+    mockedUsage.mockResolvedValue(emptyUsage);
+    return render(<ConsoleOverlay
+      entries={options.entries ?? []}
+      operation={IDLE}
+      onCancel={vi.fn()}
+      onClear={vi.fn()}
+      projectId="p1"
+    />);
+  }
+
+  it('有未结束的任务时，后台任务标签显示个数', async () => {
+    renderConsole({ jobs: [job({ status: 'running' }), job({ job_id: 'j2', status: 'pending' })] });
+    const tab = await screen.findByRole('tab', { name: /后台任务/ });
+    expect(await within(tab).findByText('2')).toBeTruthy();
+  });
+
+  it('已结束的任务不计入徽标', async () => {
+    /*
+     * 把已完成的算进来，徽标会一直挂着一个越来越大的数字然后被无视——
+     * 一个永远亮着的提示等于没有提示。
+     */
+    renderConsole({
+      jobs: [
+        job({ status: 'completed' }),
+        job({ job_id: 'j2', status: 'failed' }),
+        job({ job_id: 'j3', status: 'cancelled' }),
+      ],
+    });
+    const tab = await screen.findByRole('tab', { name: /后台任务/ });
+    await waitFor(() => { expect(mockedFetchJobs).toHaveBeenCalled(); });
+    expect(within(tab).queryByText(/^\d+$/)).toBeNull();
+  });
+
+  it('等你确认与已暂停都算未结束', async () => {
+    // 这两种最需要提醒：它们不会自己往下走，用户不看就一直卡着。
+    renderConsole({
+      jobs: [job({ status: 'awaiting_user' }), job({ job_id: 'j2', status: 'paused' })],
+    });
+    const tab = await screen.findByRole('tab', { name: /后台任务/ });
+    expect(await within(tab).findByText('2')).toBeTruthy();
+  });
+
+  it('徽标说清这个数是什么，避免与列表长度对不上被当成错', async () => {
+    /*
+     * 点进去看到的列表含已完成的任务，会比徽标长。徽标必须自带解释，
+     * 否则「徽标 1、列表 20」看起来像数据不一致。
+     */
+    renderConsole({ jobs: [job({ status: 'running' }), job({ job_id: 'j2', status: 'completed' })] });
+    const tab = await screen.findByRole('tab', { name: /后台任务/ });
+    const badge = await within(tab).findByText('1');
+    expect(badge.getAttribute('title')).toMatch(/还没结束/);
+  });
+
+  it('读不到任务时不显示徽标，也不显示 0', async () => {
+    /*
+     * 显示 0 是在断言「没有事」，而那可能是假的（只是读不到）。
+     * 真正的错误提示归「后台任务」页——那里有重试。
+     */
+    mockedFetchJobs.mockRejectedValue(new Error('HTTP 503'));
+    mockedUsage.mockResolvedValue(emptyUsage);
+    render(<ConsoleOverlay
+      entries={[]} operation={IDLE} onCancel={vi.fn()} onClear={vi.fn()} projectId="p1"
+    />);
+    const tab = await screen.findByRole('tab', { name: /后台任务/ });
+    await waitFor(() => { expect(mockedFetchJobs).toHaveBeenCalled(); });
+    expect(within(tab).queryByText('0')).toBeNull();
+    expect(within(tab).queryByText(/^\d+$/)).toBeNull();
+  });
+
+  it('错误徽标只数前端错误，与任务侧的错误不合成一个数', async () => {
+    /*
+     * 两者口径不同（前端日志 vs agent_runs），合起来用户点进「错误」页
+     * 会发现数量对不上。这条锁住既有的分开口径。
+     */
+    renderConsole({
+      entries: [
+        { id: 'e1', level: 'error', message: '前端错误', time: '10:00:00' },
+        { id: 'e2', level: 'info', message: '普通日志', time: '10:00:01' },
+      ],
+    });
+    const tab = await screen.findByRole('tab', { name: /错误/ });
+    expect(within(tab).getByText('1')).toBeTruthy();
+  });
+});
+
+/**
+ * 日志行末尾标记。
+ *
+ * 钉的是**语义**而不是符号长相：这一列表达结果，`info` 那一档还没有结果，
+ * 所以不能是绿勾。此前它是绿勾，于是「开始：保存草稿」看起来像「保存成功了」。
+ */
+describe('运行日志的结果标记', () => {
+  const IDLE = {
+    status: 'idle' as const, label: null, error: null, notice: null, cancellable: false,
+  };
+
+  function renderLog(
+    entries: { id: string; level: 'info' | 'warn' | 'error'; message: string; time: string }[],
+  ) {
+    mockedFetchJobs.mockResolvedValue(jobList([]));
+    mockedUsage.mockResolvedValue(emptyUsage);
+    return render(<ConsoleOverlay
+      entries={entries}
+      operation={IDLE}
+      onCancel={vi.fn()}
+      onClear={vi.fn()}
+      projectId="p1"
+    />);
+  }
+
+  it('info 是「进行中」的箭头，不是表示已完成的绿勾', () => {
+    const { container } = renderLog([
+      { id: 'e1', level: 'info', message: '开始：保存草稿', time: '10:00:00' },
+    ]);
+
+    const mark = container.querySelector('.log-row .log-info');
+    expect(mark).not.toBeNull();
+    expect(mark!.textContent).toBe('→');
+    expect(container.querySelector('.log-row .log-ok')).toBeNull();
+  });
+
+  it('警告与错误不同色——降级和中断必须能一眼分开', () => {
+    const { container } = renderLog([
+      { id: 'e1', level: 'warn', message: '已取消等待：生成正文', time: '10:00:00' },
+      { id: 'e2', level: 'error', message: '保存草稿 失败：连接被拒绝', time: '10:00:01' },
+    ]);
+
+    expect(container.querySelector('.log-warn')!.textContent).toBe('!');
+    expect(container.querySelector('.log-err')!.textContent).toBe('×');
+  });
+
+  it('符号本身不进可访问树，含义由文字承载', () => {
+    const { container } = renderLog([
+      { id: 'e1', level: 'error', message: '保存失败', time: '10:00:00' },
+    ]);
+
+    expect(container.querySelector('.log-err')!.getAttribute('aria-hidden')).toBe('true');
+    /*
+      读屏拿到的是「错误」这两个字，而不是一个念不出来的 ×。
+      按 `.sr-only` 取而不是按文字取：「错误」也是标签页的名字，
+      全局按文字会抓到两个。
+    */
+    const spoken = container.querySelector('.log-row .sr-only');
+    expect(spoken!.textContent).toBe('错误');
+  });
+
+  it('三列的顺序是时间 · 内容 · 标记', () => {
+    const { container } = renderLog([
+      { id: 'e1', level: 'info', message: '开始：读取章节', time: '10:00:00' },
+    ]);
+
+    const row = container.querySelector('.log-row')!;
+    const cells = [...row.querySelectorAll(':scope > span')];
+    expect(cells[0]!.textContent).toBe('10:00:00');
+    expect(cells[1]!.textContent).toBe('开始：读取章节');
+    /*
+      第三格必须是标记。顺序错了不会报错，只会让 panels.css 的
+      `43px minmax(0,1fr) 16px` 把正文压进 16px 那一列。
+    */
+    expect(cells[2]!.textContent).toBe('→');
   });
 });

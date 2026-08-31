@@ -56,14 +56,12 @@ export function TemplatePanel({ models, disabled, onApply }: Props) {
   const enabledCount = models.filter(model => model.enabled).length;
   const totals = preview === null ? null : summarize(preview);
 
-  return <section className="section-card" aria-labelledby="template-heading">
-    <div className="section-head">
-      <h3 id="template-heading">推荐配置模板</h3>
-      <p className="section-desc">
-        按你已配模型的上下文长度与价格给九个槽位各挑一个。挑出来的值全部来自你自己配的
-        Provider，不含任何预设的服务商或模型。生成后先看清单，确认了才写入。
-      </p>
-    </div>
+  return <section className="sec" aria-labelledby="template-heading">
+    <h3 className="sec-h" id="template-heading">推荐配置模板</h3>
+    <p className="sec-desc">
+      按你已配模型的上下文长度与价格给九个槽位各挑一个。挑出来的值全部来自你自己配的
+      Provider，不含任何预设的服务商或模型。生成后先看清单，确认了才写入。
+    </p>
 
     <div className="section-body">
       {enabledCount === 0
@@ -101,9 +99,15 @@ export function TemplatePanel({ models, disabled, onApply }: Props) {
               <TemplateTable items={preview} />
 
               <div className="actions">
+                {/*
+                  `.btn primary` 而不是 `.btn-primary`：两套按钮体系配色相同
+                  （`--purple-2` 就映射到 `--accent-fill`），差别只有高度——
+                  `.btn` 34px，而 `.btn-primary` 不带尺寸、走裸 `button` 的 26px。
+                  本组件与 ModelSection 同屏渲染在模型管理页，用另一套会矮一截。
+                */}
                 <button
                   type="button"
-                  className="btn-primary"
+                  className="btn primary"
                   disabled={disabled || applying || totals.fillable === 0}
                   title={totals.fillable === 0 ? '没有可写入的槽位' : undefined}
                   onClick={() => void (async () => {

@@ -71,7 +71,7 @@ class AgentNotRegisteredError(ModelResolutionError):
         self.agent_id = agent_id
         super().__init__(
             f"Agent {agent_id} 未在数据库中注册，无法解析模型。"
-            "合法的 agent_id 见规格第 27 章命名表（共 30 个）。"
+            "合法的 agent_id 见规格第 27 章命名表（共 31 个）。"
         )
 
 
@@ -263,7 +263,7 @@ class ModelResolver:
         ## 为什么需要这条路径
 
         `embedding` 槽位没有对应的 Agent：向量化是确定性任务，规格 7.5 明令
-        禁止把确定性任务做成 Agent，所以第 27 章的 30 个 Agent 里没有它。
+        禁止把确定性任务做成 Agent，所以第 27 章的 31 个 Agent 里没有它。
         用 `resolve()` 就得先编一个假 agent_id，那会让 `agents` 表里出现一行
         不是 Agent 的记录，也会让 `agent_runs` 的审计口径变脏。
 

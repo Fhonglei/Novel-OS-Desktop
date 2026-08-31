@@ -61,7 +61,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -670,14 +670,7 @@ class LiteLLMProvider(ModelProvider):
                 request_url=url,
             )
 
-        usage_obj = getattr(response, "usage", None)
-        details = getattr(usage_obj, "prompt_tokens_details", None)
-        cached = getattr(details, "cached_tokens", 0) if details is not None else 0
-        usage = TokenUsage(
-            input_tokens=int(getattr(usage_obj, "prompt_tokens", 0) or 0),
-            output_tokens=int(getattr(usage_obj, "completion_tokens", 0) or 0),
-            cached_tokens=int(cached or 0),
-        )
+        usage = _usage_from(getattr(response, "usage", None))
 
         return CompletionResponse(
             text=text,
@@ -694,7 +687,11 @@ class LiteLLMProvider(ModelProvider):
             },
         )
 
-    async def stream_complete(self, request: CompletionRequest) -> AsyncIterator[str]:
+    async def stream_complete(
+        self,
+        request: CompletionRequest,
+        usage_sink: Callable[[TokenUsage], None] | None = None,
+    ) -> AsyncIterator[str]:
         import litellm
 
         url = self.request_url
@@ -709,6 +706,12 @@ class LiteLLMProvider(ModelProvider):
                 delta = _chunk_text(chunk)
                 if delta:
                     yield delta
+                #: usage 只在最后一个 chunk 上，且那个 chunk 通常没有文本。
+                #: 原先这里只取文本、把它整个丢掉，于是流式调用往
+                #: `agent_runs` 写的 tokens 恒为 0 —— 用得越多账面越便宜。
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None and usage_sink is not None:
+                    usage_sink(_usage_from(chunk_usage))
         except ProviderError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -799,6 +802,25 @@ def _strip_provider_prefix(model: str) -> str:
         if model.startswith(prefix):
             return model[len(prefix):]
     return model
+
+
+def _usage_from(usage_obj: Any) -> TokenUsage:
+    """把上游的 usage 对象读成 `TokenUsage`。
+
+    流式与非流式共用：两条路的 usage 字段名一致，差别只在它出现在哪个
+    响应对象上（非流式在响应体里，流式在最后一个 chunk 里）。抄两份的后果是
+    只改一份 —— 而两条路的成本统计进的是同一张 `agent_runs`。
+
+    读不到就是 0：这里不猜。缺 usage 的成本统计会偏低，但编一个数字会让
+    偏差无从发现。
+    """
+    details = getattr(usage_obj, "prompt_tokens_details", None)
+    cached = getattr(details, "cached_tokens", 0) if details is not None else 0
+    return TokenUsage(
+        input_tokens=int(getattr(usage_obj, "prompt_tokens", 0) or 0),
+        output_tokens=int(getattr(usage_obj, "completion_tokens", 0) or 0),
+        cached_tokens=int(cached or 0),
+    )
 
 
 def _chunk_text(chunk: Any) -> str | None:

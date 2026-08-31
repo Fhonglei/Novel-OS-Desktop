@@ -17,6 +17,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 
+import { StateBlock } from '@/components/StateBlock';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import type { NovelTreeController } from '@/hooks/useNovelTree';
 import { recycleChapter } from '@/services/novelClient';
@@ -237,16 +238,24 @@ export function VolumeTree({
     </div>
 
     <div className="tree-scroll">
-      {novelTree.tree.length === 0 && composing === null && <div className="empty-state">
-        <strong>还没有卷</strong>
-        <p>一卷装若干章。建一卷之后就能往里加章节。</p>
-        <div className="empty-actions">
-          <button
-            type="button"
-            onClick={() => { setComposing({ kind: 'volume' }); setDraftTitle(''); }}
-          >新建卷</button>
-        </div>
-      </div>}
+      {/*
+        改造前这里是旧的三段式 `.empty-state`；它是全项目最后一个还留在旧件上的
+        空态（bits.css 里那句「改造完成后再统一清理」指的就是它）。
+        换成 StateBlock 的 mini 尺寸——设计稿 `.state-mini` 正是为「坞与卡片内部」
+        这种窄位置准备的，而左栏树就是这种位置。
+      */}
+      {novelTree.tree.length === 0 && composing === null && <StateBlock
+        action={<button
+          className="btn primary small"
+          type="button"
+          onClick={() => { setComposing({ kind: 'volume' }); setDraftTitle(''); }}
+        >新建卷</button>}
+        description="一卷装若干章。"
+        nextStep="建一卷之后就能往里加章节。"
+        size="mini"
+        title="还没有卷"
+        type="empty"
+      />}
 
       <ul>
         {novelTree.tree.map(entry => {
@@ -395,7 +404,7 @@ export function VolumeTree({
         {recycleError}
         <button
           type="button"
-          className="btn-sm"
+          className="btn small"
           onClick={() => setRecycleError(null)}
         >知道了</button>
       </p>}

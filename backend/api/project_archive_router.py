@@ -1,10 +1,23 @@
-"""Phase 11 项目归档与还原点 API。"""
+"""Phase 11 项目归档与还原点 API。
+
+## 导出件怎么到用户手里
+
+`POST /projects/{id}/export` 把 ZIP 写进 `exports_dir` 并返回它的绝对路径。
+桌面模式下这就够了——用户去资源管理器打开那个路径即可。
+
+浏览器模式下路径点不开，所以另有 `GET /exports/{archive_id}/download`
+把同一个文件带 `Content-Disposition` 端出去。它**按 archive_id 反查文件名**，
+不接收任何来自客户端的路径：拼接客户端给的字符串去读盘，就是在这台
+放着全部书稿与加密密钥的机器上开一个任意文件读取口子。
+"""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from database.connection import Database
@@ -47,6 +60,70 @@ def _archive_path(raw: str, paths: RuntimePaths) -> Path:
     return path
 
 
+#: `archive_id` 是 `new_id()` 的产物：uuid4 的 32 位十六进制串，无连字符。
+#: 下载路由只接受这个形状，别的一概拒绝。
+#:
+#: 为什么要在拼路径**之前**先卡格式：`archive_id` 会被拼进 glob 模式。
+#: 不卡的话，`..`、`/`、`*`、`?` 都能进去，glob 就成了一个可以往上翻目录、
+#: 或者用通配符去枚举 `exports_dir` 之外文件的工具。先用白名单字符集判掉，
+#: 后面那层 `relative_to` 就只是第二道保险，而不是唯一一道。
+_ARCHIVE_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
+
+
+def _exported_archive(archive_id: str, paths: RuntimePaths) -> Path:
+    """按 archive_id 在导出目录里反查那个 ZIP。
+
+    **刻意不接收客户端给的路径。** 导入接口收路径是因为用户要指定一个自己
+    放好的文件，那里靠 `_archive_path()` 的 `relative_to` 兜住；下载接口没有
+    这个需要——要下的文件是本应用刚写出来的，用 id 反查就够。少一个能从
+    外部注入的路径入参，就少一类路径穿越的可能。
+
+    文件名形如 `<项目名>-<archive_id[:8]>.novel-os-export.zip`
+    （见 `ProjectArchiveService.export_project`），项目名部分不可预测，
+    所以按后 8 位前缀 glob，而不是直接拼出完整文件名。
+    """
+    if _ARCHIVE_ID_RE.match(archive_id) is None:
+        raise HTTPException(400, detail={
+            "error": "invalid_archive_id",
+            "message": "导出编号格式不对。它应当是导出成功时返回的那一串 32 位十六进制编号。",
+        })
+
+    exports = paths.exports_dir.resolve()
+    matches = sorted(exports.glob(f"*-{archive_id[:8]}.novel-os-export.zip"))
+
+    if not matches:
+        raise HTTPException(404, detail={
+            "error": "archive_not_found",
+            "message": (
+                "找不到这个导出件。它可能已经被手动删除或移走了——"
+                "导出目录在本机上是可以随意整理的。重新导出一次即可。"
+            ),
+        })
+    if len(matches) > 1:
+        # 8 位前缀理论上会撞（16^8 ≈ 43 亿里的生日问题）。撞了就报错而不是
+        # 挑一个：挑错了用户拿到的是**另一个项目**的全部数据，而文件名看起来
+        # 又像是对的，几乎不可能被发现。
+        raise HTTPException(409, detail={
+            "error": "ambiguous_archive_id",
+            "message": (
+                "导出目录里有多个文件匹配这个编号，无法确定要下载哪一个。"
+                "请直接到导出目录按文件名取，或删掉多余的旧导出件后重新导出。"
+            ),
+        })
+
+    resolved = matches[0].resolve()
+    # 第二道保险：glob 的结果理论上不会跑出 exports 之外，但符号链接会。
+    # 有人在导出目录里放一个指向别处的链接，glob 照样会匹配到它。
+    try:
+        resolved.relative_to(exports)
+    except ValueError as exc:
+        raise HTTPException(400, detail={
+            "error": "invalid_archive_path",
+            "message": "这个导出件指向了导出目录之外的位置，出于安全考虑不予下载。",
+        }) from exc
+    return resolved
+
+
 def build_project_archive_router() -> APIRouter:
     router = APIRouter(prefix="/api", tags=["project-archive"])
 
@@ -57,6 +134,38 @@ def build_project_archive_router() -> APIRouter:
             return service.export_project(project_id, _paths(request).exports_dir).model_dump()
         except ArchiveValidationError as exc:
             raise HTTPException(404, detail={"error": "export_failed", "message": str(exc)}) from exc
+
+    @router.get("/exports/{archive_id}/download")
+    def download_export(request: Request, archive_id: str) -> FileResponse:
+        """把导出件作为文件下载下来。
+
+        ## 为什么需要它
+
+        导出接口只返回一个磁盘路径。桌面模式下够用（去资源管理器打开），
+        浏览器模式下点不开——页面拿到一个 `D:\\...` 字符串，用户还得自己
+        去开文件管理器找。这个路由让「导出」在浏览器里真的一步到位。
+
+        ## GET 而不是 POST
+
+        纯读取、无副作用、可重复。这也让前端能直接用 `<a href>` 或
+        `window.open` 拿文件，不必先 fetch 成 blob 再造一个临时 URL。
+
+        ## 令牌怎么带
+
+        它和其他路由一样过 `LaunchTokenMiddleware`（`PUBLIC_PATHS` 是空集，
+        不为下载破例）。所以前端不能用裸 `<a href>`——那样浏览器不会带自定义
+        请求头，会吃 401。前端走 fetch 带头拿 blob，见 `archiveClient.ts`。
+        """
+        path = _exported_archive(archive_id, _paths(request))
+        return FileResponse(
+            path,
+            # ZIP 的标准类型。写 application/octet-stream 也能下载，但那样
+            # 浏览器与解压工具都少一条类型线索。
+            media_type="application/zip",
+            # filename 让 Starlette 生成 `Content-Disposition: attachment`，
+            # 浏览器于是下载而不是尝试在标签页里渲染。
+            filename=path.name,
+        )
 
     @router.post("/projects/import/inspect")
     def inspect_project_archive(request: Request, payload: ImportArchiveRequest) -> dict:

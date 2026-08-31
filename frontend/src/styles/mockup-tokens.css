@@ -53,3 +53,317 @@
   --ui: var(--ui-font);
   --serif: var(--prose-serif);
 }
+
+/*
+ * 设计稿的环境文字色，补回来。
+ *
+ * 搬运 mockup.css 时刻意丢掉了设计稿的 html/body 复位（见那个文件头的第 2
+ * 条），其中一条是 `body{color:var(--text)}`——亮色。本项目 base.css 写的是
+ * `body{color:var(--ink-2)}`，灰一档。
+ *
+ * 后果：mockup.css 里凡是**自己不设 color、靠继承**的类，在这个项目里全部暗
+ * 一档。`.sec-h` 就是其中一个（设计稿里它只有 font-size/font-weight），
+ * 41 处分节标题——归档、控制台错误页、用量、上下文报告……都比设计稿灰。
+ *
+ * 实测（真浏览器 getComputedStyle）：`<div class="sec-h">` 拿到
+ * rgb(156,163,175) = --ink-2，而设计稿里是 --ink-1。
+ *
+ * 这类缺陷三层测试全看不见：typecheck 管不到字符串类名，样式覆盖守卫只回答
+ * 「类名有没有定义」，jsdom 不算继承。所以补在这里，而不是等着一屏一屏地
+ * 手动加 color——那又是「照着做了但不像」的老路。
+ *
+ * 写在 `.mk` 上而不是 body 上：body 归本项目其余未迁移的屏管，改它会一次性
+ * 动到所有页面。`color` 能穿过 `display:contents` 继承（已实测），
+ * 所以 `MkScope` 那层包裹照样把这个环境色带给子树。
+ */
+.mk { color: var(--text); }
+
+/*
+ * 带底部操作栏的覆盖层：让 `.ov-f` 真的贴在底部。
+ *
+ * 设计稿里 `.ov-f` 是 `.screen` 的直接子元素，`.screen` 自己是 column flex，
+ * 所以 `.ov-f{flex:none}` 就够了。本项目的覆盖层外壳是
+ * `.overlay-body`（`flex:1;overflow-y:auto`），组件挂在它里面——没有那层
+ * column flex，`.ov-f` 只是跟在内容后面，内容一长就被推到滚动区外面去了。
+ *
+ * 实测（冷启动向导，真浏览器）：内容到 y≈390 就结束，底部 600px 是空的，
+ * 而「下一步」「取消」两个按钮在可见区域里根本找不到。
+ *
+ * 所以给需要底栏的屏一个显式的列容器。加在 `.mk-footed` 上而不是改
+ * `.overlay-body`：不是每个覆盖层都有底栏，改外壳会一次性动到十几屏。
+ */
+.mk-footed {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  /*
+   * 高度要把抵掉的那两条内边距**加回来**，否则底栏离底边还差 24px。
+   * `height:100%` 量的是 `.overlay-body` 的内容盒（已经减掉上下各 12px），
+   * 负边距只是把元素往外挪，不会让它变高——两件事都要做。
+   * 与下面的 margin 共用 `--s3`，所以外壳改内边距时两边一起跟着变。
+   */
+  height: calc(100% + var(--s3) * 2);
+  /*
+   * 抵掉 `.overlay-body` 的 12px 内边距，让内容贴到覆盖层边缘。
+   *
+   * 设计稿这几屏的 `.ov-b` 没有内边距：左边那条 216px 的步骤栏（自带底色与
+   * 右边框）是**填满**左侧整列的，上到标题行、下到底栏。留着那 12px，它会变成
+   * 一块四周浮着缝的面板——同一个组件，看起来就是「照着做了但不像」。
+   *
+   * 负边距在这里是安全的：`.overlay-panel` 是 `border-radius:0` 且
+   * `overflow:hidden`（overlay.css:29-39），溢出的那 12px 被外壳裁掉，
+   * 不会漏出圆角外面，也不会撑出横向滚动条。
+   */
+  margin: calc(var(--s3) * -1);
+}
+
+/*
+ * 底栏之上那块内容区自己滚。
+ *
+ * `.wiz` 在设计稿里是 `height:100%`——在 column flex 里那等于「和父容器一样
+ * 高」，加上底栏就溢出了。这里换成 flex:1：内容区吃掉剩余高度，底栏拿它
+ * 自己那点。
+ */
+.mk-footed > .wiz {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+
+/*
+ * ── 模型路由表（`BindingMatrix`）需要的几个补丁 ───────────────────────
+ *
+ * 都是设计稿里**静态 HTML 不需要、真交互才需要**的东西。加在这里而不是
+ * mockup.css：那份是逐字移植的稿，往里塞项目自己的规则，下一次对稿就分不清
+ * 哪条是稿的、哪条是我们加的。
+ */
+
+/*
+ * 展开钮。稿里 `.rrow.slot` 整行是 `<button>`，`.chev` 只是行内一个字符
+ * （mockup.css:443 只给了颜色和字号）。这里行内有 `<select>`，button 套
+ * 表单控件会被解析器拆散，所以钮缩小到第一格——那一格稿里就是 18px 宽。
+ */
+.mk .rrow .chev {
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  border-radius: 4px;
+  /* 命中区域比 8px 的字符大一圈：18×18 已经是能稳定点到的最小尺寸。 */
+  cursor: pointer;
+}
+.mk .rrow .chev:hover { background: var(--surface-3); color: var(--muted); }
+
+/*
+ * 未绑定的必需槽位整行染红底。
+ *
+ * 状态列已经写了「功能已停用」，但九行里只有一两行是坏的时候，
+ * 一行整体的底色比末列一个词先被看见——这一屏的用途就是「找出还缺哪个」。
+ */
+.mk .rrow.slot.is-unbound { background: rgba(238, 124, 136, .06); }
+
+/*
+ * 跨整行的两种附加行：可选槽位的降级说明、Agent 的报错。
+ *
+ * 它们不是表格的一列，是「上一行的补充」，所以取消栅格、按普通块排。
+ * 不这么写的话它们会继承 `.rrow` 的 grid，一句话被切进第一列的宽度里。
+ */
+.mk .rrow.slot-note-row,
+.mk .rrow.agent-error-row {
+  display: block;
+  padding-top: 0;
+}
+.mk .rrow.agent-error-row { padding-left: 32px; background: var(--surface-2); }
+
+/*
+ * 没有任何槽位绑它时的那一档。
+ *
+ * 稿里这一档是行内写的 `style="color:var(--faint)"`（「未绑定任何槽位」），
+ * 不是一个类。这里给它一个类而不是照抄行内样式：同一句话在三处卡片里出现，
+ * 行内写法要抄三遍。
+ */
+.mk .mbound.is-idle { color: var(--faint); }
+
+/*
+ * `.src-pill` 的第四个变体：解析不出模型。
+ *
+ * 稿只有 slot / agent / run 三个（mockup.css:457-459）——它画的是三级解析
+ * **成功**的三种来源，没画第四种「都没有」。而那一种恰恰是必须最显眼的：
+ * 规格 3.2 要求阻断且不回退内置模型。红色照 `.dot.err` 那条的 rgba 取，
+ * 不新造颜色。
+ */
+.mk .src-pill.blocked {
+  background: rgba(238, 124, 136, .13);
+  color: var(--red);
+  font-weight: 600;
+}
+
+/*
+ * 「当前操作对象」那一行（API 管理）。
+ *
+ * 稿没有选中行这一档——它那张 Provider 表是只读展示，没有「选中谁」这回事，
+ * 而这里选中的 Provider 决定了下面模型管理那一整页在操作谁，是必须一眼看到的。
+ *
+ * 不用 `border-color`：`.rrow` 只有一条 `border-bottom`，改颜色几乎看不见。
+ * 用左侧 inset 竖条 + 淡紫底，取的是 `.mcard.on` 那条已有的紫（mockup.css:422），
+ * 不新造颜色。inset 而不是真 border：真 border 会把这一行的六列整体推移 2px，
+ * 与上下行错开。
+ */
+.mk .rtbl .rrow.is-selected {
+  background: var(--purple-soft);
+  box-shadow: inset 2px 0 0 var(--purple);
+}
+
+/*
+ * 停用的模型卡。
+ *
+ * 稿没有这一档（它三张卡都是启用的），但停用是本项目真实存在的状态，
+ * 而且**换类名的时候这个视觉信号被弄丢了**：原来是 `.model-row.is-off`
+ * 带 `opacity:.6`，改用稿的 `.mcard` 之后那条规则成了死规则，
+ * 停用卡与启用卡看起来只差一条紫边框（`.mcard.on` 给的），
+ * 而那条边框在扫一眼时读作「这张被选中了」，不是「这张停用了」。
+ *
+ * 不整卡压 opacity 到很低：卡上「谁在用它」那一行仍然要读得清——
+ * 停用一个还绑着槽位的模型，那些槽位就地阻断，这正是要看的信息。
+ */
+.mk .mcard.is-off {
+  opacity: .62;
+}
+
+/*
+ * 卡上就地显示的单模型测试结论。
+ *
+ * 稿把测试结果放在卡顶那个 `.st` 里（「13:45 正常」），本项目做不到那样：
+ * `ModelConfig` 上没有「上次测试时间/结果」这两个字段，后端不存。
+ * 编一个时间戳出来是最坏的做法——它看起来像历史记录，其实只是这一次的结果。
+ * 所以卡顶仍然显示启用/停用（那个有真数据），测试结论单独一行，
+ * 只在这一次真测过之后出现。
+ */
+.mk .mcard-test {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 7px;
+  padding: 6px 7px;
+  border-radius: 6px;
+  font-size: 10px;
+  background: var(--surface-2);
+  /* 左侧竖条给颜色，不给整块上色：整块染红会把这张卡在一屏里喊得比它重要。 */
+  border-left: 2px solid var(--line);
+}
+
+.mk .mcard-test.is-ok { border-left-color: var(--green); }
+.mk .mcard-test.is-bad { border-left-color: var(--red); }
+
+.mk .mcard-test b {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.mk .mcard-test.is-ok b { color: var(--green); }
+.mk .mcard-test.is-bad b { color: var(--red); }
+
+/*
+ * 失败原因要能完整读到：一串没有空格的 URL（最高频的那个是 /v1/v1）
+ * 在这个窄格子里不换行就会被切掉，而它就是唯一的线索。
+ */
+.mk .mcard-test .why {
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.mk .mcard-test .slug {
+  margin-left: auto;
+  color: var(--faint);
+  font-family: var(--mono);
+}
+
+/*
+ * 添加/编辑模型表单里的能力开关组。
+ *
+ * `fieldset` 而不是几个平铺的 label：这三个开关是一组同类判断（「这个模型能做
+ * 什么」），legend 那句提醒（勾错会在生成时才报错）必须管到整组，
+ * 而不是重复三遍。
+ */
+/*
+ * 三项横排（宽度不够时自动换行），不再竖排。
+ *
+ * 竖排时这一组要占掉 130px 高：三行勾选各自带一行说明，而这三个勾多数时候
+ * 照着服务商文档一次勾完就不再动。它把下面的「先验证 / 添加模型配置」顶到了
+ * 首屏之外——那两个才是这一段的出口。
+ *
+ * `flex:1 1 230px`（见 .cap-line）让每项在放得下时并排、放不下时自己换行，
+ * 不用写断点。230px 是「结构化输出（JSON）」那行说明不至于碎成三行的下限。
+ */
+.mk .cap-set {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.mk .cap-set legend {
+  padding: 0 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* `align-items:flex-start` 而不是 center：说明文字换行后勾选框要与第一行齐。 */
+.mk .cap-line {
+  display: flex;
+  align-items: flex-start;
+  /* 放得下就与同组并排，放不下自己换行。min-width:0 让长说明能收缩而不撑破。 */
+  flex: 1 1 230px;
+  min-width: 0;
+  gap: 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.mk .cap-line input[type="checkbox"] {
+  margin-top: 1px;
+  flex: none;
+}
+
+.mk .cap-line > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mk .cap-line .hint {
+  margin: 0;
+  color: var(--faint);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.mk .cap-line .cap-num {
+  width: 110px;
+  margin-left: auto;
+}
+
+/*
+ * 「导入后自动执行」那行小标题。
+ *
+ * 稿把这几个值写成内联样式（4228：`color:var(--faint);font-size:10px;
+ * letter-spacing:.09em;text-transform:uppercase`）。搬到这里而不是照抄内联，
+ * 是因为同样的小标题会在别处再出现，内联样式复制第二遍就会开始不一致。
+ */
+.mk .kb-pipe-h {
+  margin: 0 0 9px;
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  /* 中文不受 uppercase 影响，这条是给里面可能出现的英文缩写（TXT/MD）用的。 */
+  text-transform: uppercase;
+}
+

@@ -15,6 +15,8 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ModelSettingsPanel } from '@/features/settings/ModelSettingsPanel';
+// 槽位的中文标签从这一份取，不在测试里抄一遍：抄了就会各自漂。
+import { SLOT_LABELS } from '@/features/settings/slots';
 import type {
   AgentModelStatus, CapabilitySlot, DiscoveredModel, ModelConfig,
   ProviderView, ReadinessReport,
@@ -151,10 +153,18 @@ function renderPanel(consented = false, overrides: {
   readinessLoading?: boolean;
   readinessError?: string | null;
   readiness?: ReadinessReport | null;
+  /** 红线管理页要项目 id；默认空串＝没选项目，其余页面不受影响。 */
+  projectId?: string;
+  onOpenBibleRedlines?: () => void;
 } = {}) {
+  /*
+    没有 open / onClose 两个 prop：外壳（含关闭键）由 OverlayHost 出，
+    这个组件在场就等于它可见。所以这里直接渲染它本身，
+    覆盖层外壳的行为归 OverlayHost.test.tsx 管。
+  */
   return render(<ModelSettingsPanel
-    open
-    onClose={vi.fn()}
+    projectId={overrides.projectId ?? ''}
+    onOpenBibleRedlines={overrides.onOpenBibleRedlines ?? vi.fn()}
     readiness={overrides.readiness === undefined ? readiness : overrides.readiness}
     readinessLoading={overrides.readinessLoading ?? false}
     readinessError={overrides.readinessError ?? null}
@@ -174,13 +184,38 @@ function renderPanel(consented = false, overrides: {
  * 不触发 onChange，测试会以「没调接口」的形式失败，很容易误判成产品缺陷。
  * 所以凡是需要已加载 Provider 的用例，先等这一句。
  */
-async function ready(name = '测试 Provider') {
-  await screen.findByText(name);
+async function ready() {
+  /*
+   * 等的是「输入框不再是 disabled」，而不是「屏幕上出现了 Provider 的名字」。
+   *
+   * 原来这里等的是名字。那能用，是因为左栏当时列着所有 Provider，
+   * 于是名字在任何一页都在屏上。左栏按设计稿收回成八项纯导航后，
+   * 名字只出现在「API 管理」页，而这几个用例都停在默认的「模型管理」页——
+   * 于是它们全部超时失败，看起来像产品缺陷。
+   *
+   * 换成直接等这个 helper 本来就要保证的那件事：Provider 落地、
+   * 表单可用。这也不再依赖任何一处文案。
+   */
+  const input = await screen.findByLabelText('手动填写 wire model ID') as HTMLInputElement;
+  await waitFor(() => {
+    if (input.disabled) throw new Error('Provider 还没落地，输入框仍是 disabled。');
+  });
 }
 
-/** 「该 Provider 下的模型」区域，用来避开 Provider 卡上的同名按钮。 */
+/**
+ * 「聊天模型」区域，用来避开 Provider 卡上的同名按钮。
+ *
+ * 区域名从「该 Provider 下的模型」改成「聊天模型」：这一页的卡不再按当前
+ * Provider 过滤（稿上三张卡分属三个 Provider），而聊天模型与嵌入模型现在是
+ * 两个区域——按旧名取会一个都取不到。
+ */
 function modelsSection(): HTMLElement {
-  return screen.getByRole('region', { name: '该 Provider 下的模型' });
+  return screen.getByRole('region', { name: '聊天模型' });
+}
+
+/** 「嵌入模型」区域。向量模型的卡在这里，不在聊天模型那一组。 */
+function embeddingSection(): HTMLElement {
+  return screen.getByRole('region', { name: '嵌入模型' });
 }
 
 /**
@@ -221,8 +256,15 @@ describe('密钥纪律', () => {
     baseline({ providers: [providerStub({ last_test_success: true })] });
     renderPanel();
     await goToPage('API 管理');
-    expect(await screen.findByText(/尾四位 7890/)).toBeTruthy();
+    /*
+      Key 那一格现在是设计稿的掩码写法 `••••7890`（稿 2436），
+      不再是「尾四位 7890」。守的是同一件事：只有尾四位能出现。
+      下一行才是这个用例的红线——明文一个字符都不能进 DOM。
+    */
+    expect(await screen.findByText(/••••7890/)).toBeTruthy();
     expect(screen.queryByText(secret)).toBeNull();
+    // 掩码不能是「假掩码」：整串明文里若含尾四位以外的部分，上一条也会误过。
+    expect(document.body.textContent).not.toContain(secret);
     // 打开面板不应自动发起连接测试：那会在用户没同意前就往上游发请求。
     expect(client.testProvider).not.toHaveBeenCalled();
   });
@@ -366,9 +408,17 @@ describe('模型发现流程', () => {
     expect(screen.queryByText('upstream-model-a')).toBeNull();
     expect(screen.getByText('upstream-model-b')).toBeTruthy();
 
-    // 选中后要把这一串明确显示成会进请求体的值。
+    /*
+     * 选中后要把这一串明确显示成会进请求体的值。
+     *
+     * ID 与「原样进请求体」那句必须在**同一块**里：拆开的话那句话读起来像
+     * 一条与当前选择无关的通用说明，而它要说的恰恰是「你刚点的这一串」。
+     * 这一串错一个字符上游就 503，是整段表单里唯一错了后面全白填的字段。
+     */
     fireEvent.click(screen.getByRole('button', { name: /upstream-model-b/ }));
-    expect(screen.getByText(/这一串会原样进请求体的 model 字段/)).toBeTruthy();
+    const chosen = screen.getByRole('status', { name: '已选 wire model ID' });
+    expect(chosen.textContent).toContain('upstream-model-b');
+    expect(chosen.textContent).toContain('原样进请求体的 model 字段');
   });
 
   it('选中列表里的模型后提交，wire_model_id 用真实 ID 且来源标记为列表选取', async () => {
@@ -452,10 +502,28 @@ describe('模型发现流程', () => {
     baseline();
     renderPanel();
     expect(await screen.findByText('请先在上一步选择一个 Provider。')).toBeTruthy();
-    expect(screen.getByText('请先在左栏供应商列表里选中一个 Provider。')).toBeTruthy();
+    /*
+     * 两处提示的措辞都跟着改了：以前写「请先在左栏供应商列表里选中一个」，
+     * 而左栏已经没有供应商列表了——照着一条不存在的路径指路比不指路更糟。
+     * 模型页指向「API 管理」，连接测试段指向同页上方的列表。
+     */
+    /*
+     * 这一档现在是稿 2189-2201 的首次启动态（`StateBlock type="first"`），
+     * 不再是一行 `.empty`。措辞跟着换，被守的东西没变：不能显示成空列表，
+     * 要说清模型从哪儿来、下一步做什么。
+     *
+     * 顺带守住 Key 的存放方式那一句——这是用户第一次被要求交出 API Key 的
+     * 时刻，也是他唯一会认真读它的时刻。
+     */
+    expect(screen.getByText('还没有添加模型')).toBeTruthy();
+    expect(screen.getByText(/系统不预置任何模型，也不内置默认/)).toBeTruthy();
+    expect(screen.getByText(/Key 经 DPAPI 加密存本地，不入库、不进日志、不回传前端/)).toBeTruthy();
+    /* 没有 Provider 时不给「添加第一个模型」——点了滚下去也是一片禁用表单。 */
+    expect(screen.queryByRole('button', { name: '添加第一个模型' })).toBeNull();
+    expect(screen.getByRole('button', { name: '先加 Provider' })).toBeTruthy();
 
     await goToPage('API 管理');
-    expect(screen.getByText('请先在左栏供应商列表里选中一个 Provider。')).toBeTruthy();
+    expect(screen.getByText('请先在上面的 Provider 列表里选中一个。')).toBeTruthy();
   });
 });
 
@@ -495,8 +563,14 @@ describe('一个 Key 下多个模型', () => {
     renderPanel();
     await ready();
 
-    // 只点模型行上的删除，不要碰 Provider 卡上的同名按钮。
-    fireEvent.click(within(modelsSection()).getByRole('button', { name: '删除' }));
+    /*
+      只点模型卡上的删除，不要碰 Provider 表上的同名按钮。
+
+      按名字取而不是按 `.icon-btn` 的位置取：卡上那一行换成设计稿的三个纯图标钮
+      （测试 / 编辑 / 删除）之后，按位置取会在下次调整顺序时静默点到「编辑」上，
+      而这条测试仍然通过——它断言的是「没发 DELETE」，编辑也不发 DELETE。
+    */
+    fireEvent.click(within(modelsSection()).getByRole('button', { name: /^删除模型 / }));
     await waitFor(() => expect(client.deleteModel).toHaveBeenCalledWith('m1'));
     expect(confirmSpy.mock.calls[0]![0]).toContain('绑定过它的槽位会变成未绑定');
     confirmSpy.mockRestore();
@@ -507,9 +581,72 @@ describe('一个 Key 下多个模型', () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
     renderPanel();
     await ready();
-    fireEvent.click(within(modelsSection()).getByRole('button', { name: '删除' }));
+    fireEvent.click(within(modelsSection()).getByRole('button', { name: /^删除模型 / }));
     expect(client.deleteModel).not.toHaveBeenCalled();
     confirmSpy.mockRestore();
+  });
+
+  /*
+    卡上那三个纯图标钮必须各自有可访问名。
+
+    这一条守的不是「有三个按钮」，而是**分得清是哪三个**：图标钮没有可见文字，
+    可访问名是唯一的区分方式。少一个 `aria-label`，读屏会把这一排读成
+    三个「按钮」，而其中一个是删除。
+  */
+  it('模型卡上的三个图标按钮各自带可访问名', async () => {
+    baseline({ providers: [providerStub()], models: [modelStub()] });
+    renderPanel();
+    await ready();
+    const section = within(modelsSection());
+    expect(section.getByRole('button', { name: '测试模型 real-wire-id 的连接' })).toBeTruthy();
+    expect(section.getByRole('button', { name: '编辑模型 real-wire-id' })).toBeTruthy();
+    expect(section.getByRole('button', { name: '删除模型 real-wire-id' })).toBeTruthy();
+  });
+
+  /*
+    ⚙ 要真的把这一条读回表单，而且 wire ID 不能变成可改的输入。
+
+    改 wire ID 等于让已绑定它的槽位在下一次调用时静默指向另一个模型，
+    这一屏上没有任何地方会提示那件事发生了。
+  */
+  it('点编辑把配置读回表单，wire ID 只读', async () => {
+    baseline({ providers: [providerStub()], models: [modelStub()] });
+    renderPanel();
+    await ready();
+    fireEvent.click(within(modelsSection()).getByRole('button', { name: '编辑模型 real-wire-id' }));
+
+    expect(await screen.findByText('编辑模型配置')).toBeTruthy();
+    expect(screen.getByText('wire model ID（不可改）')).toBeTruthy();
+    // 编辑态下没有可输入的 wire ID 字段。
+    expect(screen.queryByLabelText('手动填写 wire model ID')).toBeNull();
+    expect(screen.getByRole('button', { name: '保存修改' })).toBeTruthy();
+  });
+
+  /*
+    能力那三个开关必须存在，而且保存时真的发出去。
+
+    它们在 state 里、在请求体里躺了很久，但界面上**一个输入都没有**——
+    于是每条配置都是三个 false，卡上两行永远显示「不支持」，
+    而解析器在需要 JSON 的槽位上对每个模型都挂一条兼容性警告，
+    用户没有任何办法把它标成支持。
+  */
+  it('能力开关能勾上并随 PATCH 发出', async () => {
+    baseline({
+      providers: [providerStub()],
+      models: [modelStub({ supports_structured: false })],
+    });
+    client.updateModel.mockResolvedValue(modelStub({ supports_structured: true }));
+    renderPanel();
+    await ready();
+    fireEvent.click(within(modelsSection()).getByRole('button', { name: '编辑模型 real-wire-id' }));
+
+    fireEvent.click(await screen.findByRole('checkbox', { name: /结构化输出/ }));
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
+
+    await waitFor(() => expect(client.updateModel).toHaveBeenCalledWith(
+      'm1',
+      expect.objectContaining({ supports_structured: true }),
+    ));
   });
 });
 
@@ -660,25 +797,50 @@ describe('槽位与 Agent 绑定矩阵', () => {
     baseline();
     renderPanel();
     await goToPage('模型路由');
-    const matrix = within(await screen.findByRole('region', { name: '能力槽位与 Agent 绑定' }));
-    // 九个，不是别的数。
-    expect(matrix.getAllByText(/^[一-龥A-Za-z ]+$/, { selector: '.slot-name' })).toHaveLength(9);
+    const region = await screen.findByRole('region', { name: '能力槽位与 Agent 绑定' });
+    const matrix = within(region);
+    /*
+      九个，不是别的数。按 `.rrow.slot` 数行而不是按 `.slot-name` 数文本：
+      新表是设计稿的 `.rtbl` 栅格，槽位名在 `<b>` 里，`.slot-name` 那个类
+      已经不存在了。数行还更贴题——要守的是「九个槽位都列出来」。
+
+      要排掉 `.head`：表头行也带 `.slot`，那是它与数据行共用同一套
+      七列模板的方式（不共用就会错开），不排掉会数出十个。
+    */
+    expect(region.querySelectorAll('.rrow.slot:not(.head)').length).toBe(9);
     for (const slot of [
       'conversation_reasoning', 'setting_structuring', 'creative_longform',
       'planning_reasoning', 'review_reasoning', 'extraction_structured',
       'continuity_check', 'ai_style_detection', 'embedding',
-    ]) {
-      expect(screen.getByLabelText(`${slot} 模型`)).toBeTruthy();
+    ] as const) {
+      // 下拉的可访问名现在用中文标签（稿里行首显示的就是它），槽位原名在 `.slug` 里。
+      expect(screen.getByLabelText(`${SLOT_LABELS[slot]} 模型`)).toBeTruthy();
+      expect(matrix.getByText(slot, { selector: '.slug' })).toBeTruthy();
     }
     expect(matrix.getAllByText('可留空')).toHaveLength(2);
     expect(matrix.getByText(/留空时降级为规则层加统计层/)).toBeTruthy();
   });
 
-  it('readiness 报的未绑定必需槽位被标成缺绑定', async () => {
+  it('readiness 报的未绑定必需槽位在状态列标成功能已停用', async () => {
     baseline();
     renderPanel();
     await goToPage('模型路由');
-    expect(await screen.findByText('缺绑定')).toBeTruthy();
+    /*
+      原来那个「缺绑定」小标签已经去掉：新表的状态列直接写「功能已停用」，
+      再挂一个标签等于同一件事说两遍。
+
+      断在 `.is-unbound` 上而不是断文案：这个类由 readiness 的
+      `unbound_required_slots` 驱动（本用例里只有 setting_structuring 一个），
+      而状态列文案是各行按自己有没有绑定算的——baseline 一个绑定都没有，
+      七个必需槽位都写着「功能已停用」，按文案取会一次撞上七个。
+      要守的恰恰是前者：后端报上来的那个槽位，在表里被指出来了。
+    */
+    const region = await screen.findByRole('region', { name: '能力槽位与 Agent 绑定' });
+    const flagged = [...region.querySelectorAll<HTMLElement>('.rrow.slot.is-unbound')];
+    expect(flagged.length).toBe(1);
+    const [row] = flagged;
+    expect(row!.querySelector('.slug')?.textContent).toBe('setting_structuring');
+    expect(within(row!).getByText('功能已停用')).toBeTruthy();
   });
 
   it('推荐模板在生成之后、点应用之前不写任何东西', async () => {
@@ -697,8 +859,19 @@ describe('槽位与 Agent 绑定矩阵', () => {
       ],
     });
     renderPanel();
-    await goToPage('模型路由');
-
+    /*
+     * 推荐模板搬到「模型管理」页（稿 2321），而那是默认页——不用导航。
+     *
+     * 但得先等首屏加载落地，而且这个 `await` 必须在 `act` **外面**：原先那句
+     * `goToPage('模型路由')` 自带一次 `await act(...)`，顺带把挂载时的加载
+     * flush 了。去掉导航后如果把 `findByRole` 写进 `act` 里，它等的那次
+     * 状态更新反而被外层 `act` 挡在后面——面板一直停在「正在读取模型配置」，
+     * 按钮永远不出现，看起来像模板区坏了。
+     *
+     * 不用 `ready()`：那个 helper 等的是手填输入框可用，而它要有 Provider 才
+     * 会解禁——这几个用例刻意不给 Provider（模板只看模型，不看 Provider）。
+     */
+    await screen.findByRole('button', { name: '生成推荐' });
     await act(async () => { screen.getByRole('button', { name: '生成推荐' }).click(); });
 
     // 预览把「填哪个槽位、填成什么、凭什么」摊开了。
@@ -721,7 +894,8 @@ describe('槽位与 Agent 绑定矩阵', () => {
       slot: 'creative_longform', bound: true, message: '已绑定',
     });
     renderPanel();
-    await goToPage('模型路由');
+    /* 同上：默认页就是模型管理，等加载落地的 await 要在 act 外面。 */
+    await screen.findByRole('button', { name: '生成推荐' });
     await act(async () => { screen.getByRole('button', { name: '生成推荐' }).click(); });
 
     /*
@@ -755,7 +929,8 @@ describe('槽位与 Agent 绑定矩阵', () => {
       return { slot, bound: true, message: '已绑定' };
     });
     renderPanel();
-    await goToPage('模型路由');
+    /* 同上：默认页就是模型管理，等加载落地的 await 要在 act 外面。 */
+    await screen.findByRole('button', { name: '生成推荐' });
     await act(async () => { screen.getByRole('button', { name: '生成推荐' }).click(); });
     await act(async () => {
       screen.getByRole('button', { name: '应用到 8 个槽位' }).click();
@@ -771,7 +946,6 @@ describe('槽位与 Agent 绑定矩阵', () => {
   it('没有已启用模型时不给按钮，只说去哪儿加', async () => {
     baseline({ models: [modelStub({ model_config_id: 'off', enabled: false })] });
     renderPanel();
-    await goToPage('模型路由');
 
     expect(await screen.findByText(/还没有已启用的模型，模板没有可挑的东西/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: '生成推荐' })).toBeNull();
@@ -800,16 +974,21 @@ describe('槽位与 Agent 绑定矩阵', () => {
     renderPanel();
     await goToPage('模型路由');
 
-    const embeddingSelect = await screen.findByLabelText('embedding 模型');
+    /*
+      空值项的文案现在是「未绑定」（照设计稿的 `.pick.unset`），不再是
+      「解除绑定」：下拉收起时显示的就是当前选中项，没绑的时候显示
+      「解除绑定」会被读成状态。守的是过滤规则，与这四个字无关。
+    */
+    const embeddingSelect = await screen.findByLabelText(`${SLOT_LABELS.embedding} 模型`);
     const embeddingOptions = [...embeddingSelect.querySelectorAll('option')]
       .map(node => node.textContent);
-    expect(embeddingOptions).toEqual(['解除绑定', '向量模型']);
+    expect(embeddingOptions).toEqual(['未绑定', '向量模型']);
 
     // 对照组：正文槽位两个都在，说明过滤只作用于 embedding。
-    const proseSelect = screen.getByLabelText('creative_longform 模型');
+    const proseSelect = screen.getByLabelText(`${SLOT_LABELS.creative_longform} 模型`);
     const proseOptions = [...proseSelect.querySelectorAll('option')]
       .map(node => node.textContent);
-    expect(proseOptions).toEqual(['解除绑定', '聊天模型', '向量模型']);
+    expect(proseOptions).toEqual(['未绑定', '聊天模型', '向量模型']);
   });
 
   it('槽位绑定变化后同步刷新 AI Studio 的 provider_type', async () => {
@@ -819,7 +998,10 @@ describe('槽位与 Agent 绑定矩阵', () => {
     });
     renderPanel();
     await goToPage('模型路由');
-    fireEvent.change(await screen.findByLabelText('conversation_reasoning 模型'), { target: { value: '' } });
+    fireEvent.change(
+      await screen.findByLabelText(`${SLOT_LABELS.conversation_reasoning} 模型`),
+      { target: { value: '' } },
+    );
     await waitFor(() => expect(client.bindCapabilitySlot).toHaveBeenCalled());
     await waitFor(() => expect(refreshStudioProvider).toHaveBeenCalled());
   });
@@ -834,7 +1016,14 @@ describe('槽位与 Agent 绑定矩阵', () => {
     renderPanel();
     await goToPage('模型路由');
 
-    const expand = await screen.findByRole('button', { name: '展开 2 个 Agent' });
+    /*
+      展开钮的可访问名带上了槽位名：九行各有一个钮，光「展开 2 个 Agent」
+      在读屏里分不出是哪一行的。
+    */
+    const expand = await screen.findByRole(
+      'button',
+      { name: `${SLOT_LABELS.creative_longform}：展开 2 个 Agent` },
+    );
     expect(screen.queryByLabelText('prose_writer 模型覆盖')).toBeNull();
 
     fireEvent.click(expand);
@@ -852,10 +1041,325 @@ describe('槽位与 Agent 绑定矩阵', () => {
     });
     renderPanel();
     await goToPage('模型路由');
-    const select = await screen.findByLabelText('creative_longform 模型');
+    const select = await screen.findByLabelText(`${SLOT_LABELS.creative_longform} 模型`);
     const options = Array.from(select.querySelectorAll('option')).map(node => node.textContent);
     expect(options).toContain('启用的');
     expect(options).not.toContain('停用的');
+  });
+});
+
+/**
+ * 聊天模型与嵌入模型分成两组（设计稿 2186 / 2261 是两个 `.sec`）。
+ *
+ * 这里守四件事：
+ *
+ * 1. **向量模型不出现在聊天模型那一组里**。它在聊天槽位上根本不能用，混在
+ *    一排里会被当成「可以绑给正文生成的模型」。
+ * 2. **两组各显示自己那套字段**。判断一个聊天模型看上下文与结构化输出，
+ *    判断一个向量模型看维度与最大输入长度。字段错位等于这一页答不了
+ *    「这个模型能不能用在这儿」。
+ * 3. **卡跨 Provider，且卡上写着是哪个 Provider**。这一页是「我一共配了
+ *    哪些模型」的总览；按当前 Provider 过滤会让用户看不到自己刚在另一个
+ *    Provider 下加的模型，然后以为没保存成功。
+ * 4. **没有向量模型时说的是降级，不是空状态**。embedding 是可选槽位，
+ *    一个「还没有向量模型」的空盒子会让人以为知识库坏了。
+ */
+describe('聊天模型与嵌入模型分组', () => {
+  it('向量模型只进嵌入组，不进聊天组', async () => {
+    baseline({
+      providers: [providerStub()],
+      models: [
+        modelStub({ model_config_id: 'chat', display_name: '聊天用的' }),
+        modelStub({
+          model_config_id: 'vec', display_name: '向量用的',
+          wire_model_id: 'vec-wire-id', model_name: 'vec-wire-id',
+          supports_embedding: true, embedding_dimensions: 1024, context_window: 8192,
+        }),
+      ],
+    });
+    renderPanel();
+    await ready();
+
+    const chat = within(modelsSection());
+    expect(chat.getByText('聊天用的')).toBeTruthy();
+    expect(chat.queryByText('向量用的')).toBeNull();
+
+    const embedding = within(embeddingSection());
+    expect(embedding.getByText('向量用的')).toBeTruthy();
+    expect(embedding.queryByText('聊天用的')).toBeNull();
+  });
+
+  it('嵌入卡显示维度与最大输入长度，聊天卡显示上下文与结构化输出', async () => {
+    baseline({
+      providers: [providerStub()],
+      models: [
+        modelStub({ model_config_id: 'chat', display_name: '聊天用的', context_window: 200000 }),
+        modelStub({
+          model_config_id: 'vec', display_name: '向量用的',
+          wire_model_id: 'vec-wire-id', model_name: 'vec-wire-id',
+          supports_embedding: true, embedding_dimensions: 1024, context_window: 8192,
+        }),
+      ],
+    });
+    renderPanel();
+    await ready();
+
+    const chat = within(modelsSection());
+    expect(chat.getByText('上下文')).toBeTruthy();
+    expect(chat.getByText('结构化输出')).toBeTruthy();
+    /* 聊天卡上不该有「维度」——那一格对它恒为空。 */
+    expect(chat.queryByText('维度')).toBeNull();
+
+    const embedding = within(embeddingSection());
+    expect(embedding.getByText('维度')).toBeTruthy();
+    expect(embedding.getByText('1,024')).toBeTruthy();
+    expect(embedding.getByText('最大输入长度')).toBeTruthy();
+    expect(embedding.getByText('8,192')).toBeTruthy();
+  });
+
+  it('维度没填时写「未填」，不显示成 0 也不留空', async () => {
+    /*
+     * 0 维是个不存在的取值，而空着会被读成读取失败。这两种误读都会让用户
+     * 去查向量库，而真正要做的是回来把这个数填上——一致性校验要拿它和实测
+     * 维度比，没填就永远比不出结果。
+     */
+    baseline({
+      providers: [providerStub()],
+      models: [modelStub({
+        model_config_id: 'vec', display_name: '向量用的',
+        supports_embedding: true, embedding_dimensions: null,
+      })],
+    });
+    renderPanel();
+    await ready();
+
+    expect(within(embeddingSection()).getByText('未填')).toBeTruthy();
+  });
+
+  it('卡跨 Provider 全部显示，并各自写明提供商', async () => {
+    baseline({
+      providers: [
+        providerStub({ provider_id: 'p1', display_name: '直连的' }),
+        providerStub({ provider_id: 'p2', display_name: '走中转的' }),
+      ],
+      models: [
+        modelStub({ model_config_id: 'a', provider_id: 'p1', display_name: '甲' }),
+        modelStub({ model_config_id: 'b', provider_id: 'p2', display_name: '乙' }),
+      ],
+    });
+    renderPanel();
+    await ready();
+
+    /*
+     * 两张卡都在，尽管当前只选中了 p1。
+     * 这是这一组最重要的一条：按 Provider 过滤时「乙」会消失，而用户刚刚才
+     * 在 p2 下把它加出来。
+     */
+    const chat = within(modelsSection());
+    expect(chat.getByText('甲')).toBeTruthy();
+    expect(chat.getByText('乙')).toBeTruthy();
+    expect(chat.getByText('直连的')).toBeTruthy();
+    expect(chat.getByText('走中转的')).toBeTruthy();
+  });
+
+  it('取不到 Provider 名字时退回显示 id，不留空', async () => {
+    baseline({
+      providers: [providerStub({ provider_id: 'p1', display_name: '直连的' })],
+      /* 这条模型挂在一个已经不在清单里的 Provider 上（刚被删）。 */
+      models: [modelStub({ model_config_id: 'orphan', provider_id: 'p-gone', display_name: '孤儿' })],
+    });
+    renderPanel();
+    await ready();
+
+    expect(within(modelsSection()).getByText('p-gone')).toBeTruthy();
+  });
+
+  it('添加区顶部写明正在往哪个 Provider 里加，并带上它的 Base URL', async () => {
+    /*
+     * 这一页此前只拿得到 `hasProvider: boolean`——知道「有没有选」，不知道是哪个。
+     * 于是「获取模型列表」拉的是谁的模型、下面那些 ID 属于谁、加完挂到哪儿，
+     * 都要跳去「API 管理」才看得到。
+     *
+     * Base URL 一起显示，是因为多一截 `/v1` 会拼出 `/v1/v1/messages`（规格 25.1.1），
+     * 而那个 404 通常被误读成「模型不存在」。
+     */
+    baseline({
+      providers: [providerStub({
+        provider_id: 'p1', display_name: '直连的', base_url: 'https://direct.example',
+      })],
+      models: [],
+    });
+    renderPanel();
+    await ready();
+
+    const addArea = within(document.getElementById('model-add')!);
+    expect(addArea.getByText('https://direct.example')).toBeTruthy();
+    /* 新建态给的是可切换的下拉，不是一行死文字——换 Provider 不必离开这一页。 */
+    const pick = addArea.getByLabelText('选择要往哪个 Provider 里加模型') as HTMLSelectElement;
+    expect(pick.value).toBe('p1');
+  });
+
+  it('编辑跨 Provider 的模型时，上下文写的是那条配置自己的归属', async () => {
+    /*
+     * 模型卡是跨 Provider 的总览，而 `beginEditModel` 不动 `selectedProviderId`
+     * （动了会把用户正要往 A 里加模型的上下文换掉）。所以编辑 B 名下那条时，
+     * 当前选中的仍然是 A——这一格必须反查被编辑那条自己的归属。
+     *
+     * 显示成 A 是最坏的一种错：这一格存在的理由正是回答「我在改哪个 Provider
+     * 下的模型」，而错误答案看起来和正确答案一模一样。
+     */
+    baseline({
+      providers: [
+        providerStub({ provider_id: 'p1', display_name: '直连的' }),
+        providerStub({
+          provider_id: 'p2', display_name: '走中转的', base_url: 'https://relay.example',
+        }),
+      ],
+      models: [modelStub({
+        model_config_id: 'm2', provider_id: 'p2', wire_model_id: 'relay-model',
+      })],
+    });
+    renderPanel();
+    await ready();
+
+    /* 默认选中第一个（p1 直连的），而要编辑的那条属于 p2。 */
+    expect((screen.getByLabelText('选择要往哪个 Provider 里加模型') as HTMLSelectElement).value)
+      .toBe('p1');
+
+    fireEvent.click(screen.getByLabelText('编辑模型 relay-model'));
+
+    const addArea = within(document.getElementById('model-add')!);
+    expect(addArea.getByText('走中转的')).toBeTruthy();
+    expect(addArea.queryByText('直连的')).toBeNull();
+    /* 编辑态收起下拉：归属是既成事实，给下拉会让人以为能改。 */
+    expect(addArea.queryByLabelText('选择要往哪个 Provider 里加模型')).toBeNull();
+  });
+
+  it('没有向量模型时说明是可选降级，并给出配置路径', async () => {
+    baseline({
+      providers: [providerStub()],
+      models: [modelStub({ model_config_id: 'chat', display_name: '聊天用的' })],
+    });
+    renderPanel();
+    await ready();
+
+    const embedding = within(embeddingSection());
+    /* 说的是「不绑也能用，只是没有语义检索」，不是「还没有向量模型」。 */
+    expect(embedding.getByText(/知识库仍可导入并按标签检索/)).toBeTruthy();
+    expect(embedding.getByText(/再到「模型路由」把它指给向量检索槽位/)).toBeTruthy();
+  });
+
+  it('「添加嵌入模型」会替用户预勾 embedding 能力', async () => {
+    /*
+     * 预勾那一下是这个入口的全部价值，所以要锁住。
+     *
+     * `supports_embedding` 决定一条配置能不能绑到向量检索槽位，而它在表单里
+     * 只是「模型能力」下的第三个复选框。漏勾会建出一条绑不上槽位的配置，而且
+     * 它不会出现在嵌入模型那一组里（那一组按 `supports_embedding` 过滤）——
+     * 用户看到的是「我加了却没出现」，没有任何地方提示错在哪一步。
+     */
+    baseline({
+      providers: [providerStub()],
+      models: [modelStub({ model_config_id: 'chat', display_name: '聊天用的' })],
+    });
+    renderPanel();
+    await ready();
+
+    const embeddingCap = () => screen.getByLabelText(/embedding（向量化）/) as HTMLInputElement;
+    expect(embeddingCap().checked).toBe(false);
+
+    fireEvent.click(within(embeddingSection()).getByRole('button', { name: '添加嵌入模型' }));
+
+    expect(embeddingCap().checked).toBe(true);
+  });
+
+  it('嵌入组画出 Embedding 服务对象的流程图，并写明它不是设定本身', async () => {
+    /*
+     * 这一屏最容易被误解的一处：用户会以为不配 embedding 设定就存不住。
+     * 设定是 Canon，直接进上下文，与向量库无关。这个误解会让「语义检索不可用」
+     * 被读成「我的设定丢了」。
+     */
+    baseline({
+      providers: [providerStub()],
+      models: [modelStub({
+        model_config_id: 'vec', display_name: '向量用的', supports_embedding: true,
+        embedding_dimensions: 1024,
+      })],
+    });
+    renderPanel();
+    await ready();
+
+    const embedding = within(embeddingSection());
+    expect(embedding.getByText('Embedding 用于知识库的语义检索，不是小说设定本身。')).toBeTruthy();
+    expect(embedding.getByText('知识库资料')).toBeTruthy();
+    expect(embedding.getByText('Agent 上下文')).toBeTruthy();
+    expect(embedding.getByText(/它是 Canon，直接注入上下文/)).toBeTruthy();
+    expect(embedding.getByText('服务：知识库语义检索')).toBeTruthy();
+  });
+
+  it('读取失败时先说 Key 没丢，并给重试；不叫用户重新添加', async () => {
+    /*
+     * 这一档的全部价值在措辞。用户看到「读不到模型配置」的第一反应是
+     * 自己的 Key 和配置没了——而真相几乎总是这次请求没成功，本地那份还在。
+     * 不先答这个问题，他会去重新添加，于是建出重复项。
+     *
+     * 所以这里断言的是三句话都在，而不只是「显示了一个错误」。
+     */
+    client.listProviders.mockRejectedValue(new Error('后端没起来'));
+    client.listModels.mockResolvedValue([]);
+    client.listCapabilityBindings.mockResolvedValue([]);
+    client.listAgents.mockResolvedValue([]);
+    client.listDiscoveredModels.mockResolvedValue([]);
+    renderPanel();
+
+    const section = within(modelsSection());
+    expect(await section.findByText('读不到模型配置')).toBeTruthy();
+    expect(section.getByText(/都在本地/)).toBeTruthy();
+    expect(section.getByText('没有丢')).toBeTruthy();
+    expect(section.getByText(/不要重新添加模型，否则可能建出重复项/)).toBeTruthy();
+    /* 死胡同检查：错误态必须有出路。 */
+    expect(section.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+
+  it('正在读取时画骨架卡，且骨架对读屏隐藏', async () => {
+    /*
+     * 骨架而不是一行「正在读取…」：这一区读完是一排卡片，用文字占位会在读完
+     * 的瞬间整页重排，用户正要点的东西会在手指落下前移位。
+     *
+     * 同时骨架必须对读屏隐藏——它没有可读内容，念出来是一串空节点。
+     */
+    let release: (value: ProviderView[]) => void = () => {};
+    client.listProviders.mockReturnValue(new Promise(resolve => { release = resolve; }));
+    client.listModels.mockResolvedValue([]);
+    client.listCapabilityBindings.mockResolvedValue([]);
+    client.listAgents.mockResolvedValue([]);
+    client.listDiscoveredModels.mockResolvedValue([]);
+    const { container } = renderPanel();
+
+    const skeletons = container.querySelectorAll('.mcard .skel');
+    expect(skeletons.length).toBeGreaterThan(0);
+    expect(container.querySelector('.mcards')?.getAttribute('aria-hidden')).toBe('true');
+
+    /* 收尾：让挂载时那个请求落地，避免测试结束后还有未处理的状态更新。 */
+    await act(async () => { release([]); });
+  });
+
+  it('推荐模板在模型管理页，不在模型路由页', async () => {
+    /*
+     * 稿 2321 把它放在 mpModels 里。位置本身就是内容：加完模型的下一步就是
+     * 配槽位，模板正好接在「刚加了模型」后面。
+     */
+    baseline({
+      providers: [providerStub()],
+      models: [modelStub({ model_config_id: 'chat', display_name: '聊天用的' })],
+    });
+    renderPanel();
+    await ready();
+
+    expect(screen.getByRole('button', { name: '生成推荐' })).toBeTruthy();
+
+    await goToPage('模型路由');
+    expect(screen.queryByRole('button', { name: '生成推荐' })).toBeNull();
   });
 });
 
@@ -891,6 +1395,64 @@ describe('配置检查卡的 readiness 五态', () => {
 
     renderPanel();
     expect(await screen.findByText('模型未就绪 · 未绑定 1 个必需槽位')).toBeTruthy();
+  });
+
+  /*
+   * 主区顶部那条就绪自检抽成了 `ReadinessNote`。它与下面的「配置检查」卡
+   * 分工不同：横幅是**告警**（现在能不能用），卡是**诊断**（哪一项不合格）。
+   * 这一组守的就是这个分工，以及抽出去换来的三件事。
+   */
+  describe('顶部就绪自检横幅', () => {
+    it('加载中不画横幅，只有配置检查卡说正在读', async () => {
+      baseline();
+      renderPanel(false, { readiness: null, readinessLoading: true });
+      expect(await screen.findByText('模型状态检查中…')).toBeTruthy();
+      /*
+        原先 `readiness === null` 与「正在读」不可分，于是每次打开这一页都
+        先闪一条横幅再消失——用户学会的是「顶部那条不用看」。
+      */
+      expect(screen.queryByText(/无法确认就绪状态/)).toBeNull();
+    });
+
+    it('读不到状态时只说不要假设正常，失败原因交给配置检查卡', async () => {
+      baseline();
+      renderPanel(false, { readiness: null, readinessError: 'HTTP 401' });
+      expect(await screen.findByText(/不要假设 AI 功能正常/)).toBeTruthy();
+      /*
+        同一句话在一屏里出现两遍，用户会去找两者的差别——而并没有差别。
+        失败原因归 ConfigCheck 一处，这里只留告警。
+      */
+      expect(screen.getAllByText(/这是后端连接问题，不是模型配置问题/).length).toBe(1);
+    });
+
+    it('未绑定槽位报中文标签加技术名，不只报数量', async () => {
+      baseline({ models: [modelStub()] });
+      renderPanel();
+      /*
+        取外层那个 `<p>`：`findByText` 命中的是里面的 `<b>`（「就绪自检：N 个
+        必需槽位未绑定。」），而槽位名在它的兄弟节点里。查 `<b>` 的
+        textContent 会永远看不到槽位名，于是这条用例会守不住任何东西。
+      */
+      const bold = await screen.findByText(/个必需槽位未绑定/);
+      const note = bold.closest('p');
+      /*
+        原先直接 join 出的是 `extraction_structured、continuity_check`——
+        用户在这一屏读不懂，而他要据此去路由表里找。中文给人读，
+        括号里的技术名是他在路由表与报错里会看到的那个词。
+      */
+      expect(note?.textContent).toMatch(/（[a-z_]+）/);
+    });
+
+    it('一个模型都没有时走首次启动那一档', async () => {
+      baseline({ models: [] });
+      renderPanel();
+      /*
+        判据是模型数，不是「未绑定数 == 7」：写死那个数字会在槽位数变化时
+        变成一条永不出现的分支，而那时它恰恰最该出现。
+      */
+      expect(await screen.findByText(/全部未绑定/)).toBeTruthy();
+      expect(screen.getByText(/新装后所有槽位的 model_config_id 都是 NULL/)).toBeTruthy();
+    });
   });
 
   it('检查行给出实际值而不是「已填写」，并区分阻断与建议', async () => {

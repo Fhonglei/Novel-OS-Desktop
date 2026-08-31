@@ -71,7 +71,10 @@ class TestMigrationApplication:
         try:
             applied_again = migrate(db)
             assert applied_again == []
-            assert db.query_scalar("SELECT COUNT(*) FROM agents") == 30
+            # 31 = 迁移 003 的 30 个 + 迁移 019 的 conversation_responder。
+            # 这条测试的重点是「重跑不会插出重复行」，所以数字要写死：
+            # 换成 COUNT 对 COUNT 就永远相等，等于什么都没验。
+            assert db.query_scalar("SELECT COUNT(*) FROM agents") == 31
         finally:
             db.close()
 

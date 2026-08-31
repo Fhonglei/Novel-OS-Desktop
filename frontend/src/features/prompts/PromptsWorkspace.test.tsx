@@ -27,6 +27,23 @@ vi.mock('@/services/promptsClient', () => ({
   setCurrentVersion: vi.fn(async () => ({})),
 }));
 
+/*
+ * 中文名来自另一个接口（`/api/agents`）：`/api/prompts` 读的是模板目录名，
+ * 只有 agent_id。这份桩让左栏能显示「校对助手」而不是「demo_agent」。
+ */
+vi.mock('@/services/modelsClient', () => ({
+  listAgents: vi.fn(async () => [{
+    agent_id: 'demo_agent',
+    agent_name: '校对助手',
+    agent_group: '审校',
+    capability_slot: 'reviewer',
+    requires_structured_output: false,
+    requires_streaming: false,
+    resolution: null,
+    error: null,
+  }]),
+}));
+
 /** 载入正文：textarea 的可访问名是「Prompt 正文」。 */
 async function typeContent(value: string) {
   const area = await screen.findByLabelText('Prompt 正文');
@@ -165,3 +182,75 @@ describe('不做没实跑过的对比', () => {
     expect(screen.getByText(/不是模型输出差异/)).toBeTruthy();
   });
 });
+
+/*
+ * 这一屏此前左栏与标题都显示 `agent_id`（`ai_style_detector`、`prose_writer`），
+ * 一整屏中文界面里列着三十个英文标识符，读不出哪个是干什么的。
+ * 设计稿 `#scrPrompts` 标题写的是「剧情策划」。
+ */
+describe('显示中文名而不是 agent_id', () => {
+  it('左栏与标题都用中文名', async () => {
+    render(<PromptsWorkspace />);
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1 }).textContent)
+      .toBe('校对助手'));
+    expect(screen.getByRole('button', { name: /校对助手/ })).toBeTruthy();
+  });
+
+  it('agent_id 仍然看得到——模板目录与日志里用的是它', async () => {
+    render(<PromptsWorkspace />);
+    await screen.findByLabelText('新版本号');
+    // 只显示中文名的话，报错信息里的 demo_agent 就对不上屏幕上任何东西。
+    expect(screen.getByText(/demo_agent/)).toBeTruthy();
+  });
+
+  it('搜中文名能搜到——屏幕上显示的词必须搜得出结果', async () => {
+    render(<PromptsWorkspace />);
+    await screen.findByLabelText('新版本号');
+    fireEvent.change(screen.getByLabelText('搜索 Agent'), { target: { value: '校对' } });
+    expect(screen.getByRole('button', { name: /校对助手/ })).toBeTruthy();
+    expect(screen.queryByText(/没有匹配/)).toBeNull();
+  });
+
+  it('名字表拉不到时退回 agent_id，模板照样能编', async () => {
+    const { listAgents } = await import('@/services/modelsClient');
+    vi.mocked(listAgents).mockRejectedValueOnce(new Error('网络断了'));
+    render(<PromptsWorkspace />);
+
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1 }).textContent)
+      .toBe('demo_agent'));
+    // 名字拉不到不是这一屏的故障，不该弹错误提示。
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(await screen.findByLabelText('Prompt 正文')).toBeTruthy();
+  });
+});
+
+/*
+ * 此前切到一个 Agent 后正文框是空的，要再点一下版本号才载入；而五段结构检查
+ * 以 `content === ''` 为「不检查」，于是那一屏最重要的两样东西都要多点一次才出现。
+ * 设计稿 `#scrPrompts` 打开就是有正文、有五段标记的。
+ */
+describe('进屏即载入当前版本正文', () => {
+  it('不点版本号也能看到正文', async () => {
+    render(<PromptsWorkspace />);
+    const area = await screen.findByLabelText('Prompt 正文') as HTMLTextAreaElement;
+    await waitFor(() => expect(area.value).toContain('你是校对助手'));
+  });
+
+  it('五段结构检查随正文一起出现，不必先手输内容', async () => {
+    render(<PromptsWorkspace />);
+    // 桩里的正文只有 ROLE，所以缺段告警应该点名其余四段。
+    await waitFor(() => expect(screen.getByText(/缺 INPUT、RULES、OUTPUT、EXAMPLES/)).toBeTruthy());
+  });
+
+  it('正文读不到时不清掉元数据，也不盖住版本列表', async () => {
+    const { getVersion } = await import('@/services/promptsClient');
+    vi.mocked(getVersion).mockRejectedValueOnce(new Error('文件没了'));
+    render(<PromptsWorkspace />);
+
+    // 版本号仍在，用户还能点它重试——这条路不该被一条错误提示盖掉。
+    expect(await screen.findByLabelText('新版本号')).toBeTruthy();
+    const area = await screen.findByLabelText('Prompt 正文') as HTMLTextAreaElement;
+    expect(area.value).toBe('');
+  });
+});
+

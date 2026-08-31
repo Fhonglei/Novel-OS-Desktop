@@ -173,7 +173,7 @@ class StatsService:
             round(committed_words / committed_chapters) if committed_chapters else None
         )
 
-        daily, active_days, streak = self._daily_output(project_id)
+        daily, active_days, streak, win_start, win_end = self._daily_output(project_id)
         window_total = sum(item.words for item in daily)
         avg_daily = round(window_total / active_days) if active_days else None
 
@@ -187,6 +187,8 @@ class StatsService:
             avg_chapter_words=avg_chapter,
             daily_output=daily,
             window_days=WINDOW_DAYS,
+            window_start=win_start.isoformat(),
+            window_end=win_end.isoformat(),
             avg_daily_words=avg_daily,
             active_day_count=active_days,
             streak_days=streak,
@@ -195,13 +197,18 @@ class StatsService:
                 "今天还没写不算断，从昨天起算。"
             ),
             note=(
-                "字数一律指**已经落到正文的字数**：草稿不进版本记录，"
+                # 不写 markdown 星号。这个字段前端按**纯文本**渲染（没有也不该有
+                # markdown 解析器），星号会原样显示在屏幕上——实测可见
+                # 「字数一律指**已经落到正文的字数**」。强调一律用「」。
+                "字数一律指「已经落到正文的字数」：草稿不进版本记录，"
                 "所以这里的数字与「今天在编辑器里敲了多少」不是一回事。"
             ),
         )
 
-    def _daily_output(self, project_id: str) -> tuple[list[StatsDailyOutput], int, int]:
-        """窗口内每天的净产出、有产出的天数、当前连续天数。
+    def _daily_output(
+        self, project_id: str
+    ) -> tuple[list[StatsDailyOutput], int, int, date, date]:
+        """窗口内每天的净产出、有产出的天数、当前连续天数、窗口两端。
 
         ## 差分必须在窗口过滤之前算
 
@@ -253,7 +260,10 @@ class StatsService:
             streak += 1
             cursor -= timedelta(days=1)
 
-        return daily, len(seen_days), streak
+        # 窗口两端与 `_window_start_utc` 用的是同一个算式（含首含尾），
+        # 前端靠它铺满 30 个格子。
+        window_start = today - timedelta(days=WINDOW_DAYS - 1)
+        return daily, len(seen_days), streak, window_start, today
 
     # ------------------------------------------------------------------
     # 审校链路

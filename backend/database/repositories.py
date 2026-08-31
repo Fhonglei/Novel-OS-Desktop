@@ -67,6 +67,19 @@ class ChapterRepository:
         )
         return dict(row) if row else None
 
+    def get_active(self, chapter_id: str) -> dict[str, Any] | None:
+        """按 id 取一章，**回收站里的当作不存在**。
+
+        与 `get()` 分开而不是加参数：两者的调用场景是对立的。回收站界面必须
+        看见被删章节，而「拿这一章的正文去做点什么」的路径必须看不见——
+        从已删章节提取设定，等于把用户删掉的内容又搬回设定库，而且是以
+        「新提案」的面目出现，用户根本不会联想到那是被自己删掉的那一章。
+        """
+        row = self._db.query_one(
+            "SELECT * FROM active_chapters WHERE chapter_id = ?", (chapter_id,)
+        )
+        return dict(row) if row else None
+
     def list_goal_items(self, chapter_id: str) -> list[dict[str, Any]]:
         """章节目标清单，按显示顺序（迁移 014）。
 
@@ -2139,19 +2152,41 @@ class ChatRepository:
 
     # ---------- 操作卡 ----------
 
+    #: 卡片连带它的待确认单据一起读。
+    #:
+    #: `request_id` 与 `request_status` 不在 `chat_action_cards` 表上——单据是
+    #: 独立的一张表，反向持有 `card_id` 外键（迁移 006）。前端要靠 `request_id`
+    #: 决定审批钮能不能点，所以读卡片时必须把它带上，否则刷新页面后按钮就成了
+    #: 死钮（发送那一刻的响应里有，重新拉历史就没了——这种「刷新后失效」比
+    #: 一直失效更难查）。
+    #:
+    #: LEFT JOIN 而不是 INNER：只读卡（`CARD_TO_ACTION` 映射 `None` 的 3 张）
+    #: 本来就没有单据，INNER 会把它们整行丢掉。
+    #:
+    #: 一张卡最多一条单据，所以不必去重。`chat_action_requests.card_id` 上没有
+    #: UNIQUE 约束，真出现两条时按 `created_at` 取最新的那条——重放场景下旧单据
+    #: 已经 executed，拿它给前端会让按钮显示成「已处理」。
+    _CARD_SELECT = """
+        SELECT c.*, r.request_id AS request_id, r.status AS request_status
+        FROM chat_action_cards c
+        LEFT JOIN chat_action_requests r ON r.request_id = (
+            SELECT request_id FROM chat_action_requests
+            WHERE card_id = c.card_id
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+        )
+    """
+
     def list_cards(self, message_id: str) -> list[dict[str, Any]]:
         rows = self._db.query_all(
-            """
-            SELECT * FROM chat_action_cards WHERE message_id = ?
-            ORDER BY position ASC
-            """,
+            f"{self._CARD_SELECT} WHERE c.message_id = ? ORDER BY c.position ASC",
             (message_id,),
         )
         return [dict(row) for row in rows]
 
     def get_card(self, card_id: str) -> dict[str, Any] | None:
         row = self._db.query_one(
-            "SELECT * FROM chat_action_cards WHERE card_id = ?", (card_id,)
+            f"{self._CARD_SELECT} WHERE c.card_id = ?", (card_id,)
         )
         return dict(row) if row else None
 

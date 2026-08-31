@@ -1,5 +1,5 @@
 /**
- * AI 编辑部：30 个 Agent 的实时状态（规格第 7 章、第 27 章、18.1）。
+ * AI 编辑部：31 个 Agent 的实时状态（规格第 7 章、第 27 章、18.1）。
  *
  * ## 为什么没有进度条
  *
@@ -95,7 +95,7 @@ export function EditorialDock({ projectId, onOpenSettings }: EditorialDockProps)
     return <div className="editorial-dock">
       <div className="error-note" role="alert">
         <p>{error}</p>
-        <button type="button" className="btn-sm" onClick={() => void reload()}>重试</button>
+        <button type="button" className="btn small" onClick={() => void reload()}>重试</button>
       </div>
     </div>;
   }
@@ -119,7 +119,7 @@ export function EditorialDock({ projectId, onOpenSettings }: EditorialDockProps)
 
     {data.bound_agents === 0 && <button
       type="button"
-      className="btn-primary btn-sm"
+      className="btn small primary"
       onClick={onOpenSettings}
     >去配置模型</button>}
 

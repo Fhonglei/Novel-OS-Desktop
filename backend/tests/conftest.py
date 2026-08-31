@@ -6,6 +6,7 @@ pytest 收集测试时会先导入 conftest.py，所以这里是测试进程的�
 """
 
 import os
+from pathlib import Path
 
 os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
 os.environ["OTEL_SDK_DISABLED"] = "true"
@@ -22,10 +23,22 @@ for _trace_var in (
 ):
     os.environ.pop(_trace_var, None)
 
+# CrewAI 的落盘位置（规格 25.2 规则 6：不得写入 %APPDATA% / %LOCALAPPDATA%）。
+#
+# 不设时 crewai 走 appdirs，在 Windows 上落到
+# %LOCALAPPDATA%\CrewAI\<当前工作目录名>\latest_kickoff_task_outputs.db。
+# 测试进程一样会写——实测 C:\Users\...\AppData\Local\CrewAI\backend\ 就是跑
+# pytest 攒出来的（目录名取自 cwd，所以是 "backend"）。
+#
+# 测试不许碰真实数据目录，所以指到 .tmp 下。pytest.ini 已把 basetemp 写死在
+# .tmp/pytest，这里同级放一个 crewai 目录，跟着一起留在 D 盘。
+os.environ["CREWAI_STORAGE_DIR"] = str(
+    Path(__file__).resolve().parent.parent.parent / ".tmp" / "crewai-test"
+)
+
 # --- 以上必须最先执行 ---
 
 import sys
-from pathlib import Path
 
 import pytest
 

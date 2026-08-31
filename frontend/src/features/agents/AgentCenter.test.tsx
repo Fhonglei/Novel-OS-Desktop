@@ -10,9 +10,22 @@
  * 4. **AI 味检测显示三层**，未绑定时是降级而非故障（黄色不是红色）。
  */
 
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+/*
+ * 协作区的列表视图会拉 `GET /api/prompts` 取 Prompt 版本那一列。
+ * 不 mock 的话它会走真 fetch——jsdom 里那是一个没人处理的 rejection，
+ * 而现象是别的用例随机变红，与被测行为无关。
+ */
+vi.mock('@/services/promptsClient', () => ({
+  listPrompts: vi.fn(async () => [
+    { agent_id: 'planner', current_version: 'v3' },
+  ]),
+}));
+
+import { listPrompts } from '@/services/promptsClient';
 
 import { AgentCenter } from '@/features/agents/AgentCenter';
 import { EMPTY_WORKFLOW, type WorkflowState } from '@/features/agents/WorkflowTimeline';
@@ -113,7 +126,11 @@ describe('数量与分类来自真实 API', () => {
      * 这条断言只回答「四个组名都在不在」，出现几次是布局决定的，
      * 不该由这里顺手判死。
      */
-    for (const label of ['规划与决策', '写作', '审校', '记忆与一致性']) {
+    /*
+     * 组名以后端为准：`inspector_router.py` / `editorial_service.py` /
+     * 规格书 27.4 / 迁移 003 / 设计稿 GROUP_CN 全写「记忆与后处理」。
+     */
+    for (const label of ['规划与决策', '写作', '审校', '记忆与后处理']) {
       expect(screen.getAllByText(label).length).toBeGreaterThan(0);
     }
   });
@@ -156,26 +173,38 @@ describe('数量与分类来自真实 API', () => {
 });
 
 describe('两个折叠区独立', () => {
-  it('可同时展开，不是互斥 Accordion', async () => {
+  /*
+   * 默认**展开**，与设计稿一致（稿的 `aria-expanded="true"`，收起靠加
+   * `.shut` 类）。之前初值是收起，于是泳道图、图例、视图切换器全藏在
+   * 折叠的 body 里——屏幕上只剩两行折叠头。
+   */
+  it('默认都展开，与设计稿一致', () => {
+    renderCenter();
+    expect(screen.getByRole('button', { name: /当前工作流/ })
+      .getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('button', { name: /Agent 协作关系/ })
+      .getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('可分别收起，不是互斥 Accordion', async () => {
     const user = userEvent.setup();
     renderCenter();
 
     const workflow = screen.getByRole('button', { name: /当前工作流/ });
     const collab = screen.getByRole('button', { name: /Agent 协作关系/ });
+
+    // 收起第一个不会连带收起第二个——用户经常要同时看这两块。
+    await user.click(workflow);
+    expect(workflow.getAttribute('aria-expanded')).toBe('false');
+    expect(collab.getAttribute('aria-expanded')).toBe('true');
+
+    await user.click(collab);
     expect(workflow.getAttribute('aria-expanded')).toBe('false');
     expect(collab.getAttribute('aria-expanded')).toBe('false');
-
-    await user.click(workflow);
-    await user.click(collab);
-    // 打开第二个不会关掉第一个——用户经常要同时看这两块。
-    expect(workflow.getAttribute('aria-expanded')).toBe('true');
-    expect(collab.getAttribute('aria-expanded')).toBe('true');
   });
 
-  it('工作流那一区不显示百分比，没有任务时给空态而不是假进度', async () => {
-    const user = userEvent.setup();
+  it('工作流那一区不显示百分比，没有任务时给空态而不是假进度', () => {
     renderCenter();
-    await user.click(screen.getByRole('button', { name: /当前工作流/ }));
 
     /*
      * 设计稿在这块旁边写着「不显示百分比——后端只给阶段与耗时」。
@@ -187,19 +216,39 @@ describe('两个折叠区独立', () => {
     expect(document.querySelector('.home-progress-track')).toBeNull();
   });
 
-  it('协作关系那一区说明写入 Canon 必须经用户确认', async () => {
-    const user = userEvent.setup();
+  it('协作关系那一区说明写入 Canon 必须经用户确认', () => {
     renderCenter();
-    await user.click(screen.getByRole('button', { name: /Agent 协作关系/ }));
     expect(screen.getByText(/写入 Canon 必须经/)).toBeTruthy();
+  });
+
+  /*
+   * 收起用 CSS（`.fsec.shut .fbody{display:none}`）而不是条件渲染。
+   * jsdom 不算样式，所以这里断言的是「DOM 里仍在」——它保证了读屏的
+   * 浏览顺序不随折叠变化，展开也不会重新挂载一遍。
+   */
+  it('收起是加 .shut 类，内容仍在 DOM 里', async () => {
+    const user = userEvent.setup();
+    const { container } = renderCenter();
+    expect(container.querySelectorAll('.fsec.shut')).toHaveLength(0);
+
+    await user.click(screen.getByRole('button', { name: /当前工作流/ }));
+    expect(container.querySelectorAll('.fsec.shut')).toHaveLength(1);
+    expect(screen.getByText('还没有跑过工作流')).toBeTruthy();
   });
 });
 
 describe('只读边界与无效按钮', () => {
-  it('顶部写明这一页只读，且权限编辑不在这里', () => {
+  /*
+   * 「这一页只读」在右栏详情的「权限（只读）」分组里（设计稿如此）。
+   * 之前它是右栏顶部一个常驻方框，占掉右栏第一屏——而右栏顶部该给
+   * 「这个 Agent 用哪个模型」。这里连带守住那个分组默认收起时内容
+   * 仍在 DOM（同 `.dgrp.shut` 的 CSS 收起）。
+   */
+  it('权限分组里写明这一页只读，且权限编辑不在这里', () => {
     renderCenter();
     expect(screen.getByText(/这一页只读/)).toBeTruthy();
     expect(screen.getByText(/改完存不进去/)).toBeTruthy();
+    expect(document.querySelector('.dgrp.shut')).not.toBeNull();
   });
 
   it('没有创建、删除、权限编辑的入口', () => {
@@ -209,64 +258,65 @@ describe('只读边界与无效按钮', () => {
     }
   });
 
-  /**
+  /*
    * 动作按钮只在**右栏详情**里出现，对选中的那一个出现一次。
    *
    * 原先每一行都带一组「改 Prompt / 改模型绑定 / 单独运行」，三十行就是
    * 同一组按钮重复三十遍：屏幕被按钮塞满，真正要读的信息（谁被阻断了）
    * 反而看不见。设计稿把动作放右栏，正是这个原因。
+   *
+   * 不再需要先点一下选中：清单载入后自动选中第一个（设计稿的
+   * `let acSel='plot_planner'` 也是开屏就有选中项）。
    */
-  async function selectFirstAgent(user: ReturnType<typeof userEvent.setup>) {
-    const rows = document.querySelectorAll('.ov-nav .ag-item');
-    await user.click(rows[0] as Element);
-  }
-
-  it('「单独运行」说明缺什么，而不是留一个点了会失败的按钮', async () => {
-    const user = userEvent.setup();
+  it('「单独运行」置灰并说明缺什么，而不是留一个点了会失败的按钮', () => {
     renderCenter();
-    await selectFirstAgent(user);
 
-    // 置灰或不给，都要说明缺什么，不能只是消失（规格 18.5、23.1）。
+    // 置灰而非消失，并且说明缺什么（规格 18.5、23.1）。
+    const button = screen.getByRole('button', { name: '单独运行' });
+    expect(button.hasAttribute('disabled')).toBe(true);
     expect(screen.getByText(/单独运行某个 Agent 暂不可用/)).toBeTruthy();
     expect(screen.getByText(/没有对应端点/)).toBeTruthy();
   });
 
-  it('不给回调时不渲染跳转按钮，避免点了没反应', async () => {
-    const user = userEvent.setup();
+  it('不给回调时不渲染跳转按钮，避免点了没反应', () => {
     renderCenter();
-    await selectFirstAgent(user);
     expect(screen.queryByRole('button', { name: '改 Prompt' })).toBeNull();
-    expect(screen.queryByRole('button', { name: '改模型绑定' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '配置模型' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /查看模型路由/ })).toBeNull();
   });
 
   it('给了回调则「改 Prompt」跳 Prompt 编辑器', async () => {
     const onOpenPrompts = vi.fn();
     const user = userEvent.setup();
     renderCenter({ onOpenPrompts });
-    await selectFirstAgent(user);
 
     await user.click(screen.getByRole('button', { name: '改 Prompt' }));
     expect(onOpenPrompts).toHaveBeenCalled();
   });
 
-  it('动作按钮只出现一次，不在每行重复', async () => {
+  it('动作按钮只出现一次，不在每行重复', () => {
     /*
      * 回归锁。把动作搬回行里会让这条红：三十行 × 两个按钮 = 六十个，
      * 而屏幕上真正需要的是「选中的那一个能做什么」。
      */
-    const user = userEvent.setup();
     renderCenter({ onOpenPrompts: vi.fn(), onOpenSettings: vi.fn() });
-    await selectFirstAgent(user);
 
     expect(screen.getAllByRole('button', { name: '改 Prompt' })).toHaveLength(1);
-    expect(screen.getAllByRole('button', { name: '改模型绑定' })).toHaveLength(1);
+    expect(screen.getAllByRole('button', { name: '配置模型' })).toHaveLength(1);
   });
 });
 
 describe('解析状态', () => {
   it('解析不出模型的说明会阻断，且不回退内置模型', () => {
     renderCenter({ agents: [agentStub('blocked_one', 'writing', { resolvedBy: null })] });
-    const text = screen.getByText(/解析不出可用模型/).textContent ?? '';
+    /*
+     * 按右栏整体断言，不锁在某一个元素上：设计稿把「未绑定哪个槽位」、
+     * 「影响是什么」、「不会回退」分成三块（`.note red` / `.kv` / `.dnote`），
+     * 要求它们同处一个节点就等于要求实现别照设计稿排版。
+     */
+    const detail = document.querySelector('.ov-side');
+    const text = detail?.textContent ?? '';
+    expect(text).toContain('未绑定模型');
     expect(text).toContain('阻断');
     expect(text).toContain('不会回退到任何内置模型');
   });
@@ -283,8 +333,18 @@ describe('解析状态', () => {
 
   it('显示 wire_model_id 与解析来源', () => {
     renderCenter({ agents: [agentStub('a', 'writing', { resolvedBy: 'run_override' })] });
-    expect(screen.getByText('wire-m1')).toBeTruthy();
-    expect(screen.getByText('本次任务临时指定')).toBeTruthy();
+    /*
+     * 必须限定在右栏详情里查。
+     *
+     * 清单载入后会自动选中第一个 Agent（设计稿开屏就有选中项），于是
+     * wire_model_id 在中栏的 Agent 行与右栏详情里各出现一次，
+     * 不限定作用域的 getByText 会报「找到多个」——那个报错看起来像
+     * 组件渲染了重复节点，排查方向会被带偏。
+     */
+    const detail = document.querySelector('.ov-side');
+    expect(detail).not.toBeNull();
+    expect(within(detail as HTMLElement).getByText('wire-m1')).toBeTruthy();
+    expect(within(detail as HTMLElement).getByText('本次任务临时指定')).toBeTruthy();
   });
 
   it('不显示没有数据源的温度与 top_p', () => {
@@ -295,35 +355,66 @@ describe('解析状态', () => {
   });
 });
 
+/**
+ * AI 味检测三层（可选槽位降级）。
+ *
+ * 三层状态是 `ai_style_detector` 这一个 Agent 的属性，所以按设计稿它在右栏
+ * 详情的「当前模型」分组里，只在选中它时出现——不是常驻中栏的卡片。
+ * 于是每条都得先把它选中。
+ */
 describe('AI 味检测三层（可选槽位降级）', () => {
-  it('已绑定时三层全通，模式是三项检测', () => {
-    renderCenter({ aiStyleSlotBound: true });
-    expect(screen.getByText(/当前模式：模型 \+ 规则 \+ 统计检测/)).toBeTruthy();
-    expect(screen.getByText(/已绑定，用模型判断 AI 味/)).toBeTruthy();
+  const AI_STYLE = agentStub('ai_style_detector', 'review', { slot: 'ai_style_detection' });
+
+  /** 选中 AI 味检测那一个，返回右栏详情节点。 */
+  async function openAiStyle(bound: boolean) {
+    const user = userEvent.setup();
+    renderCenter({ aiStyleSlotBound: bound, agents: [...FOUR_GROUPS, AI_STYLE] });
+    /*
+     * 限定在左栏分组树里点：同一个 Agent 在左树（`.ag-item`）与协作区泳道
+     * （`.node`）各有一个按钮，不限定作用域会报「找到多个」。
+     */
+    const tree = document.querySelector('.ag-tree') as HTMLElement;
+    await user.click(within(tree).getByRole('button', { name: /代号 ai_style_detector/ }));
+    return document.querySelector('.ov-side') as HTMLElement;
+  }
+
+  it('已绑定时三层全通，模式是三项检测', async () => {
+    const detail = await openAiStyle(true);
+    /*
+     * 文案被 `<b>` 切成了几段（设计稿就是这么排的），所以按整块文本断言，
+     * 不用 getByText——那个会因为「文字被多个元素分隔」而失败。
+     */
+    expect(detail.textContent).toContain('当前模式：模型 + 规则 + 统计检测');
+    expect(detail.textContent).toContain('已绑定');
   });
 
-  it('未绑定时三层分别标注，模式降为两项', () => {
-    renderCenter({ aiStyleSlotBound: false });
-    expect(screen.getByText(/当前模式：规则 \+ 统计检测/)).toBeTruthy();
-    expect(screen.getByText(/未绑定 —— 这一层不启用/)).toBeTruthy();
+  it('未绑定时三层分别标注，模式降为两项', async () => {
+    const detail = await openAiStyle(false);
+    expect(detail.textContent).toContain('当前模式：规则 + 统计检测');
+    expect(detail.textContent).toContain('未绑定');
     // 三层都要在，不能只显示一句「不可用」。
     for (const layer of ['模型层', '规则层', '统计层']) {
-      expect(screen.getByText(layer)).toBeTruthy();
+      expect(within(detail).getByText(layer)).toBeTruthy();
     }
   });
 
-  it('未绑定是降级不是故障——用警示色，并说明结论仍有效', () => {
-    const { container } = renderCenter({ aiStyleSlotBound: false });
-    expect(container.querySelector('.ac-aistyle.is-degraded')).not.toBeNull();
-    expect(screen.getByText(/降级运行/)).toBeTruthy();
-    expect(screen.getByText(/规则层与统计层的结论仍然有效/)).toBeTruthy();
+  it('未绑定是降级不是故障——用警示色，并说明结论仍有效', async () => {
+    const detail = await openAiStyle(false);
+    /*
+     * 降级用设计稿的 `.note.warn`（黄）承载，不是自造的 `.is-degraded`。
+     * 这里锁「是 warn 不是 red」：红色会让用户去排查一个不存在的故障。
+     */
+    expect(detail.querySelector('.note.warn')).not.toBeNull();
+    expect(detail.querySelector('.note.red')).toBeNull();
+    expect(detail.textContent).toContain('降级运行');
+    expect(detail.textContent).toContain('规则层与统计层的结论仍然有效');
   });
 });
 
 /**
  * 左栏搜索（设计稿 `.tree-search`）。
  *
- * 30 个 Agent 分四组，找某一个得先猜它在哪组。这一组钉住两件事：
+ * 31 个 Agent 分四组，找某一个得先猜它在哪组。这一组钉住两件事：
  * 过滤真的收窄了树，以及**状态条的总数不跟着搜索变**——
  * 搜索时状态条报的是「这个项目有多少 Agent」，跟着变会让人以为 Agent 少了。
  */
@@ -390,5 +481,146 @@ describe('左栏搜索', () => {
     // 搜 prose 时 plot_planner 不在树里，但它仍然是被阻断的那一个。
     await user.type(screen.getByLabelText('搜索 Agent'), 'prose');
     expect(screen.getByText(/1 个解析不出模型/)).toBeTruthy();
+  });
+});
+
+/**
+ * 协作区的「关系图 / 列表」双视图（设计稿 `#acSeg`）。
+ *
+ * 之前只有关系图，稿里的列表视图与切换器都没实现——而列表那五列
+ * （槽位、Prompt 版本）在关系图的节点上放不下，缺了它就没有地方逐项看。
+ */
+describe('协作区双视图', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listPrompts).mockResolvedValue([{ agent_id: 'planner', current_version: 'v3' }]);
+  });
+
+  /** 展开协作区。它默认折叠，不展开看不到视图切换器。 */
+  async function openCollab(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole('button', { name: /系统中的 Agent 长期怎么协作/ }));
+  }
+
+  it('默认是关系图，切换器两项都在', async () => {
+    const user = userEvent.setup();
+    renderCenter();
+    await openCollab(user);
+
+    const group = screen.getByRole('group', { name: '协作视图' });
+    const graph = within(group).getByRole('button', { name: '关系图' });
+    const list = within(group).getByRole('button', { name: '列表' });
+    // 用 aria-pressed 而不是只靠 class：当前视图必须对读屏可见。
+    expect(graph.getAttribute('aria-pressed')).toBe('true');
+    expect(list.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('切到列表后五列表头与稿一致', async () => {
+    const user = userEvent.setup();
+    renderCenter();
+    await openCollab(user);
+    await user.click(screen.getByRole('button', { name: '列表' }));
+
+    const table = screen.getByRole('table', { name: 'Agent 列表' });
+    const heads = within(table).getAllByRole('columnheader').map(cell => cell.textContent);
+    expect(heads).toEqual(['Agent', '组', '状态', '能力槽位', 'Prompt 版本']);
+  });
+
+  it('切视图不丢选中的 Agent', async () => {
+    /*
+     * 两个视图共用 selectedId。切一下视图就把用户刚选的 Agent 清掉、
+     * 右栏详情跟着空掉，是这类双视图最常见的缺陷。
+     */
+    const user = userEvent.setup();
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+    await openCollab(user);
+
+    /*
+     * 必须限定在关系图容器里点。左栏的分组树也有一个同名按钮，
+     * 不限定的话 getByRole 会报「找到多个」——而那个报错看起来像
+     * 组件渲染了重复节点，排查方向会被带偏。
+     */
+    const lanes = document.querySelector('.lanes');
+    expect(lanes).not.toBeNull();
+    await user.click(within(lanes as HTMLElement)
+      .getByRole('button', { name: /代号 prose_writer/ }));
+
+    await user.click(screen.getByRole('button', { name: '列表' }));
+    const table = screen.getByRole('table', { name: 'Agent 列表' });
+    const nameButton = within(table).getByRole('button', { name: '代号 prose_writer' });
+    expect(nameButton.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('在列表里点一行也能选中', async () => {
+    const user = userEvent.setup();
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+    await openCollab(user);
+    await user.click(screen.getByRole('button', { name: '列表' }));
+
+    const table = screen.getByRole('table', { name: 'Agent 列表' });
+    await user.click(within(table).getByRole('button', { name: '代号 prose_writer' }));
+    expect(within(table).getByRole('button', { name: '代号 prose_writer' })
+      .getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('Prompt 版本取自真实接口，不写死', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listPrompts).mockResolvedValue([
+      { agent_id: 'prose_writer', current_version: 'v7' },
+    ]);
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+    await openCollab(user);
+    await user.click(screen.getByRole('button', { name: '列表' }));
+
+    /*
+     * 列表那一列与右栏详情的「Prompt」分组读的是同一份数据，所以两处都要
+     * 出现同一个版本号。不限定作用域会报「找到多个」——那个报错看起来像
+     * 组件渲染了重复节点，排查方向会被带偏。
+     */
+    const table = screen.getByRole('table', { name: 'Agent 列表' });
+    expect(await within(table).findByText('v7')).toBeTruthy();
+    const detail = document.querySelector('.ov-side') as HTMLElement;
+    expect(within(detail).getByText('v7')).toBeTruthy();
+  });
+
+  it('Prompt 版本读不到时那一列显示「—」，其余四列照常', async () => {
+    /*
+     * 为一列的可选信息把整张表判死是不合适的取舍：槽位、状态、分组
+     * 这四列的数据都还在，用户仍然能用这张表。
+     */
+    const user = userEvent.setup();
+    vi.mocked(listPrompts).mockRejectedValue(new Error('读不到 prompts'));
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+    await openCollab(user);
+    await user.click(screen.getByRole('button', { name: '列表' }));
+
+    const table = screen.getByRole('table', { name: 'Agent 列表' });
+    expect(await within(table).findByText('—')).toBeTruthy();
+    // 其余列没被连带清掉。
+    expect(within(table).getByText('creative_longform')).toBeTruthy();
+  });
+
+  it('开屏就拉一次 prompts，因为右栏详情也要版本号', async () => {
+    /*
+     * 上一版是懒加载（只在切到列表视图时拉）。改成开屏拉，是因为按设计稿
+     * 右栏详情有「Prompt」分组、而右栏开屏就有内容（自动选中第一个）——
+     * 懒加载会让那一行长期显示「—」，看起来像版本号丢了。
+     *
+     * 代价是每次打开 Agent 中心多一个请求。这是一次只读列表查询，
+     * 换掉的是一处会被当成缺陷来排查的假空值。
+     */
+    renderCenter();
+    await waitFor(() => { expect(listPrompts).toHaveBeenCalledTimes(1); });
+  });
+
+  it('来回切视图不重复拉 prompts', async () => {
+    // 版本号在一次会话里不会自己变，重复拉是白发请求。
+    const user = userEvent.setup();
+    renderCenter();
+    await openCollab(user);
+    await waitFor(() => { expect(listPrompts).toHaveBeenCalledTimes(1); });
+    await user.click(screen.getByRole('button', { name: '列表' }));
+    await user.click(screen.getByRole('button', { name: '关系图' }));
+    await user.click(screen.getByRole('button', { name: '列表' }));
+    expect(listPrompts).toHaveBeenCalledTimes(1);
   });
 });

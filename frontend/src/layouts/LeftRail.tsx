@@ -289,8 +289,13 @@ function ChapterContextBlock() {
     <div className="chapter-context-group">
       <p className="chapter-context-title">
         <span>本章伏笔</span>
+        {/*
+          .amber 而不是 .tag-warn：这个块渲染在上面那个 `mk side-pane-body` 里面，
+          `.mk .tag`（0,2,0）会压过 .tag-warn（0,1,0），标签会变中性灰。
+          「已过期」靠颜色才成为警示，灰掉就只是一句陈述。
+        */}
         {context.foreshadows.some(item => item.overdue)
-          && <span className="tag tag-warn">
+          && <span className="tag amber">
             ⚠ {context.foreshadows.filter(item => item.overdue).length} 已过期
           </span>}
       </p>
@@ -299,7 +304,8 @@ function ChapterContextBlock() {
         : <div className="chapter-context-items">
             {context.foreshadows.map(item => (
               <span
-                className={`tag ${item.overdue ? 'tag-warn' : ''}`}
+                /* 同上：amber 而不是 tag-warn。这一行里「过期」与否只由颜色区分。 */
+                className={`tag ${item.overdue ? 'amber' : ''}`}
                 key={item.asset_id}
                 title={item.due_chapter === null
                   ? '未设置回收章节'

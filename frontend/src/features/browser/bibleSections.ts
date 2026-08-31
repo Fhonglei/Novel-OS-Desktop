@@ -58,3 +58,41 @@ export const BIBLE_SECTIONS: BibleSection[] = [
 export function findBibleSection(id: string): BibleSection | undefined {
   return BIBLE_SECTIONS.find(item => item.id === id);
 }
+
+/**
+ * 全部资产类型的中文名，逐字对齐后端 `ASSET_TYPE_LABELS`
+ * （`backend/schemas/bible.py:126`）。
+ *
+ * ## 为什么与 BIBLE_SECTIONS 分开
+ *
+ * `BIBLE_SECTIONS` 是**左栏那八个分类**，是界面分组；这张表是**十七个枚举值**
+ * 各自的名字。两者数量不同也不该合并：`character_relation`、`item`、`term`
+ * 这些类型没有独立分类入口，但资产详情里照样会显示它们的类型。
+ *
+ * 新增类型时后端那份注释已经列了要同步改的五处，这张表是第六处。漏改的表现是
+ * 详情页那一行显示英文枚举值——不报错，只是难看且看不懂。
+ */
+export const ASSET_TYPE_LABEL: Record<string, string> = {
+  character: '角色',
+  character_relation: '角色关系',
+  character_knowledge: '角色知识状态',
+  location: '地点',
+  faction: '势力与组织',
+  world_rule: '世界规则与力量体系',
+  item: '物品与道具',
+  term: '术语与专有名词',
+  timeline_event: '时间线事件',
+  foreshadow: '伏笔',
+  narrative_line: '叙事线',
+  redline: '红线与禁止项',
+  style_profile: '风格档案',
+  author_preference: '作者偏好档案',
+  outline: '卷纲 / 近纲 / 单章纲',
+  reference: '参考素材与灵感片段',
+  craft_reference: '创作基线',
+};
+
+/** 类型的中文名；未知类型原样返回，便于用户报出问题。 */
+export function assetTypeLabel(assetType: string): string {
+  return ASSET_TYPE_LABEL[assetType] ?? assetType;
+}

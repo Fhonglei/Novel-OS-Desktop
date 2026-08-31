@@ -342,13 +342,16 @@ class TestFourthLevelBlocks:
     def test_every_agent_unresolvable_on_fresh_database(
         self, resolver: ModelResolver, db: Database
     ) -> None:
-        """空库上 30 个 Agent 全部解析不出模型。
+        """空库上 31 个 Agent 全部解析不出模型。
 
         规格 24.3 第 12 项：未绑定模型时功能被正确阻断而不是报错崩溃。
         这里「阻断」= 抛可捕获的异常。
         """
         agent_ids = [row["agent_id"] for row in db.query_all("SELECT agent_id FROM agents")]
-        assert len(agent_ids) == 30
+        # 31 = 规格第 27 章的 30 个 + conversation_responder（迁移 019）。
+        # 那一个补的是规格 3.1 与第 27 章之间的缺口：`conversation_reasoning`
+        # 槽位职责有四项，而名册里绑到它的只有 intent_dispatcher 一个。
+        assert len(agent_ids) == 31
 
         for agent_id in agent_ids:
             with pytest.raises(ModelResolutionError):
@@ -654,9 +657,16 @@ class TestReadinessReport:
 
 
 class TestListAgentStatus:
-    def test_lists_all_thirty_agents(self, resolver: ModelResolver) -> None:
+    def test_lists_every_registered_agent(self, resolver: ModelResolver) -> None:
+        """接口必须列出注册表里的每一个 Agent，不能漏。
+
+        断言对着**库里的实际行数**，不再写死数字：这个接口的用途是让用户
+        看到「哪些没配好」，漏掉的那个恰恰是用户永远不知道要去配的那个。
+        写死数字则每次增删 Agent 都要改这里，而改的人未必知道为什么是这个数。
+        """
         statuses = resolver.list_agent_status()
-        assert len(statuses) == 30
+        registered = resolver._db.query_scalar("SELECT COUNT(*) FROM agents")
+        assert len(statuses) == registered
 
     def test_unbound_agents_report_error_not_raise(
         self, resolver: ModelResolver

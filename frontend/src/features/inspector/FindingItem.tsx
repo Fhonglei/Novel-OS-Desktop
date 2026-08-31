@@ -16,25 +16,18 @@
 
 import { useState } from 'react';
 
-import type { Finding, FindingSeverity } from '@/types/inspector';
+import {
+  findingCategoryLabel, findingSeverityLabel,
+} from '@/features/inspector/findingLabels';
+import type { Finding } from '@/types/inspector';
 
-const SEVERITY_LABEL: Record<FindingSeverity, string> = {
-  blocker: '阻塞',
-  major: '重要',
-  minor: '次要',
-};
-
-/** findings 的 8 个类别（迁移 002 的 CHECK 约束），中文标签。 */
-const CATEGORY_LABEL: Record<string, string> = {
-  logic: '逻辑',
-  character: '人物',
-  pacing: '节奏',
-  style: '文字',
-  fact: '事实',
-  redline: '红线',
-  ai_style: 'AI 味',
-  naming: '命名',
-};
+/*
+ * 严重度与类别的文案来自共用表，不在这里另写一份。
+ *
+ * 原先这里写的是 阻塞 / 重要 / 次要，`style` 写的是「文字」——与状态矩阵
+ * 和统计屏各不相同，于是同一条意见在相邻两屏上叫两个名字。理由与权威取值
+ * 见 `findingLabels.ts` 文件头。
+ */
 
 export function FindingItem({ finding }: { finding: Finding }) {
   const [open, setOpen] = useState(false);
@@ -43,10 +36,10 @@ export function FindingItem({ finding }: { finding: Finding }) {
   return <li className={`finding-row severity-${finding.severity}`}>
     <p className="finding-head">
       <span className={`finding-severity severity-${finding.severity}`}>
-        {SEVERITY_LABEL[finding.severity]}
+        {findingSeverityLabel(finding.severity)}
       </span>
       <span className="finding-category">
-        {CATEGORY_LABEL[finding.category] ?? finding.category}
+        {findingCategoryLabel(finding.category)}
       </span>
       {finding.auto_fixable && <span className="tag">可自动修复</span>}
       {finding.revision_round > 0
@@ -60,6 +53,11 @@ export function FindingItem({ finding }: { finding: Finding }) {
     {finding.span_start !== null && finding.span_end !== null
       && <p className="chapter-meta">原文第 {finding.span_start}-{finding.span_end} 字</p>}
 
+    {/*
+      展开/收起开关**刻意留在 `.btn-quiet btn-sm`**，没跟着统一到 `.btn` 那套：
+      它是披露控件而不是动作钮，套上 29px 的按钮片会让它看起来像可执行的操作，
+      和同项里真正的动作钮抢注意力。稿的 `.finding` 里也没有这个控件可参照。
+    */}
     {hasMore && <>
       <button type="button" className="btn-quiet btn-sm" onClick={() => setOpen(!open)}>
         {open ? '收起依据' : '查看依据与建议'}
@@ -105,7 +103,8 @@ export function PanelShell({
           {loading && <p className="hint">正在读取……</p>}
           {error !== null && <div className="error-note" role="alert">
             <p>{error}</p>
-            <button type="button" className="btn-sm" onClick={onRetry}>重试</button>
+            {/* `.btn small`：全局「错误+重试」统一到这一档，见 UsageTab / LogDock。 */}
+            <button type="button" className="btn small" onClick={onRetry}>重试</button>
           </div>}
           {!loading && error === null && children}
         </>}

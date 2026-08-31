@@ -109,9 +109,10 @@ export function RecycleBin({ projectId, onRestored }: Props) {
               {item.reason}
             </span>}
           </div>
+          {/* 稿 4295 的「恢复」原句就是 `class="btn small"`。 */}
           <button
             type="button"
-            className="btn-sm"
+            className="btn small"
             disabled={restoring !== null}
             aria-label={`恢复第 ${item.chapter_number} 章`}
             onClick={() => void restore(item.chapter_id)}

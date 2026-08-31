@@ -132,7 +132,7 @@ export function VersionMenu({
             <div className="version-confirm-actions">
               <button
                 type="button"
-                className="btn-primary"
+                className="btn primary small"
                 disabled={restoring}
                 onClick={() => {
                   setPendingRestore(null);
@@ -141,6 +141,7 @@ export function VersionMenu({
               >{restoring ? '回滚中……' : '确认回滚'}</button>
               <button
                 type="button"
+                className="btn small"
                 disabled={restoring}
                 onClick={() => setPendingRestore(null)}
               >取消</button>

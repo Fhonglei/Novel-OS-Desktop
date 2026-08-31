@@ -165,6 +165,11 @@ describe('门禁不吃掉更具体的原因（用户要知道先做哪件事）'
  */
 const AI_TRIGGERS = [
   'sendMessage',
+  //: `streamMessage` 与 `sendMessage` 是同一次生成的两种取回方式，花一样的
+  //: token，所以两个都得在册。漏了流式那个，本项目最主要的 AI 入口
+  //: （AiDock）就会整个从扫描结果里消失 —— 这正是接流式时踩到的：
+  //: 门禁没坏，是清单不认识新名字，于是守卫反过来报「清单有过期条目」。
+  'streamMessage',
   'generateBlueprint',
   'generateChapter',
   'rerunNode',

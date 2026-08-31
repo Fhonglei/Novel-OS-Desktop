@@ -36,27 +36,20 @@
 import { useMemo, useState } from 'react';
 
 import { FindingItem, PanelShell } from '@/features/inspector/FindingItem';
+/*
+ * 表头与行名的文案来自共用表。这一屏原来自己写的两份取值是对的（与后端一致），
+ * 但另两处组件各写了一份不同的——统一到一处，别处改了这里才不会漂。
+ * 见 `findingLabels.ts` 文件头。
+ *
+ * 用函数而不是直接索引那两张表：函数带未知取值兜底，而这个文件里原先有
+ * 四处是不带 `?? category` 的裸索引，枚举加值时会显示 undefined。
+ */
+import {
+  findingCategoryLabel, findingSeverityLabel,
+} from '@/features/inspector/findingLabels';
 import { usePanelData } from '@/hooks/usePanelData';
 import { fetchChapterFindingMatrix, fetchChapterFindings } from '@/services/inspectorClient';
 import type { ChapterFindingMatrix, Finding } from '@/types/inspector';
-
-/** 类别的中文列名。与后端 `CATEGORY_LABELS` 一致。 */
-const CATEGORY_LABELS: Record<string, string> = {
-  logic: '逻辑',
-  character: '人物',
-  pacing: '节奏',
-  style: '文风',
-  fact: '事实',
-  redline: '红线',
-  ai_style: 'AI 味',
-  naming: '命名',
-};
-
-const SEVERITY_LABELS: Record<string, string> = {
-  blocker: '阻塞',
-  major: '较重',
-  minor: '轻微',
-};
 
 /** 选中的那一格。null 表示没展开。 */
 type Picked = { severity: string; category: string } | null;
@@ -137,7 +130,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
                 className={`matrix-col${status?.checked ? '' : ' is-unchecked'}`}
                 title={status?.reason ?? undefined}
               >
-                {CATEGORY_LABELS[category] ?? category}
+                {findingCategoryLabel(category)}
               </th>;
             })}
           </tr>
@@ -145,7 +138,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
         <tbody>
           {data.severities.map(severity => <tr key={severity}>
             <th scope="row" className={`matrix-row-head severity-${severity}`}>
-              {SEVERITY_LABELS[severity] ?? severity}
+              {findingSeverityLabel(severity)}
             </th>
             {data.categories.map(category => {
               const status = statusIndex.get(category);
@@ -170,7 +163,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
                     听觉上撞车——看得见的区别，听不见就不算区别。
                   */}
                   <span className="sr-only">
-                    {SEVERITY_LABELS[severity]}/{CATEGORY_LABELS[category]}：
+                    {findingSeverityLabel(severity)}/{findingCategoryLabel(category)}：
                     没查过。{status.reason ?? ''}
                   </span>
                 </td>;
@@ -179,7 +172,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
                 return <td key={category} className="matrix-cell is-clean">
                   <span aria-hidden="true">·</span>
                   <span className="sr-only">
-                    {SEVERITY_LABELS[severity]}/{CATEGORY_LABELS[category]}：
+                    {findingSeverityLabel(severity)}/{findingCategoryLabel(category)}：
                     查过，没有问题。
                   </span>
                 </td>;
@@ -222,8 +215,8 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
       {pickedCell !== null && <div className="matrix-detail">
         <p className="matrix-detail-head">
           <strong>
-            {SEVERITY_LABELS[pickedCell.severity]} /{' '}
-            {CATEGORY_LABELS[pickedCell.category]}
+            {findingSeverityLabel(pickedCell.severity)} /{' '}
+            {findingCategoryLabel(pickedCell.category)}
           </strong>
           <button
             type="button"

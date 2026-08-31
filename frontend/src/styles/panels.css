@@ -16,52 +16,31 @@
   background: var(--bg);
 }
 
-.panel-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-}
-
-/* 审校意见一条。严重度靠形状加颜色双编码。 */
-.finding-item {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: var(--s2);
-  border-left: 2px solid var(--border);
-  background: var(--panel-2);
-  border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  font-size: 11.5px;
-}
-
-.finding-item.is-blocker { border-left-color: var(--down); }
-.finding-item.is-major { border-left-color: var(--warn); }
-.finding-item.is-minor { border-left-color: var(--ink-3); }
+/*
+ * `.panel-list` / `.finding-item` / `.finding-quote` 已删——注意 `.finding-item`
+ * 不是「没人用了」，是**同一个东西在本文件里有两份实现**：
+ *
+ * 下面 102 行的 `.finding-row` 才是活的（FindingItem.tsx:36 渲染
+ * `finding-row severity-${severity}`），严重度编码一模一样，只是状态类名
+ * 从 `is-blocker/is-major/is-minor` 换成了 `severity-*`。
+ *
+ * 两份并存的实际后果：`.finding-item.is-blocker` 那三条状态样式从改名那天起
+ * 就没匹配过任何元素。谁去查「严重度的左边框色在哪定的」，先撞见这一份，
+ * 改完发现界面没变。
+ *
+ * `.finding-head` 留着，FindingItem.tsx:37 仍在用。
+ * `.panel-list` 的纵向 flex 现在由稿的 `.sec` 一族负责。
+ * `.finding-quote`（原文引用块）已经不渲染了，证据与建议改成
+ * `.finding-evidence` / `.finding-suggestion` 两行（:66-67）。
+ *
+ * `mark.mark-old` / `mark.mark-new` 同批删：修订对照不再用 `<mark>`，
+ * 走 `<del>` / `<ins>` 语义标签加稿的 `.dv-l del/add`（见下面 `.patch` 那段）。
+ */
 
 .finding-head {
   display: flex;
   align-items: baseline;
   gap: var(--s2);
-}
-
-.finding-quote {
-  padding: var(--s1) var(--s2);
-  border-radius: var(--r-sm);
-  background: var(--input);
-  color: var(--ink-2);
-  font-size: 11px;
-}
-
-/* 修订对照的旧文与新文标记。 */
-mark.mark-old {
-  background: var(--down-soft);
-  color: var(--ink-1);
-  text-decoration: line-through;
-}
-
-mark.mark-new {
-  background: var(--up-soft);
-  color: var(--ink-1);
 }
 
 /*
@@ -358,22 +337,27 @@ mark.mark-new {
   color: var(--ink-2);
 }
 
-.data-table .num-cell {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
+/*
+ * `.data-table .num-cell`（数字列右对齐 + 等宽数字）已删：调用统计那两张
+ * 数字表换成了稿的 `.rtbl` 栅格（UsagePage.tsx:152 记了这次替换），
+ * 现在唯一还在用 `.data-table` 的是推荐预览表（TemplatePanel.tsx:169），
+ * 那张表四列全是文字，没有数字列。
+ *
+ * 数字对齐的规矩本身没放弃，只是换了载体：`.rtbl` 里靠 `.mono` 给
+ * `font-variant-numeric: tabular-nums`（mockup.css:50）。
+ */
 
 .data-table tbody tr:hover { background: var(--panel-2); }
 
-/* 折叠区。用于覆盖层里的次要分组，不用于左栏导航。 */
-.disclosure > summary {
-  padding: var(--s1) 0;
-  color: var(--ink-2);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.disclosure > summary::marker { color: var(--ink-3); }
+/*
+ * `.disclosure > summary` 已删。全项目没有一个 `<details className="disclosure">`
+ * ——覆盖层里的次要分组用的是稿的 `.sec` + `.sec-h`，一直是展开的。
+ *
+ * 这条规则值得记一笔它为什么会没人用：折叠掉的分组，用户不点开就不知道
+ * 里面有东西。这一套界面里几乎每一处「次要信息」其实都是判断依据
+ * （为什么这么推荐、为什么这条失效了），折起来等于默认它不重要。
+ * 所以不是漏了迁移，是这个交互形式在这里基本都不合适。
+ */
 
 /* 一行两列的键值对，用于详情展示。 */
 .kv {
@@ -386,17 +370,15 @@ mark.mark-new {
 .kv dt { color: var(--ink-3); font-size: 10.5px; }
 .kv dd { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
 
-/* 云端传输告知这类必须显式同意的块。 */
-.consent-block {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  padding: var(--s3);
-  border: 1px solid var(--warn);
-  border-radius: var(--r);
-  background: var(--warn-soft);
-  font-size: 11.5px;
-}
+/*
+ * `.consent-block`（云端传输告知的黄框）已删。这一块是必须显式同意的东西，
+ * 所以核对过它现在长什么样：ModelSettingsPanel.tsx:843-870 用
+ * `.sec` + `.sec-h` 分段，同意状态是 `.st st-txt done/wait` 加一颗 `.dot`，
+ * 未同意时下面再挂一条 `.note warn`。
+ *
+ * 醒目程度没降：原来是整块黄底，现在是「状态点 + 黄色提示条」，而且多了
+ * 一个能读出来的状态词（已同意 / 待同意）——原来只有底色，读屏什么也听不到。
+ */
 
 /*
  * 界面操作日志条目（控制台覆盖层的「运行日志」分区）。
@@ -411,20 +393,54 @@ mark.mark-new {
  *
  * 所以两边都限定到各自的容器：这里是 `.console-log`，那边是 `.log-list`。
  */
+/*
+ * 三列的顺序是「时间 · 内容 · 标记」，与 JSX 里三个 span 的顺序一致。
+ *
+ * 这里原先写的是 `62px 44px minmax(0,1fr)`，配 `.log-time / .log-level /
+ * .log-message` 三个类名。那三个类名早已没有渲染方（`.log-message` 只剩
+ * 创作日志 LogDock 在用，而它在 `.log-list` 容器下），于是正文被塞进了
+ * 中间那个 44px 的列里——症状是日志内容被压成一条竖着的窄条，而样式表
+ * 看起来「写得很完整」。
+ *
+ * 列宽跟稿（mockup.css:356 的 `43px minmax(0,1fr) 16px`）：时间是等宽字体的
+ * `14:12`，内容吃掉剩余宽度，标记只放一个字符。
+ */
 .console-log .log-row {
   display: grid;
-  grid-template-columns: 62px 44px minmax(0, 1fr);
+  grid-template-columns: 43px minmax(0, 1fr) 16px;
   gap: var(--s2);
   padding: 2px 0;
   font-family: var(--mono);
   font-size: 10.5px;
 }
 
-.console-log .log-time { color: var(--ink-3); }
-.console-log .log-level { color: var(--ink-3); }
-.console-log .log-row.is-warn .log-level { color: var(--warn); }
-.console-log .log-row.is-error .log-level { color: var(--down); }
-.console-log .log-message { color: var(--ink-2); overflow-wrap: anywhere; }
+/* 时间与标记都不折行；只有中间的内容允许在任意位置断开。 */
+.console-log .log-row > span:first-child { color: var(--ink-3); }
+.console-log .log-row > span:nth-child(2) { color: var(--ink-2); overflow-wrap: anywhere; }
+.console-log .log-row > span:nth-child(3) { text-align: center; }
+
+/*
+ * 标记的三种颜色**必须在这里再定义一遍**，不能只靠 mockup.css:359。
+ *
+ * 那一行在 `.mk` 作用域内，而这一屏不在 MkScope 里（本文件上方那段注释
+ * 记的就是同一个坑：裸类名 `.why` / `.next` 在这里一点样式都拿不到）。
+ * 原先三个标记套的正是 `log-ok` / `log-warn`，于是**几种状态全是同一个
+ * 灰色**——源码看着分了级，屏幕上分不出来。
+ *
+ * `log-err` 稿里没有，是实现独有的一档（稿那份示例日志没有失败条目）。
+ * 三个色值都用项目自己的 token：稿的 `--cyan` / `--amber` / `--red`
+ * 同样只在 `.mk` 里定义，在这里引用会拿到空值——那比颜色不对更难查，
+ * 因为 `color: ` 空值等于不生效，看上去就是「样式没写」。
+ *
+ * `.log-ok`（绿勾）删了，而且是刻意不补的：`ConsoleLevel` 只有
+ * info / warn / error 三档（types/ui.ts:111），没有「已完成」这一档。
+ * `info` 推的是「开始：X」和过程提示，给它绿勾会让用户以为操作已经成功，
+ * 而请求可能还在飞。console.test.tsx:449 就锁着这一条——它断言 `.log-ok`
+ * 查不到，是有意为之，不是漏测。
+ */
+.console-log .log-info { color: var(--info); }
+.console-log .log-warn { color: var(--warn); }
+.console-log .log-err { color: var(--down); }
 
 /* ============================================================================
  * 只读面板的外壳与内容（inspector）
@@ -451,16 +467,19 @@ mark.mark-new {
   font-size: 11.5px;
 }
 
-/* 面板与侧栏的小标题。分组靠它和间距，不靠边框。 */
-.pane-title,
+/*
+ * 侧栏小标题。分组靠它和间距，不靠边框。
+ *
+ * `.pane-title` 从这个选择器里去掉了：面板小标题现在一律是稿的 `.sec-h`
+ * （全项目约 20 处），只剩左栏还在用 `.rail-title`。
+ */
 .rail-title {
+  padding-top: var(--s1);
   color: var(--ink-3);
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: .06em;
 }
-
-.rail-title { padding-top: var(--s1); }
 
 /*
  * 计数类圆角标签。
@@ -913,7 +932,8 @@ mark.mark-new {
   line-height: 1.6;
 }
 
-.canon-foot .btn-primary { margin-left: auto; }
+/* 主钮推到右端。选择器跟着按钮类名统一到 `.btn` 那套一起改。 */
+.canon-foot .btn.primary { margin-left: auto; }
 
 .canon-conflicts,
 .canon-tasks {
@@ -931,20 +951,6 @@ mark.mark-new {
   font-size: 11.5px;
   font-weight: 600;
 }
-
-.conflict-row {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--s2);
-  padding: var(--s2);
-  border-left: 2px solid var(--warn);
-  border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  background: var(--warn-soft);
-  font-size: 11.5px;
-}
-
-.conflict-row > div { flex: 1; min-width: 0; }
-.conflict-row strong { color: var(--ink-1); font-size: 12px; }
 
 /* --------------------------------- 提交后闭环任务 */
 
@@ -994,12 +1000,20 @@ mark.mark-new {
  * 导出 / 导入 / 还原点（ArchivePanel）
  * ========================================================================= */
 
-.archive-panel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-}
-
+/*
+ * `.archive-panel` 与 `.archive-result` 已删：
+ *
+ * - 外层现在是 `.mk` 加行内 `overflow/padding`，分段用稿的 `.sec` / `.sec-h`
+ *   （ArchivePanel.tsx:103-110），不需要项目自己的纵向 flex 容器。
+ * - 「导出到哪、包里有什么」改成了 `.ctx-grp` + `.kv` 名值对（:140、:226）。
+ *   这一步不只是换类名：原来是一叠带底色的文字，路径、大小、校验状态混在
+ *   一起读；现在每项都有名字，「校验过没有」一眼就找得到。
+ *
+ * `.archive-actions` 留着，而且现在是这一屏所有按钮行的唯一选择
+ * （ArchivePanel.tsx:168、:217、:365）。不要改用稿的 `.acts`：那个类在稿里
+ * 只有三条带父级的规则（`.ov-hd` / `.errow` / `.state-box` 下），裸用一条都
+ * 匹配不上，按钮会贴在一起而样式守卫不报——见 :168 上方的注释。
+ */
 .archive-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1007,43 +1021,12 @@ mark.mark-new {
   gap: var(--s2);
 }
 
-/* 一次操作的结果（导出到哪、包里有什么）。给底色，与说明文字区分。 */
-.archive-result {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: var(--s2);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-  font-size: 11.5px;
-}
-
-.backup-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s1);
-}
-
-.backup-list > li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--s2);
-  padding: var(--s2);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-}
-
-.backup-head {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s2);
-}
+/*
+ * `.backup-list` / `.backup-head` 已删除：还原点列表改成了设计稿的
+ * `.cx-tbl` 栅格表（`ArchivePanel`），这两个类名没有任何地方再用。
+ * 留着的话下一个人会以为还原点列表是这套堆叠样式在管——查半天才发现
+ * 它一条都没匹配上。
+ */
 
 /*
  * 恢复还原点的二次确认。
@@ -1068,381 +1051,140 @@ mark.mark-new {
  * Phase 8 的修订补丁与蒸馏结果
  * ========================================================================= */
 
-.patch {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s1);
-  margin-top: var(--s2);
-  padding: var(--s2);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-  font-size: 11.5px;
-}
-
-.patch-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s2);
-  color: var(--ink-3);
-  font-size: 10.5px;
-}
-
-.patch-head strong { color: var(--ink-1); font-size: 11.5px; }
-
 /*
- * 原文与替换文本。
+ * `.patch` / `.patch-head` / `.patch mark` / `.patch mark.replacement` 全删：
+ * 补丁块换成了稿的 `.dv` 结构（RevisionPatchPanel.tsx:740-763），
+ * 头部是 `.dv-h`，两行正文是 `.dv-l del` / `.dv-l add`。
  *
- * 两个 `<mark>` 必须长得不一样，而且不能只靠颜色：这里是「删掉这段、
- * 换成那段」的唯一呈现，读错方向就等于确认了一个反向的修改。
- * 与版本对比、Canon 变更用同一套删除线 / 下划线编码。
+ * 三重编码没有丢，只是搬了家，这一点必须核对清楚——它是本项目里少数
+ * 「读错就等于确认了一个反向修改」的地方：
+ *
+ * | 通道 | 原来（`.patch`） | 现在（`.dv`） |
+ * |---|---|---|
+ * | 颜色 | `mark` 红底 / `.replacement` 绿底 | `.dv-l.del` / `.dv-l.add`（mockup.css） |
+ * | 字形 | `line-through` / `underline` | `−` / `+` 符号列（`.sign`）+「删除」「新增」字样（`.kind`） |
+ * | 语义 | 无 | `<del>` / `<ins>` 标签，读屏会念出来 |
+ *
+ * 语义那一重是新增的，不是替换：`.patch mark` 时代读屏只听到两段普通文本，
+ * 看不见颜色的用户分不出哪段是删、哪段是加。所以现在比原来强。
+ *
+ * `.result`（蒸馏结果块）一起删了，它属于同一屏的旧实现，现在是
+ * `.cx-sum` / `.cx-cell`（StyleProfilePanel.tsx:300）。
  */
-.patch mark {
-  background: var(--down-soft);
-  color: var(--ink-1);
-  text-decoration: line-through;
-}
-
-.patch mark.replacement {
-  background: var(--up-soft);
-  text-decoration: underline;
-}
-
-/* StyleProfile 蒸馏结果。统计值，不是评价。 */
-.result {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: var(--s2);
-  padding: var(--s2);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-  font-size: 11.5px;
-}
-
-.result strong { color: var(--ink-1); }
 
 /* ============================================================================
  * 修订记录（交接文档阶段 4a，mockup #scrPatches）
  *
- * 两栏而不是三栏：mockup 右栏是 Canon 状态与 Findings 汇总，而那两块的数据
- * 分别属于 Canon 确认页与审阅坞——在这里再画一份会出现两个口径。
- * 需要看 Canon 状态就去 Canon 确认页，那里是唯一的写入口。
+ * 这一屏的外壳与列表已整体交给设计稿（mockup.css:765-784）。原来这里有一份
+ * 项目自写实现，连同一句「两栏而不是三栏」的说明——那句话已经过时：组件
+ * 现在照稿渲染 `.rv-left` / `.rv-mid` / `.rv-right` 三栏
+ * （RevisionPatchPanel.tsx:196-279），右栏是修订汇总。
+ *
+ * 而 panels.css 在 global.css 里晚于 mockup.css，同特异度下赢的是这里，
+ * 于是那份两栏 `grid-template-columns` 把**已经在渲染的第三栏挤成 auto 宽**。
+ * 症状不是报错，是右栏被压扁——正是「删死规则」之外更值钱的那一类发现。
+ *
+ * 剩下的只有窄窗回退：桌面端窗口可以拖得很窄，三栏在 900px 以下没法看。
+ * 稿是固定宽度的静态页，没有这一层。
  * ========================================================================= */
-
-.rv-wrap {
-  display: grid;
-  grid-template-columns: minmax(0, 240px) minmax(0, 1fr);
-  gap: var(--s4);
-  min-height: 0;
-}
 
 @media (max-width: 900px) {
   .rv-wrap { grid-template-columns: 1fr; }
 }
 
-.rv-left {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  min-width: 0;
-}
-
-.rv-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s1);
-  color: var(--ink-3);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: .04em;
-}
-
-.rv-list {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.rv-item {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--s2);
-  width: 100%;
-  padding: 6px var(--s2);
-  border: 1px solid transparent;
-  border-radius: var(--r-sm);
-  background: transparent;
-  text-align: left;
-}
-
-.rv-item:hover { background: var(--panel-2); }
-
-.rv-item.is-active {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-
 /*
- * 状态点。颜色是次要线索——主要线索是它右边那行「AI 建议 · 待你决定」。
- * 待决定的走强调色（=等你处理），其余走灰调，与全局的 --needs / --auto 分工一致。
+ * 这一屏其余的项目自写规则也一起删了，全部换成稿的名字。逐条对照：
+ *
+ * | 旧（项目自写）                    | 现在（设计稿）                     |
+ * |-----------------------------------|------------------------------------|
+ * | `.rv-item` + `.rv-item.is-active` | `.rv-item` + `.rv-item.on`         |
+ * | `.rv-dot` + `.rv-dot.is-*`        | `.dot` + `.dot.wait` / `.off`      |
+ * | `.rv-item-text` / `-finding`      | `.rv-item .tx` 下的 `b` / `span`   |
+ * | `.rv-status.is-*`                 | `.cn` 四态徽标                     |
+ * | `.rv-detail` / `-h` / `.rv-kv`    | `.ctx-grp` / `.kv`                 |
+ * | `.rv-finding` / `.rv-canon-none`  | `.kv` + `.cn-*`、`.hint`           |
+ *
+ * 状态点这一档要说明一下，因为口径变了：旧的 `.rv-dot.is-pending` 走
+ * `--needs`（强调色），稿的 `wait` 是琥珀。改用琥珀是对的——「待你决定」
+ * 是待办而不是错误，而琥珀在本项目里就是待办色（`.dot.wait`，mockup.css:68）。
+ * 更要紧的是这四条 `.rv-dot.is-*` 早已一条都不生效：组件渲染的是
+ * `` `dot ${meta.dot}` ``。颜色本来就是次要线索，主要线索是旁边那行文字
+ * （「AI 建议 · 待你决定」/「已失效（正文变过）」），所以这套失效期间
+ * 界面看着只是「点都一个色」，不像出错。
+ *
+ * 顺带记一笔：`PATCH_STATUS` 里的 `tone` 字段（值就是这些 `is-*`）
+ * 已经没有任何地方读它了，见 RevisionPatchPanel.tsx:107。
  */
-.rv-dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  margin-top: 5px;
-  border-radius: 50%;
-  background: var(--auto);
-}
-
-.rv-dot.is-pending { background: var(--needs); }
-.rv-dot.is-applied { background: var(--up); }
-.rv-dot.is-rejected { background: var(--ink-3); }
-.rv-dot.is-stale { background: var(--warn); }
-
-.rv-item-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  font-size: 11.5px;
-}
-
-.rv-item-text b { color: var(--ink-1); font-weight: 600; }
-
-/* Finding id 常驻显示：一条修订必定对应一条审校意见。等宽好比对。 */
-.rv-item-finding {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10px;
-  overflow-wrap: anywhere;
-}
-
-.rv-item-text time {
-  color: var(--ink-3);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.rv-mid { min-width: 0; }
-
-.rv-detail {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-}
-
-.rv-detail-h {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s2);
-}
-
-.rv-detail-h h3 {
-  margin: 0;
-  color: var(--ink-1);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.rv-status {
-  padding: 1px 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  color: var(--ink-2);
-  font-size: 10px;
-}
-
-.rv-status.is-pending {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.rv-status.is-applied { color: var(--up); }
-.rv-status.is-rejected { color: var(--ink-3); }
-.rv-status.is-stale { border-color: var(--warn-line); color: var(--warn); }
-
-/*
- * 「无 Canon 变更」是四种 Canon 措辞之一。
- * 刻意做成中性灰而非绿色：它不是「成功」，是「这件事不涉及 Canon」。
- */
-.rv-canon-none {
-  margin-left: auto;
-  padding: 1px 6px;
-  border: 1px dashed var(--border);
-  border-radius: var(--r-sm);
-  color: var(--ink-3);
-  font-size: 10px;
-}
-
-/* 针对的审校意见。用强调色边框——它是这条修订存在的理由。 */
-.rv-finding {
-  padding: var(--s2) var(--s3);
-  border: 1px solid var(--accent-line);
-  border-radius: var(--r);
-  background: var(--accent-soft);
-}
-
-.rv-finding h4 {
-  margin: 0 0 5px;
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.rv-finding p {
-  margin: 0;
-  color: var(--ink-2);
-  font-size: 11.5px;
-  line-height: 1.75;
-}
-
-.rv-kv {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--s2);
-  margin-top: 6px;
-  color: var(--ink-3);
-  font-size: 10.5px;
-}
-
-.rv-kv strong { color: var(--ink-2); font-weight: 500; overflow-wrap: anywhere; }
 
 /* ------------------------------------------------ 补丁 diff（三重编码） */
 
 /*
- * 颜色 + 符号 + 文字标签。三个都要有：
- * 只靠红绿在灰度打印与色觉障碍下完全读不出，只靠符号在小字号下容易漏看，
- * 只靠文字标签则扫读时慢。三重叠加后任何一条通道失效都还剩两条。
+ * 整个 `.dv` 族已交给设计稿（mockup.css:786-804）。这里原来有一份完整的
+ * 项目自写实现，删掉的理由和 `.cx-cell` 那次一样：
+ *
+ * 1. 状态变体已经失效。旧的是 `.dv-l.is-del` / `.is-add` / `.is-ctx`，
+ *    组件按稿改成了 `dv-l del` / `dv-l add`——**删除与新增的红绿底色一条
+ *    都没生效**，三重编码里的颜色通道整个哑了（符号与文字标签还在，所以
+ *    界面看着「只是朴素」，不像出错）。
+ * 2. 基座还在覆盖稿。panels.css 在 global.css 里晚于 mockup.css，同特异度
+ *    下赢的是这里：列宽 16/34px 对稿的 22/46px，字体也不是稿的衬线体。
+ *    于是同一屏里 diff 的度量和别处对不上。
+ * 3. 子元素名字也换了：旧的 `.dv-sign` / `.dv-kind` / `.dv-tx` / `.dv-loc`
+ *    对稿的后代选择器 `.dv-l .sign` / `.kind` / `.tx`、`.dv-h .loc`。
+ *
+ * 三重编码本身没有削弱，反而更完整：稿的 `.dv-l.del .tx` 自带删除线，
+ * 而组件用的是 `<del>` / `<ins>` 语义标签（见 RevisionPatchPanel.tsx:752），
+ * 读屏软件念得出「删除」「插入」——那是颜色之外的第三、第四条通道。
  */
-.dv {
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--bg);
-  overflow: hidden;
-}
 
-.dv-h {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s2);
-  padding: 7px var(--s3);
-  border-bottom: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--ink-1);
-  font-size: 11.5px;
-}
-
-.dv-loc {
-  margin-left: auto;
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.dv-l {
-  display: grid;
-  grid-template-columns: 16px 34px minmax(0, 1fr);
-  gap: var(--s2);
-  align-items: baseline;
-  padding: 7px var(--s3);
-  border-bottom: 1px solid var(--border);
-}
-
-.dv-l:last-child { border-bottom: 0; }
-
-.dv-sign {
-  color: var(--ink-3);
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 700;
-  text-align: center;
-}
-
-.dv-kind {
-  color: var(--ink-3);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.dv-tx {
-  color: var(--ink-1);
-  font-size: 12px;
-  line-height: 1.8;
-  overflow-wrap: anywhere;
-  text-decoration: none;
-}
-
-.dv-l.is-del { background: var(--down-soft); }
-.dv-l.is-del .dv-sign, .dv-l.is-del .dv-kind { color: var(--down); }
-/* del 元素默认带删除线，这里保留它——那是第四条通道，语义标签本身。 */
-.dv-l.is-del .dv-tx { color: var(--ink-2); text-decoration: line-through; }
-
-.dv-l.is-add { background: var(--up-soft); }
-.dv-l.is-add .dv-sign, .dv-l.is-add .dv-kind { color: var(--up); }
-.dv-l.is-add .dv-tx { text-decoration: underline; }
-
-.dv-l.is-ctx { background: transparent; }
-
-.dv-f {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s2);
-  padding: var(--s2) var(--s3);
-  border-top: 1px solid var(--border);
-  background: var(--panel-2);
-}
-
-.dv-f-note {
-  flex: 1;
-  min-width: 160px;
-  color: var(--ink-3);
-  font-size: 10.5px;
-  line-height: 1.6;
-}
+/* diff 脚注那行说明用稿的 `.dv-f .grow`，`.dv-f-note` 随上面一起删。 */
 
 /*
- * 「两件事要分开看」的说明块。
+ * `.rv-note`（「两件事要分开看」的说明块）删了。
  *
- * 不能省：用户点完「应用」之后若以为设定也跟着变了，会在后面几十章里
- * 按错误的设定继续写，而那时已经很难查了。
+ * 这条删之前必须先确认那句话去哪了，它是这一屏最要紧的一句：用户点完「应用」
+ * 若以为设定也跟着变了，会在后面几十章里按错误的设定继续写。
+ *
+ * 现在它在右栏的 Canon 状态组（RevisionPatchPanel.tsx:562-581）：
+ * `.ctx-grp` + `.kv`（「本屏修订 / 无 Canon 变更」）+ `.hint` 一段说明
+ * + 「打开 Canon 确认」按钮。
+ *
+ * 比原来强，不是平移：原来只有一段醒目的字，现在多了一个恒为「无变更」的
+ * 状态值和一条通往 Canon 确认的路——不读那段字也能看出这一屏没动 Canon。
  */
-.rv-note {
-  margin: 0;
-  padding: var(--s2) var(--s3);
-  border-left: 2px solid var(--accent);
-  border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  background: var(--panel-2);
-  color: var(--ink-2);
-  font-size: 11px;
-  line-height: 1.75;
-}
-
-.rv-note b { color: var(--ink-1); }
 
 /* ============================================================================
  * 文风档案（交接文档阶段 7，mockup #scrStyle）
  * ========================================================================= */
 
-.style-panel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-}
+/*
+ * 这一页整体换成设计稿的两栏 + 指标表，本文件里只剩 `.style-rule` 一条。
+ * 删掉的与稿上的对应关系：
+ *
+ * | 删掉的 | 稿上的 | 位置 |
+ * |---|---|---|
+ * | `.style-panel` | `.cx-wrap` / `.cx-main` / `.cx-side` | StyleProfilePanel.tsx:75 |
+ * | `.style-facts` / `.style-distill` | `.sec-h` + `.sec-desc` 分段 | :101、:125 |
+ * | `.style-facts-h` | 同上（标题不再是独立的 flex 行） | |
+ * | `.style-rows` / `.style-row` | `.cx-tbl` / `.cx-r` 栅格 | :327 |
+ * | `.style-row dt` / `dd` / `dd b` | `.nm` / `.mono` / `.why` | :336-338 |
+ * | `.style-row-note` | `.why`（同一格，不再是单独一行） | :338 |
+ *
+ * 有一条要点随之改了写法但没丢：`.style-row` 那条注释说「解释不能省，
+ * `show_vs_tell: 0.62` 单独摆着用户没法判断高低」。现在 `.cx-r` 是三列
+ * （名称 / 值 / 解释），解释是第三列而不是值下面的小字，约束更硬——
+ * 少给一列在栅格里是看得见的空格。
+ *
+ * 版本、算法版本、样本来源这些从表格搬到了右栏 `.ctx-grp` + `.kv`（:166）。
+ */
 
 /*
  * 样本来源规矩。不可收起——它是这一页唯一真正重要的约束，
  * 而它的后果（文风自我强化，越写越像 AI）要几十章之后才显现。
+ *
+ * 与稿的 `.note warn` 叠着用（StyleProfilePanel.tsx:81）：稿那条给黄框黄底，
+ * 这条只加 `line-height: 1.75` 和 `b` 的颜色——都是 `.note` 不声明的属性，
+ * 所以不存在被压掉的问题。
  */
 .style-rule {
   margin: 0;
@@ -1457,116 +1199,45 @@ mark.mark-new {
 
 .style-rule b { color: var(--warn); }
 
-.style-facts,
-.style-distill {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  padding: var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--bg);
-}
-
-.style-facts-h {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s2);
-}
-
-.style-facts-h h4,
-.style-distill h4 {
-  margin: 0;
-  color: var(--ink-1);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.style-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 0;
-}
-
 /*
- * 每行「指标 · 值 · 一句解释」。
- * 解释不能省：`show_vs_tell: 0.62` 单独摆着，用户没法判断这个数是高了还是低了。
+ * `.style-distill textarea` 也一起删了，这条要多说一句，因为它不是纯换名：
+ *
+ * 它给样章输入框设了 `--prose-sans` 与 1.8 行距——粘一段正文进去要能像正文
+ * 一样读。迁到稿之后这个框是 `.field > textarea`（StyleProfilePanel.tsx:129），
+ * `.style-distill` 不再存在，所以这条规则从迁移那天起就没生效过；删它不改变
+ * 现在的渲染。
+ *
+ * 没有把它接到 `.field textarea` 上恢复，理由是稿里没有「正文字体的输入框」
+ * 这个东西——`.composer textarea` 也是 12px 继承字体（mockup.css:333）。
+ * 设计稿是 UI 的唯一依据，要让样章框用正文字体，先改稿。
+ *
+ * 副作用：`--prose-sans`（tokens.css:408）随之没有使用者了。刻意留着令牌本身，
+ * 它和 `--prose-serif` 是一对，正文字体族的定义放在一起才看得懂。
  */
-.style-row {
-  display: grid;
-  grid-template-columns: 100px minmax(0, 1fr);
-  gap: var(--s2);
-  align-items: baseline;
-  padding: 3px 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.style-row:last-child { border-bottom: 0; }
-
-.style-row dt {
-  color: var(--ink-3);
-  font-size: 10.5px;
-}
-
-.style-row dd {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s2);
-  margin: 0;
-}
-
-.style-row dd b {
-  color: var(--ink-1);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.style-row-note {
-  color: var(--ink-3);
-  font-size: 10px;
-  line-height: 1.5;
-}
-
-.style-distill textarea {
-  width: 100%;
-  font-family: var(--prose-sans);
-  font-size: 12px;
-  line-height: 1.8;
-  resize: vertical;
-}
 
 /* ============================================================================
  * Prompt 编辑器（交接文档阶段 7，规格第 28 章）
  * ========================================================================= */
 
-.prompts {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-}
-
-/* 「新建版本不是原地改」的说明。用强调色：它是这一页的操作前提。 */
-.prompts-rule {
-  margin: 0;
-  padding: var(--s2) var(--s3);
-  border: 1px solid var(--accent-line);
-  border-radius: var(--r);
-  background: var(--accent-soft);
-  color: var(--ink-2);
-  font-size: 11.5px;
-  line-height: 1.75;
-}
-
-.prompts-rule b { color: var(--accent); }
-
-.prompts-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2);
-}
+/*
+ * 外壳与顶部说明换成了稿的 `.ov-split` / `.ov-hd` / `.note warn`，这几条删了：
+ *
+ * | 删掉的 | 稿上的 | 位置 |
+ * |---|---|---|
+ * | `.prompts` | `.ov-split` | PromptsWorkspace.tsx:248 |
+ * | `.prompts-rule` | `.note warn` | :316 |
+ * | `.prompts-bar` | `.acts` | :311 |
+ * | `.prompts-check` | `.sec` + `.sec-h` | :357-358 |
+ *
+ * `.prompts` 这条特别记一笔：它逃过了反向守卫，因为 `'prompts'` 同时是覆盖层
+ * 的路由 id（types/ui.ts:35），守卫在 tsx 字面串里看到这个词就认为有人用。
+ * 类名和路由 id 撞名是个已知的守卫盲区，遇到 `.x` 型的短类名要手工确认一遍。
+ *
+ * 它还带走过一个真缺陷：`.prompts textarea` 给 Prompt 正文设了等宽字，
+ * 外层不再是 `.prompts` 之后这条静默失效，正文一直用比例字体在显示。
+ * 现在等宽显式写在元素上（`className="mono"`，PromptsWorkspace.tsx:347），
+ * 不再依赖祖先。
+ */
 
 .prompts-versions {
   display: flex;
@@ -1590,31 +1261,6 @@ mark.mark-new {
 /* 当前版本与「正在看的版本」是两件事，各有各的标记。 */
 .prompts-version.is-current { border-color: var(--accent-line); color: var(--accent); }
 .prompts-version.is-open { background: var(--accent-soft); color: var(--ink-1); }
-
-.prompts textarea {
-  width: 100%;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.7;
-  resize: vertical;
-}
-
-.prompts-check {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  padding: var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--panel-2);
-}
-
-.prompts-check h4 {
-  margin: 0;
-  color: var(--ink-1);
-  font-size: 11.5px;
-  font-weight: 600;
-}
 
 .prompts-sections {
   display: flex;

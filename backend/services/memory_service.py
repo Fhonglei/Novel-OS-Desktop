@@ -381,12 +381,21 @@ class MemoryService:
         Chroma 版本变。读不到就如实说读不到，不猜一个数字。
 
         用 `mode=ro` 打开，保证不会因为我们的读取而给它建 WAL 或改动任何东西。
+
+        ## 必须用 closing() 包一层
+
+        `with sqlite3.connect(...)` **不关连接**——那个上下文管理器只管提交或
+        回滚事务，退出后连接仍然开着。曾经这里就是那么写的，于是每次读条目数
+        都留下一个指向 `chroma.sqlite3` 的句柄。Windows 上这会让索引目录删不掉，
+        而重建索引与还原点恢复都要能删它（`main.py` 退出时关索引句柄同理）。
+        只读连接也一样占句柄。
         """
         import sqlite3
+        from contextlib import closing
 
         try:
             uri = f"file:{sqlite_path.as_posix()}?mode=ro"
-            with sqlite3.connect(uri, uri=True, timeout=2.0) as conn:
+            with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
                 row = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()
                 return int(row[0]) if row else None
         except sqlite3.Error as exc:

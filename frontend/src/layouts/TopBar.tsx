@@ -42,7 +42,10 @@ interface TopBarProps {
   readiness: ReadinessReport | null;
   readinessLoading: boolean;
   readinessError: string | null;
+  /** 去「模型与设置」。给模型状态胶囊与「去绑定」这类提示用。 */
   onOpenSettings: () => void;
+  /** 去「设置」（主题、排版、默认行为）。只有那颗齿轮用它。 */
+  onOpenPrefs: () => void;
   operation: OperationState;
   theme: Theme;
   onToggleTheme: () => void;
@@ -73,11 +76,43 @@ interface TopBarProps {
   onOpenCanon: () => void;
 }
 
+/**
+ * 后端状态的两套文案：胶囊上的短标签，浮层里的长说明。
+ *
+ * 分成两份是因为两处的读者处境不一样。胶囊常驻顶栏、旁边还有五六枚同宽的
+ * 胶囊，设计稿在这里写的是「已连接 / 连接中」——两三个字，扫一眼就过；
+ * 主语「后端」由那枚点和 title 承担。浮层是排障面，用户是**专门点开**来看
+ * 到底哪一层坏了的，那里必须写全「后端连接失败」，否则「失败」两个字悬空。
+ *
+ * 之前两处共用一份长文案，胶囊上就成了「后端已连接」「正在连接后端服务…」，
+ * 比设计稿宽出一截，把后面的用量胶囊挤掉。
+ */
+const PILL_TEXT: Record<SidecarStatus, string> = {
+  idle: '未连接',
+  connecting: '连接中',
+  ready: '已连接',
+  error: '后端未连接',
+};
+
 const STATUS_TEXT: Record<SidecarStatus, string> = {
   idle: '未连接',
   connecting: '正在连接后端服务…',
   ready: '后端已连接',
   error: '后端连接失败',
+};
+
+/**
+ * 后端胶囊上那枚点：只反映后端连通性，不掺别的。
+ *
+ * 不能用 `summarizeStatus` 的点——那一份是把后端、模型就绪、正在跑的操作
+ * 三件事压成一句话用的。拿它点这枚胶囊会出现「文字写着已连接、点是红的」：
+ * 红是因为上一个生成任务失败了，跟后端连没连没关系。
+ */
+const PILL_DOT: Record<SidecarStatus, string> = {
+  idle: 'dot-warn',
+  connecting: 'dot-warn',
+  ready: 'dot-ready',
+  error: 'dot-error',
 };
 
 /**
@@ -111,47 +146,26 @@ export function locateChapter(
   return null;
 }
 
-/**
- * 状态摘要：一个点加一句话。
+/*
+ * 这里原来有个 `summarizeStatus`：把后端连通性、模型就绪、正在跑的操作三件事
+ * 按严重度压成「一个点加一句话」。删掉了，因为设计稿的顶栏不是这个结构——
+ * 它是一枚胶囊管一件事（后端 / 主创模型 / 未绑定槽位 / Canon / Token / 费用），
+ * 谁出问题谁自己变色，不存在一个替所有人发言的摘要位。
  *
- * 优先级即严重度顺序——同时有后端问题和模型问题时，先说后端：
- * 后端不通的话模型状态本身就取不到，先让用户去修那个。
+ * 而且那份摘要只有点的颜色真被用上，文字从来没渲染过。后果是文不对图：
+ * 上一个生成任务失败时，后端胶囊写着「已连接」而点是红的——红的是任务，
+ * 跟后端连没连无关。
+ *
+ * 它压的三件事各自都有常驻去处，没有信息丢失：
+ *   · 后端连通性 → 后端胶囊本身（`PILL_TEXT` / `PILL_DOT`）
+ *   · 未绑定必需槽位 → 琥珀色的「N 槽位未绑定」胶囊
+ *   · 正在跑 / 跑失败的操作 → 底部状态线与运行日志覆盖层
  */
-export function summarizeStatus(options: {
-  sidecarStatus: SidecarStatus;
-  readinessPhase: string;
-  readinessLabel: string;
-  operation: OperationState;
-}): { dotClass: string; text: string } {
-  const { sidecarStatus, readinessPhase, readinessLabel, operation } = options;
-  if (sidecarStatus === 'error') {
-    return { dotClass: 'dot-error', text: '后端连接失败' };
-  }
-  if (sidecarStatus === 'connecting' || sidecarStatus === 'idle') {
-    return { dotClass: 'dot-warn', text: STATUS_TEXT[sidecarStatus] };
-  }
-  if (operation.status === 'error') {
-    return { dotClass: 'dot-error', text: '上一个操作失败' };
-  }
-  if (operation.status === 'running' || operation.status === 'cancelling') {
-    return {
-      dotClass: 'dot-busy is-live',
-      text: operation.status === 'cancelling' ? '正在取消' : operation.label ?? '正在运行',
-    };
-  }
-  if (readinessPhase === 'failed' || readinessPhase === 'unknown') {
-    return { dotClass: 'dot-error', text: readinessLabel };
-  }
-  if (readinessPhase === 'loading' || readinessPhase === 'unbound') {
-    return { dotClass: 'dot-warn', text: readinessLabel };
-  }
-  return { dotClass: 'dot-ready', text: '就绪' };
-}
 
 export function TopBar({
   projectId, chapterId, onProjectIdChange, onChapterIdChange, novelTree,
   sidecarStatus, sidecarVersion, sidecarError, onRecheck,
-  readiness, readinessLoading, readinessError, onOpenSettings,
+  readiness, readinessLoading, readinessError, onOpenSettings, onOpenPrefs,
   operation, theme, onToggleTheme, activeModelName,
   createProjectRequested = false, onCreateProjectHandled, onGoHome,
   navCurrent, onNavigate, onOpenPalette, onOpenCanon,
@@ -167,13 +181,6 @@ export function TopBar({
   const located = locateChapter(novelTree.tree, chapterId);
   // 五态判定与设置面板共用一份，避免两处各写一遍再次分叉。
   const readinessState = resolveReadiness(readiness, readinessLoading, readinessError);
-  const summary = summarizeStatus({
-    sidecarStatus,
-    readinessPhase: readinessState.phase,
-    readinessLabel: readinessState.label,
-    operation,
-  });
-
   const currentProject = novelTree.projects.find(item => item.project_id === projectId);
 
   // 纸内空态点「新建项目」时，把浮层展开并直接进入输入态——
@@ -262,7 +269,12 @@ export function TopBar({
         onClick={onOpenPalette}
       >⌕</button>
 
-      {/* 后端连接。设计稿把它做成第一个胶囊——后端不通时下面几个数都没意义。 */}
+      {/*
+        后端连接。设计稿把它做成第一个胶囊——后端不通时下面几个数都没意义。
+
+        title 兜住短标签省掉的信息：胶囊上只有「已连接」两三个字，鼠标停上去
+        才是完整那句（出错时优先给后端自己报的原因，那比通用文案有用）。
+      */}
       <button
         type="button"
         className={`status-pill ${sidecarStatus === 'error' ? 'is-down' : ''}`}
@@ -270,8 +282,8 @@ export function TopBar({
         title={sidecarError ?? STATUS_TEXT[sidecarStatus]}
         onClick={() => { setDetailOpen(!detailOpen); setPickerOpen(false); }}
       >
-        <span className={`dot ${summary.dotClass}`} aria-hidden="true" />
-        {STATUS_TEXT[sidecarStatus]}
+        <span className={`dot ${PILL_DOT[sidecarStatus]}`} aria-hidden="true" />
+        {PILL_TEXT[sidecarStatus]}
       </button>
 
       {/*
@@ -333,12 +345,22 @@ export function TopBar({
         onClick={onToggleTheme}
       >{theme === 'dark' ? '☀' : '☾'}</button>
 
+      {/*
+        齿轮进「设置」（主题、排版、默认行为），不是「模型与设置」。
+
+        设计稿在 top-actions 那颗齿轮旁边写着：「设置是第七个平行屏。导航栏保持
+        六项，设置从这里进。」而模型配置本来就是顶栏六项之一——齿轮再指过去就是
+        一个重复入口，同时把真正的偏好设置挤成只有 Ctrl+K 能找到的东西。
+
+        上面那两个 status-pill 仍然指向模型配置，那是对的：设计稿给它们的也是
+        `data-ov="models"`，它们回答的是「模型绑好了没」。
+      */}
       <button
         type="button"
         className="btn-icon"
         aria-label="设置"
-        title="设置"
-        onClick={onOpenSettings}
+        title="设置（主题、排版、默认行为）"
+        onClick={onOpenPrefs}
       >⚙</button>
     </div>
 

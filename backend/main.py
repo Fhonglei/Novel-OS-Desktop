@@ -50,7 +50,53 @@ for _trace_var in (
 # ============================================================================
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
-# --- 以上是遥测硬关闭与 LiteLLM 离线化，以下才允许其他导入 ---
+# ============================================================================
+# CrewAI 的落盘位置：同样必须早于 crewai 导入。
+#
+# 规格依据：第 25.2 节规则 6——运行数据不得写入 %APPDATA% / %LOCALAPPDATA%，
+# 统一由 NOVEL_OS_DATA_DIR 定位到 D 盘。
+#
+# 不设这个变量时，crewai 走 `appdirs.user_data_dir(Path.cwd().name, "CrewAI")`
+# （vendor 源码 crewai_core/paths.py:16-26），在 Windows 上落到
+# %LOCALAPPDATA%\CrewAI\<当前工作目录名>\latest_kickoff_task_outputs.db。
+# 实测确实生成了，而且目录名取自 cwd，于是同一个项目在不同工作目录下会散成好几份。
+#
+# 这个变量名叫 STORAGE_DIR 但被当作 **app name** 传给 appdirs，不是拼在后面：
+# 传绝对路径时 Windows 的 join 会整段顶掉前缀，所以给绝对路径正好等于直接指定目录
+# （已实测）。
+#
+# 这里只用环境变量与规格兜底值，不调用 RuntimePaths.resolve()——那个方法会建目录，
+# 而此刻 argparse 还没跑，--data-dir 可能另有指定。真正的对齐在解析完参数之后
+# （见 _apply_crewai_storage_dir 的调用点）。
+# ============================================================================
+from pathlib import Path as _Path  # noqa: E402
+
+from utils.paths import DEFAULT_DATA_DIR as _DEFAULT_DATA_DIR  # noqa: E402
+
+
+def _crewai_storage_dir(data_dir: str | _Path | None = None) -> str:
+    """CrewAI 落盘目录。给 None 时按「环境变量 > 规格兜底值」推导。"""
+    if data_dir:
+        base = _Path(data_dir)
+    else:
+        env_dir = os.environ.get("NOVEL_OS_DATA_DIR")
+        base = _Path(env_dir) if env_dir else _DEFAULT_DATA_DIR
+    return str(base / "crewai")
+
+
+# 外部是否已经显式指定过。记下来，因为 argparse 解析完还要按 --data-dir 对齐一次，
+# 那一次也不该顶掉外部的显式设置。
+#
+# 这个标记是被咬出来的。原先两处都直接赋值，于是**测试**里只要有谁 `import main`，
+# conftest.py 设好的 .tmp 路径就被盖成真实数据目录，全量跑真的往
+# D:\Novel-OS-Desktop-Data\crewai\ 写了东西——而测试绝不能碰真实运行数据
+# （见 conftest.py 里 `temp_data_dir` 的约定）。
+CREWAI_STORAGE_DIR_IS_EXTERNAL = bool(os.environ.get("CREWAI_STORAGE_DIR"))
+
+if not CREWAI_STORAGE_DIR_IS_EXTERNAL:
+    os.environ["CREWAI_STORAGE_DIR"] = _crewai_storage_dir()
+
+# --- 以上是遥测硬关闭、LiteLLM 离线化与 CrewAI 落盘位置，以下才允许其他导入 ---
 
 import argparse
 import json
@@ -265,6 +311,12 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             AgentCheckerAdapter,
             AgentReviewerAdapter,
             PlanningCrewAdapter,
+            # 提交后闭环第 1 项（规格第 16 章第 1 项、7.4）。
+            ChapterSummarizerAdapter,
+            # 提交后闭环第 2 项（规格 5.4、17.3）。
+            MemoryPatchExtractorAdapter,
+            # 提交后闭环第 9 项（规格第 16 章第 9 项）。
+            NearTermOutlineUpdaterAdapter,
             # 选区 / 光标分支（规格 6）。
             ProseContinuerAdapter,
             SelectionPatchWriterAdapter,
@@ -273,7 +325,6 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         )
         from services.revision_patch_service import RevisionPatchService
         from workflows.editorial_adapter import EditorialReviewCrewAdapter
-        from workflows.agent_factory import WorkflowAgentFactory
         from workflows.agent_factory import WorkflowAgentFactory
         from services.context_builder import ContextBuilder
         from providers.crew_llm import build_crew_llm
@@ -412,11 +463,37 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             embedding=app.state.embedding_provider,
         )
 
+        # 三个 Agent 接进提交后闭环的第 1、2 项（下面的第 9 项同理）。
+        #
+        # 这三项此前都只有接缝没有实现方：参数一直是 None（第 1 项是退回节选），
+        # 于是它们在生产里**从未按规格跑过一次**，而库里的 agents 种子行
+        # （迁移 003）自始就在。缺的只是实现与这几行装配。
+        #
+        # 第 1 项最要紧：`chapters.summary` 会被 ContextBuilder 第 9b 档渲染成
+        # 「第 N 章（摘要）」喂给后续章节。原先写进去的是**正文前 500 字**，
+        # 也就是说模型手上那份前情系统性地缺了每一章的后半段——写到几十章后
+        # 表现为「设定莫名其妙变了」。
+        #
+        # 第 2 项的提取结果止于 memory_patches 表，是候选而非 Canon——落 Canon
+        # 要用户在设定变更确认界面逐条勾（最高原则 12、13）。
+        # 大纲导演接进闭环第 9 项（规格第 16 章第 9 项）。同样的病：
+        # `OutlineDirectorService.propose_rolling_near_term_update` 早就写好了
+        # 滚动窗口与受保护章节的全部判定，只是从没有人在提交后闭环里叫它，
+        # 于是第 9 项也在生产里从未成功过。近纲改动仍走提案确认通路。
+        from database.repositories import BibleRepository
+
         app.state.postcommit_service = PostcommitService(
             database,
             store=app.state.postcommit_store,
             audit_store=app.state.postcommit_audit_store,
             vector_index=app.state.vector_index,
+            summarizer=ChapterSummarizerAdapter(agent_factory.summarizer),
+            memory_patch_extractor=MemoryPatchExtractorAdapter(
+                agent_factory.memory_extractor, BibleRepository(database)
+            ),
+            near_term_outline_updater=NearTermOutlineUpdaterAdapter(
+                agent_factory.outline_director, database
+            ),
         )
         from services.backup_service import BackupService
         app.state.backup_service = BackupService(database, paths.backups_dir)
@@ -620,7 +697,7 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
 
     app.include_router(build_knowledge_router())
 
-    # AI 编辑部面板：30 个 Agent 的实时状态（规格第 7 章、18.1）。
+    # AI 编辑部面板：31 个 Agent 的实时状态（规格第 7 章、18.1）。
     from api.editorial_router import build_editorial_router
 
     app.include_router(build_editorial_router())
@@ -710,6 +787,12 @@ def main() -> int:
 
     paths = RuntimePaths.resolve(args.data_dir)
     setup_logging(paths.logs_dir, level=args.log_level)
+
+    # 文件顶部按环境变量猜过一次 CrewAI 落盘目录，此刻 --data-dir 才真正生效，
+    # 对齐到实际数据根。CrewAI 的库路径是**构造存储对象时**才读这个变量的
+    # （不是导入期），所以这里改仍然来得及：Crew 在节点里才 kickoff。
+    if not CREWAI_STORAGE_DIR_IS_EXTERNAL:
+        os.environ["CREWAI_STORAGE_DIR"] = _crewai_storage_dir(paths.data_dir)
 
     # 先把端口占住并进入 listen，socket 一直握在手里交给 uvicorn。
     # 这样从这一行起，连到这个端口的 connect() 就不会被拒。

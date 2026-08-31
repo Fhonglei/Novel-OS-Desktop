@@ -29,7 +29,8 @@ from prompt_registry import (
     agent_prompt_dirs,
     fragment_path,
 )
-from schemas.chat import IntentResult, SettingProposal
+from schemas.chat import ConversationReply, IntentResult, SettingProposal
+from schemas.commit import MemoryPatchProposal
 from schemas.outline import OutlinePatch
 from schemas.writing import (
     AiStyleReport,
@@ -46,6 +47,10 @@ from tests.conftest_db import make_test_db
 #: agent_id → 该 Agent 的输出契约。正例 JSON 用它校验。
 OUTPUT_CONTRACTS = {
     "intent_dispatcher": IntentResult,
+    #: 对话回复 Agent（迁移 019）。承载规格 3.1 `conversation_reasoning`
+    #: 槽位四项职责里的前三项（对话、问设定、剧情讨论）——
+    #: 第四项「自然语言控制」由 intent_dispatcher 承载。
+    "conversation_responder": ConversationReply,
     "setting_structurer": SettingProposal,
     "outline_director": OutlinePatch,
     "pacing_controller": PacingPlan,
@@ -63,6 +68,9 @@ OUTPUT_CONTRACTS = {
     #: 摘要 Agent（规格 7.4）。结果只回给界面展示，不写 chapters.summary
     #: ——那个字段是已提交正文的派生物（最高原则 13：草稿不是事实）。
     "summarizer": ChapterSummary,
+    #: 记忆 Agent（规格 5.4、17.3）。产出的是候选，落 `memory_patches` 表，
+    #: 由用户在设定变更确认界面逐条确认后才可能成为 Canon（最高原则 12、13）。
+    "memory_extractor": MemoryPatchProposal,
 }
 
 #: 占位符：严格模式（只匹配小写下划线命名）。

@@ -451,6 +451,38 @@ export interface AssetTypeSummary {
   candidate_count: number;
 }
 
+/**
+ * 一条没能存下的提取结果（后端 `ExtractionSkip`）。
+ *
+ * 带上已抽到的 `payload`：丢掉它们，用户就得自己重读一遍正文；带回来，
+ * 他可以照着手动表单补完缺的那一格。
+ */
+export interface ExtractionSkip {
+  asset_type: string;
+  name: string;
+  /** 为什么没存下。中文，说得出缺什么。 */
+  reason: string;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * 从正文提取设定的结果（后端 `ExtractionResult`）。
+ *
+ * `created` 与 `skipped` 一起返回，**部分成功是正常结果**：提案阶段不校验
+ * payload，落库时才校验，所以「抽出 5 条、存下 3 条」是常态。前端要把两组
+ * 都显示出来——只显示成功的那几条，用户不知道正文里还有东西没进来。
+ */
+export interface ExtractionResult {
+  chapter_id: string;
+  chapter_number: number;
+  /** 存下的提案。全部是 candidate，等用户逐条确认。 */
+  created: AssetView[];
+  skipped: ExtractionSkip[];
+  /** 抽取时的疑问。有疑问要问，不替用户填默认值（规格 4.5）。 */
+  open_questions: string[];
+  message: string;
+}
+
 /** 一条设定的变更历史（后端 `AssetHistoryEntry`）。设定详情的「出处」用它。 */
 export interface AssetHistoryEntry {
   history_id: string;

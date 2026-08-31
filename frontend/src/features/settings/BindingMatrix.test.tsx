@@ -17,7 +17,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
 import { BindingMatrix } from '@/features/settings/BindingMatrix';
-import { SLOT_ORDER } from '@/features/settings/slots';
+import { SLOT_LABELS, SLOT_ORDER } from '@/features/settings/slots';
 import type {
   AgentModelStatus, CapabilityBinding, CapabilitySlot, ModelConfig, ResolvedBy,
 } from '@/types/models';
@@ -108,7 +108,7 @@ describe('槽位是主体', () => {
     renderMatrix();
     // 每个槽位一个下拉，用 aria-label 定位。
     for (const slot of SLOT_ORDER) {
-      expect(screen.getByLabelText(`${slot} 模型`)).toBeTruthy();
+      expect(screen.getByLabelText(`${SLOT_LABELS[slot]} 模型`)).toBeTruthy();
     }
     expect(SLOT_ORDER.length).toBe(9);
   });
@@ -116,7 +116,7 @@ describe('槽位是主体', () => {
   it('四级解析顺序常驻显示', () => {
     renderMatrix();
     expect(screen.getByText(/槽位是主体，模型是资源/)).toBeTruthy();
-    expect(screen.getByText(/本次任务临时指定 → Agent 单独绑定 → 槽位绑定 → 都没有则阻断/)).toBeTruthy();
+    expect(screen.getByText(/本轮临时指定 → Agent 单独绑定 → 槽位绑定 → 都没有则阻断/)).toBeTruthy();
   });
 
   it('说明温度与 top_p 在 Agent 级而非模型级', () => {
@@ -125,22 +125,63 @@ describe('槽位是主体', () => {
     expect(screen.getByText(/不管采样参数/)).toBeTruthy();
   });
 
-  it('未绑定的必需槽位标「缺绑定」并带阻断样式', () => {
+  it('未绑定的必需槽位整行标成阻断态', () => {
     const { container } = renderMatrix({ unbound: [FIRST_SLOT] });
-    expect(screen.getByText('缺绑定')).toBeTruthy();
-    expect(container.querySelector('.slot-group.is-unbound')).not.toBeNull();
+    /*
+      不再有「缺绑定」小标签：状态列已经写着「功能已停用」，
+      两个都放等于同一件事说两遍。行底色负责在九行里被一眼扫到。
+    */
+    expect(container.querySelector('.rrow.slot.is-unbound')).not.toBeNull();
+    expect(screen.getAllByText('功能已停用').length).toBeGreaterThan(0);
   });
 
-  it('未绑定时值显示成「未绑定」且带 is-empty，不长得像一个模型名', () => {
+  it('未绑定时下拉是虚线框的「未绑定」，不长得像选了一个模型', () => {
     const { container } = renderMatrix();
-    const empty = container.querySelector('.slot-bound-value.is-empty');
-    expect(empty).not.toBeNull();
-    expect(empty!.textContent).toBe('未绑定');
+    const unset = container.querySelector('select.pick.unset') as HTMLSelectElement;
+    expect(unset).not.toBeNull();
+    // 虚线框（`.pick.unset`）＝这里还没填，比一句灰字更快被看见。
+    expect(unset.value).toBe('');
+    expect(unset.querySelector('option')!.textContent).toBe('未绑定');
+  });
+
+  it('可选槽位与必需槽位的状态分色，不都标红', () => {
+    const { container } = renderMatrix();
+    /*
+      九个槽位全未绑定时：七个必需的是 err，两个可选的（ai_style_detection、
+      embedding）是 wait。都标红的话，用户会去修一个本来就允许留空的槽位。
+    */
+    expect(container.querySelectorAll('.route-st.err').length).toBe(7);
+    expect(container.querySelectorAll('.route-st.wait').length).toBe(2);
+  });
+
+  it('走设计稿的 rtbl 栅格表，表头与槽位行共用同一套列模板', () => {
+    const { container } = renderMatrix();
+    expect(container.querySelector('.rtbl')).not.toBeNull();
+    const head = container.querySelector('.rrow.head.slot');
+    expect(head).not.toBeNull();
+    expect([...head!.querySelectorAll('span')].map(node => node.textContent))
+      .toEqual(['', '能力槽位', '绑定模型', '上下文预算', 'Agent', '覆盖', '状态']);
+    /*
+      表头也带 `.slot`，列宽由 mockup.css 的 `.rrow.slot` 一处给。
+      两边各写一份行内列宽迟早会错开一列，而错开一列的表格只是「有点歪」，
+      不容易被发现。
+    */
+    expect((head as HTMLElement).style.gridTemplateColumns).toBe('');
+  });
+
+  it('上下文预算没设时显示 — 而不是 0', () => {
+    renderMatrix({
+      bindings: [[FIRST_SLOT, {
+        capability_slot: FIRST_SLOT, model_config_id: 'm1', context_budget: null,
+      }]],
+    });
+    // 0 会被读成「不给上下文」，而实际含义是「走模型默认」。
+    expect(screen.getAllByText('—').length).toBeGreaterThan(0);
   });
 });
 
 describe('resolved_by 三级都要看得出来', () => {
-  it('继承槽位 / 单独绑定 / 本次任务临时指定各有独立标记', async () => {
+  it('继承槽位 / 单独绑定 / 本轮指定各有独立标记', async () => {
     const user = userEvent.setup();
     const { container } = renderMatrix({
       agents: [
@@ -152,52 +193,79 @@ describe('resolved_by 三级都要看得出来', () => {
 
     await user.click(screen.getByRole('button', { name: /展开 3 个 Agent/ }));
 
-    expect(screen.getByText('继承槽位绑定')).toBeTruthy();
-    expect(screen.getByText('Agent 单独绑定')).toBeTruthy();
-    expect(screen.getByText('本次任务临时指定')).toBeTruthy();
-    // 三档各有自己的类，颜色不同——只靠括号里的文字在扫读时看不出层级。
-    expect(container.querySelector('.agent-resolved-by.is-capability_slot')).not.toBeNull();
-    expect(container.querySelector('.agent-resolved-by.is-agent_binding')).not.toBeNull();
-    expect(container.querySelector('.agent-resolved-by.is-run_override')).not.toBeNull();
+    /*
+      按 `.src-pill` 取，不用 `getByText`：「继承槽位」四个字同时也是
+      覆盖下拉里那个空值 option 的文案，`getByText` 会一次撞上两个。
+    */
+    const pills = [...container.querySelectorAll('.src-pill')].map(node => node.textContent);
+    expect(pills).toEqual(expect.arrayContaining(['继承槽位', 'Agent 绑定', '本轮指定']));
+    /*
+      三档各有自己的类，颜色不同——只靠文字在扫读时看不出层级。
+      用的是设计稿 `.src-pill` 的三个变体（mockup.css:457-459）：
+      灰＝继承、紫＝Agent 自己绑的、青＝本轮临时压着的。
+    */
+    expect(container.querySelector('.src-pill.slot')).not.toBeNull();
+    expect(container.querySelector('.src-pill.agent')).not.toBeNull();
+    expect(container.querySelector('.src-pill.run')).not.toBeNull();
   });
 
-  it('槽位主行就报出「几个临时指定」——那一级最容易被忘掉', () => {
+  it('槽位主行就报出「几个本轮临时指定」——那一级最容易被忘掉', () => {
     renderMatrix({
       agents: [
         agentStub('a1', FIRST_SLOT, 'capability_slot'),
         agentStub('a2', FIRST_SLOT, 'run_override'),
       ],
     });
-    expect(screen.getByText(/1 个本次任务临时指定/)).toBeTruthy();
+    /*
+      不展开就要能看到，而且要说清它压过槽位绑定：
+      症状是「我在这行改了槽位，跑出来的还是别的模型」。
+    */
+    expect(screen.getByText(/1 个本轮临时指定/)).toBeTruthy();
+    expect(screen.getByText(/优先级高于槽位绑定/)).toBeTruthy();
   });
 
-  it('显示 wire_model_id 而不是显示名——那一串才是真正发给上游的', async () => {
+  it('Agent 行显示 wire_model_id 而不是显示名——那一串才是真正发给上游的', async () => {
     const user = userEvent.setup();
     renderMatrix({ agents: [agentStub('a1', FIRST_SLOT, 'capability_slot', 'm1')] });
 
     await user.click(screen.getByRole('button', { name: /展开 1 个 Agent/ }));
-    expect(screen.getByText('wire-m1')).toBeTruthy();
-    // display_name 永不参与请求，所以不该出现在「当前解析」这一行。
-    expect(screen.queryByText(/当前解析 显示名/)).toBeNull();
+    /*
+      继承槽位时下拉显示的是「继承槽位」四个字，所以解析到的 wire ID 必须
+      单独排在来源标记下面（`.slug`）。只挂 title 的话，整行看不到任何模型名，
+      「这个 Agent 现在到底用哪个模型」得靠悬停才能回答。
+    */
+    const slug = [...document.querySelectorAll('.rrow.agent .slug')]
+      .map(node => node.textContent);
+    expect(slug).toContain('wire-m1');
+    // display_name 永不参与请求，所以不该出现在这一格。
+    expect(slug).not.toContain('显示名 m1');
   });
 });
 
 describe('未绑定即阻断，不回退（规格 3.2）', () => {
   it('解析不出模型时说明会阻断，且不回退到任何内置模型', async () => {
     const user = userEvent.setup();
-    renderMatrix({ agents: [agentStub('a1', FIRST_SLOT, null)] });
+    const { container } = renderMatrix({ agents: [agentStub('a1', FIRST_SLOT, null)] });
 
     await user.click(screen.getByRole('button', { name: /展开 1 个 Agent/ }));
     const text = screen.getByText(/解析不出可用模型/).textContent ?? '';
     expect(text).toContain('阻断');
     expect(text).toContain('不会回退到任何内置模型');
+    /*
+      这句话跨整行，不在四列的栅格里：来源那一格装不下，
+      而「为什么这个 Agent 点不动」是用户此刻唯一想知道的事。
+      同时来源格给一个红色 `.src-pill.blocked`——稿只画了解析成功的三种来源，
+      第四种「都没有」是补的，而它恰恰必须最显眼。
+    */
+    expect(container.querySelector('.src-pill.blocked')).not.toBeNull();
+    expect(container.querySelector('.rrow.agent-error-row')).not.toBeNull();
   });
 
-  it('槽位主行统计解析不出模型的 Agent 数', () => {
+  it('槽位主行统计解析不出模型的 Agent 数，不用展开就能看到', () => {
     renderMatrix({
       agents: [agentStub('a1', FIRST_SLOT, null), agentStub('a2', FIRST_SLOT, 'capability_slot')],
     });
-    expect(screen.getByText(/1 个解析不出模型/)).toBeTruthy();
+    expect(screen.getByText(/1 个 Agent 解析不出模型/)).toBeTruthy();
   });
 });
 
@@ -206,7 +274,7 @@ describe('绑定动作', () => {
     const user = userEvent.setup();
     const { onBindSlot } = renderMatrix({ models: [modelStub('m9')] });
 
-    await user.selectOptions(screen.getByLabelText(`${FIRST_SLOT} 模型`), 'm9');
+    await user.selectOptions(screen.getByLabelText(`${SLOT_LABELS[FIRST_SLOT]} 模型`), 'm9');
     expect(onBindSlot).toHaveBeenCalledWith(FIRST_SLOT, 'm9');
   });
 
@@ -219,7 +287,7 @@ describe('绑定动作', () => {
       }]],
     });
 
-    await user.selectOptions(screen.getByLabelText(`${FIRST_SLOT} 模型`), '');
+    await user.selectOptions(screen.getByLabelText(`${SLOT_LABELS[FIRST_SLOT]} 模型`), '');
     expect(onBindSlot).toHaveBeenCalledWith(FIRST_SLOT, null);
   });
 
@@ -227,7 +295,7 @@ describe('绑定动作', () => {
     const off = { ...modelStub('m-off'), enabled: false };
     renderMatrix({ models: [modelStub('m-on'), off] });
 
-    const select = screen.getByLabelText(`${FIRST_SLOT} 模型`);
+    const select = screen.getByLabelText(`${SLOT_LABELS[FIRST_SLOT]} 模型`);
     const values = [...select.querySelectorAll('option')].map(node => node.getAttribute('value'));
     expect(values).toContain('m-on');
     expect(values).not.toContain('m-off');
@@ -237,7 +305,7 @@ describe('绑定动作', () => {
     const embed = { ...modelStub('m-embed'), supports_embedding: true };
     renderMatrix({ models: [modelStub('m-chat'), embed] });
 
-    const select = screen.getByLabelText('embedding 模型');
+    const select = screen.getByLabelText(`${SLOT_LABELS.embedding} 模型`);
     const values = [...select.querySelectorAll('option')].map(node => node.getAttribute('value'));
     expect(values).toContain('m-embed');
     // 让用户选一个必然被后端拒绝的选项，是把校验当交互用。

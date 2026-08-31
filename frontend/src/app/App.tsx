@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { IconSprite } from '@/components/IconSprite';
 import { HomeDashboard } from '@/features/home/HomeDashboard';
 import { useActiveModel } from '@/hooks/useActiveModel';
 import { useCloudTransmissionConsent } from '@/hooks/useCloudTransmissionConsent';
+import { chapterStillThere, useLastPlace } from '@/hooks/useLastPlace';
 import { useNovelTree } from '@/hooks/useNovelTree';
 import { useOperation } from '@/hooks/useOperation';
 import { usePersistentLayout } from '@/hooks/usePersistentLayout';
@@ -14,31 +15,35 @@ import { DesktopShell } from '@/layouts/DesktopShell';
 import { navMetaOf, type NavDestination } from '@/layouts/navDestinations';
 import { TopBar } from '@/layouts/TopBar';
 import { useSidecarStore } from '@/stores/sidecarStore';
-import type { OverlayView } from '@/types/ui';
+import type { OverlayView, Place } from '@/types/ui';
 
-/**
- * 顶层两个位置：驾驶舱与工作区。
- *
- * 不引路由库：只有两个位置，且都不需要 URL 可分享（桌面应用没有地址栏）。
- * 加一个 react-router 会为两个分支引入一整套依赖与 history 抽象。
+/*
+ * `Place` 搬到了 types/ui.ts：`useLastPlace` 要用它，而本文件又要用那个 hook，
+ * 声明留在这里就成了循环引用。这里重新导出，因为已有几处从 `@/app/App`
+ * 引它，而 `Place` 在概念上确实属于这一层。
  */
-export type Place = 'home' | 'workspace';
+export type { Place };
 
 interface AppProps {
   /**
-   * 落地位置。默认驾驶舱。
+   * 落地位置。给定时**覆盖**存储值。
    *
-   * 存在这个入参不是为了测试方便，是因为「上次停在哪」是真实需求：
-   * 写到一半关掉软件，下次打开应该回到那一章，而不是每次都从首页
-   * 重新点两下。持久化留待后续接上（与 usePersistentLayout 同一套 localStorage
-   * 口径），这里先把位置做成可注入的，避免落地位置被写死在组件内部。
+   * 「上次停在哪」已经由 `useLastPlace` 接上（见下面的 `restoredPlace`）。
+   * 这个入参保留下来的作用变了：它现在是注入口，用于让测试拿到确定的落地
+   * 位置。给了它就关掉恢复——否则任何一个写过存储的用例都会污染后面所有
+   * 用例的落地位置，而那种失败看起来像是被测组件自己在乱跳。
    */
   initialPlace?: Place;
 }
 
-export function App({ initialPlace = 'home' }: AppProps = {}) {
+export function App(props: AppProps = {}) {
+  /*
+   * 不在形参上写默认值：默认值会把 `undefined` 变成 `'home'`，于是
+   * 「调用方给没给这个入参」就分辨不出来了，而恢复开关正是靠这个分辨的。
+   */
+  const injectedPlace = props.initialPlace;
   const { status, health, errorMessage, checkHealth } = useSidecarStore();
-  const [place, setPlace] = useState<Place>(initialPlace);
+  const [place, setPlace] = useState<Place>(injectedPlace ?? 'home');
   const [projectId, setProjectId] = useState('');
   const [chapterId, setChapterId] = useState('');
   const [overlay, setOverlay] = useState<OverlayView | null>(null);
@@ -60,6 +65,59 @@ export function App({ initialPlace = 'home' }: AppProps = {}) {
     onSelectProject: selectProject,
     onSelectChapter: selectChapter,
   });
+
+  /*
+   * 「上次停在哪」。
+   *
+   * 恢复的前提是那个项目还在——项目被删过、归档还原过、或者换了数据目录，
+   * 存下来的 id 就是悬空的。所以要等项目列表回来才判断，判断依据是列表本身
+   * 而不是「存了就信」。校验不过就留在首页：用户看到首页会自己点进项目，
+   * 看到空工作区会以为书稿没了。
+   *
+   * 章节 id 不在这里校验。它要等卷章树加载完，而树是选中项目之后才拉的——
+   * 那一步在下面单独一个 effect 里做。
+   */
+  const projectIds = useMemo(
+    () => novelTree.projects.map(item => item.project_id),
+    [novelTree.projects],
+  );
+  const restoreLastPlace = useCallback((
+    nextProject: string, nextChapter: string,
+  ) => {
+    setProjectId(nextProject);
+    setChapterId(nextChapter);
+    setPlace('workspace');
+  }, []);
+  useLastPlace({
+    place,
+    projectId,
+    chapterId,
+    knownProjectIds: projectIds,
+    projectsLoading: novelTree.projectsLoading,
+    onRestore: restoreLastPlace,
+    disabled: injectedPlace !== undefined,
+  });
+
+  /*
+   * 恢复来的章节还在不在。
+   *
+   * 项目在但那一章被删了：清掉章节选择，留在这个项目里，不要整个回首页——
+   * 项目还在的时候把人踢回首页，用户会以为项目也一起没了。
+   *
+   * 只做一次（`chapterCheckedRef`）：之后用户自己选章节时不该再被校验插手，
+   * 而且切项目的瞬间树还是旧的，那一帧任何章节都会被判成「不存在」。
+   */
+  const chapterCheckedRef = useRef(false);
+  useEffect(() => {
+    if (chapterCheckedRef.current) return;
+    if (chapterId === '' || novelTree.treeLoading) return;
+    if (novelTree.tree.length === 0) return;
+    chapterCheckedRef.current = true;
+    const chapterIds = novelTree.tree.flatMap(
+      group => group.chapters.map(chapter => chapter.chapter_id),
+    );
+    if (!chapterStillThere(chapterId, chapterIds)) setChapterId('');
+  }, [chapterId, novelTree.tree, novelTree.treeLoading]);
 
   useEffect(() => { void checkHealth(); }, [checkHealth]);
 
@@ -121,6 +179,7 @@ export function App({ initialPlace = 'home' }: AppProps = {}) {
         readinessLoading={readiness.loading}
         readinessError={readiness.error}
         onOpenSettings={() => openOverlayInWorkspace('settings')}
+        onOpenPrefs={() => openOverlayInWorkspace('prefs')}
         operation={operation.operation}
         theme={theme.theme}
         onToggleTheme={theme.toggleTheme}

@@ -3,12 +3,19 @@
  *
  * ## 要守的三件事
  *
- * 1. **未实现的菜单项仍可点，点开要说明为什么。** 一个没有解释的置灰项，
+ * 1. **八项的文案与顺序对得上设计稿**，且每一项的说明拿得到。
+ * 2. **未实现的菜单项仍可点，点开要说明为什么。** 一个没有解释的置灰项，
  *    用户会当成功能坏了。
- * 2. **「0 个模型」的 Provider 要看得出来。** 只显示名字的话，用户会以为
- *    它已经可用，而实际下面还没有任何模型条目。
- * 3. **不画分母是编的进度条。** 设计稿底部是「12.8M/50M(25%)」，那个分母是
- *    预算上限，得由用户填。硬编码一个示例值当上限，比不画进度条更糟。
+ * 3. **类名取设计稿的那一套**（`.ov-nav-item` / `.on`），且 `mk` 不能和它们
+ *    落在同一个元素上。这一条 jsdom 查不出「样式对不对」，但查得出
+ *    「类名在不在、在谁身上」——而那正是之前出错的地方。
+ *
+ * ## 搬走的两组用例去哪了
+ *
+ * 原来这里还测「Provider 列表」与「本月用量」，因为那两块曾经画在左栏里。
+ * 现在 Provider 选择归 `ProviderSection`（API 管理页），用量归 `UsagePage`，
+ * 对应的守卫整组搬到 ProviderSection.test.tsx 与 UsagePage.test.tsx，
+ * 一条没删——搬家时按新宿主的措辞重写了断言，守的还是同一件事。
  */
 
 import { render, screen } from '@testing-library/react';
@@ -19,73 +26,43 @@ import { ModelCenterRail } from '@/features/settings/ModelCenterRail';
 import {
   MODEL_CENTER_PAGES, pageMetaOf, type ModelCenterPage,
 } from '@/features/settings/modelCenterPages';
-import type { UsageSummary } from '@/types/inspector';
-import type { ProviderView } from '@/types/models';
-
-function provider(overrides: Partial<ProviderView> = {}): ProviderView {
-  return {
-    provider_id: 'p1',
-    provider_type: 'openai_compatible',
-    display_name: '供应商甲',
-    base_url: 'https://example.invalid',
-    enabled: true,
-    has_api_key: true,
-    api_key_last4: 'a1b2',
-    model_count: 1,
-    created_at: '2026-08-21T10:00:00',
-    updated_at: '2026-08-21T10:00:00',
-    ...overrides,
-  } as ProviderView;
-}
-
-function usage(overrides: Partial<UsageSummary> = {}): UsageSummary {
-  return {
-    project_id: null,
-    run_count: 12,
-    input_tokens: 8_000_000,
-    output_tokens: 4_800_000,
-    cached_tokens: 0,
-    total_tokens: 12_800_000,
-    cost: 8.42,
-    retry_count: 0,
-    failed_runs: 0,
-    runs_without_cost: 0,
-    cost_is_partial: false,
-    first_run_at: null,
-    last_run_at: null,
-    by_agent: [],
-    by_day: [],
-    recent_runs: [],
-    message: '共 12 次调用。',
-    ...overrides,
-  };
-}
 
 function renderRail(overrides: {
-  providers?: ProviderView[];
-  usage?: UsageSummary | null;
+  page?: ModelCenterPage;
   onPageChange?: (page: ModelCenterPage) => void;
-  onSelectProvider?: (id: string) => void;
-  enabledModelCount?: (id: string) => number;
+  unboundRequiredCount?: number;
 } = {}) {
   const onPageChange = overrides.onPageChange ?? vi.fn();
-  const onSelectProvider = overrides.onSelectProvider ?? vi.fn();
   const result = render(<ModelCenterRail
-    page="models"
+    page={overrides.page ?? 'models'}
     onPageChange={onPageChange}
-    providers={overrides.providers ?? [provider()]}
-    selectedProviderId="p1"
-    onSelectProvider={onSelectProvider}
-    enabledModelCount={overrides.enabledModelCount ?? (() => 2)}
-    usage={overrides.usage === undefined ? usage() : overrides.usage}
+    unboundRequiredCount={overrides.unboundRequiredCount ?? 0}
   />);
-  return { ...result, onPageChange, onSelectProvider };
+  return { ...result, onPageChange };
 }
 
-describe('七项菜单', () => {
-  it('七项全部列出，每项的说明都能拿到', () => {
+describe('八项菜单', () => {
+  /**
+   * 顺序与项数必须与设计稿 `#scrModels` 左栏一致。
+   *
+   * 单独锁一份字面量而不是只断言长度：之前这里只有 `toHaveLength(7)`，
+   * 于是「少了红线管理」和「备用策略/API 管理/调用统计 三项顺序与稿相反」
+   * 两个差异都测不出来——数字对上了，内容和顺序没人管。
+   *
+   * 改这个数组前先确认稿也改了，别只改一边。
+   */
+  const EXPECTED_ORDER = [
+    '模型管理', '模型路由', '模型验真', '备用策略',
+    'API 管理', '调用统计', '记忆系统', '红线管理',
+  ];
+
+  it('八项全部列出，顺序与设计稿一致', () => {
+    expect(MODEL_CENTER_PAGES.map(page => page.label)).toEqual(EXPECTED_ORDER);
+  });
+
+  it('八项全部列出，每项的说明都能拿到', () => {
     renderRail();
-    expect(MODEL_CENTER_PAGES).toHaveLength(7);
+    expect(MODEL_CENTER_PAGES).toHaveLength(8);
     for (const item of MODEL_CENTER_PAGES) {
       const button = screen.getByRole('button', { name: new RegExp(`^${item.label}`) });
       expect(button).toBeTruthy();
@@ -119,6 +96,9 @@ describe('七项菜单', () => {
      * 一个点不动的灰字，用户会当成功能坏了。所以标记 + 可点 + 点开有解释，
      * 三者缺一不可。解释文案本身在 modelCenterPages.ts 里，
      * 由下面「未实现的页面」那一组断言。
+     *
+     * 设计稿这一项写的是 `disabled`（ui-mockup-redesign.html:2157）。
+     * 这里刻意不照抄，理由如上；这条断言就是那个决定的记录。
      */
     const { onPageChange } = renderRail();
     const verify = screen.getByRole('button', { name: /^模型验真/ });
@@ -127,6 +107,67 @@ describe('七项菜单', () => {
 
     await userEvent.click(verify);
     expect(onPageChange).toHaveBeenCalledWith('verify');
+  });
+
+  it('每一项带一个图标，不是八行纯文字', () => {
+    /*
+     * 八项都是名词短语，扫一眼分不出「模型管理」「模型路由」「模型验真」。
+     * 设计稿每项都有前导图标（:2155-2162），这里逐项确认有 <use href>。
+     */
+    const { container } = renderRail();
+    const items = container.querySelectorAll('.ov-nav-item');
+    expect(items).toHaveLength(8);
+    for (const item of items) {
+      expect(item.querySelector('svg.icon-sm use')?.getAttribute('href')).toMatch(/^#i-/);
+    }
+  });
+});
+
+describe('类名按设计稿来', () => {
+  /**
+   * 这一组守的是两个已经犯过的错：
+   *
+   * 1. 选中态曾写成 `.is-active`。它只在本项目 overlay.css 里有一份形状不同的
+   *    实现，而设计稿与另外五处 `.ov-nav-item` 用的都是 `.on`
+   *    （mockup.css:399，紫底 + 左侧 2px 紫条）。于是这一栏的选中态和别处不一样。
+   * 2. 曾写成 `className="mk ov-nav-item"`——`mk` 与设计稿类名在同一个元素上。
+   *    mockup.css 用 CSS 嵌套，编译出来是 `.mk .ov-nav-item`（后代选择器），
+   *    那样写整栏拿不到任何设计稿样式，而且没有任何测试会报错。
+   */
+  it('选中态是设计稿的 on，不是自造的 is-active', () => {
+    const { container } = renderRail({ page: 'usage' });
+    const on = container.querySelectorAll('.ov-nav-item.on');
+    expect(on).toHaveLength(1);
+    expect(on[0]?.textContent).toContain('调用统计');
+    expect(container.querySelector('.is-active')).toBeNull();
+  });
+
+  it('mk 不与设计稿类名同元素，由外层 MkScope 提供祖先', () => {
+    const { container } = renderRail();
+    expect(container.querySelector('.ov-nav.mk')).toBeNull();
+    expect(container.querySelector('.ov-nav-item.mk')).toBeNull();
+    expect(container.querySelector('.mk')).toBeNull();
+  });
+});
+
+describe('必需槽位没绑时在导航上就能看见', () => {
+  it('有未绑定的必需槽位时，模型路由挂一个告警标记', () => {
+    /*
+     * 这一栏里唯一需要用户马上去做点什么的项就是模型路由。
+     * 标出来省一次点击——否则用户得先点进去才知道有东西没配。
+     */
+    renderRail({ unboundRequiredCount: 2 });
+    const route = screen.getByRole('button', { name: /^模型路由/ });
+    const mark = route.querySelector('.warn-i');
+    expect(mark).toBeTruthy();
+    expect(mark?.getAttribute('title')).toContain('2 个必需槽位');
+  });
+
+  it('全部绑好了就不挂标记', () => {
+    // 常驻一个告警标记等于没有告警：用户会学会无视它。
+    renderRail({ unboundRequiredCount: 0 });
+    expect(screen.getByRole('button', { name: /^模型路由/ }).querySelector('.warn-i'))
+      .toBeNull();
   });
 });
 
@@ -149,77 +190,25 @@ describe('未实现的页面必须给出理由', () => {
   });
 });
 
-describe('Provider 列表', () => {
-  it('显示启用的模型数，0 个时标出来', () => {
-    // 只显示名字的话，用户会以为这个 Provider 已经可用。
-    renderRail({
-      providers: [provider(), provider({ provider_id: 'p2', display_name: '供应商乙' })],
-      enabledModelCount: id => (id === 'p1' ? 2 : 0),
-    });
-    expect(screen.getByText('2 个')).toBeTruthy();
-    expect(screen.getByText('无模型')).toBeTruthy();
-  });
-
-  it('停用的 Provider 标出来', () => {
-    renderRail({ providers: [provider({ enabled: false })] });
-    expect(screen.getByText('已停用')).toBeTruthy();
-  });
-
-  it('点一个 Provider 上报选择', async () => {
-    const { onSelectProvider } = renderRail({
-      providers: [provider(), provider({ provider_id: 'p2', display_name: '供应商乙' })],
-    });
-    await userEvent.click(screen.getByRole('button', { name: /供应商乙/ }));
-    expect(onSelectProvider).toHaveBeenCalledWith('p2');
-  });
-
-  it('没有 Provider 时指向添加它的地方', () => {
-    renderRail({ providers: [] });
-    expect(screen.getByText(/到「API 管理」里添加一个/)).toBeTruthy();
-  });
-});
-
-describe('本月用量', () => {
-  it('显示 token、费用与调用次数', () => {
-    renderRail();
-    expect(screen.getByText('12.8M')).toBeTruthy();
-    expect(screen.getByText(/8\.42/)).toBeTruthy();
-    expect(screen.getByText('12 次')).toBeTruthy();
-  });
-
-  it('不画进度条，并说明为什么', () => {
-    /*
-     * 设计稿底部是「12.8M/50M(25%)」。50M 与 $50 都是设计稿里的示例值，
-     * 真实上限得由用户填。硬编码一个示例当上限，用户会据此判断
-     * 「我还有 75% 额度」——那个结论完全没有依据。
-     */
+describe('左栏只放去处，不放选择器与数据', () => {
+  /**
+   * 曾经这一栏底下还挂着「供应商」列表与「用量」小结。
+   *
+   * - 供应商是**选择器**不是去处：同一列里两种点击语义，上面八项换页、
+   *   下面几项换「当前 Provider」而页面不变。它归 API 管理页。
+   * - 用量是数据，且「调用统计」整页就在讲它。导航里放一份缩水摘要，
+   *   等于同一个数字有两个来源。
+   *
+   * 这条断言防的是它们被顺手加回来。
+   */
+  it('导航里只有八个按钮，没有别的可点项', () => {
     const { container } = renderRail();
+    expect(container.querySelectorAll('button')).toHaveLength(8);
     expect(container.querySelector('progress')).toBeNull();
-    expect(screen.getByText(/不画进度条/)).toBeTruthy();
-    expect(container.textContent).not.toContain('50M');
   });
 
-  it('金额不完整时常驻标记与说明，不靠 hover', () => {
-    renderRail({ usage: usage({ cost_is_partial: true, runs_without_cost: 3 }) });
-    expect(screen.getByText('偏低')).toBeTruthy();
-    expect(screen.getByText(/有 3 次调用没有价格配置/)).toBeTruthy();
-  });
-
-  it('0 次调用与取不到统计说成两句不同的话', () => {
-    // 前者是事实，后者是故障。混成一句会让用户以为自己没花钱。
-    const { unmount } = render(<ModelCenterRail
-      page="models" onPageChange={vi.fn()} providers={[provider()]}
-      selectedProviderId="p1" onSelectProvider={vi.fn()} enabledModelCount={() => 1}
-      usage={usage({ run_count: 0 })}
-    />);
-    expect(screen.getByText('还没有调用记录。')).toBeTruthy();
-    unmount();
-
-    render(<ModelCenterRail
-      page="models" onPageChange={vi.fn()} providers={[provider()]}
-      selectedProviderId="p1" onSelectProvider={vi.fn()} enabledModelCount={() => 1}
-      usage={null}
-    />);
-    expect(screen.getByText('用量统计还没取到。')).toBeTruthy();
+  it('导航不显示任何金额或 token 数', () => {
+    const { container } = renderRail();
+    expect(container.textContent).not.toMatch(/\$|token|Token|[0-9]+\.[0-9]M/);
   });
 });

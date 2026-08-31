@@ -43,8 +43,11 @@ import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
 import { AssetDetailPane } from '@/features/browser/AssetDetailPane';
+import { AssetForm } from '@/features/browser/AssetForm';
 import { AssetList } from '@/features/browser/AssetList';
+import { ExtractPanel } from '@/features/browser/ExtractPanel';
 import { OutlineList } from '@/features/browser/OutlineList';
+import { isFormSupported } from '@/features/browser/assetFormFields';
 import { BIBLE_SECTIONS, findBibleSection } from '@/features/browser/bibleSections';
 import { fetchBibleSummary } from '@/services/inspectorClient';
 import type { AssetTypeSummary, AssetView } from '@/types/inspector';
@@ -78,6 +81,32 @@ export function BibleOverlay({
 
   const [summary, setSummary] = useState<AssetTypeSummary[] | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
+
+  /**
+   * 录入表单开着没有。开着时右栏显示表单而不是详情。
+   *
+   * `editing` 为 null 是新建，有值是编辑那一条。两个状态分开存而不是用
+   * 「editing 是否为 null」单独判断开关：新建时 editing 本来就是 null，
+   * 合成一个状态就分不出「关着」和「正在新建」。
+   */
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<AssetView | null>(null);
+
+  /**
+   * 提取面板开着没有。
+   *
+   * 与录入表单共用右栏，互斥：两个都是「正在录入」的形态，同时开会让用户
+   * 分不清自己填的东西要存到哪里去。
+   */
+  const [extractOpen, setExtractOpen] = useState(false);
+
+  /**
+   * 列表刷新计数。保存成功后加一,让 `AssetList` 重新拉数据。
+   *
+   * 用计数而不是布尔：连续新建两条时布尔翻不动第二次（true → true）,
+   * 第二条就不会出现在列表里,而用户明明看到「保存成功」。
+   */
+  const [refreshToken, setRefreshToken] = useState(0);
 
   useEffect(() => {
     if (!projectId) {
@@ -169,6 +198,14 @@ export function BibleOverlay({
             // 换分类必须清选中：那条设定不属于新分类，右栏会显示错位的详情。
             setSelected(null);
             setQuery('');
+            /*
+             * 两个录入形态都要关。表单里填了一半的角色字段留到「地点」分类下，
+             * 提交时会撞地点的 payload 契约；提取面板的「只抽这一类」也跟着
+             * 分类变了，留着会让用户以为抽的还是刚才那一类。
+             */
+            setFormOpen(false);
+            setEditing(null);
+            setExtractOpen(false);
           }}
         >
           {item.label}
@@ -207,18 +244,38 @@ export function BibleOverlay({
           />
         </div>
         {/*
-          新建入口保留但置灰：`bible_router` 有创建端点，前端的新建表单还没做
-          （八类字段各不相同，见 assetFields.ts）。设计稿画的是可点的按钮，
-          这里不留「点了没反应」的按钮——那比置灰更糟。
+          大纲那一类没有新建入口：它是卷纲 / 近纲 / 单章纲的三级层级，
+          由 `OutlineList` 自己管，字段结构与其余七类完全不同。
+          按钮在那一类下直接不渲染，而不是置灰——置灰要给理由，而这里
+          「大纲不用这个表单」不是一个用户需要处理的障碍。
         */}
-        <button
-          type="button"
-          className="btn primary small"
-          disabled
-          title={`${section.label}的新建表单还没做。八类的字段各不相同，要逐类实现。`}
-        >
-          <Icon name="plus" small />新建{section.label}
-        </button>
+        {section.assetType !== null && isFormSupported(section.assetType) && <>
+          <button
+            type="button"
+            className="btn primary small"
+            onClick={() => {
+              setEditing(null);
+              setExtractOpen(false);
+              setFormOpen(true);
+            }}
+          >
+            <Icon name="plus" small />新建{section.label}
+          </button>
+          {/*
+            「从正文提取」。与「新建」并排：
+            写小说的人不会先填三十张角色卡再开始写，边写边攒才是常态，
+            所以这条入口的地位与手动新建等同，不藏在空态里。
+          */}
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => {
+              setFormOpen(false);
+              setEditing(null);
+              setExtractOpen(true);
+            }}
+          >从正文提取</button>
+        </>}
       </div>
 
       <div style={{ padding: '12px 16px 0' }}>
@@ -236,25 +293,75 @@ export function BibleOverlay({
               selectedId={selected?.asset_id ?? null}
               onSelect={setSelected}
               query={query}
+              reloadToken={refreshToken}
             />}
       </div>
     </div>
 
     {/* 右：详情（设计稿 `.ov-side`）。大纲那一类没有单条详情。 */}
-    <aside className="ov-side" aria-label="设定详情">
-      {section.assetType === null
-        ? <StateBlock
-            size="mini"
-            type="empty"
-            title="大纲没有单条详情"
-            description="大纲是卷纲、近纲、单章纲三级的层级视图，在中间那一栏直接展开看。"
+    <aside
+      className="ov-side"
+      aria-label={extractOpen ? '从正文提取' : formOpen ? '设定录入' : '设定详情'}
+    >
+      {extractOpen && section.assetType !== null
+        ? <ExtractPanel
+            projectId={projectId}
+            targetAssetType={section.assetType}
+            label={section.label}
+            onExtracted={() => {
+              /*
+               * 提取面板不关：结果三段（存下的、没存下的、疑问）还要看，
+               * 关掉就等于把「有 2 条没存下」这件事一起关掉了。
+               * 只刷新列表与计数，让新提案在中栏立刻出现。
+               */
+              setRefreshToken(token => token + 1);
+              fetchBibleSummary(projectId)
+                .then(loaded => setSummary(loaded))
+                .catch(() => { /* 计数失败不影响已存下的提案，静默即可。 */ });
+            }}
+            onClose={() => setExtractOpen(false)}
           />
-        : <AssetDetailPane
-            asset={selected}
-            sectionLabel={section.label}
-            onOpenKnowledge={onOpenKnowledge}
-            onOpenCanon={onOpenCanon}
-          />}
+        : formOpen && section.assetType !== null
+        ? <AssetForm
+            projectId={projectId}
+            assetType={section.assetType}
+            label={section.label}
+            editing={editing}
+            onSaved={saved => {
+              setFormOpen(false);
+              setEditing(null);
+              /*
+               * 保存成功后选中刚存的那条：用户接着要做的事通常是核对一眼，
+               * 而不是从列表里再找一遍。新建 candidate 时它会落在「待确认」
+               * 那一档，不选中的话用户会以为没存上。
+               */
+              setSelected(saved);
+              setRefreshToken(token => token + 1);
+              // 计数也要重取：新建一条会改变左栏那个分类的数字。
+              fetchBibleSummary(projectId)
+                .then(loaded => setSummary(loaded))
+                .catch(() => { /* 计数失败不影响刚保存的结果，静默即可。 */ });
+            }}
+            onCancel={() => { setFormOpen(false); setEditing(null); }}
+          />
+        : section.assetType === null
+          ? <StateBlock
+              size="mini"
+              type="empty"
+              title="大纲没有单条详情"
+              description="大纲是卷纲、近纲、单章纲三级的层级视图，在中间那一栏直接展开看。"
+            />
+          : <AssetDetailPane
+              asset={selected}
+              sectionLabel={section.label}
+              onOpenKnowledge={onOpenKnowledge}
+              onOpenCanon={onOpenCanon}
+              onEdit={
+                selected !== null && isFormSupported(section.assetType)
+                  ? () => { setEditing(selected); setFormOpen(true); }
+                  : undefined
+              }
+            />}
     </aside>
   </div></MkScope>;
 }

@@ -1,23 +1,32 @@
 /**
  * 修订记录测试（交接文档阶段 4a）。
  *
- * ## 这里守的三件事
+ * ## 这里守的四件事
  *
- * 1. **修订必定挂在 Finding 上**。`target_finding_id` 是必填字段，
- *    助手里的 AI 回复不算修订、不产生版本（最高原则 17）。所以每条修订
- *    都要显示它对应的 finding_id——看不到就等于把 AI 回复当版本了。
+ * 1. **每条修订都要说得出自己的来路**。`target_finding_id` 是必填字段，
+ *    助手里的 AI 回复不算修订、不产生版本（最高原则 17）。
+ *
+ *    但「必填」不等于「必定指向一条真意见」：正文里发起的润色/改写/扩写/续写
+ *    也落成补丁，它们的 id 是后端合成的（`adapters.py:466`，形如
+ *    `selection_selection_polish`），findings 表里没有那一行。所以要守的是
+ *    「两种来路都说得出来」，而不是「一律显示 finding_id」——后者会让最常见的
+ *    那类补丁显示成一串没有意义的字符。
  * 2. **应用到草稿 ≠ 写入 Canon**。补丁只改 `draft_content`
  *    （`revision_patch_service.py:3`）。用户若以为设定也跟着变了，
  *    会在后面几十章里按错误的设定继续写。
  * 3. **diff 三重编码**：颜色 + `−/+` 符号 + 「删除 / 新增」文字标签。
  *    只靠颜色在灰度打印与色觉障碍下完全读不出。
+ * 4. **写操作不搬到这一屏**。版本对比与回退必须先把编辑器缓冲区落盘
+ *    （`ManuscriptPane.tsx:554-558`），这一屏没有那个缓冲区，只给入口。
  */
 
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
 import { RevisionPatchPanel } from '@/features/phase8/RevisionPatchPanel';
+import type { ChapterVersion } from '@/types/chapterVersion';
+import type { Finding } from '@/types/inspector';
 import type { RevisionPatch } from '@/types/phase8';
 
 function patchStub(overrides: Partial<RevisionPatch> & { patch_id: string }): RevisionPatch {
@@ -38,9 +47,43 @@ function patchStub(overrides: Partial<RevisionPatch> & { patch_id: string }): Re
   };
 }
 
+function findingStub(overrides: Partial<Finding> & { finding_id: string }): Finding {
+  return {
+    job_id: 'job_1',
+    chapter_id: 'ch_1',
+    source_agent: 'style_enforcer',
+    category: 'style',
+    severity: 'major',
+    finding_kind: 'defect',
+    span_start: 1842,
+    span_end: 1851,
+    description: '第 9 段信息量偏低，与上一段末句语义重复。',
+    evidence: '「她的出现，绝非偶然。」',
+    suggestion: null,
+    auto_fixable: false,
+    resolved: false,
+    revision_round: 1,
+    created_at: '2026-08-24T14:12:30Z',
+    ...overrides,
+  };
+}
+
+function versionStub(overrides: Partial<ChapterVersion> & { version_id: string }): ChapterVersion {
+  return {
+    version_number: 3,
+    word_count: 2842,
+    source: 'agent',
+    source_detail: null,
+    created_at: '2026-08-24T14:12:41Z',
+    ...overrides,
+  };
+}
+
 function renderPanel(props: Partial<Parameters<typeof RevisionPatchPanel>[0]> = {}) {
   return render(<RevisionPatchPanel
     patches={props.patches ?? [patchStub({ patch_id: 'p1' })]}
+    findings={props.findings ?? []}
+    versions={props.versions ?? []}
     loaded={props.loaded ?? true}
     loading={props.loading ?? false}
     error={props.error ?? null}
@@ -48,6 +91,7 @@ function renderPanel(props: Partial<Parameters<typeof RevisionPatchPanel>[0]> = 
     onConfirm={props.onConfirm ?? vi.fn()}
     onReject={props.onReject ?? vi.fn()}
     disabled={props.disabled ?? false}
+    {...(props.onOpenManuscript ? { onOpenManuscript: props.onOpenManuscript } : {})}
   />);
 }
 
@@ -76,8 +120,8 @@ describe('四种状态各自可辨', () => {
   });
 });
 
-describe('修订必定挂在 Finding 上（最高原则 17）', () => {
-  it('每条修订都显示它对应的 finding_id', () => {
+describe('修订说得出自己的来路（最高原则 17）', () => {
+  it('联不上意见时 finding_id 两处都显示', () => {
     renderPanel({ patches: [patchStub({ patch_id: 'p1', target_finding_id: 'fnd_abc' })] });
     // 左栏清单里一处，详情里一处——两处都要有，因为它是这条修订存在的理由。
     expect(screen.getAllByText(/fnd_abc/).length).toBeGreaterThanOrEqual(2);
@@ -207,5 +251,304 @@ describe('动作闸门', () => {
       patches: [patchStub({ patch_id: 'p1', unresolved_finding_ids: ['a', 'b'] })],
     });
     expect(screen.getByText('2 条意见')).toBeTruthy();
+  });
+});
+
+/**
+ * 补丁与它对应的那条意见要联起来显示。
+ *
+ * 光显示 `target_finding_id` 答不了用户此刻最想问的：这条改动为了解决什么、
+ * 有多严重、谁检出的。而联不上时必须**退回显示 id**——编一句说明比显示 id 更坏。
+ */
+describe('补丁与审校意见联表', () => {
+  it('取到意见时显示严重度、类别、检出 Agent 与意见本文', () => {
+    renderPanel({
+      patches: [patchStub({ patch_id: 'p1', target_finding_id: 'fnd_3c91' })],
+      findings: [findingStub({ finding_id: 'fnd_3c91' })],
+    });
+
+    // 严重度与类别用的是后端权威文案（major=较重、style=文风），不是自造的一套。
+    expect(screen.getAllByText('较重').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('文风').length).toBeGreaterThan(0);
+    expect(screen.getByText('style_enforcer')).toBeTruthy();
+    expect(screen.getByText('第 9 段信息量偏低，与上一段末句语义重复。')).toBeTruthy();
+  });
+
+  it('意见本文与补丁理由两句都在——只给后者等于只听辩解不看问题', () => {
+    renderPanel({
+      patches: [patchStub({ patch_id: 'p1', reason: '把伏笔指向写实。' })],
+      findings: [findingStub({ finding_id: 'fnd_3c91' })],
+    });
+    expect(screen.getByText('第 9 段信息量偏低，与上一段末句语义重复。')).toBeTruthy();
+    expect(screen.getByText(/把伏笔指向写实。/)).toBeTruthy();
+  });
+
+  it('联不上意见时退回显示 finding_id，不编造严重度', () => {
+    const { container } = renderPanel({
+      patches: [patchStub({ patch_id: 'p1', target_finding_id: 'fnd_未知' })],
+      findings: [findingStub({ finding_id: 'fnd_别的' })],
+    });
+    expect(screen.getByText('意见 fnd_未知')).toBeTruthy();
+    /*
+     * 只看中栏详情。右栏那一组是**本章全部意见**的分布，与这条补丁能不能
+     * 联上无关——它照样该显示「较重 1」，那是真的。守的是「这条补丁的严重度
+     * 标签不能凭空出现」。
+     */
+    const mid = container.querySelector('.rv-mid');
+    expect(mid).toBeTruthy();
+    for (const label of ['阻塞', '较重', '轻微']) {
+      expect(within(mid as HTMLElement).queryByText(label)).toBeNull();
+    }
+  });
+
+  it('意见自己的解决状态与补丁状态分开显示', () => {
+    /*
+     * 这两件事不是一回事：一条意见可能被别的补丁解决了，也可能应用了这条
+     * 补丁仍未解决（所以才有 unresolved_finding_ids）。混成一个会让用户
+     * 以为「应用了就等于解决了」。
+     */
+    renderPanel({
+      patches: [patchStub({ patch_id: 'p1', status: 'applied' })],
+      findings: [findingStub({ finding_id: 'fnd_3c91', resolved: false })],
+    });
+    expect(screen.getAllByText('已应用到草稿').length).toBeGreaterThan(0);
+    expect(screen.getByText('未解决')).toBeTruthy();
+  });
+
+  it('右栏三档计数写明是全部意见的分布，不是「还剩多少」', () => {
+    renderPanel({
+      patches: [patchStub({ patch_id: 'p1' })],
+      findings: [
+        findingStub({ finding_id: 'f1', severity: 'blocker', resolved: true }),
+        findingStub({ finding_id: 'f2', severity: 'major' }),
+        findingStub({ finding_id: 'f3', severity: 'minor', resolved: true }),
+      ],
+    });
+    const hint = screen.getByText(/本章全部 3 条意见里已解决 2 条/);
+    expect(hint.textContent).toContain('不是「还剩多少」');
+    // 轮次取意见里的最大值，不用补丁数反推。
+    expect(hint.textContent).toContain('审校到第 1 轮');
+  });
+
+  it('取不到任何意见时整组不画——一排 0 与「还没审校过」是两件事', () => {
+    renderPanel({ patches: [patchStub({ patch_id: 'p1' })], findings: [] });
+    expect(screen.queryByText('审校意见')).toBeNull();
+    expect(screen.queryByText(/本章全部/)).toBeNull();
+  });
+
+  it('「有补丁的意见」与「本章共有意见」两个数并列', () => {
+    renderPanel({
+      patches: [patchStub({ patch_id: 'p1', target_finding_id: 'f1' })],
+      findings: [findingStub({ finding_id: 'f1' }), findingStub({ finding_id: 'f2' })],
+    });
+    expect(screen.getByText('有补丁的意见')).toBeTruthy();
+    expect(screen.getByText('本章共有意见')).toBeTruthy();
+    // 反过来不成立这句必须在：否则用户会以为剩下那条意见丢了。
+    expect(screen.getByText(/没有补丁的意见要自己改/)).toBeTruthy();
+  });
+});
+
+describe('同轮次的其它修订', () => {
+  const round1 = [
+    patchStub({ patch_id: 'p1', target_finding_id: 'f1' }),
+    patchStub({ patch_id: 'p2', target_finding_id: 'f2', status: 'applied' }),
+  ];
+
+  it('按 revision_round 相等分组，不按时间分桶', () => {
+    renderPanel({
+      patches: [
+        ...round1,
+        patchStub({ patch_id: 'p3', target_finding_id: 'f3', status: 'rejected' }),
+      ],
+      findings: [
+        findingStub({ finding_id: 'f1', revision_round: 1 }),
+        findingStub({
+          finding_id: 'f2', revision_round: 1, description: '第 6 段人物行为与设定冲突',
+        }),
+        // 第 2 轮的那条不该出现在第 1 轮的表里。
+        findingStub({ finding_id: 'f3', revision_round: 2, description: '第 7 段可加感官细节' }),
+      ],
+    });
+
+    expect(screen.getByText('第 6 段人物行为与设定冲突')).toBeTruthy();
+    expect(screen.queryByText('第 7 段可加感官细节')).toBeNull();
+  });
+
+  it('点表里一行切到那条修订', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPanel({
+      patches: [
+        patchStub({ patch_id: 'p1', target_finding_id: 'f1', original_text: '甲甲甲' }),
+        patchStub({ patch_id: 'p2', target_finding_id: 'f2', original_text: '乙乙乙' }),
+      ],
+      findings: [
+        findingStub({ finding_id: 'f1' }),
+        findingStub({ finding_id: 'f2', description: '第 6 段人物行为' }),
+      ],
+    });
+
+    expect(screen.getByText('甲甲甲')).toBeTruthy();
+    /*
+     * 限定在表格里点。左栏时间线也显示同一句意见本文（稿上两处都显示
+     * 「为什么改」），不限定容器会命中两个同名按钮。
+     */
+    const table = container.querySelector('.cx-tbl') as HTMLElement;
+    await user.click(within(table).getByRole('button', { name: /第 6 段人物行为/ }));
+    expect(screen.getByText('乙乙乙')).toBeTruthy();
+  });
+
+  it('当前这条不出现在「其它修订」里', () => {
+    const { container } = renderPanel({
+      patches: round1,
+      findings: [
+        findingStub({ finding_id: 'f1', description: '当前这条' }),
+        findingStub({ finding_id: 'f2', description: '另一条' }),
+      ],
+    });
+    // 表里只有另一条；当前这条出现在左栏与上方详情里，不在表格行上。
+    const table = container.querySelector('.cx-tbl') as HTMLElement;
+    expect(within(table).getAllByRole('button', { name: /另一条/ }).length).toBe(1);
+    expect(within(table).queryByRole('button', { name: /当前这条/ })).toBeNull();
+  });
+
+  it('联不上意见时整张表不画——「同轮次」这个前提本身不成立', () => {
+    renderPanel({ patches: round1, findings: [] });
+    expect(screen.queryByText('同轮次的其它修订')).toBeNull();
+  });
+});
+
+describe('草稿版本时间线', () => {
+  it('倒序第一条标成当前草稿，来源说成人话', () => {
+    renderPanel({
+      versions: [
+        versionStub({ version_id: 'v3', version_number: 3, source: 'agent' }),
+        versionStub({ version_id: 'v1', version_number: 1, source: 'user', word_count: 2600 }),
+      ],
+    });
+    expect(screen.getByText('v3 · 当前草稿')).toBeTruthy();
+    expect(screen.getByText('v1')).toBeTruthy();
+    // 四种来源说成四句不同的话，不都写「已保存」。
+    expect(screen.getByText(/AI 生成 · 2,842 字/)).toBeTruthy();
+    expect(screen.getByText(/手动保存 · 2,600 字/)).toBeTruthy();
+  });
+
+  it('版本条目不是按钮——点了没反应比不做成按钮更糟', () => {
+    renderPanel({ versions: [versionStub({ version_id: 'v3' })] });
+    expect(screen.queryByRole('button', { name: /当前草稿/ })).toBeNull();
+    expect(screen.getByRole('list')).toBeTruthy();
+  });
+
+  it('一条版本都没有时整组不画', () => {
+    renderPanel({ versions: [] });
+    expect(screen.queryByText('草稿版本')).toBeNull();
+  });
+
+  it('基线哈希标明是「这条补丁的」，不是当前草稿的', () => {
+    /*
+     * base_draft_hash 是补丁的字段，记的是生成它时草稿长什么样。
+     * 写成「基线哈希」会被读作当前草稿的哈希，而两者不一致恰恰是这条补丁
+     * 失效的原因——混成一个，stale 就永远解释不清。
+     */
+    renderPanel({
+      patches: [patchStub({ patch_id: 'p1', base_draft_hash: `abcd1234${'e'.repeat(52)}f9c2` })],
+      versions: [versionStub({ version_id: 'v3', version_number: 3 })],
+    });
+    expect(screen.getByText('这条补丁的基线')).toBeTruthy();
+    expect(screen.getByText('abcd1234…f9c2')).toBeTruthy();
+    expect(screen.getByText(/旧补丁不会被误应用/)).toBeTruthy();
+  });
+});
+
+/**
+ * 正文里发起的润色 / 改写 / 扩写 / 续写也落成补丁，但它们的
+ * `target_finding_id` 是后端合成的（`adapters.py:466`，形如
+ * `selection_selection_polish` 的双前缀），findings 表里没有那一行。
+ *
+ * 这是用户最常产生的一类补丁。不认它就会在界面上显示一串没有意义的 id，
+ * 同时旁边的提示还断言「一条修订必定对应一条审校意见」——用户对着反例读断言。
+ */
+describe('正文里发起的修订（合成 finding_id）', () => {
+  const inEditor = patchStub({
+    patch_id: 'p1',
+    target_finding_id: 'selection_selection_polish',
+    reason: '润色（由你在正文里发起）',
+  });
+
+  it('说出是哪种操作，不显示裸 id', () => {
+    renderPanel({ patches: [inEditor] });
+    // 左栏那一行
+    expect(screen.getByText(/选区润色 · 你在正文里发起/)).toBeTruthy();
+    // 中栏说明
+    expect(screen.getByText(/你在正文里选中一段发起的，不来自审校/)).toBeTruthy();
+    expect(screen.queryByText('意见 selection_selection_polish')).toBeNull();
+  });
+
+  it('那一串仍照原样显示，但不叫 finding_id', () => {
+    /*
+     * 排查时要能拿它去数据库里搜，所以不能藏。但管它叫 finding_id 会让人
+     * 去 findings 表里找一个不存在的行——我自己就是这样被误导过一次。
+     */
+    renderPanel({ patches: [inEditor] });
+    expect(screen.getByText('selection_selection_polish')).toBeTruthy();
+    expect(screen.getByText('来源标记（合成）')).toBeTruthy();
+    expect(screen.queryByText('finding_id')).toBeNull();
+  });
+
+  it('后端加一种新操作时仍然认得出来路，只是说得笼统一点', () => {
+    // 只认 `selection_` 前缀，不枚举取值——枚举会在加操作时静默退回显示裸 id。
+    renderPanel({
+      patches: [patchStub({ patch_id: 'p1', target_finding_id: 'selection_未来的新操作' })],
+    });
+    expect(screen.getByText(/正文里的改写 · 你在正文里发起/)).toBeTruthy();
+  });
+
+  it('不计进「有补丁的意见」——那个数会指向不存在的东西', () => {
+    renderPanel({ patches: [inEditor], findings: [] });
+    expect(screen.getByText('正文里发起的修订')).toBeTruthy();
+    // 一条意见都没有的章节里，「有补丁的意见」必须是 0 而不是 1。
+    const row = screen.getByText('有补丁的意见').closest('.kv');
+    expect(row?.textContent).toContain('0');
+  });
+
+  it('左栏提示照实说两种来路，不再断言「必定对应一条审校意见」', () => {
+    renderPanel({ patches: [inEditor] });
+    expect(screen.getByText(/修订只有两种来路/)).toBeTruthy();
+    expect(screen.queryByText(/一条修订必定对应一条审校意见/)).toBeNull();
+    // 真正要守的那条不能丢（最高原则 17）。
+    expect(screen.getByText(/助手里的对话不产生修订，也不产生版本/)).toBeTruthy();
+  });
+
+  it('真意见能联上时不走这条退路', () => {
+    const { container } = renderPanel({
+      patches: [patchStub({ patch_id: 'p1', target_finding_id: 'fnd_3c91' })],
+      findings: [findingStub({ finding_id: 'fnd_3c91' })],
+    });
+    expect(screen.getByText('finding_id')).toBeTruthy();
+    expect(screen.queryByText('来源标记（合成）')).toBeNull();
+    /*
+     * 只看时间线那一条。左栏底部那句常驻提示本来就提到「你在正文里发起」——
+     * 它说的是两种来路都存在，与这条补丁走哪条无关。
+     */
+    const item = container.querySelector('.rv-left .rv-item') as HTMLElement;
+    expect(within(item).queryByText(/你在正文里发起/)).toBeNull();
+    expect(within(item).getByText(/文风 · 第 9 段信息量偏低/)).toBeTruthy();
+  });
+});
+
+describe('对比与回退指回手稿区', () => {
+  it('给出去手稿区的入口，并说明为什么不在这一屏做', async () => {
+    const user = userEvent.setup();
+    const onOpenManuscript = vi.fn();
+    renderPanel({ onOpenManuscript });
+
+    await user.click(screen.getByRole('button', { name: '去手稿区对比 / 回退版本' }));
+    expect(onOpenManuscript).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/在这一屏做会丢掉它们/)).toBeTruthy();
+  });
+
+  it('不说「在归档那一屏」——归档屏没有章节版本，照它去找会找不到', () => {
+    renderPanel({});
+    expect(screen.queryByText(/版本对比与回退在归档/)).toBeNull();
+    expect(screen.getByText(/在手稿区的版本菜单里/)).toBeTruthy();
   });
 });

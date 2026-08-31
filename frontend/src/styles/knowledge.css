@@ -40,21 +40,11 @@
 
 .kb-boundary strong { color: var(--accent); font-weight: 600; }
 
-/* 结论行。与记忆系统页的 .memory-verdict 同一套形状，因为回答的是同一类问题。 */
-.kb-verdict {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--s2);
-  padding: var(--s2) var(--s3);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-  color: var(--ink-2);
-  font-size: 12px;
-  line-height: 1.55;
-}
-
-.kb-verdict.is-ready { background: var(--up-soft); }
+/*
+ * `.kb-verdict` / `.kb-verdict.is-ready` 已删：检索能力那块结论迁到稿的
+ * `.xcap` / `.xcap-row`，就绪与未就绪用 `.xcap-row.is-off`（mockup.css 667-672）
+ * 与行内的 `.on` / `.off` 表达，不再靠整行换底色。
+ */
 
 /* 解析阶段做了什么（去 BOM、统一 CRLF、按 GB18030 解码）。 */
 .kb-notes {
@@ -70,150 +60,43 @@
   line-height: 1.5;
 }
 
-/* ------------------------------------------------ 导入 */
-
-.kb-import {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: var(--s2) var(--s3);
-  padding: var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--panel-2);
-}
-
-.kb-import .field { min-width: 130px; }
-
-/* 说明铺满整行，不挤在文件选择框旁边。 */
-.kb-import .hint { flex: 1 0 100%; }
-
-/*
- * 文件选择框。
+/* ------------------------------------------------ 导入
  *
- * 原生 `<input type="file">` 的按钮部分由浏览器画，只能通过
- * ::file-selector-button 上色。不做成"假按钮 + 隐藏 input"：那要多一层
- * 状态同步，而这里唯一的收益只是外观。
+ * `.kb-import` 整块已删，包括 `input[type='file']` 与它的
+ * `::file-selector-button`。这里记一笔，因为**结论反转过**：
+ *
+ * 原来那条注释写的是「不做成假按钮 + 隐藏 input：那要多一层状态同步，
+ * 而这里唯一的收益只是外观」。现在做的恰恰是隐藏 input——
+ * 见 KnowledgePanel 的导入 label。反转的理由不是外观：稿上这里是一个
+ * `.btn primary`，而**文件选择只能由 input 触发**，label 包住隐藏 input
+ * 是唯一能既照稿又能真的选到文件的做法。
+ *
+ * 「多一层状态同步」那个顾虑没有成真：忙态不加类名，靠 label 内的文字
+ * 与 input 自己的 disabled 表达，没有第二处状态。
+ *
+ * 所以别把 `::file-selector-button` 加回来：现在那个 input 是
+ * `display:none`，给它上色不会有任何效果。
  */
-.kb-import input[type='file'] {
-  min-width: 0;
-  padding: 3px;
-  color: var(--ink-2);
-  font-size: 11.5px;
-}
 
-.kb-import input[type='file']::file-selector-button {
-  margin-right: var(--s2);
-  padding: 3px 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--panel-3);
-  color: var(--ink-1);
-  font-family: inherit;
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-/* ------------------------------------------------ 分类 + 资料 */
-
-.kb-body {
-  display: grid;
-  grid-template-columns: 148px minmax(0, 1fr);
-  gap: var(--s3);
-  align-items: start;
-}
-
-.kb-rail {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.kb-rail li {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--s2);
-  padding: 3px var(--s2);
-  border-radius: var(--r-sm);
-  font-size: 11.5px;
-}
-
-.kb-rail-label { color: var(--ink-2); }
-
-.kb-rail-count {
-  color: var(--ink-3);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
-.kb-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  min-width: 0;
-}
-
-/* ------------------------------------------------ 一份资料 */
-
-.kb-doc {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  padding: var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--panel-2);
-}
-
-.kb-doc-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--s2);
-}
-
-.kb-doc-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s1);
-  min-width: 0;
-  color: var(--ink-1);
-  font-size: 12.5px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.kb-doc-meta {
-  flex: 0 0 auto;
-  color: var(--ink-3);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.kb-doc-state {
-  font-size: 11.5px;
-  line-height: 1.5;
-}
-
-/* 三档状态各自带中文，颜色只是加速定位。 */
-.kb-state-ok { color: var(--up); }
-.kb-state-warn { color: var(--warn); }
-
-/* 删除确认。整块警示，且原因排在按钮之前。 */
-.kb-confirm {
-  display: flex;
-  flex: 1 0 100%;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s2);
-  padding: var(--s2);
-  border: 1px solid var(--down);
-  border-radius: var(--r-sm);
-  background: var(--down-soft);
-}
+/* ------------------------------------------------ 分类 + 资料
+ *
+ * 这一段整体已删。原来的两栏自绘骨架（`.kb-body` `.kb-rail` `.kb-rail li`
+ * `.kb-rail-label` `.kb-rail-count` `.kb-list`）换成稿的三栏覆盖层
+ * `.ov-split.three` + `.ov-nav` / `.ov-nav-item`，计数走 `.count`。
+ *
+ * 单份资料（`.kb-doc` `.kb-doc-head` `.kb-doc-title` `.kb-doc-meta`）换成
+ * 稿的 `.dgrp` / `.dgrp-h` / `.dgrp-b` 分组与 `.dhead` / `.dico`
+ * （mockup.css 603-613）。
+ *
+ * 状态三档（`.kb-doc-state` `.kb-state-ok` `.kb-state-warn`）换成 `.dot`
+ * 变体。「各自带中文，颜色只是加速定位」这条没变：`.dot` 旁边始终有文字，
+ * 不靠颜色单独承载信息。
+ *
+ * 删除确认（`.kb-confirm`）换成按钮行内的二次确认 + `.op-error` 说明。
+ * 「原因要能看见」保住了，只是原因行从按钮之前挪到之后，仍在同一屏。
+ * 那条更重要的判断记在组件里：不用 `window.confirm`，它在 Tauri 里会阻塞
+ * 整个 webview。
+ */
 
 /* ------------------------------------------------ 切块明细 */
 
@@ -391,81 +274,27 @@
   overflow-wrap: anywhere;
 }
 
-/* ------------------------------------------------ 三者关系 */
-
-/*
- * 设定 / 知识库 / Embedding 三行。左侧色条区分三者，与设定页的
- * 「设定 ≠ 知识库」对照卡同一套配色：紫=Canon，青=资料。
- * Embedding 用中性灰——它是方式，不是内容。
- */
-.kb-threeway {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  margin: 0;
-}
-
-.kb-threeway-row {
-  display: grid;
-  grid-template-columns: 74px minmax(0, 1fr);
-  gap: var(--s2);
-  align-items: baseline;
-  padding: 6px var(--s2);
-  border-left: 2px solid var(--border);
-  border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  background: var(--panel-2);
-}
-
-.kb-threeway-row.is-canon { border-left-color: var(--accent); }
-.kb-threeway-row.is-kb { border-left-color: var(--info); }
-.kb-threeway-row.is-emb { border-left-color: var(--ink-3); }
-
-.kb-threeway-row dt {
-  color: var(--ink-1);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.kb-threeway-row dd {
-  margin: 0;
-  color: var(--ink-2);
-  font-size: 11px;
-  line-height: 1.7;
-}
-
-/*
- * Embedding 服务说明。
+/* ------------------------------------------------ 三者关系
  *
- * 文案里刻意不出现「长期记忆」：那会让人以为 Embedding 就是知识库，
- * 于是「没绑 embedding」被理解成「AI 没有记忆」——而 Canon、标签检索、
- * 全文检索都照常工作。
+ * `.kb-threeway` 一族（含 `.is-canon` / `.is-kb` / `.is-emb` 与 dt / dd）
+ * 已删：设定 / 知识库 / Embedding 三者关系改用稿的 `.xmap` +
+ * `.xmap-box.canon/.kb/.emb`（mockup.css 654-665），从三行色条改成一张
+ * 关系图。
+ *
+ * 配色语义跟着稿变了一处：Embedding 原本刻意用中性灰（「它是方式，
+ * 不是内容」），稿给的是琥珀色边框。改的是颜色不是位置——它在图上仍然
+ * 与 Canon、知识库并列而非嵌套，那才是这张图要说明的事。
  */
-.kb-embedding-note {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--s1) var(--s2);
-  margin: 0;
-  padding: var(--s2) var(--s3);
-  border-radius: var(--r-sm);
-  background: var(--panel-2);
-  color: var(--ink-2);
-  font-size: 11px;
-  line-height: 1.7;
-}
 
-.kb-embedding-label {
-  color: var(--ink-3);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: .04em;
-}
-
-.kb-embedding-note code {
-  color: var(--ink-1);
-  font-family: var(--mono);
-  font-size: 10.5px;
-}
-
-/* 重建索引提示占整行：它是一句独立的告知，不该挤在模型名后面。 */
-.kb-embedding-note .hint { flex-basis: 100%; }
+/*
+ * Embedding 服务说明（`.kb-embedding-note` / `.kb-embedding-label` /
+ * `note code` / `note .hint`）已删：这块并入左栏的「检索能力」，用稿的
+ * `.xcap` / `.xcap-row` 逐项列出，说明句走 `.hint`。
+ *
+ * 两条判断在组件里延续，别在改文案时丢掉：
+ *   1. 刻意不出现「长期记忆」。那会让人以为 Embedding 就是知识库，于是
+ *      「没绑 embedding」被理解成「AI 没有记忆」——而 Canon、标签检索
+ *      都照常工作。现在的文案是「语义检索不可用」加一句具体原因。
+ *   2. 就绪时显示后端下发的 message，不写死「已绑定」。后端那句带着实际
+ *      情况（全部可检索 / 有几块失败），写死的一句只说明「绑了」。
+ */

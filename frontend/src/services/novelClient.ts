@@ -12,6 +12,7 @@
 import { callSidecar } from '@/services/sidecarClient';
 import type {
   ChapterSummary,
+  CreationParamsInput,
   RecycleBinResponse,
   ProjectSummary,
   VolumeSummary,
@@ -25,14 +26,40 @@ export function listProjects(): Promise<ProjectSummary[]> {
 /**
  * 新建项目。
  *
- * 只传 title：其余创作参数（规格 29.2 的 10 项）留给设置界面，
- * 后端会用数据库默认值填充。这里传空值反而会覆盖掉默认值。
+ * 只传 title 时其余创作参数走数据库默认值——顶栏那个「新建项目」就是这样，
+ * 一个输入框、按回车就建好，不打断手头的事。
+ *
+ * `params` 是给冷启动向导用的：那一屏会让用户把题材、单章字数、视角这些
+ * 填完再建。**只传用户真的填了的字段**：后端靠「字段缺席」与「字段为 null」
+ * 区分「用默认值」和「显式设成这个值」，把没填的项当成 null 传过去会
+ * 覆盖掉数据库默认值（见 `schemas/project.py` 里 ProjectUpdateRequest
+ * 为什么要单独放宽 genre）。
  */
-export function createProject(title: string): Promise<ProjectSummary> {
+export function createProject(
+  title: string,
+  params: CreationParamsInput = {},
+): Promise<ProjectSummary> {
   return callSidecar<ProjectSummary>('/api/projects', {
     method: 'POST',
-    body: JSON.stringify({ title }),
+    body: JSON.stringify({ title, ...params }),
   });
+}
+
+/**
+ * 冷启动第 5 步：生成第一卷卷纲提案（规格 29.1）。
+ *
+ * 产出的是 **pending 提案**，不是直接落库的卷纲——用户要在大纲界面确认。
+ * 这一步要用 planning_reasoning 槽位，没绑定时后端会拒绝，
+ * 所以向导里它是可跳过的：跳过后手写卷纲，项目照样能用。
+ */
+export function proposeFirstVolumeOutline(projectId: string): Promise<{
+  request_id?: string;
+  message?: string;
+}> {
+  return callSidecar(
+    `/api/projects/${encodeURIComponent(projectId)}/outline/coldstart/volume`,
+    { method: 'POST' },
+  );
 }
 
 export function listVolumes(projectId: string): Promise<VolumeSummary[]> {

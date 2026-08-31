@@ -101,14 +101,42 @@ export function ProposalCard({
       {proposal.basis ?? '后端未提供可追溯的依据链接，请自行核对上面的内容再决定。'}
     </p>
 
+    {/*
+      三个钮整组用 `.btn small` 一套（稿 1534 的「应用」就是 `btn small primary`）。
+      整组一起改是必须的：主钮单独换套会变成 29px 站在两个 26px 裸钮旁边，
+      修掉一处不统一反而造出一处新的不齐。
+
+      `requestId === null` 时接受/拒绝**必须置灰**。原先它们照常渲染，而
+      `AiDock` 的回调里是 `if (proposal.requestId !== null)`——点下去不发请求、
+      不报错、界面无任何变化。用户会以为生效了。这类「按钮看着能用、点了什么
+      都不发生」的洞能潜很久，因为它不产生任何可观测信号；置灰加原因是唯一
+      能让它在下次出现时立刻暴露的做法（规格 18.5、3.2 对未配置槽位是同一条
+      处置：置灰并说明，不静默失败）。
+
+      为什么不干脆隐藏：卡片有两类会走到这里。一类是只读卡
+      （`view_character` 等，`CARD_TO_ACTION` 映射 `None`），它本来就不该有
+      审批钮；另一类是本该有 `request_id` 却没拿到，那是后端的问题。隐藏会
+      把后者也一起藏掉，于是故障表现为「审批钮时有时无」，比置灰难查得多。
+    */}
     <div className="proposal-actions">
-      <button type="button" className="btn-primary" onClick={onAccept}>
-        {proposal.requestId !== null ? '批准并继续' : '接受'}
-      </button>
+      <button
+        type="button"
+        className="btn small primary"
+        disabled={proposal.requestId === null}
+        title={proposal.requestId === null ? actionlessReason : undefined}
+        onClick={onAccept}
+      >批准并继续</button>
       {/* 改一改不是可选项：只给接受/拒绝会逼用户为改一个参数重跑整轮，
-          结果是他学会接受本该改的东西。 */}
-      <button type="button" onClick={onEdit}>改一改</button>
-      <button type="button" onClick={onReject}>拒绝</button>
+          结果是他学会接受本该改的东西。
+          它纯本地（把正文送回输入框），不依赖 request_id，所以不置灰。 */}
+      <button type="button" className="btn small" onClick={onEdit}>改一改</button>
+      <button
+        type="button"
+        className="btn small"
+        disabled={proposal.requestId === null}
+        title={proposal.requestId === null ? actionlessReason : undefined}
+        onClick={onReject}
+      >拒绝</button>
       <span style={{ flex: 1 }} />
       <span className="receipt" style={{ padding: 0 }}>
         {proposal.cost ?? 'token 与费用暂不可用'}
@@ -116,3 +144,8 @@ export function ProposalCard({
     </div>
   </article>;
 }
+
+/** 置灰时的 title。写清「为什么点不了」而不是只说「不可用」（规格 23.1）。 */
+const actionlessReason =
+  '这张卡没有待确认的操作：它可能是一张只读卡（比如查看人物），'
+  + '也可能是后端没有下发操作编号。若是后者，重发一次这句话即可。';

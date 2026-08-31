@@ -37,6 +37,11 @@ def _outline_updater(chapter):
     return {"proposal": "local fake near-term outline patch", "chapter_id": chapter["chapter_id"]}
 
 
+def _fake_summarizer(chapter):
+    """摘要器替身。第 1 项走模型，未注入时按规格失败（见 test_chapter_summary.py）。"""
+    return {"summary": f"第 {chapter['chapter_number']} 章摘要：冲突推进到黑风谷。"}
+
+
 @pytest.fixture
 def committed(tmp_path: Path):
     """一个已提交的章节，10 项任务与 outbox 已入队。"""
@@ -100,13 +105,13 @@ class TestTenTasks:
 
     def test_run_once_executes_in_spec_order(self, committed) -> None:
         db, _project, _chapter = committed
-        service = PostcommitService(db, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
+        service = PostcommitService(db, summarizer=_fake_summarizer, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
         results = service.run_once()
         assert [item.task_type for item in results] == list(StateManager.POSTCOMMIT_TASK_TYPES)
 
     def test_deterministic_tasks_succeed(self, committed) -> None:
         db, _project, chapter_id = committed
-        service = PostcommitService(db, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
+        service = PostcommitService(db, summarizer=_fake_summarizer, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
         results = {item.task_type: item for item in service.run_once()}
         for task_type in StateManager.POSTCOMMIT_TASK_TYPES:
             assert results[task_type].status == "completed", (
@@ -122,7 +127,10 @@ class TestTenTasks:
     def test_missing_extractor_fails_visibly_and_is_retryable(self, committed) -> None:
         """没有配置提取器时必须失败并可重试，不能伪装成功（规格 23.1）。"""
         db, _project, chapter_id = committed
-        service = PostcommitService(db)  # 没有 extractor / updater
+        #: 注入摘要器但**不**注入提取器：这一条要证明的是「一项失败不影响别项」，
+        #: 所以别的项得有成功的机会。第 1 项也走模型，不注入它会一起失败，
+        #: 那就分不清失败是不是被这一条的目标缺陷带出来的。
+        service = PostcommitService(db, summarizer=_fake_summarizer)
         results = {item.task_type: item for item in service.run_once()}
         assert results["memory_patch"].status == "failed"
         assert "未配置" in (results["memory_patch"].error or "")
@@ -217,7 +225,7 @@ class TestTenTasks:
         store.request_retry(failed["task_id"])
         assert store.get(failed["task_id"])["status"] == "pending"
 
-        fixed = PostcommitService(db, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
+        fixed = PostcommitService(db, summarizer=_fake_summarizer, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
         result = fixed.run_task(failed["task_id"])
         assert result.status == "completed"
         after = store.get(failed["task_id"])
@@ -228,7 +236,7 @@ class TestTenTasks:
     def test_tasks_are_safely_repeatable(self, committed) -> None:
         """重复执行不产生重复 Canon 或重复 MemoryPatch。"""
         db, _project, chapter_id = committed
-        service = PostcommitService(db, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
+        service = PostcommitService(db, summarizer=_fake_summarizer, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
         service.run_once()
         patches_first = db.query_scalar(
             "SELECT COUNT(*) FROM memory_patches WHERE chapter_id = ?", (chapter_id,)
@@ -275,7 +283,9 @@ class TestStructuredTaskAudits:
 
     def test_summary_success_writes_structured_audit_matching_chapter_update(self, committed) -> None:
         db, project_id, chapter_id = committed
-        service = PostcommitService(db)
+        #: 必须注入摘要器：这一项走模型，未注入时按规格失败而不是写节选顶替
+        #: （见 `_handle_summary` 与 test_chapter_summary.py）。
+        service = PostcommitService(db, summarizer=_fake_summarizer)
         task_id = self._task_id(db, chapter_id, "summary")
 
         result = service.run_task(task_id)
@@ -297,8 +307,8 @@ class TestStructuredTaskAudits:
         assert audit["project_id"] == project_id
         assert audit["chapter_id"] == chapter_id
         assert audit["attempt_no"] == 1
-        assert audit["summary"]["computed_by"] == "deterministic_truncation"
-        assert audit["summary"]["is_model_generated"] is False
+        assert audit["summary"]["computed_by"] == "summarizer_agent"
+        assert audit["summary"]["is_model_generated"] is True
         assert audit["written"]["chapters.summary"]["chapter_id"] == chapter_id
         assert audit["written"]["chapters.summary"]["chars"] == len(chapter_summary)
         assert audit["written"]["volumes.summary"]["chars"] == len(volume_summary)
@@ -485,7 +495,8 @@ class TestExplicitPostcommitBatchTrigger:
 
     def test_batch_execution_is_bounded_and_exposes_remaining_count(self, committed) -> None:
         db, project_id, chapter_id = committed
-        service = PostcommitService(db)
+        #: `completed >= 1` 要有一项真能成，所以注入摘要器（第 1 项走模型）。
+        service = PostcommitService(db, summarizer=_fake_summarizer)
 
         result = service.run_pending(project_id=project_id, limit=2)
 
@@ -516,7 +527,9 @@ class TestExplicitPostcommitBatchTrigger:
 
     def test_batch_trigger_is_repeatable_and_skips_completed_tasks(self, committed) -> None:
         db, _project_id, chapter_id = committed
-        service = PostcommitService(db)
+        #: 第一批那一项必须真的成功，否则它会留在 pending 里被第二批再取一次，
+        #: 测不到「跳过已完成」这件事。
+        service = PostcommitService(db, summarizer=_fake_summarizer)
         first = service.run_pending(chapter_id=chapter_id, limit=1)
         assert len(first.executed) == 1
         assert first.executed[0].task_type == "summary"
@@ -530,7 +543,7 @@ class TestExplicitPostcommitBatchTrigger:
     def test_completed_task_cannot_be_retried(self, committed) -> None:
         db, _project, chapter_id = committed
         store = PostcommitStore(db)
-        PostcommitService(db, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater).run_once()
+        PostcommitService(db, summarizer=_fake_summarizer, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater).run_once()
         done = next(
             item for item in store.list_tasks(chapter_id=chapter_id)
             if item["task_type"] == "summary"
@@ -749,7 +762,7 @@ class TestMemoryPatchExtraction:
             "SELECT COUNT(*) FROM fact_assertions WHERE project_id = ? AND status = 'canon'",
             (project_id,),
         )
-        service = PostcommitService(db, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
+        service = PostcommitService(db, summarizer=_fake_summarizer, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
         task = next(
             item for item in PostcommitStore(db).list_tasks(chapter_id=chapter_id)
             if item["task_type"] == "memory_patch"
@@ -768,7 +781,7 @@ class TestMemoryPatchExtraction:
 
     def test_duplicate_extraction_is_deduplicated(self, committed) -> None:
         db, _project, chapter_id = committed
-        service = PostcommitService(db, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
+        service = PostcommitService(db, summarizer=_fake_summarizer, memory_patch_extractor=_extractor, near_term_outline_updater=_outline_updater)
         task = next(
             item for item in PostcommitStore(db).list_tasks(chapter_id=chapter_id)
             if item["task_type"] == "memory_patch"

@@ -129,9 +129,11 @@ export function HomeDashboard(props: HomeDashboardProps) {
         description={<>桌面端的数据与 AI 调用都走本地 sidecar 进程。它现在没有响应，
           所以项目、章节、设定都读不出来——<b>数据没有丢</b>，只是这个进程没起来。</>}
         nextStep="通常重试一次就好。反复失败就看日志；端口被占用也会导致连不上。"
+        // 这一对照稿 1197 原样：主动作 `.btn primary small` + 次动作 `.btn small`，
+        // 稿那处的两个钮就是「重试连接」和「查看日志」。
         action={<>
-          <button type="button" className="btn-primary" onClick={props.onRecheck}>重试连接</button>
-          <button type="button" className="btn-sm" onClick={() => props.onOpenOverlay('console')}>
+          <button type="button" className="btn primary small" onClick={props.onRecheck}>重试连接</button>
+          <button type="button" className="btn small" onClick={() => props.onOpenOverlay('console')}>
             查看日志
           </button>
         </>}
@@ -160,7 +162,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
         type="error"
         title="读取首页数据失败"
         description={error}
-        action={<button type="button" className="btn-primary" onClick={() => void reload()}>
+        action={<button type="button" className="btn primary small" onClick={() => void reload()}>
           重试
         </button>}
       />
@@ -198,9 +200,12 @@ export function HomeDashboard(props: HomeDashboardProps) {
         </p>
       </div>
       <div className="home-head-actions">
+        {/* 卡片头这一行原先 `.btn-sm`(22px) 配 `.btn-primary`(26px)，两个钮本身
+            就差 4px。统一到稿的 29px 档：次动作 `.btn small`、主动作 `.btn primary small`
+            （稿 2878 / 4280 的「写第一章」就是后者）。 */}
         <button
           type="button"
-          className="btn-sm"
+          className="btn small"
           onClick={() => props.onOpenInProject(card.project_id, 'wizard')}
         >新建章节</button>
         {/*
@@ -210,12 +215,12 @@ export function HomeDashboard(props: HomeDashboardProps) {
         {data.suggested_chapter_id === null
           ? <button
               type="button"
-              className="btn-primary"
+              className="btn primary small"
               onClick={() => props.onOpenInProject(card.project_id, 'wizard')}
             >写第一章</button>
           : <button
               type="button"
-              className="btn-primary"
+              className="btn primary small"
               onClick={() => props.onEnterWorkspace(card.project_id, data.suggested_chapter_id ?? '')}
             >继续创作</button>}
       </div>
@@ -326,11 +331,12 @@ export function HomeDashboard(props: HomeDashboardProps) {
           <div className="home-quick">
             <button
               type="button"
-              className="btn-primary"
+              className="btn primary small"
               onClick={() => props.onEnterWorkspace(card.project_id, data.suggested_chapter_id ?? '')}
             >打开编辑器</button>
             <button
               type="button"
+              className="btn small"
               onClick={() => props.onOpenInProject(card.project_id, 'bible')}
             >查看设定</button>
           </div>
@@ -552,7 +558,8 @@ function FirstLaunch(props: {
                   </div>}
                 </div>
                 <div className="home-quick" style={{ marginTop: 0 }}>
-                  <button type="button" className="btn-primary" onClick={props.onOpenSettings}>
+                  {/* 稿 1874 的「前往模型中心配置」是 `btn small` 满宽，这里主动作故取 primary。 */}
+                  <button type="button" className="btn primary small" onClick={props.onOpenSettings}>
                     前往模型中心配置
                   </button>
                 </div>
@@ -574,10 +581,10 @@ function FirstLaunch(props: {
           新建项目后，卷章、设定与知识库都归它管。生成卷纲需要模型，其余可以手动填。
         </p>
         <div className="home-quick" style={{ marginTop: 0 }}>
-          <button type="button" className="btn-primary" onClick={props.onCreateProject}>
+          <button type="button" className="btn primary small" onClick={props.onCreateProject}>
             新建项目
           </button>
-          <button type="button" onClick={() => props.onOpenOverlay('archive')}>
+          <button type="button" className="btn small" onClick={() => props.onOpenOverlay('archive')}>
             从归档文件恢复
           </button>
         </div>

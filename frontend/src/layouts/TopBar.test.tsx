@@ -60,6 +60,8 @@ function renderTopBar(options: {
   onProjectIdChange?: (value: string) => void;
   onChapterIdChange?: (value: string) => void;
   novelTree?: Partial<NovelTreeController>;
+  /* 要能单独给操作态：验「别的地方出错别染红后端胶囊」必须让两者不一致。 */
+  operation?: OperationState;
 } = {}) {
   const {
     readiness = null,
@@ -71,8 +73,11 @@ function renderTopBar(options: {
     activeModelName = null,
     onProjectIdChange = vi.fn(),
     onChapterIdChange = vi.fn(),
+    operation: operationState = operation,
   } = options;
   const onNavigate = vi.fn();
+  // 齿轮进的是「设置」而不是「模型与设置」，所以这两个入口要能分开断言。
+  const onOpenPrefs = vi.fn();
   const novelTree = novelTreeStub(options.novelTree);
   const rendered = render(<TopBar
     projectId={projectId}
@@ -87,7 +92,8 @@ function renderTopBar(options: {
     readinessLoading={readinessLoading}
     readinessError={readinessError}
     onOpenSettings={vi.fn()}
-    operation={operation}
+    onOpenPrefs={onOpenPrefs}
+    operation={operationState}
     theme={theme}
     onToggleTheme={vi.fn()}
     activeModelName={activeModelName}
@@ -98,7 +104,9 @@ function renderTopBar(options: {
     onOpenPalette={vi.fn()}
     onOpenCanon={vi.fn()}
   />);
-  return { ...rendered, novelTree, onProjectIdChange, onChapterIdChange, onNavigate };
+  return {
+    ...rendered, novelTree, onProjectIdChange, onChapterIdChange, onNavigate, onOpenPrefs,
+  };
 }
 
 /**
@@ -240,8 +248,12 @@ describe('TopBar 模型状态文案', () => {
       readinessError: '调用后端接口 /api/readiness 失败：HTTP 401',
       sidecarStatus: 'error',
     });
-    // 常驻摘要先说后端：后端不通时模型状态本身就取不到，先让用户去修那个。
-    expect(summaryText(container)).toContain('后端连接失败');
+    /*
+     * 胶囊上是设计稿的短标签「后端未连接」，浮层里才是长的「后端连接失败」。
+     * 两处不同不是分叉：胶囊常驻、旁边还有五枚同宽胶囊，写长了会把用量挤掉；
+     * 浮层是专门点开的排障面，那里必须把「失败」说完整。
+     */
+    expect(summaryText(container)).toContain('后端未连接');
 
     await openStatusDetail(user, container);
     const chips = Array.from(container.querySelectorAll('.status-chip')).map(
@@ -257,6 +269,38 @@ describe('TopBar 模型状态文案', () => {
     const { container } = renderTopBar({ readiness: report({ ready: true }) });
     expect(container.querySelectorAll('.status-chip').length).toBe(0);
     expect(summaryText(container).trim()).not.toBe('');
+  });
+
+  it('后端好着的时候，别的地方出错不把后端胶囊点成红的', () => {
+    /*
+     * 真实缺陷的守卫：这枚胶囊的点原先取自一份「把后端、模型、正在跑的操作
+     * 压成一句话」的摘要，于是任务失败时点是红的而文字是「已连接」——
+     * 文不对图，用户会以为后端断了，去重连一个根本没断的东西。
+     * 点只反映后端连通性；任务失败由底部状态线和运行日志说。
+     */
+    const { container } = renderTopBar({
+      readiness: report({ ready: true }),
+      sidecarStatus: 'ready',
+      operation: {
+        status: 'error', label: '生成正文', error: '模型调用失败：HTTP 500',
+        notice: null, cancellable: false,
+      },
+    });
+    const pill = container.querySelector('.status-pill');
+    expect(pill?.textContent).toContain('已连接');
+    expect(pill?.querySelector('.dot')?.className).toContain('dot-ready');
+    expect(pill?.querySelector('.dot')?.className).not.toContain('dot-error');
+  });
+
+  it('后端胶囊用设计稿的短标签，不写成一句话', () => {
+    /*
+     * 设计稿这一枚写的是「已连接」两三个字。写成「后端已连接」「正在连接后端
+     * 服务…」会比设计稿宽出一截，把后面的 Token 与费用胶囊挤出可视区。
+     * 主语「后端」由那枚点和 title 承担，长句留给点开的浮层。
+     */
+    const { container } = renderTopBar({ sidecarStatus: 'ready' });
+    expect(summaryText(container)).toContain('已连接');
+    expect(summaryText(container)).not.toContain('后端已连接');
   });
 });
 
@@ -480,5 +524,21 @@ describe('顶栏卷/章切换器', () => {
     renderTopBar({ projectId: 'p1', novelTree: { tree: [] } });
     await openPicker(user);
     expect(screen.getByRole('option', { name: '本项目还没有卷' })).toBeTruthy();
+  });
+});
+
+describe('顶栏齿轮的去处', () => {
+  /*
+   * 设计稿在 top-actions 那颗齿轮旁写着「设置是第七个平行屏，导航栏保持六项，
+   * 设置从这里进」。此前这里指向「模型与设置」，而模型配置本来就是顶栏六项之一，
+   * 于是齿轮是个重复入口，真正的偏好设置（主题、排版）只剩 Ctrl+K 能找到。
+   *
+   * 这条守的是那个去处，不是那个图标：图标改成什么都行，跳错屏不行。
+   */
+  it('齿轮进「设置」，不进「模型与设置」', async () => {
+    const user = userEvent.setup();
+    const { onOpenPrefs } = renderTopBar({ projectId: 'p1' });
+    await user.click(screen.getByRole('button', { name: '设置' }));
+    expect(onOpenPrefs).toHaveBeenCalledTimes(1);
   });
 });

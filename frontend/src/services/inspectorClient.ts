@@ -6,15 +6,17 @@
  * 出现两个口径。
  */
 
-import { callSidecar } from '@/services/sidecarClient';
+import { callSidecar, downloadFile } from '@/services/sidecarClient';
 import type {
   ActivityLog,
   AiStyleFindings,
   AssetHistoryEntry,
+  AssetStatus,
   AssetTypeSummary,
   AssetView,
   ContextPacketSummary,
   ChapterFindingMatrix,
+  ExtractionResult,
   FindingsByChapter,
   ForeshadowReminders,
   InspectArchiveResult,
@@ -239,6 +241,103 @@ export function updateAssetPayload(
 }
 
 /**
+ * 新建一条设定（规格 26.3 `POST /api/projects/{id}/bible/{asset_type}`）。
+ *
+ * ## `status` 决定这条设定算不算事实
+ *
+ * 默认 `candidate`（待确认提案），不进生成上下文。用户手工表单录入时传
+ * `canon`，后端会把 `confirmed_by` 记为 `user`（规格 5.1、最高原则 12）。
+ * 表单必须让用户明确选择，不能替他决定：默认建成 Canon 等于绕过确认闸门，
+ * 默认建成 candidate 又会让「我明明填了设定，生成时却不认」。
+ *
+ * `reason` 建 Canon 时不强制，但填了会进变更历史——手工录入的设定
+ * 几十章后回看，「当初为什么这么定」往往比设定本身更难想起来。
+ */
+export function createAsset(
+  projectId: string,
+  assetType: string,
+  body: {
+    name: string;
+    summary?: string | null;
+    payload: Record<string, unknown>;
+    status: AssetStatus;
+    tags?: string[];
+    reason?: string | null;
+    canon_since_chapter?: number | null;
+  },
+): Promise<AssetView> {
+  return callSidecar(`/api/projects/${q(projectId)}/bible/${q(assetType)}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * 改一条设定的名称、摘要、标签与 payload（规格 26.3）。
+ *
+ * 与 `updateAssetPayload` 的分工：那个只改 payload，是详情页里改单个字段用的；
+ * 这个是编辑表单用的，要能改名称与摘要。
+ *
+ * `payload` 是**整体替换**。调用方必须先取到现有 payload，把表单不管的键
+ * 原样带回来——只传表单认识的键会把 `custom_fields`、`notes` 与 Agent 写入的
+ * 引用字段静默清空（见 `assetFormFields.ts` 的 `unmappedPayload`）。
+ */
+export function updateAsset(
+  assetType: string,
+  assetId: string,
+  body: {
+    name?: string;
+    summary?: string | null;
+    payload?: Record<string, unknown>;
+    tags?: string[];
+    reason: string;
+  },
+): Promise<AssetView> {
+  return callSidecar(`/api/bible/${q(assetType)}/${q(assetId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * 从一章的已确认正文提取设定提案。
+ *
+ * ## 只读已确认正文
+ *
+ * 后端读 `chapters.content`，不读 `draft_content`。还没确认正文的章节返回
+ * 409 并说明为什么——草稿还可能被推翻，拿它反推设定会让设定库跟着一段
+ * 已经改掉的文字走（最高原则 13）。
+ *
+ * ## 抽出的一律是 candidate
+ *
+ * 不会有任何一条直接进 Canon，也不会进生成上下文。用户在待确认列表里
+ * 逐条拍板（最高原则 12、17）。
+ *
+ * ## 部分成功也是 200
+ *
+ * `created` 与 `skipped` 一起回来，调用方必须把两组都显示出来。
+ * 只显示成功的那几条，用户不知道正文里还有东西没进来。
+ *
+ * `targetAssetType` 留空时抽全部类型；给了值时，抽出的其他类型会出现在
+ * `skipped` 里而不是被静默丢掉。
+ */
+export function extractAssetsFromChapter(
+  projectId: string,
+  chapterId: string,
+  options: { targetAssetType?: string } = {},
+): Promise<ExtractionResult> {
+  return callSidecar(
+    `/api/projects/${q(projectId)}/chapters/${q(chapterId)}/extract-assets`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        target_asset_type: options.targetAssetType ?? null,
+      }),
+    },
+  );
+}
+
+/**
  * 十六类资产的三层计数总览。
  *
  * 设定页左栏的分类徽标用它，一次请求拿全八个分类的数字——逐类各发一次
@@ -274,6 +373,24 @@ export function fetchOutline(projectId: string): Promise<OutlineQueryResponse> {
 
 export function exportProject(projectId: string): Promise<ProjectExportResult> {
   return callSidecar(`/api/projects/${q(projectId)}/export`, { method: 'POST' });
+}
+
+/**
+ * 把导出件下载下来。
+ *
+ * 按 `archive_id` 而不是 `path` 请求：后端刻意不接收客户端给的路径
+ * （拼客户端字符串去读盘就是路径穿越入口，而这台机器上导出目录旁边
+ * 放着全部书稿与加密密钥）。`archive_id` 由导出接口返回。
+ *
+ * 返回浏览器实际保存的文件名，供界面回显——用户接着要去下载目录找它。
+ */
+export function downloadExport(archiveId: string): Promise<string> {
+  return downloadFile(
+    `/api/exports/${q(archiveId)}/download`,
+    // 兜底名只在响应头缺 Content-Disposition 时用得上。后端总会带，
+    // 但真缺了也不该让下载失败——带个能认出来的名字比抛错好。
+    `novel-os-export-${archiveId.slice(0, 8)}.zip`,
+  );
 }
 
 export function inspectArchive(archivePath: string): Promise<InspectArchiveResult> {

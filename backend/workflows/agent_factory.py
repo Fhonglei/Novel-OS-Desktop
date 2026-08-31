@@ -80,6 +80,16 @@ class WorkflowAgentFactory:
 
         return self._create("summarizer", SummarizerAgent, job_id)
 
+    def memory_extractor(self, job_id: str | None):
+        """记忆 Agent（规格 5.4、7.4）。提交后闭环的第 2 项用它。
+
+        解析走库里 `agents.memory_extractor` 那份绑定（迁移 003 的种子行，
+        槽位 `extraction_structured`）。那一行一直存在，只是此前没有实现来用它。
+        """
+        from agents.memory_extractor import MemoryExtractorAgent
+
+        return self._create("memory_extractor", MemoryExtractorAgent, job_id)
+
     def prose_continuer(self, job_id: str | None):
         """续写 Agent。
 

@@ -30,8 +30,23 @@ export interface StatsWriting {
   /** null 表示一章都还没有。 */
   chapter_completion_ratio: number | null;
   avg_chapter_words: number | null;
+  /**
+   * 只含**有产出记录**的那些天，不补零。
+   *
+   * 「那天净写了 0 字」（改了又删回去）与「那天没碰过正文」在库里是两件事，
+   * 后端不把后者伪装成前者。要画满窗口就用 `window_start` / `window_end`
+   * 自己铺格子。
+   */
   daily_output: StatsDailyOutput[];
   window_days: number;
+  /**
+   * 窗口两端，本地日期 YYYY-MM-DD，含首含尾。
+   *
+   * 必须用它而不是在前端算 `new Date()`：窗口是按**服务端本地今天**取的，
+   * 两边跨零点或时区不一致时会错开一天，柱子就和轴标对不上。
+   */
+  window_start: string;
+  window_end: string;
   /** 除数是「有产出的天数」，不是窗口长度。 */
   avg_daily_words: number | null;
   active_day_count: number;

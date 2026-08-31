@@ -162,6 +162,56 @@ class IntentResult(BaseModel):
         return self.intent is IntentType.UNKNOWN
 
 
+class ConversationReply(BaseModel):
+    """对话回复 Agent 的输出（规格 3.1 `conversation_reasoning` 槽位）。
+
+    ## 为什么需要这个契约
+
+    规格 3.1 给该槽位定的职责是四件：对话、问设定、剧情讨论、自然语言控制。
+    只有最后一件由 `IntentResult` 承载 —— 前三件要的是「一段说得通的话」，
+    而意图分类器的契约里没有任何字段能放它。缺了这个契约，那三件事的回复
+    只能是代码里的固定字符串，于是**用户配了模型也感觉不到模型存在**。
+
+    ## `grounded_in` 为什么必填而不是可选
+
+    这个 Agent 的多数场景是「把查到的真实数据说成人话」。数据由服务层查好
+    喂进来，Agent 不查库（架构守卫）。风险不是它查不到，而是它在数据之外
+    **补一段听起来合理的内容** —— 而用户会把那段话当成自己项目里的设定。
+
+    要求它逐条列出依据，是让「有没有编」变成可核对的：`grounded_in` 里出现
+    了喂进去的数据里没有的名字，就是编的。闲聊没有数据可依，此时列表为空 ——
+    但那种情况必须同时 `answered_from_data=False`，两个字段对不上就是矛盾输出，
+    在构造期拒掉。
+
+    这条约束不写在 prompt 里：prompt 只能影响倾向，改不了「矛盾的结果构造不出来」。
+    """
+
+    model_config = _DTO
+
+    #: 给用户看的回复正文。纯文本，不是 Markdown —— 前端按普通文本渲染。
+    reply: str = Field(min_length=1)
+    #: 这段回复依据了哪些条目（名称或章节标签）。闲聊时为空。
+    grounded_in: list[str] = Field(default_factory=list)
+    #: 这段回复是不是基于喂进来的项目数据。闲聊、寒暄、解释自己能做什么
+    #: 都是 False —— 它们不依据项目数据，也就无需给出依据。
+    answered_from_data: bool
+
+    @model_validator(mode="after")
+    def check_grounding_is_consistent(self) -> ConversationReply:
+        if self.answered_from_data and not self.grounded_in:
+            raise ValueError(
+                "声称依据项目数据作答，却没有列出任何依据条目。"
+                "要么列出依据，要么把 answered_from_data 置为 false。"
+                "这条约束的目的是让「有没有编」可核对。"
+            )
+        if not self.answered_from_data and self.grounded_in:
+            raise ValueError(
+                "声称没有依据项目数据，却列出了依据条目。"
+                "两个字段必须一致，否则无法只看一个字段判断这段话是否可核对。"
+            )
+        return self
+
+
 # ============================================================================
 # 可触发操作（规格 4.3，10 类）
 # ============================================================================
