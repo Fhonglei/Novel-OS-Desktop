@@ -930,6 +930,12 @@ class StateManager:
                 now=now,
             )
 
+            # 改的是内容，分层没动 —— 但索引里那份文本（name + summary +
+            # payload）已经过时了。传 old_status 是因为本方法不改 status。
+            self._enqueue_asset_vector_op(
+                str(row["project_id"]), asset_id, old_status, now
+            )
+
     def change_asset_status(
         self,
         asset_id: str,
@@ -1000,6 +1006,9 @@ class StateManager:
                     chapter_id=chapter_id,
                     now=now,
                 )
+                self._enqueue_asset_vector_op(
+                    str(row["project_id"]), asset_id, target_status, now
+                )
                 return
 
             self._require_legal_transition(old_status, target_status)
@@ -1034,6 +1043,38 @@ class StateManager:
                 chapter_id=chapter_id,
                 now=now,
             )
+
+            self._enqueue_asset_vector_op(
+                str(row["project_id"]), asset_id, target_status, now
+            )
+
+    def _enqueue_asset_vector_op(
+        self, project_id: str, asset_id: str, new_status: str, now: str
+    ) -> None:
+        """按资产的新分层排队索引。必须在事务内调用。
+
+        ## 只索引 Canon
+
+        `active_bible_assets` 里 candidate 与 plan 也在，但**只有 canon 该进
+        索引**：检索是为了让 AI 参考已确认的设定，把候选或计划层喂进去等于
+        让未确认的内容以「查到的设定」身份影响正文，违反最高原则 13
+        （草稿不是事实）。所以非 canon 一律排 delete —— 不是「跳过」：
+        资产可能刚从 canon 改成别的分层，那时索引里已经有它，跳过就留成陈旧项。
+
+        ## 为什么原先只有整库重建才索引它
+
+        `rebuild_project_index()` 会把 canon 资产排一遍，所以**手动重建之后**
+        设定确实进得去；但新增或改动一条设定不会触发任何排队，于是索引一直
+        停在上一次重建的状态。用户感知是「刚写的设定 AI 不知道，重建一下就
+        知道了」—— 一个没人会想到去按的按钮。
+        """
+        PostcommitStore(self._db).enqueue_vector_op(
+            project_id=project_id,
+            source_type="bible_asset",
+            source_id=asset_id,
+            operation="upsert" if new_status == "canon" else "delete",
+            now=now,
+        )
 
     def promote_asset_to_canon(
         self,
@@ -1160,6 +1201,14 @@ class StateManager:
                 now=now,
             )
 
+            # 软删除对索引是硬删除：资产从所有正常查询里消失了，检索却还能
+            # 命中它的话，等于把用户已经删掉的设定继续喂给 AI。
+            # Canon 不受影响（向量库只是可重建的派生索引，最高原则 14），
+            # 恢复时 restore_asset 会重新排 upsert。
+            self._enqueue_asset_vector_op(
+                str(row["project_id"]), asset_id, "deleted", now
+            )
+
         logger.info(
             "资产 %s 已删除（软删除，可恢复），原状态 %s。", asset_id, row["status"]
         )
@@ -1204,6 +1253,12 @@ class StateManager:
                 reason=reason or f"用户恢复了此前被标记为「{previous}」的资产",
                 chapter_id=None,
                 now=now,
+            )
+
+            # 恢复的是生命周期，分层没动，所以按它原本的 status 决定索不索引
+            # —— 恢复一条 candidate 不该让它进索引。
+            self._enqueue_asset_vector_op(
+                str(row["project_id"]), asset_id, str(row["status"]), now
             )
 
     def set_asset_tags(
@@ -2596,6 +2651,11 @@ class StateManager:
             if tags:
                 self._replace_lorebook_tags(entry_id, tags)
 
+            # 停用的条目不进索引，所以新建时就停用的没什么可排 —— 索引里还
+            # 没有它，排 delete 只是一次空转。
+            if enabled:
+                self._enqueue_lorebook_vector_op(project_id, entry_id, "upsert", now)
+
         return entry_id
 
     def update_lorebook_entry(
@@ -2622,7 +2682,8 @@ class StateManager:
         """
         with self._db.transaction():
             row = self._db.query_one(
-                "SELECT entry_id FROM lorebook_entries WHERE entry_id = ?", (entry_id,)
+                "SELECT entry_id, project_id FROM lorebook_entries WHERE entry_id = ?",
+                (entry_id,),
             )
             if row is None:
                 raise CanonWriteError(f"Lorebook 条目 {entry_id} 不存在。")
@@ -2664,6 +2725,26 @@ class StateManager:
             if tags is not None:
                 self._replace_lorebook_tags(entry_id, tags)
 
+            # 改了标题或正文，索引里那份就过时了。这里不判「哪些字段变了才排队」：
+            # 判据要跟着字段增删走，漏一个就是索引静默陈旧；而队列本身对同一
+            # 来源的未消费意图只保留最后一次（见 enqueue_vector_op），
+            # 多排一次的代价只是重算一次向量。
+            #
+            # 读回 enabled 而不是用入参：入参 None 表示「不改」，而这里要的是
+            # 改完之后的值。停用一条已索引的条目必须排 delete —— 留在索引里
+            # 就是绕过了用户的停用动作。判据与 `rebuild_project_index` 的
+            # `enabled = 1` 必须一致，否则重建会与增量互相覆盖。
+            after = self._db.query_one(
+                "SELECT enabled FROM lorebook_entries WHERE entry_id = ?", (entry_id,)
+            )
+            still_enabled = after is not None and bool(after["enabled"])
+            self._enqueue_lorebook_vector_op(
+                str(row["project_id"]),
+                entry_id,
+                "upsert" if still_enabled else "delete",
+                utcnow_iso(),
+            )
+
     def delete_lorebook_entry(self, entry_id: str) -> None:
         """删除 Lorebook 条目。
 
@@ -2675,11 +2756,47 @@ class StateManager:
         用户若只想临时停用，应该用 `enabled=false` 而不是删除。
         """
         with self._db.transaction():
+            # 先取 project_id 再删：删完就查不到它属于哪个项目了，而排队要用。
+            row = self._db.query_one(
+                "SELECT project_id FROM lorebook_entries WHERE entry_id = ?", (entry_id,)
+            )
             affected = self._db.execute(
                 "DELETE FROM lorebook_entries WHERE entry_id = ?", (entry_id,)
             )
+            if affected and row is not None:
+                self._enqueue_lorebook_vector_op(
+                    str(row["project_id"]), entry_id, "delete", utcnow_iso()
+                )
         if affected == 0:
             raise CanonWriteError(f"Lorebook 条目 {entry_id} 不存在。")
+
+    def _enqueue_lorebook_vector_op(
+        self, project_id: str, entry_id: str, operation: str, now: str
+    ) -> None:
+        """把一条 Lorebook 变更排进向量索引队列。必须在事务内调用。
+
+        ## 为什么原先没有这一步
+
+        `PostcommitService._vector_source_text()` 早就认识 `source_type ==
+        "lorebook"`（读 title + content），但**全仓库没有任何一处产出这种
+        队列项** —— 消费者写好了、测过了，生产者根本不存在。于是用户把
+        embedding 模型绑上、界面显示「已绑定」，设定库那半边一个向量都不会
+        产生，而检索不到只会表现为「AI 好像不知道我写过这条设定」。
+
+        这正是 `services/embedding_provider.py` 文件头点名禁止的那种静默失败，
+        只是漏在了另一半：那边接通了知识库，这边的设定库没接。
+
+        走 `PostcommitStore` 而不是在这里拼 SQL，与章节提交同一个理由
+        （见 `commit_chapter` 里那段）：去重规则只有一份实现，且本模块不该
+        出现针对 `vector_outbox` 的读写 —— 架构守卫钉着。
+        """
+        PostcommitStore(self._db).enqueue_vector_op(
+            project_id=project_id,
+            source_type="lorebook",
+            source_id=entry_id,
+            operation=operation,
+            now=now,
+        )
 
     def _replace_lorebook_tags(self, entry_id: str, tags: list[str]) -> None:
         """整体替换条目标签。必须在事务内调用。

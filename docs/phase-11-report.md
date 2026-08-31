@@ -3370,3 +3370,106 @@ File ".venv/Lib/site-packages/crewai/memory/storage/
 **已单独复核：无 tracemalloc 时该文件 36 passed / 0.15s**，所以这条是仪器
 效应，不是回归。顺带一条经验：拿卡墙钟的用例当回归信号时，先确认测量本身
 没被自己的观测手段改变。
+
+
+## 22. 设定库根本没进向量索引（2026-08-31）
+
+起因是用户说「嵌入模型我是想放入千问的那种小模型在知识库和设定库」。
+去看这条路通不通，发现**它有一半是断的**，而断的方式不报错。
+
+### 22.1 消费者写好了，生产者不存在
+
+`PostcommitService._vector_source_text()` 认识四种来源类型，各自的取文本
+逻辑都写好了、也有测试：
+
+| source_type | 取什么 | 谁排队 |
+|---|---|---|
+| `chapter` | `chapters.content` | `commit_chapter()` ✅ |
+| `knowledge_chunk` | 切块文本 | `KnowledgeService`（直写向量库，不经 outbox）✅ |
+| `bible_asset` | name + summary + payload | **只有 `rebuild_project_index()`** ⚠️ |
+| `lorebook` | title + content | **没有任何一处** ❌ |
+| `summary` | `chapters.summary` | 没有任何一处 ❌ |
+
+`grep -rn "enqueue_vector_op"` 全仓库只有两个生产点：`state_manager` 的章节
+提交，和 `postcommit_service` 的整库重建。资产区间（`create_asset` 到
+`set_asset_tags`，近 550 行）里一次都没有。
+
+于是：
+
+- **Lorebook 从来没有一个向量。** 消费分支 `if op["source_type"] ==
+  "lorebook"` 永远不会被执行，因为没有任何代码产出这种队列项。
+- **资产只在手动整库重建后才进索引。** 新增或改一条设定不触发排队，索引
+  一直停在上一次重建的状态。
+
+### 22.2 为什么这个缺陷特别难被发现
+
+三层遮蔽叠在一起：
+
+1. **不报错。** 队列空就是没活干，消费者正常返回。
+2. **界面显示「已绑定」。** 用户在 UI 里把 embedding 模型绑上，
+   `resolve_capability_slot()` 解析成功，readiness 是绿的。
+3. **知识库那半边是通的。** 用户导一份资料进去，检索测试有命中，
+   于是「embedding 配好了」这个结论被证实了一次 —— 只是它对设定库不成立。
+
+用户感知到的形态是「我明明写了这条设定，AI 却不知道」，而唯一的补救是去按
+一个没人会想到按的「重建索引」。`services/embedding_provider.py` 文件头点名
+禁止的就是这种静默失败（原话：界面显示绑定成功而后端什么都没做），
+只是当初接通的是知识库，设定库这半边漏了。
+
+### 22.3 改法
+
+在 `StateManager` 里补两个私有入口，六条写入路径各自排队：
+
+| 路径 | 排什么 | 依据 |
+|---|---|---|
+| `create_lorebook_entry` | `enabled` 则 upsert | 建时就停用的没什么可排 |
+| `update_lorebook_entry` | 读回 `enabled` 决定 upsert / delete | 停用一条已索引的必须删 |
+| `delete_lorebook_entry` | delete（先取 project_id 再删） | 删完就查不到它属于哪个项目 |
+| `change_asset_status` | canon → upsert，其余 → delete | 只索引 Canon |
+| `update_asset` | 按 `old_status` 排（本方法不改分层） | 内容变了，索引里那份过时 |
+| `delete_asset` / `restore_asset` | delete / 按原 status | 软删对索引是硬删 |
+
+两条判断值得单记：
+
+**只索引 canon。** `active_bible_assets` 里 candidate 与 plan 也在，但把它们
+喂进检索等于让未确认的内容以「查到的设定」身份影响正文，违反最高原则 13
+（草稿不是事实）。非 canon 排的是 **delete 而不是跳过** —— 资产可能刚从
+canon 改成别的分层，跳过会把陈旧项留在索引里。
+
+**软删除对索引是硬删除。** 资产从所有正常查询里消失了，检索却还能命中的话，
+等于把用户已经删掉的设定继续喂给 AI。Canon 不受影响（向量库只是可重建的
+派生索引，最高原则 14），`restore_asset` 会按原分层重新排。
+
+### 22.4 一个自己造出来又修掉的不一致
+
+给 `rebuild_project_index()` 补 Lorebook 时按 `enabled = 1` 过滤（停用的条目
+本来就不注入上下文，检索到它等于绕过用户的停用动作），但增量那边当时是
+**无条件** upsert。两者不一致的后果很具体：一条停用条目会被增量写进索引，
+又在下一次重建时消失 —— 索引内容取决于「最近一次是增量还是重建」。
+
+所以增量侧改成读回 `enabled` 再决定 upsert 还是 delete，判据与重建那句 SQL
+对齐。顺带一条：**重建必须覆盖增量能写的全部来源类型**，否则重建是一次
+倒退（旧向量还在，新增的补不上）。
+
+### 22.5 验证
+
+新增 `tests/test_bible_vector_enqueue.py`，10 条，按来源类型与操作分别断言。
+
+| 项 | 结果 |
+|---|---|
+| `test_bible_vector_enqueue.py`（新） | 10 passed |
+| `test_state_manager.py` + bible 三件 + postcommit + 重建 + 两个架构守卫 | 454 passed |
+| 后端全量 | **3361 passed / 6 skipped / 0 failed** |
+
+变异测试：把 `create_lorebook_entry` 的排队条件改成 `if False:`，
+`test_create_enqueues_upsert` 报 `assert [] == [{...'operation': 'upsert'...}]`
+（1 failed / 9 passed）。断言会红。
+
+全量这次 13m06s，不是先前的 5m59s —— 浏览器模式的后端正同时在跑，
+又一次印证了第 21.11 节那条：争用下的读数不能当基线。
+
+### 22.6 仍未接的一项
+
+`summary` 这个来源类型同样只有消费者、没有生产者。这次没接，因为它与
+上面六条不同：章节摘要什么时候算「定稿到可以进检索」需要先定清楚
+（滚动摘要会反复重写），不像设定那样有明确的 canon 分层可依。**留作下一批。**

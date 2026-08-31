@@ -927,6 +927,15 @@ class PostcommitService:
             (project_id,),
         ):
             sources.append(("bible_asset", row["asset_id"]))
+        # Lorebook 也要在册，否则重建会**倒退**：增量写入已经把条目送进索引，
+        # 而重建只排章节与资产，重建完 Lorebook 那部分就从索引里少了一半
+        # （旧向量还在，但新增的永远补不上）。只取 enabled 的：停用的条目
+        # 本来就不注入上下文，检索到它等于绕过用户的停用动作。
+        for row in self._db.query_all(
+            "SELECT entry_id FROM lorebook_entries WHERE project_id = ? AND enabled = 1",
+            (project_id,),
+        ):
+            sources.append(("lorebook", row["entry_id"]))
         return self._store.enqueue_rebuild(project_id, sources)
 
     def _record_task_note(
