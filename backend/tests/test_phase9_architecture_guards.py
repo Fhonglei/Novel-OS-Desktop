@@ -392,6 +392,75 @@ class TestPostcommitTaskContract:
             if "create index" in statement:
                 assert "if not exists" in statement
 
+    #: 唯一一个含可执行裸 `ALTER TABLE ... ADD COLUMN` 的迁移。
+    #:
+    #: 上面那条 `test_new_migration_is_idempotent` 是**按文件选入**的，所以
+    #: 007 从来没被它查过。下面补一条闭合守卫：全目录扫，只放行 007。
+    #:
+    #: ## 007 为什么不改
+    #:
+    #: `007_add_current_progress_chapter.sql` 第 4 行是
+    #: `ALTER TABLE projects ADD COLUMN current_progress_chapter INTEGER DEFAULT 1;`。
+    #: SQLite 没有 `ADD COLUMN IF NOT EXISTS`，而 `runner.py` 存在一个重跑窗口
+    #: （脚本执行成功但版本记录失败），重跑会抛 duplicate column name，
+    #: 整条迁移链断在这里、后端起不来。
+    #:
+    #: 但它已在现有库应用过，改内容会撞 `_verify_applied_unchanged()` 的 checksum
+    #: 校验——理由与 009 完全相同，连同所有还原点一起作废（见
+    #: `test_table_rebuild_migrations_disable_foreign_keys` 的说明）。重跑窗口极窄
+    #: 且已由 `migrate()` 的迁移前备份覆盖，所以留着，只记下来。
+    #:
+    #: 实测全目录只有它一个：其余 15 个文件里的 "ADD COLUMN" 都在注释里，
+    #: 是在解释为什么不用它。
+    #:
+    #: 新增迁移改用「侧表 + INSERT OR IGNORE + 条件 UPDATE」，照 023——
+    #: 023 的初稿正是裸 ADD COLUMN，被上面那条守卫拦下才改成侧表的。
+    _BARE_ADD_COLUMN_EXEMPTION = "007_add_current_progress_chapter.sql"
+
+    def test_007_is_the_only_bare_add_column(self) -> None:
+        """裸 `ADD COLUMN` 只允许存量的 007 一个。
+
+        闭合扫描而不是按文件选入：选入式清单漏掉新文件时会静默放行，
+        而这正是 007 一直没被查到的原因。
+        """
+        offenders: list[str] = []
+        for path in sorted((BACKEND_ROOT / "database" / "migrations").glob("*.sql")):
+            statements_only = "\n".join(
+                line.split("--", 1)[0]
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ).lower()
+            if "add column" not in statements_only:
+                continue
+            if path.name == self._BARE_ADD_COLUMN_EXEMPTION:
+                continue
+            offenders.append(path.name)
+
+        assert not offenders, (
+            "这些迁移用了裸 ALTER TABLE ADD COLUMN。SQLite 没有 "
+            "ADD COLUMN IF NOT EXISTS，而 runner.py 在「脚本成功但版本记录失败」"
+            "时会重跑整个脚本，重跑会抛 duplicate column name 让后端起不来。\n"
+            + "\n".join(f"  - {name}" for name in offenders)
+            + "\n改用侧表 + INSERT OR IGNORE + 条件 UPDATE（照迁移 023）。"
+        )
+
+    def test_the_add_column_exemption_is_still_needed(self) -> None:
+        """例外必须仍然名副其实。
+
+        007 若哪天真被改掉了，这条会失败并提醒删掉例外——否则那段注释会继续
+        描述一个不存在的状态，读到的人以为风险还在，或照它以为可以这么写。
+        """
+        path = (
+            BACKEND_ROOT / "database" / "migrations" / self._BARE_ADD_COLUMN_EXEMPTION
+        )
+        assert path.exists(), f"例外指向的迁移不存在了：{path.name}"
+        statements_only = "\n".join(
+            line.split("--", 1)[0]
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ).lower()
+        assert "add column" in statements_only, (
+            f"{path.name} 已经不含裸 ADD COLUMN，请删掉 _BARE_ADD_COLUMN_EXEMPTION。"
+        )
+
     def test_table_rebuild_migrations_disable_foreign_keys(self) -> None:
         """重建整张表的迁移必须先关外键，否则 DROP TABLE 会静默清空引用表。
 
@@ -413,10 +482,31 @@ class TestPostcommitTaskContract:
 
         ## 009 是已知的存量例外，不是可以照抄的先例
 
-        `009_w24_one_way_doors.sql` 重建了 `bible_assets`（10 张 CASCADE 引用表）
-        与 `findings`，且**没有**这个 PRAGMA。它已经应用过，checksum 校验不允许
-        再改动它，而已经被级联删掉的行也找不回来——所以这里只能把它列为例外并
-        记下这件事，不能假装它是对的。
+        `009_w24_one_way_doors.sql` 重建了 `bible_assets`（实测 7 张 CASCADE
+        引用表：asset_tags、bible_asset_history、bible_asset_lifecycle、
+        fact_assertions、narrative_line_links、outline_asset_projections、
+        truth_events）与 `findings`，且**没有**这个 PRAGMA。
+
+        两处里只有前者真的会丢数据：`findings` 目前没有任何 CASCADE 子表
+        （实测 0 张），所以那一句 DROP 无害。写清楚是免得将来有人以为
+        findings 也丢过行。
+
+        已实测 009 的实际后果：库停在 008、写入一个 asset 与一条 asset_tags，
+        升到 009 之后 `asset_tags` 归零，而 `PRAGMA foreign_key_check` 报干净
+        （见 `test_migration_backup.py::test_009_silently_drops_cascade_children`）。
+
+        ## 为什么只能列为例外
+
+        它已经应用过，checksum 校验不允许再改动它。改了不只是本机起不来：
+        所有还原点（手工备份、以及 `migrate()` 每次自动产生的
+        `pre-migration-*.db`）都会一起失效——恰恰是留着救命的那些文件最先作废。
+        而改了也换不回什么，已经被级联删掉的行不在了。新增一个迁移同样无效：
+        丢的是**行**不是表结构。
+
+        现有库侥幸未中招：009 的 `applied_at` 是 2026-08-18T13:01:05Z，
+        而最早的项目 `created_at` 是同日 15:01:16Z——009 执行时库还是空的。
+        这条风险现由 `migrate()` 的迁移前备份兜底
+        （`test_migration_backup.py::test_backup_covers_the_009_gap`）。
 
         `010` 与 `017` 都做对了：两者都是「放宽 CHECK」的整表重建，
         脚本首尾各一句 PRAGMA。新写重建型迁移时照 010 或 017，不要照 009。
@@ -443,6 +533,92 @@ class TestPostcommitTaskContract:
             + "\n".join(violations)
             + "\n在脚本开头加 PRAGMA foreign_keys=OFF、结尾加 ON（照迁移 010 或 017）。"
         )
+
+    @staticmethod
+    def _migration_statements(path: Path) -> str:
+        """剥掉注释、并把 PRAGMA 写法归一化后的脚本正文（小写）。
+
+        009 的注释里就写着 `DROP TABLE`（在解释它为什么无法条件化），
+        不剥会把说明文字当语句。
+        """
+        body = "\n".join(
+            line.split("--", 1)[0]
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ).lower()
+        return body.replace("foreign_keys=off", "foreign_keys = off").replace(
+            "foreign_keys=on", "foreign_keys = on"
+        )
+
+    def test_foreign_keys_off_comes_before_the_first_drop(self) -> None:
+        """位置也要对：写在第一个 DROP 之后等于没写。
+
+        上一条只查「有没有这一句」。一个把 PRAGMA 放在脚本末尾的迁移能通过它，
+        却完全不起作用——而这种错在 review 时极难看出来，因为两行代码都在。
+        """
+        violations: list[str] = []
+        for path in sorted((BACKEND_ROOT / "database" / "migrations").glob("*.sql")):
+            body = self._migration_statements(path)
+            off = body.find("pragma foreign_keys = off")
+            drop = body.find("drop table")
+            if off == -1 or drop == -1:
+                continue
+            if off > drop:
+                violations.append(path.name)
+
+        assert not violations, (
+            "PRAGMA foreign_keys=OFF 出现在第一个 DROP TABLE 之后，不起作用：\n"
+            + "\n".join(violations)
+        )
+
+    def test_scripts_that_disable_foreign_keys_restore_them(self) -> None:
+        """关了必须再开回来。
+
+        `PRAGMA foreign_keys` 是**连接级**设置：留在 OFF 会让同一条连接上后续
+        所有写入都不再校验外键。迁移跑在应用启动路径上，那条连接随后要服务
+        整个进程——这个后果比漏关更大，且同样没有任何现象。
+        """
+        violations: list[str] = []
+        for path in sorted((BACKEND_ROOT / "database" / "migrations").glob("*.sql")):
+            body = self._migration_statements(path)
+            off = body.find("pragma foreign_keys = off")
+            if off == -1:
+                continue
+            if "pragma foreign_keys = on" not in body[off:]:
+                violations.append(path.name)
+
+        assert not violations, (
+            "这些迁移关掉了外键但没在脚本末尾恢复，该连接后续写入都不再校验外键：\n"
+            + "\n".join(violations)
+        )
+
+    def test_foreign_key_guards_detect_violations(self, tmp_path: Path) -> None:
+        """守卫自检：永远通过的守卫比没有守卫更危险。
+
+        与 `test_architecture_guards.py::test_guard_detects_violation` 同理。
+        三个分支各造一份反例，验判定逻辑真的会亮。
+        """
+        missing = tmp_path / "999_missing.sql"
+        missing.write_text("DROP TABLE parent;\n", encoding="utf-8")
+        body = self._migration_statements(missing)
+        assert "drop table" in body
+        assert "pragma foreign_keys = off" not in body, "缺失检查失效"
+
+        late = tmp_path / "998_late.sql"
+        late.write_text(
+            "DROP TABLE parent;\nPRAGMA foreign_keys=OFF;\n", encoding="utf-8"
+        )
+        body = self._migration_statements(late)
+        assert body.find("pragma foreign_keys = off") > body.find("drop table"), (
+            "顺序检查失效"
+        )
+
+        unrestored = tmp_path / "997_unrestored.sql"
+        unrestored.write_text(
+            "PRAGMA foreign_keys=OFF;\nDROP TABLE parent;\n", encoding="utf-8"
+        )
+        body = self._migration_statements(unrestored)
+        off = body.find("pragma foreign_keys = off")
+        assert "pragma foreign_keys = on" not in body[off:], "恢复检查失效"
 
 
 # ============================================================================

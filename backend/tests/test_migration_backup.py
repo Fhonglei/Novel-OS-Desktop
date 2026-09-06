@@ -400,48 +400,6 @@ class TestTableRebuildMigrationsStillNeedTheBackup:
             "确认 migrate() 的迁移前备份覆盖到它，然后更新本清单。"
         )
 
-    #: 重建表**且**已先关外键的迁移。009 不在其中——它是这套模式的第一次
-    #: 使用，写在项目学到这条教训（017 的文件头）之前。
-    #:
-    #: 009 缺 `PRAGMA foreign_keys=OFF` 是一个真实缺口，已实测：库停在 008、
-    #: 写入一个 asset 与一条 asset_tags，再升到 009 之后 `asset_tags` 归零，
-    #: 而 `PRAGMA foreign_key_check` 报干净（见
-    #: `test_009_silently_drops_cascade_children`）。
-    #:
-    #: 为什么不直接给 009 补上那一行：009 已经在现有库里应用过，改内容会撞
-    #: `_verify_applied_unchanged()` 的 checksum 校验，应用会直接起不来。
-    #: 正确的做法是新增一个迁移，而那牵扯到现有库的状态，需要先与用户确认。
-    #: 在那之前，这条风险由 `migrate()` 的迁移前备份兜底。
-    REBUILDS_WITH_FOREIGN_KEYS_OFF = {10, 17}
-
-    def test_rebuild_migrations_that_disable_foreign_keys_are_exactly_the_known_set(
-        self,
-    ) -> None:
-        """哪些重建迁移先关了外键——如实记录，不许静默变化。
-
-        与备份是两道独立的防线：关外键防「正常执行时静默丢子表行」，
-        备份防「执行到一半崩溃」。009 只有后一道，这条测试把它标出来。
-        """
-        by_version = {m.version: m for m in discover_migrations()}
-        with_pragma: set[int] = set()
-        for version in sorted(self.KNOWN_REBUILD_MIGRATIONS):
-            statements = "\n".join(
-                line
-                for line in by_version[version].sql.splitlines()
-                if not line.lstrip().startswith("--")
-            )
-            if "PRAGMA FOREIGN_KEYS=OFF" in statements.upper().replace(" ", "").replace(
-                "PRAGMAFOREIGN_KEYS=OFF", "PRAGMA FOREIGN_KEYS=OFF"
-            ):
-                with_pragma.add(version)
-
-        assert with_pragma == self.REBUILDS_WITH_FOREIGN_KEYS_OFF, (
-            f"先关外键的重建迁移集合变成了 {sorted(with_pragma)}，"
-            f"预期 {sorted(self.REBUILDS_WITH_FOREIGN_KEYS_OFF)}。"
-            "新写的重建迁移必须先关外键；009 的缺口是历史遗留，"
-            "改它会撞 checksum 校验，只能靠新增迁移修。"
-        )
-
     def test_009_silently_drops_cascade_children(self, tmp_path: Path) -> None:
         """把 009 的缺口钉成可执行的事实，而不是留在注释里。
 
