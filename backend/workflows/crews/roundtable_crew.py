@@ -68,4 +68,8 @@ def build_roundtable_crew(*, llms: dict[str, Any], members: tuple[RoundtableMemb
         knowledge=None,
         cache=False,
         verbose=False,
+        # 规格 9.8：关掉 Crew 经 `PlusAPI` 的 tracing 外发。圆桌的 Task
+        # description 里同样嵌着用户的设定与讨论内容。
+        # 详细理由见 editorial_review_crew.py 同一处注释。
+        tracing=False,
     )

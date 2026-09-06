@@ -35,6 +35,7 @@ from providers.registry import (
     build_provider_for_test,
     run_connection_test,
 )
+from providers.retrying import RetryingProvider
 from schemas.model_config import ProviderType, ResolvedModel
 
 FAKE_BASE = "https://provider.example.com"
@@ -1269,7 +1270,13 @@ class TestRegistry:
 
         # 全部类型都走 LiteLLMProvider；类型差异体现在 provider_type 标识
         # 与它推导出的 model 串 / api_base 上，不再是不同的类。
-        assert isinstance(provider, LiteLLMProvider)
+        #
+        # 外面还套着一层重试装饰器（规格 17.5，providers/retrying.py），
+        # 所以要穿过 `.inner` 看适配器本体。断言仍然落在具体类上而不是放宽成
+        # `hasattr(provider, "complete")`：这条测试的用途正是钉住「三种 provider_type
+        # 共用同一个适配器」，放宽了就测不到那件事。
+        assert isinstance(provider, RetryingProvider)
+        assert isinstance(provider.inner, LiteLLMProvider)
         assert provider.provider_type == "anthropic"
         assert store.load_calls == ["ref-1"]
 
@@ -1283,7 +1290,7 @@ class TestRegistry:
             make_resolved(provider_type=provider_type), _StubSecretStore()  # type: ignore[arg-type]
         )
 
-        assert isinstance(provider, LiteLLMProvider)
+        assert isinstance(provider.inner, LiteLLMProvider)  # 见上一条：穿过重试层
         assert provider.provider_type == provider_type.value
 
     @pytest.mark.parametrize(

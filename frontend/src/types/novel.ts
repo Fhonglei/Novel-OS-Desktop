@@ -13,6 +13,35 @@ export interface ProjectSummary {
   title: string;
   volume_count: number;
   chapter_count: number;
+  /**
+   * 已入库字数与更新时间。
+   *
+   * 后端 `/api/projects` 一直在返回这两个字段（`ProjectView`），这里补上声明是
+   * 为了让顶栏切换器能区分同名项目——实机上有四个项目都叫「选区分支真机验证」，
+   * 下拉里四行文本完全相同，只有 value 不同，用户没有任何依据选哪一个。
+   *
+   * 可选是因为这两个字段对切换器不是必需品：取不到时退化成只显示标题，
+   * 而不是让整个下拉报错。
+   */
+  committed_word_count?: number;
+  updated_at?: string;
+}
+
+/**
+ * 会管住这一轮生成的项目级参数（后端 `ProjectView` 的子集）。
+ *
+ * 只列真正会传进 `intent_request` 的那几项——
+ * `chapter_operations_service.py` 里显式补进 payload 的就是这五个。
+ * 别在这里加别的字段：向导第 4 步拿它告诉用户「这一轮按什么跑」，
+ * 多列一个不生效的参数等于给出一条假承诺。
+ */
+export interface GenerationParams {
+  candidate_count: number;
+  revision_max_rounds: number;
+  chapter_token_budget: number | null;
+  chapter_target_words: number;
+  /** 允许偏差比例。0.2 表示 ±20%。 */
+  chapter_word_tolerance: number;
 }
 
 /**

@@ -47,10 +47,19 @@ interface Props {
   /** 外部塞进来的内容（选中即问）。 */
   seed: { content: string; tags: string[] } | null;
   onSeedConsumed: () => void;
+  /**
+   * 打开设置。给 `blockedReason` 那行提示配一个能点的去处。
+   *
+   * 两种拦截成因（槽位未绑定 / 未同意云端传输）都要去设置面板解决，而只说原因
+   * 不给去处的提示会让用户卡在一句正确的话上——发送钮是灰的，红字说去设置，
+   * 但设置在哪要自己找。
+   */
+  onOpenSettings: () => void;
 }
 
 export function Composer({
   context, hasSelection, running, blockedReason, onSend, onStop, seed, onSeedConsumed,
+  onOpenSettings,
 }: Props) {
   const [content, setContent] = useState('');
   const [tags, setTags] = useState<string[]>([]);
@@ -172,14 +181,29 @@ export function Composer({
     />
 
     <div className="composer-row">
+      {/*
+        档位名要说清用户会拿到什么。
+
+        原先两项叫「回答」与「写正文」，而选「写正文」**不会当场给出正文**：
+        它只是让意图判断更偏向写作类，产出的是一张待确认的任务卡（整章生成
+        走向导那条 17 节点的链，规格 18.3 不允许一键黑盒生成后直接入库）。
+        用户按字面理解就会等一段正文，然后觉得功能坏了。
+
+        所以第二项改叫「派活」，并在 title 里写明它是**偏好而非命令**——
+        后端把它翻译成一句「用户倾向于…」塞进 prompt，仍以这句话本身为准
+        （见 `ChatService._render_requested_action`）。
+      */}
       <select
         className="intent-select"
         aria-label="这条消息想要什么"
+        title={intent === 'prose'
+          ? '派活：倾向把这句话理解成写作请求，产出一张待确认的任务卡（不会当场给正文）。仍以你这句话本身为准。'
+          : '回答：倾向给出回答或讨论，不动笔。仍以你这句话本身为准。'}
         value={intent}
         onChange={event => setIntent(event.target.value as SendIntent)}
       >
         <option value="answer">回答</option>
-        <option value="prose">写正文</option>
+        <option value="prose">派活</option>
       </select>
 
       {/* 空闲是发送，运行中变停止。同一个位置，同一个按钮。 */}
@@ -202,7 +226,18 @@ export function Composer({
           >发送</button>}
     </div>
 
-    <p className="composer-hint">输入 @ 引用角色、章节或选区。Ctrl+Enter 发送。</p>
-    {blockedReason !== '' && <p className="helper is-error">{blockedReason}</p>}
+    {/*
+      「派活」时把后果说在眼前，而不是只挂在 title 上：用户选了这个档位、
+      期待的却是一段正文，这个误解要在他按发送之前就消掉。
+    */}
+    <p className="composer-hint">
+      {intent === 'prose'
+        ? '派活会产出一张待确认的任务卡，正文在向导里生成。Ctrl+Enter 发送。'
+        : '输入 @ 引用角色、章节或选区。Ctrl+Enter 发送。'}
+    </p>
+    {blockedReason !== '' && <p className="helper is-error">
+      {blockedReason}
+      <button type="button" className="btn-quiet" onClick={onOpenSettings}>去设置</button>
+    </p>}
   </div>;
 }

@@ -124,15 +124,11 @@ export function LeftRail({
       所以工作区按栏迁移：`mk` 加在每一栏的内层容器上。
     */}
 
-    {/* 栏头与搜索（设计稿 `.tree-head` + `.tree-search`）。 */}
-    <div className="tree-head">
-      项目管理
-      {/*
-        设计稿这里有个「更多」按钮。本项目的新建卷/新建章入口在 VolumeTree
-        内部（它自己管 createVolumeRequested / createChapterRequested），
-        再放一个语义重叠的菜单按钮只会让人不知道该点哪个，所以不放。
-      */}
-    </div>
+    {/*
+      栏头「项目管理」已上收到外壳的 `.pane-chrome`（项目名 + 卷章数）。
+      这里只留搜索：再写一遍栏头会与上面那条摘要叠成两行标题。
+      新建卷/章入口在 VolumeTree 内部，不在这里再放「更多」。
+    */}
     <div className="tree-search">
       <Icon name="search" small />
       <input

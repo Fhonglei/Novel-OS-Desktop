@@ -45,6 +45,11 @@ class ChatAgentFactory:
             model_config_id=model.model_config_id,
             price_input_per_1m=model.price_input_per_1m,
             price_output_per_1m=model.price_output_per_1m,
+            max_cost=resolution.max_cost,
+            # 模型声明的输出上限与总尝试次数都由外部传入：架构守卫禁止
+            # `backend/agents/` 碰数据库，Agent 只能被动接收（规格 3.3）。
+            model_max_output_tokens=model.max_output_tokens,
+            max_attempts=resolution.max_attempts,
         )
         envelope = agent.run(**kwargs)
         self._audit.record(envelope)
@@ -61,6 +66,9 @@ class ChatAgentFactory:
             model_config_id=model.model_config_id,
             price_input_per_1m=model.price_input_per_1m,
             price_output_per_1m=model.price_output_per_1m,
+            max_cost=resolution.max_cost,
+            model_max_output_tokens=model.max_output_tokens,
+            max_attempts=resolution.max_attempts,
         )
         envelope = agent.run(**kwargs)
         self._audit.record(envelope)
@@ -87,6 +95,9 @@ class ChatAgentFactory:
                 model_config_id=model.model_config_id,
                 price_input_per_1m=model.price_input_per_1m,
                 price_output_per_1m=model.price_output_per_1m,
+                max_cost=resolution.max_cost,
+                model_max_output_tokens=model.max_output_tokens,
+                max_attempts=resolution.max_attempts,
             ),
             supports_streaming=model.supports_streaming,
         )
@@ -109,6 +120,9 @@ class ChatAgentFactory:
             model_config_id=model.model_config_id,
             price_input_per_1m=model.price_input_per_1m,
             price_output_per_1m=model.price_output_per_1m,
+            max_cost=resolution.max_cost,
+            model_max_output_tokens=model.max_output_tokens,
+            max_attempts=resolution.max_attempts,
         )
         envelope = agent.run(**kwargs)
         self._audit.record(envelope)

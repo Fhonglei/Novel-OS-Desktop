@@ -379,6 +379,11 @@
   outline-offset: 2px;
 }
 
+/*
+ * 这里保留 opacity，与 `button:disabled` 改用换色的做法不同——因为轨道上
+ * 没有字。opacity 的问题是把前景与背景的差同比压缩，而那只在需要读字时致命；
+ * 开关轨道是纯图形，门槛是 3:1 而不是 4.5:1，弱化后仍分得清开还是关。
+ */
 .switch input:disabled + .switch-track { opacity: .45; }
 
 /* ------------------------------------------------ 手动填 wire ID */

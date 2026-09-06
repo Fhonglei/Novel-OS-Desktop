@@ -27,10 +27,18 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from schemas.knowledge import (
     KnowledgeChunkView,
     KnowledgeDeleteResult,
+    KnowledgeEmbeddingOption,
     KnowledgeImportResult,
+    KnowledgeLibraryCreateRequest,
+    KnowledgeLibraryDeleteResult,
+    KnowledgeLibraryEmbeddingRequest,
+    KnowledgeLibraryEmbeddingResult,
+    KnowledgeLibraryUpdateRequest,
+    KnowledgeLibraryView,
     KnowledgeOverview,
     KnowledgeSearchRequest,
     KnowledgeSearchResult,
+    KnowledgeUrlImportRequest,
 )
 from services.knowledge_chunker import MAX_FILE_BYTES
 from services.knowledge_service import KnowledgeError, KnowledgeService
@@ -63,7 +71,21 @@ def _service(request: Request) -> KnowledgeService:
         knowledge_dir=paths.knowledge_dir,
         vector_index=getattr(request.app.state, "vector_index", None),
         embedding=getattr(request.app.state, "embedding_provider", None),
+        # 按库绑定 embedding 的路由（迁移 022）。同样复用 app.state 上那一个：
+        # 它缓存着每个 collection 的 Chroma 句柄，每个请求 new 一个会让句柄数
+        # 随请求数增长，而 Windows 上没释放的 sqlite 句柄会让「重建索引」
+        # 删目录时吃 WinError 32。
+        embedding_router=getattr(request.app.state, "library_embedding_router", None),
     )
+
+
+def _http_transport(request: Request):
+    """HTTP 传输层。生产返回 None（走真实网络），测试挂 `httpx.MockTransport`。
+
+    与 `models_router._http_transport` 同一个键。取网页的测试必须全程离线：
+    依赖真实站点的测试会在对方改版或者本机断网时变红，而那与我们的代码无关。
+    """
+    return getattr(request.app.state, "http_transport", None)
 
 
 def _bad_request(message: str, error: str = "invalid_request") -> HTTPException:
@@ -114,6 +136,35 @@ def build_knowledge_router() -> APIRouter:
         except KnowledgeError as exc:
             raise _bad_request(str(exc)) from exc
 
+    @router.post(
+        "/{project_id}/documents/from-url",
+        response_model=KnowledgeImportResult,
+        status_code=201,
+    )
+    async def import_from_url(
+        request: Request, project_id: str, payload: KnowledgeUrlImportRequest
+    ) -> KnowledgeImportResult:
+        """从一个网址导入资料。
+
+        ## 这是本程序唯一一处「访问用户临时给出的地址」
+
+        其余出网请求打的都是设置里配好的 Provider。所以这条路径上的地址按
+        不可信输入对待：协议、回环、内网、重定向每一跳都在
+        `web_fetcher` 里校验过（那个模块的头部记了完整理由与残留风险）。
+
+        失败一律 400 加中文说明，不让它变成 500 —— 取网页失败的原因几乎都是
+        用户能自己处理的（地址打错、需要登录、站点是脚本渲染的）。
+        """
+        try:
+            return await _service(request).import_from_url(
+                project_id=project_id,
+                url=payload.url,
+                category=payload.category,
+                transport=_http_transport(request),
+            )
+        except KnowledgeError as exc:
+            raise _bad_request(str(exc)) from exc
+
     @router.post("/{project_id}/search", response_model=KnowledgeSearchResult)
     def search(
         request: Request, project_id: str, payload: KnowledgeSearchRequest
@@ -132,7 +183,128 @@ def build_knowledge_router() -> APIRouter:
         前端要展示原因并保留其他检索通路（标签命中、全文），而不是拿到一个 5xx
         然后把整页显示成坏了。
         """
-        return _service(request).search(project_id, payload.query, limit=payload.limit)
+        return _service(request).search(
+            project_id,
+            payload.query,
+            limit=payload.limit,
+            library_ids=payload.library_ids,
+            include_project_content=payload.include_project_content,
+        )
+
+    # ---------- 命名知识库（迁移 021） ----------
+    #
+    # 路由放在 `/{project_id}/libraries` 而不是 `/libraries/{library_id}`：
+    # library_id 只在项目内唯一（复合主键，见迁移 021），单独拿它定位不到一行。
+
+    @router.get("/{project_id}/libraries", response_model=list[KnowledgeLibraryView])
+    def list_libraries(request: Request, project_id: str) -> list[KnowledgeLibraryView]:
+        """这个项目的知识库清单。内置库在这里被懒补出来，所以首次调用会写库。"""
+        try:
+            return _service(request).list_libraries(project_id)
+        except KnowledgeError as exc:
+            raise _bad_request(str(exc)) from exc
+
+    @router.post(
+        "/{project_id}/libraries", response_model=KnowledgeLibraryView, status_code=201
+    )
+    def create_library(
+        request: Request, project_id: str, payload: KnowledgeLibraryCreateRequest
+    ) -> KnowledgeLibraryView:
+        """新建一个知识库。重名返回 400 加中文说明。"""
+        try:
+            return _service(request).create_library(
+                project_id=project_id,
+                name=payload.name,
+                description=payload.description,
+                retrieval_enabled=payload.retrieval_enabled,
+            )
+        except KnowledgeError as exc:
+            raise _bad_request(str(exc)) from exc
+
+    @router.patch(
+        "/{project_id}/libraries/{library_id}", response_model=KnowledgeLibraryView
+    )
+    def update_library(
+        request: Request,
+        project_id: str,
+        library_id: str,
+        payload: KnowledgeLibraryUpdateRequest,
+    ) -> KnowledgeLibraryView:
+        """改名、改说明、开关检索。只改传进来的字段。
+
+        PATCH 而不是 PUT：三个字段里任意一个单独改都是常见动作（左栏点一下开关
+        就是只改 retrieval_enabled），PUT 要求前端每次回传全部字段，
+        而它手上那份可能已经过期，于是一次开关会顺带把别人刚改的名字覆盖回去。
+        """
+        try:
+            return _service(request).update_library(
+                project_id=project_id,
+                library_id=library_id,
+                name=payload.name,
+                description=payload.description,
+                retrieval_enabled=payload.retrieval_enabled,
+            )
+        except KnowledgeError as exc:
+            raise _bad_request(str(exc)) from exc
+
+    @router.delete(
+        "/{project_id}/libraries/{library_id}", response_model=KnowledgeLibraryDeleteResult
+    )
+    def delete_library(
+        request: Request, project_id: str, library_id: str
+    ) -> KnowledgeLibraryDeleteResult:
+        """删掉一个知识库。里面的资料迁到「外部资料」，不删（见服务层文档）。"""
+        try:
+            return _service(request).delete_library(
+                project_id=project_id, library_id=library_id
+            )
+        except KnowledgeError as exc:
+            raise _bad_request(str(exc)) from exc
+
+    # ---------- 按库绑定 embedding 模型（迁移 022） ----------
+
+    @router.get(
+        "/{project_id}/embedding-options",
+        response_model=list[KnowledgeEmbeddingOption],
+    )
+    def list_embedding_options(
+        request: Request, project_id: str
+    ) -> list[KnowledgeEmbeddingOption]:
+        """能给知识库绑的模型配置。
+
+        带 `project_id` 只为了与这一组路由的前缀一致 —— 模型配置本身是全局的，
+        不按项目隔离。放一个不用的路径参数比另开一条 `/api/knowledge/
+        embedding-options` 好：后者会与 `/{project_id}` 这条路由撞上，
+        FastAPI 会把 `embedding-options` 当成一个 project_id。
+        """
+        return _service(request).list_embedding_options()
+
+    @router.put(
+        "/{project_id}/libraries/{library_id}/embedding",
+        response_model=KnowledgeLibraryEmbeddingResult,
+    )
+    def set_library_embedding(
+        request: Request,
+        project_id: str,
+        library_id: str,
+        payload: KnowledgeLibraryEmbeddingRequest,
+    ) -> KnowledgeLibraryEmbeddingResult:
+        """给这个库指定 embedding 模型，`model_config_id: null` = 改回跟随全局。
+
+        PUT 而不是 PATCH：这里只有一个字段，且 `null` 是一个有含义的值
+        （「跟随全局」）而不是「不改」。PATCH 的语义是「只改传进来的」，
+        用它就没法表达「改成 null」—— 那正是用户要做的一件事。
+
+        改绑会把这个库的切块标成待索引并清掉旧向量，结果里如实回报数量。
+        """
+        try:
+            return _service(request).set_library_embedding(
+                project_id=project_id,
+                library_id=library_id,
+                model_config_id=payload.model_config_id,
+            )
+        except KnowledgeError as exc:
+            raise _bad_request(str(exc)) from exc
 
     @router.get("/documents/{document_id}/chunks", response_model=list[KnowledgeChunkView])
     def list_chunks(request: Request, document_id: str) -> list[KnowledgeChunkView]:

@@ -20,14 +20,19 @@
 import { useEffect, useState } from 'react';
 
 import { CanonConfirmPanel } from '@/features/phase9/CanonConfirmPanel';
+import { BlueprintView } from '@/features/wizard/BlueprintView';
 import { CandidateCards } from '@/features/wizard/CandidateCards';
 import { FallbackGate } from '@/features/wizard/FallbackGate';
+import { PlanPicker } from '@/features/wizard/PlanPicker';
+import { fetchGenerationParams } from '@/services/novelClient';
+import type { ChapterBlueprint } from '@/types/blueprint';
+import type { GenerationParams } from '@/types/novel';
 import type { Candidate } from '@/types/candidate';
 import type { OperationController } from '@/hooks/useOperation';
 import { consumeSse } from '@/services/sseClient';
 import {
-  cancelJob, generateBlueprint, generateChapter, getCandidates, getFindings, getJob,
-  listUnfinishedJobs, pauseJob, rerunNode, resumeJob, selectCandidate, streamJob,
+  cancelJob, generateBlueprint, generateChapter, getBlueprint, getCandidates, getFindings, getJob,
+  listUnfinishedJobs, pauseJob, rerunNode, resumeJob, saveBlueprint, selectCandidate, streamJob,
 } from '@/services/wizardClient';
 import type { ReadinessReport } from '@/types/models';
 
@@ -47,7 +52,12 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
   const [completed, setCompleted] = useState<Set<number>>(new Set());
   const [jobId, setJobId] = useState('');
   const [job, setJob] = useState<Record<string, unknown> | null>(null);
-  const [blueprint, setBlueprint] = useState<unknown>(null);
+  const [blueprint, setBlueprint] = useState<ChapterBlueprint | null>(null);
+  /** 没有蓝图时后端给的原因（区分「还没检查点」与「还没跑到规划节点」）。 */
+  const [blueprintMessage, setBlueprintMessage] = useState<string | null>(null);
+  const [savingBlueprint, setSavingBlueprint] = useState(false);
+  /** 会管住这一轮的项目参数。第 4 步进入时自动读。 */
+  const [params, setParams] = useState<GenerationParams | null>(null);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   /** 后端对候选列表的说明，例如「当前任务尚未生成可选草稿候选」。 */
@@ -78,6 +88,21 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
     });
     return () => { active = false; };
   }, [chapterId, projectId]);
+
+  /*
+    第 4 步的参数是纯展示信息，进到那一步就自动读——为了看一个数字先让用户
+    点一次按钮没道理。「重新读取」按钮仍然留着：用户可能中途去设置里改了。
+  */
+  useEffect(() => {
+    if (step !== 4 || !projectId) return;
+    let active = true;
+    void fetchGenerationParams(projectId)
+      .then(next => { if (active) setParams(next); })
+      .catch(error => {
+        if (active) report(error instanceof Error ? error.message : '读取项目参数失败。', true);
+      });
+    return () => { active = false; };
+  }, [step, projectId]);
 
   const blocked = !readiness?.ready
     ? `生成前需绑定必需槽位：${readiness?.unbound_required_slots.join('、') ?? '未读取'}`
@@ -143,6 +168,34 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
     }
   }
 
+  async function loadParams() {
+    if (!projectId) return;
+    try {
+      setParams(await fetchGenerationParams(projectId));
+    } catch (error) {
+      report(error instanceof Error ? error.message : '读取项目参数失败。', true);
+    }
+  }
+
+  /**
+   * 读检查点里的章节蓝图。
+   *
+   * 走 `/blueprint` 而不是 `getJob`：`JobView` 里没有任何产物字段，
+   * 这一步要核对的东西不在那个对象里（详见 BlueprintView 文件头）。
+   */
+  async function loadBlueprint() {
+    if (!jobId) return;
+    try {
+      const response = await getBlueprint(jobId);
+      setBlueprint(response.blueprint);
+      // 不再同时 report()：这句话已经显示在面板里，进 notice 会让同一句
+      // 在屏幕上出现两遍。notice 留给「操作失败」那类需要打断的消息。
+      setBlueprintMessage(response.message);
+    } catch (error) {
+      report(error instanceof Error ? error.message : '读取章节蓝图失败。', true);
+    }
+  }
+
   async function loadResults() {
     if (!jobId) return;
     try {
@@ -181,8 +234,25 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
     }
   }
 
-  async function saveGeneratedBlueprint() {
-    report('当前仅支持读取生成任务状态；请等待 Blueprint 产物后再编辑。');
+  /**
+   * 保存改过的蓝图。
+   *
+   * 原先这里是一句「暂不可用」的提示，配一个永久置灰的按钮——`blueprint`
+   * 在改动之前没有任何地方写过值，所以那个按钮谁也点不开。后端的 PUT
+   * `/api/chapters/{id}/blueprint` 一直是好的，缺的只是前端接线。
+   */
+  async function saveGeneratedBlueprint(next: ChapterBlueprint) {
+    if (!jobId) return;
+    setSavingBlueprint(true);
+    try {
+      await saveBlueprint(chapterId, { project_id: projectId, job_id: jobId, blueprint: next });
+      setBlueprint(next);
+      report('蓝图已保存，执笔会按新的目标与节拍写。');
+    } catch (error) {
+      report(error instanceof Error ? error.message : '保存蓝图失败。', true);
+    } finally {
+      setSavingBlueprint(false);
+    }
   }
 
   async function controlJob(action: () => Promise<unknown>, successNotice?: string) {
@@ -255,6 +325,17 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
           onChange={event => setChapterGoal(event.target.value)} />
       </label>
       {/*
+        追加而不是覆盖：用户可能已经写了几句，点一下就被清空的话，
+        这个按钮就成了随时可能吃掉输入的地雷。
+      */}
+      <PlanPicker
+        projectId={projectId}
+        onPick={(text, name) => {
+          setChapterGoal(current => current.trim() === '' ? text : `${current.trim()}\n\n${text}`);
+          report(`已填入 Plan「${name}」的内容，可继续修改。`);
+        }}
+      />
+      {/*
         本文件的动作行统一到 `.btn` 那套（主 `.btn primary`、次 `.btn`），
         34px 档而非 small：稿里覆盖层的「下一步」「确认」就是 `.btn primary`
         （2065 / 2141 / 2847），只有 dock 与卡片内部才降到 small。
@@ -273,34 +354,64 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
       <div className="actions">
         <button type="button" className="btn primary" disabled={Boolean(blocked)} title={blocked || undefined}
           onClick={() => void createBlueprint()}>生成 Blueprint</button>
-        <button type="button" className="btn" disabled={!jobId || !blueprint} title="Blueprint 编辑暂不可用"
-          onClick={() => void saveGeneratedBlueprint()}>保存调整</button>
+        {/* 编辑挪到第 3 步：那里能看到蓝图内容，改的时候才有依据。
+            原先这里放一个「保存调整」，但 blueprint 从没被填过，等于永久置灰。 */}
         <button type="button" className="btn" onClick={() => markDone(2, 3)}>完成 Blueprint，下一步</button>
       </div>
     </div>}
 
     {step === 3 && <div className="step-panel">
       <div className="step-panel-head">
-        <h3>查看任务产物</h3>
-        <p className="hint">原样显示后端返回的任务对象，不做美化——这里是用来核对的。</p>
+        <h3>核对章节蓝图</h3>
+        <p className="hint">这是 Planning Crew 的产出：本章目标、关键节拍、场景表。执笔按它写。</p>
       </div>
       <div className="actions">
-        <button type="button" className="btn primary" disabled={!jobId} onClick={() => void refreshJob()}>读取 Job 产物</button>
+        <button type="button" className="btn primary" disabled={!jobId} onClick={() => void loadBlueprint()}>读取蓝图</button>
       </div>
-      {job ? <pre className="job-output">{JSON.stringify(job, null, 2)}</pre> : <p className="empty">当前 Job 无此产物</p>}
+      {blueprint !== null && <BlueprintView
+        blueprint={blueprint}
+        saving={savingBlueprint}
+        onSave={next => void saveGeneratedBlueprint(next)}
+      />}
+      {blueprint === null && blueprintMessage !== null && <p className="empty">{blueprintMessage}</p>}
+      {blueprint === null && blueprintMessage === null && <p className="empty">还没有读取过蓝图。</p>}
       <div className="actions">
-        <button type="button" className="btn primary" onClick={() => markDone(3, 4)}>完成计划查看，下一步</button>
+        <button type="button" className="btn primary" onClick={() => markDone(3, 4)}>完成核对，下一步</button>
       </div>
     </div>}
 
     {step === 4 && <div className="step-panel">
       <div className="step-panel-head">
-        <h3>生成选项</h3>
+        <h3>确认生成参数</h3>
+        <p className="hint">这一轮按下面这些值跑。要改请到设置里改项目参数，改完回来重新读取。</p>
       </div>
-      <p className="hint">本轮支持快速生成；精写模式暂不可用。</p>
-      <p className="hint">候选数量只读来自项目设置，修改请前往设置。</p>
+      {/*
+        原先这一步只有两行 hint：一句「精写模式暂不可用」，一句「候选数量只读
+        来自项目设置，修改请前往设置」——却不显示任何一个数值。用户被要求点完
+        它才能生成（canGenerate 要求前四步全完成），而屏幕上没有一条可确认的
+        信息。所以这里把真正会进 intent_request 的五项摆出来
+        （见 chapter_operations_service.py 里显式补进 payload 的那个列表）。
+
+        精写模式那句话是真的：工作流里没有 dialogue_writer / action_writer /
+        scene_integrator 任何节点，只有编辑部名册里四行职责描述。
+        所以它仍然只是一句说明，不给开关——给了就是假承诺。
+      */}
+      {params === null
+        ? <p className="empty">还没有读取参数。</p>
+        : <dl className="param-grid">
+            <dt>候选稿数</dt><dd>{params.candidate_count}</dd>
+            <dt>最多修订轮数</dt><dd>{params.revision_max_rounds}</dd>
+            <dt>单章目标字数</dt>
+            <dd>{params.chapter_target_words}（允许偏差 ±{Math.round(params.chapter_word_tolerance * 100)}%）</dd>
+            <dt>本章 token 预算</dt>
+            <dd>{params.chapter_token_budget === null ? '不限' : params.chapter_token_budget}</dd>
+          </dl>}
+      <p className="hint">生成方式：快速模式。精写模式（多写手分工）尚未实现，不是配置问题。</p>
       <div className="actions">
-        <button type="button" className="btn primary" onClick={() => markDone(4, 5)}>确认选项，下一步</button>
+        <button type="button" className="btn" onClick={() => void loadParams()}>
+          {params === null ? '读取参数' : '重新读取'}
+        </button>
+        <button type="button" className="btn primary" onClick={() => markDone(4, 5)}>确认参数，下一步</button>
       </div>
     </div>}
 

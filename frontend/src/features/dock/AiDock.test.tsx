@@ -35,7 +35,7 @@ import { AiDock } from '@/features/dock/AiDock';
 import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
 import {
   confirmAction, createSession, deleteSession, executeAction,
-  listMessages, listSessions, rejectAction, streamMessage,
+  listMessages, listSessions, rejectAction, streamMessage, structureMessage,
 } from '@/services/chatClient';
 import { chapterContextStub } from '@/test/chapterContextFixture';
 import type { ChatMessage, MessageSendResponse } from '@/types/chat';
@@ -53,6 +53,9 @@ vi.mock('@/services/chatClient', () => ({
   rejectAction: vi.fn(async () => ({ ok: true })),
   sendMessage: vi.fn(),
   streamMessage: vi.fn(),
+  structureMessage: vi.fn(async () => ({
+    message_id: 'm-structured', content: '已整理为待确认的设定提案。', cards: [],
+  })),
 }));
 
 vi.mock('@/services/chapterContextClient', () => ({
@@ -93,8 +96,12 @@ function renderDock(overrides: {
   consented?: boolean;
   providerType?: ProviderType | null;
   selection?: { start: number; end: number } | null;
+  onOpenWizard?: (chapterId: string) => void;
+  onOpenCharacters?: (assetId: string | null) => void;
+  onOpenSettings?: () => void;
 } = {}) {
   const selection = overrides.selection ?? null;
+  const onOpenSettings = overrides.onOpenSettings ?? vi.fn();
   return render(
     <ChapterContextProvider chapterId="chapter-1" onChapterIdChange={vi.fn()}>
       <AiDock
@@ -107,8 +114,10 @@ function renderDock(overrides: {
         seed={null}
         onSeedConsumed={vi.fn()}
         onPendingCountChange={vi.fn()}
-        onOpenSettings={vi.fn()}
+        onOpenSettings={onOpenSettings}
         onOpenContext={vi.fn()}
+        onOpenWizard={overrides.onOpenWizard ?? vi.fn()}
+        onOpenCharacters={overrides.onOpenCharacters ?? vi.fn()}
       />
     </ChapterContextProvider>,
   );
@@ -214,6 +223,173 @@ describe('带卡片的回复，正文不能被藏起来', () => {
 
     await waitFor(() => expect(screen.getByText('生成剧情方案')).toBeTruthy());
     expect(screen.getAllByText('有三个方向可以走。')).toHaveLength(1);
+  });
+});
+
+describe('把 AI 回复整理成设定', () => {
+  /*
+   * 这个入口不是「直接保存」。点击后只生成待确认的整理卡；用户仍需批准
+   * 卡片，再在设定库批准 candidate。这里要守的是「入口确实调用了新 API 并
+   * 以历史回读替换界面」，否则容易出现 UI 看似成功、刷新就丢产物的假象。
+   */
+  const DISCUSSION: ChatMessage[] = [
+    { message_id: 'u-ask', role: 'user', content: '给我想一个反派', cards: [] },
+    { message_id: 'a-reply', role: 'assistant', content: '他出身于没落的旧贵族。', cards: [] },
+  ];
+
+  it('只给有正文的 AI 回复显示整理入口', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue(DISCUSSION as never);
+    renderDock();
+    await openSession(user);
+
+    await waitFor(() => expect(screen.getByText('他出身于没落的旧贵族。')).toBeTruthy());
+    expect(screen.getAllByRole('button', { name: '整理为设定' })).toHaveLength(1);
+  });
+
+  it('点击后请求整理，并重新读取持久化历史', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue(DISCUSSION as never);
+    renderDock();
+    await openSession(user);
+
+    const button = await screen.findByRole('button', { name: '整理为设定' });
+    vi.mocked(listMessages).mockClear();
+    await user.click(button);
+
+    await waitFor(() => {
+      expect(structureMessage).toHaveBeenCalledWith('a-reply');
+      expect(listMessages).toHaveBeenCalledWith('s1');
+    });
+    expect(screen.getByText('已整理为待确认的设定提案。')).toBeTruthy();
+  });
+});
+
+describe('跳向导的卡按 card_type 分派', () => {
+  /*
+   * 这一组补的是一处「测试全绿而功能不存在」的缺口。
+   *
+   * 后端一直在下发 `open_chapter_wizard`，前端 `card_type` 却只出现在类型
+   * 声明里、没有一处分派。那张卡混在提案里渲染，两个钮都是灰的（它没有
+   * request_id，`CARD_TO_ACTION` 里映射 `None`），于是用户在对话里说
+   * 「生成第 5 章」之后哪儿也去不了。
+   *
+   * 后端契约测试是绿的（断言这张卡不需确认，确实不需要），前端组件测试也是
+   * 绿的（没人渲染过这张卡）。两边都对，中间没接上。
+   */
+  const WIZARD_CARD = [
+    { message_id: 'u2', role: 'user', content: '生成第 5 章', cards: [] },
+    {
+      message_id: 'm2', role: 'assistant', content: '准备创作第 5 章《雨夜》。',
+      cards: [{
+        card_type: 'open_chapter_wizard', title: '进入章节生成向导',
+        chapter_id: 'chapter-5',
+      }],
+    },
+  ];
+
+  it('点了就带着章号打开向导', async () => {
+    const user = userEvent.setup();
+    const onOpenWizard = vi.fn();
+    vi.mocked(listMessages).mockResolvedValue(WIZARD_CARD as never);
+    renderDock({ onOpenWizard });
+    await openSession(user);
+
+    const jump = await waitFor(() => screen.getByRole('button', { name: '进入章节生成向导' }));
+    expect((jump as HTMLButtonElement).disabled).toBe(false);
+    await user.click(jump);
+
+    // 章号解析出来的那一章，而不是当前打开的 chapter-1。
+    expect(onOpenWizard).toHaveBeenCalledWith('chapter-5');
+  });
+
+  it('不渲染接受/拒绝——跳转没有可拒绝的一半', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue(WIZARD_CARD as never);
+    renderDock();
+    await openSession(user);
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '进入章节生成向导' })).toBeTruthy());
+    expect(screen.queryByRole('button', { name: '接受' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull();
+  });
+
+  it('查看人物的卡把 target_id 一起交出去', async () => {
+    /*
+     * 这张卡一直有生产者（查人物时下发前 5 张），也一直没有分派——
+     * 与向导卡是同一个洞。
+     *
+     * 卡片里的 target_id 必须传下去：只跳分类的话用户还得自己在几十条里
+     * 找那个角色，而卡片明明已经知道是哪一条。
+     */
+    const user = userEvent.setup();
+    const onOpenCharacters = vi.fn();
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u4', role: 'user', content: '角色A 现在怎么样', cards: [] },
+      {
+        message_id: 'm4', role: 'assistant', content: '她还在城外。',
+        cards: [{
+          card_type: 'view_character', title: '查看 角色A',
+          target_id: 'char-1',
+        }],
+      },
+    ] as never);
+    renderDock({ onOpenCharacters });
+    await openSession(user);
+
+    const jump = await waitFor(() => screen.getByRole('button', { name: '查看 角色A' }));
+    // 缺 target_id 也能用（落到分类），所以这个钮永远可点。
+    expect((jump as HTMLButtonElement).disabled).toBe(false);
+    await user.click(jump);
+    expect(onOpenCharacters).toHaveBeenCalledWith('char-1');
+  });
+
+  it('旧消息缺 target_id 时仍可点，只是落到角色分类', async () => {
+    /*
+      卡片契约要求 target_id 非空（min_length=1），所以这只会出现在极旧的
+      历史消息上。那种情况下跳到角色列表仍然有用——不像向导卡，没有章号
+      就真的无事可做。
+    */
+    const user = userEvent.setup();
+    const onOpenCharacters = vi.fn();
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u5', role: 'user', content: '角色A 呢', cards: [] },
+      {
+        message_id: 'm5', role: 'assistant', content: '在城外。',
+        cards: [{ card_type: 'view_character', title: '查看 角色A' }],
+      },
+    ] as never);
+    renderDock({ onOpenCharacters });
+    await openSession(user);
+
+    const jump = await waitFor(() => screen.getByRole('button', { name: '查看 角色A' }));
+    expect((jump as HTMLButtonElement).disabled).toBe(false);
+    await user.click(jump);
+    expect(onOpenCharacters).toHaveBeenCalledWith(null);
+  });
+
+  it('旧消息缺 chapter_id 时置灰并说明原因', async () => {
+    /*
+     * 改动之前落库的卡 payload 是 `{}`。对它们置灰，而不是渲染一个
+     * 点了没反应的钮——后者正是这次要修掉的那种现象。
+     */
+    const user = userEvent.setup();
+    const onOpenWizard = vi.fn();
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u3', role: 'user', content: '开始写', cards: [] },
+      {
+        message_id: 'm3', role: 'assistant', content: '准备进入章节生成流程。',
+        cards: [{ card_type: 'open_chapter_wizard', title: '进入章节生成向导' }],
+      },
+    ] as never);
+    renderDock({ onOpenWizard });
+    await openSession(user);
+
+    const jump = await waitFor(() => screen.getByRole('button', { name: '进入章节生成向导' }));
+    expect((jump as HTMLButtonElement).disabled).toBe(true);
+    expect(jump.getAttribute('title')).toContain('第几章');
+    await user.click(jump);
+    expect(onOpenWizard).not.toHaveBeenCalled();
   });
 });
 
@@ -616,6 +792,44 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
     expect(createSession).not.toHaveBeenCalled();
   });
 
+  /*
+    拦截提示必须给得出去处。
+
+    原先这里只有一行红字说「请先在设置中同意云端传输告知」——原因说对了，
+    但四个建议钮加发送钮全是灰的，用户看着一句正确的话不知道往哪走。
+    「去设置」当时只存在于 ⋯ 菜单里的一行 hint，得先想到去开那个菜单。
+  */
+  it('被拦下时提示旁边有「去设置」，点了真的打开设置', async () => {
+    const user = userEvent.setup();
+    const onOpenSettings = vi.fn();
+    renderDock({ providerType: 'anthropic', consented: false, onOpenSettings });
+
+    const buttons = screen.getAllByRole('button', { name: '去设置' });
+    // 起始区与输入区各有一条拦截提示，两处都要能点。
+    expect(buttons.length).toBeGreaterThanOrEqual(2);
+
+    await user.click(buttons[0]!);
+
+    expect(onOpenSettings).toHaveBeenCalled();
+  });
+
+  it('槽位未绑定时同样给得出「去设置」', async () => {
+    const user = userEvent.setup();
+    const onOpenSettings = vi.fn();
+    renderDock({
+      readiness: {
+        ready: false, unbound_required_slots: ['creative_longform'],
+        unbound_optional_slots: [], blocked_features: [], degraded_features: [],
+        provider_issues: [],
+      },
+      onOpenSettings,
+    });
+
+    await user.click(screen.getAllByRole('button', { name: '去设置' })[0]!);
+
+    expect(onOpenSettings).toHaveBeenCalled();
+  });
+
   it('本地模型不要求同意云端告知：未同意也照常发送', async () => {
     const user = userEvent.setup();
     renderDock({ providerType: 'local', consented: false });
@@ -632,5 +846,90 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
 
     await waitFor(() => expect(streamMessage).toHaveBeenCalled());
     expect(screen.queryByText('请先在设置中同意云端传输告知。')).toBeNull();
+  });
+});
+
+describe('会话列表可辨认', () => {
+  it('显示会话标题而不是每行都写「会话」', async () => {
+    /*
+      原先这一行是字面量 `<span>会话</span>`，于是几段对话在列表里长得
+      一模一样、只有时间戳不同。`chat_sessions.title` 那一列从迁移 006
+      就在，一直没人写也没人显示。
+    */
+    vi.mocked(listSessions).mockResolvedValue([
+      {
+        session_id: 's1', project_id: 'p1', mode: 'chat',
+        created_at: '2026-08-21T10:00:00', title: '第三章的冲突怎么写',
+      },
+      {
+        session_id: 's2', project_id: 'p1', mode: 'chat',
+        created_at: '2026-08-20T09:00:00', title: '主角的动机',
+      },
+    ] as never);
+    renderDock();
+
+    expect(await screen.findByText('第三章的冲突怎么写')).toBeTruthy();
+    expect(screen.getByText('主角的动机')).toBeTruthy();
+  });
+
+  it('老会话没有标题时说「未命名会话」，不是「会话」', async () => {
+    /*
+      自动起名之前建的会话 title 是 NULL。回落文案要说明「它就是没名字」，
+      而不是让所有会话看起来都叫同一个名。
+    */
+    vi.mocked(listSessions).mockResolvedValue([
+      {
+        session_id: 's1', project_id: 'p1', mode: 'chat',
+        created_at: '2026-08-21T10:00:00', title: null,
+      },
+    ] as never);
+    renderDock();
+
+    expect(await screen.findByText('未命名会话')).toBeTruthy();
+  });
+});
+
+describe('⋯ 菜单不挡住会话列表', () => {
+  it('点菜单外面就关闭', async () => {
+    /*
+      原先只能靠再点一次 ⋯ 关闭，而菜单浮在会话列表上方——
+      想选另一段会话得先想起来去关菜单。菜单盖住的正好是用户下一步
+      要点的东西，这是最糟的一种。
+    */
+    const user = userEvent.setup();
+    renderDock();
+    await user.click(screen.getByLabelText('更多操作'));
+    expect(screen.getByRole('button', { name: '导出这个会话' })).toBeTruthy();
+
+    // 点标题栏之外的任意处。
+    await user.click(screen.getByLabelText('输入消息'));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '导出这个会话' })).toBeNull(),
+    );
+  });
+
+  it('按 Esc 就关闭', async () => {
+    const user = userEvent.setup();
+    renderDock();
+    await user.click(screen.getByLabelText('更多操作'));
+    expect(screen.getByRole('button', { name: '导出这个会话' })).toBeTruthy();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '导出这个会话' })).toBeNull(),
+    );
+  });
+
+  it('点菜单里面不会把菜单关掉', async () => {
+    /*
+      「点外面关闭」最容易写错的方向：判定范围写窄了，点菜单自己也会关，
+      于是里面的按钮永远点不到（mousedown 先于 click）。
+    */
+    const user = userEvent.setup();
+    renderDock();
+    await user.click(screen.getByLabelText('更多操作'));
+    await user.click(screen.getByText(/^模型：/));
+
+    expect(screen.getByRole('button', { name: '导出这个会话' })).toBeTruthy();
   });
 });

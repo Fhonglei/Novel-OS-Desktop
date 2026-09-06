@@ -21,13 +21,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { HomeDashboard } from '@/features/home/HomeDashboard';
 import { fetchDashboard } from '@/services/dashboardClient';
-import type { DashboardProjectCard, DashboardResponse } from '@/types/dashboard';
+import { dismissJob } from '@/services/inspectorClient';
+import type { DashboardProjectCard, DashboardResponse, DashboardTask } from '@/types/dashboard';
 import type { ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 
 vi.mock('@/services/dashboardClient', () => ({ fetchDashboard: vi.fn() }));
+vi.mock('@/services/inspectorClient', () => ({ dismissJob: vi.fn() }));
 
 const mockedFetch = vi.mocked(fetchDashboard);
+const mockedDismiss = vi.mocked(dismissJob);
 
 function cardStub(overrides: Partial<DashboardProjectCard> = {}): DashboardProjectCard {
   return {
@@ -45,6 +48,7 @@ function cardStub(overrides: Partial<DashboardProjectCard> = {}): DashboardProje
     overdue_foreshadow_count: 0,
     pending_foreshadow_count: 0,
     pending_proposal_count: 0,
+    unapplied_memory_patch_count: 0,
     unresolved_findings: { blocker: 0, major: 0, minor: 0 },
     last_activity_at: '2026-08-20T05:45:00+00:00',
     updated_at: '2026-08-20T05:45:00+00:00',
@@ -111,8 +115,26 @@ function renderHome(
   };
 }
 
+function taskStub(overrides: Partial<DashboardTask> = {}): DashboardTask {
+  return {
+    kind: 'job',
+    ref_id: 'job-1',
+    project_id: 'p1',
+    chapter_id: 'c35',
+    label: '续写 · 已失败 · 工作流异常：测试用',
+    status: 'failed',
+    needs_user: true,
+    updated_at: '2026-08-22T03:56:00+00:00',
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
+  // mockReset 而不是 restoreAllMocks：后者不清 mockResolvedValue，
+  // 上一条用例设的返回值会漏到下一条，表现成「单跑通过、全跑失败」。
   mockedFetch.mockReset();
+  mockedDismiss.mockReset();
+  mockedDismiss.mockResolvedValue(undefined);
 });
 
 describe('驾驶舱（有项目）', () => {
@@ -278,6 +300,17 @@ describe('驾驶舱（有项目）', () => {
     expect(onOpenInProject).toHaveBeenCalledWith('p1', 'canon');
   });
 
+  it('历史未应用的记忆更新出现在待你处理里', async () => {
+    // 这是它唯一的出口：章提交面板只列当前章，早先没勾的更新在别处看不见。
+    const { onOpenInProject } = renderHome(responseStub({
+      projects: [cardStub({ unapplied_memory_patch_count: 7 })],
+    }));
+
+    await screen.findByText('《九天剑主》');
+    fireEvent.click(screen.getByText(/7 份记忆更新一直没应用/));
+    expect(onOpenInProject).toHaveBeenCalledWith('p1', 'canon');
+  });
+
   it('没有任何待办时如实说没有，不留空白', async () => {
     renderHome(responseStub());
 
@@ -300,6 +333,154 @@ describe('驾驶舱（有项目）', () => {
     await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
     fireEvent.click(screen.getByText('魔女收容所'));
     expect(onEnterWorkspace).toHaveBeenCalledWith('p2', '');
+  });
+
+  it('同名项目要能分辨，不能是两行一模一样', async () => {
+    /*
+     * 真实库里出现过 4 个项目标题与统计全都相同，行与行像素级一致，点哪一行
+     * 进哪个项目全凭猜。用户给两个项目起同名是正常的，所以要在界面上分开。
+     */
+    renderHome(responseStub({
+      projects: [
+        cardStub(),
+        cardStub({
+          project_id: 'dup-a1b2c3d4', title: '同一个名字',
+          committed_words: 0, chapter_count: 1, committed_chapter_count: 0,
+          last_activity_at: null, updated_at: '2026-08-20T05:45:00+00:00',
+        }),
+        cardStub({
+          project_id: 'dup-e5f6a7b8', title: '同一个名字',
+          committed_words: 0, chapter_count: 1, committed_chapter_count: 0,
+          last_activity_at: null, updated_at: '2026-08-20T05:45:00+00:00',
+        }),
+      ],
+    }));
+
+    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    const rows = document.querySelectorAll<HTMLElement>('.home-project-row');
+    expect(rows).toHaveLength(2);
+    const texts = [...rows].map(row => row.textContent);
+    // 核心断言：两行文本必须不同。时间也撞（同一分钟）时靠 id 前 6 位兜住。
+    expect(new Set(texts).size).toBe(2);
+    expect(texts.some(text => text?.includes('dup-a1'))).toBe(true);
+    expect(texts.some(text => text?.includes('dup-e5'))).toBe(true);
+  });
+
+  it('没有活动记录时，悬停提示不能一边显示时间一边说「未记录」', async () => {
+    /*
+     * 真机照出来的自相矛盾：标记按 `last_activity_at ?? updated_at` 兜底显示了
+     * 时间，title 只读 last_activity_at 写着「最近活动 未记录」。用户悬停恰恰
+     * 是为了核对那个时间，两处必须说得通。
+     */
+    renderHome(responseStub({
+      projects: [
+        cardStub(),
+        cardStub({
+          project_id: 'p2', title: '没有活动记录的项目',
+          last_activity_at: null, updated_at: '2026-08-19T15:21:00+00:00',
+        }),
+      ],
+    }));
+
+    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    const title = document.querySelector('.home-project-row')?.getAttribute('title') ?? '';
+    expect(title).toContain('最近活动 未记录');
+    // 兜底用的那个时间要标明来源，不能让它看起来像「最近活动」的值。
+    expect(title).toContain('更新于');
+    expect(/最近活动 \d/.test(title)).toBe(false);
+  });
+
+  it('标题不重复时不加任何区分标记，正常情况不许变吵', async () => {
+    /*
+     * 与上一条同等重要：区分标记只在真撞了的时候出现。少了这条，上面那条会
+     * 诱导出「每行都挂时间戳」的实现——拿全局噪声换一个边缘场景。
+     */
+    renderHome(responseStub({
+      projects: [
+        cardStub(),
+        cardStub({ project_id: 'p2', title: '魔女收容所' }),
+        cardStub({ project_id: 'p3', title: '雪原孤旅' }),
+      ],
+    }));
+
+    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    expect(document.querySelectorAll('.home-project-mark')).toHaveLength(0);
+  });
+
+  it('同名但统计不同的两行本来就分得开，不加标记', async () => {
+    /*
+     * 判据是「整行可见文本」而不是「标题」。按标题判重会给这两行加上多余的
+     * 标记，而它们靠字数已经能分辨了。
+     */
+    renderHome(responseStub({
+      projects: [
+        cardStub(),
+        cardStub({ project_id: 'p2', title: '同一个名字', committed_words: 1_000 }),
+        cardStub({ project_id: 'p3', title: '同一个名字', committed_words: 2_000 }),
+      ],
+    }));
+
+    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    expect(document.querySelectorAll('.home-project-mark')).toHaveLength(0);
+  });
+
+  it('两个项目时间都为空时，靠 id 兜住', async () => {
+    /*
+     * updated_at 类型上非空，但 DB 层没有 NOT NULL 约束。formatTime(null) 返回
+     * 「未记录」，两个都是 null 时 text 都是「未记录」，必须走 id 区分那一级。
+     */
+    renderHome(responseStub({
+      projects: [
+        cardStub(),
+        cardStub({
+          project_id: 'a1b2c3d4e5f60718293a4b5c6d7e8f90', title: '都没时间',
+          committed_words: 0, chapter_count: 0, committed_chapter_count: 0,
+          last_activity_at: null, updated_at: null as unknown as string,
+        }),
+        cardStub({
+          project_id: 'f0e1d2c3b4a5968778695a4b3c2d1e0f', title: '都没时间',
+          committed_words: 0, chapter_count: 0, committed_chapter_count: 0,
+          last_activity_at: null, updated_at: null as unknown as string,
+        }),
+      ],
+    }));
+
+    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    const rows = document.querySelectorAll<HTMLElement>('.home-project-row');
+    expect(rows).toHaveLength(2);
+    const texts = [...rows].map(row => row.textContent);
+    expect(new Set(texts).size).toBe(2);
+    // 时间都是「未记录」，区分完全靠 id
+    expect(texts.every(text => text?.includes('未记录'))).toBe(true);
+  });
+
+  it('id 前缀撞了要自动加长，不能退回两行一样', async () => {
+    /*
+     * 这一级的意义就是保证同屏可区分，写死 6 位等于取一个数然后祈祷不撞。
+     * 两个 id 前 8 位相同、第 9 位才分岔，固定长度会让它们退回完全一致——
+     * 恰好是整个函数要解决的那个问题。
+     */
+    renderHome(responseStub({
+      projects: [
+        cardStub(),
+        cardStub({
+          project_id: 'abcdef01' + '111111111111111111111111', title: '前缀撞车',
+          committed_words: 0, chapter_count: 1, committed_chapter_count: 0,
+          last_activity_at: null, updated_at: '2026-08-20T05:45:00+00:00',
+        }),
+        cardStub({
+          project_id: 'abcdef01' + '222222222222222222222222', title: '前缀撞车',
+          committed_words: 0, chapter_count: 1, committed_chapter_count: 0,
+          last_activity_at: null, updated_at: '2026-08-20T05:45:00+00:00',
+        }),
+      ],
+    }));
+
+    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    const rows = document.querySelectorAll<HTMLElement>('.home-project-row');
+    expect(rows).toHaveLength(2);
+    const texts = [...rows].map(row => row.textContent);
+    expect(new Set(texts).size).toBe(2);
   });
 });
 
@@ -413,5 +594,75 @@ describe('异常路径', () => {
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('后端未启动');
     expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+});
+
+/*
+  待办里的「不用管了」。
+
+  failed 是终态，不会自己走掉，而待办只有 8 个格子——实机上出现过 7 条同一天
+  调试留下的失败常驻首页，新来的待办被挤出上限。这组用例钉住那个出口存在、
+  只给终态、并且成功后要重新拉数据（不能本地删行，否则第 9 条浮不上来）。
+*/
+describe('待办：把已结束的任务划掉', () => {
+  it('失败任务给出「不用管了」，标签带上是哪一条', async () => {
+    renderHome(responseStub({ tasks: [taskStub()] }));
+
+    const button = await screen.findByRole('button', {
+      name: '不用管了：续写 · 已失败 · 工作流异常：测试用',
+    });
+    expect(button).toBeTruthy();
+  });
+
+  it('点了之后调接口，并重新拉一次驾驶舱数据', async () => {
+    renderHome(responseStub({ tasks: [taskStub()] }));
+    const button = await screen.findByRole('button', { name: /^不用管了：/ });
+    const fetchCallsBefore = mockedFetch.mock.calls.length;
+
+    fireEvent.click(button);
+
+    await waitFor(() => expect(mockedDismiss).toHaveBeenCalledWith('job-1'));
+    // 待办是「取前 8 条」的结果，划掉一条会让第 9 条浮上来，所以必须重拉。
+    await waitFor(
+      () => expect(mockedFetch.mock.calls.length).toBeGreaterThan(fetchCallsBefore),
+    );
+  });
+
+  it('还在跑的任务不给这个出口（那要的是暂停或取消）', async () => {
+    renderHome(responseStub({
+      tasks: [taskStub({ status: 'awaiting_user', label: '续写 · 等你确认' })],
+    }));
+
+    await screen.findByText(/续写 · 等你确认/);
+    expect(screen.queryByRole('button', { name: /^不用管了/ })).toBeNull();
+  });
+
+  it('章节类待办不给这个出口：它没有 job 可划', async () => {
+    renderHome(responseStub({
+      tasks: [taskStub({ kind: 'chapter', status: 'failed', label: '第 3 章 · 待确认' })],
+    }));
+
+    await screen.findByText(/第 3 章 · 待确认/);
+    expect(screen.queryByRole('button', { name: /^不用管了/ })).toBeNull();
+  });
+
+  it('划掉失败时把原因说出来，不静默', async () => {
+    mockedDismiss.mockRejectedValue(new Error('任务还在「running」，不能从待办里划掉。'));
+    renderHome(responseStub({ tasks: [taskStub()] }));
+    const button = await screen.findByRole('button', { name: /^不用管了：/ });
+
+    fireEvent.click(button);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('不能从待办里划掉');
+  });
+
+  it('「处理」仍然进工作区，没被划掉钮抢掉', async () => {
+    const { onEnterWorkspace } = renderHome(responseStub({ tasks: [taskStub()] }));
+    const row = await screen.findByText(/续写 · 已失败/);
+
+    fireEvent.click(row);
+
+    expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35');
   });
 });

@@ -75,6 +75,9 @@ class OutlineDirectorAgent(BaseAgent[OutlinePatch]):
         model_config_id: str | None = None,
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
+        max_cost: float | None = None,
+        model_max_output_tokens: int | None = None,
+        max_attempts: int = 3,
         prompt_version: str = "v1",
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     ) -> None:
@@ -95,6 +98,9 @@ class OutlineDirectorAgent(BaseAgent[OutlinePatch]):
             model_config_id=model_config_id,
             price_input_per_1m=price_input_per_1m,
             price_output_per_1m=price_output_per_1m,
+            max_cost=max_cost,
+            model_max_output_tokens=model_max_output_tokens,
+            max_attempts=max_attempts,
             prompt_version=prompt_version,
         )
         self._provider = provider
@@ -208,12 +214,14 @@ class OutlineDirectorAgent(BaseAgent[OutlinePatch]):
             model_name=self.model_id.split("/", 1)[-1],
             system_prompt=None,
             messages=[{"role": "user", "content": prompt}],
-            max_output_tokens=self._max_output_tokens,
+            max_output_tokens=self._output_tokens(self._max_output_tokens),
             temperature=self._temperature(),
             response_schema=OutlinePatch.model_json_schema(),
         )
 
         response = _run_sync(self._provider.complete(request))
+        # 成本闸门要算上失败的那几次：解析失败也已经花了钱（规格 3.3）。
+        self._charge(response.usage)
         payload = self._parse_json_object(response.text)
 
         # 校验（会触发 OutlinePatch 与 OutlinePatchItem 的 model_validator，

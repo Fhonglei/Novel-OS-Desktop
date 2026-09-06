@@ -68,6 +68,12 @@ class JobView(BaseModel):
     created_at: str
     updated_at: str
     finished_at: str | None = None
+    dismissed_at: str | None = None
+    """用户把这条任务从首页待办里划掉的时刻，None 表示还在待办里（迁移 023）。
+
+    要回传给前端：划掉之后那一行得当场消失或改样式，否则用户不知道刚点的那下
+    有没有生效，只会再点一次。
+    """
 
 
 class JobListResponse(BaseModel):
@@ -102,6 +108,19 @@ class ResumeCheckpointRequest(BaseModel):
     model_config = _DTO
 
     checkpoint_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class BlueprintResponse(BaseModel):
+    """检查点里的章节蓝图，供向导第 3 步核对产物。
+
+    `blueprint` 为 None 时 `message` 一定有话说明为什么没有——
+    「置灰不给原因」是这类界面最不该有的东西（规格 23.1）。
+    """
+
+    model_config = _DTO
+
+    blueprint: dict[str, Any] | None = None
+    message: str | None = None
 
 
 class JobEventType(str, Enum):

@@ -12,6 +12,7 @@ import type {
   PostcommitRunResponse,
   PostcommitTaskListResponse,
   PrepareCommitResponse,
+  UnappliedMemoryUpdatesResponse,
 } from '@/types/phase9';
 
 export function prepareCommit(chapterId: string): Promise<PrepareCommitResponse> {
@@ -68,6 +69,20 @@ export function runPostcommitTasks(
       method: 'POST',
       body: JSON.stringify({ chapter_id: chapterId, limit }),
     },
+  );
+}
+
+/**
+ * 全项目未应用的记忆更新，按实体聚合。只读。
+ *
+ * 没有配套的「跨章批量应用」：写入路径仍然只有章提交那一条，
+ * 绕过去就绕过了人审闸门（最高原则 12、13）。
+ */
+export function fetchUnappliedMemoryUpdates(
+  projectId: string,
+): Promise<UnappliedMemoryUpdatesResponse> {
+  return callSidecar<UnappliedMemoryUpdatesResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/unapplied-memory-updates`,
   );
 }
 

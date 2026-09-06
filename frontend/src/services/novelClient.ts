@@ -13,6 +13,7 @@ import { callSidecar } from '@/services/sidecarClient';
 import type {
   ChapterSummary,
   CreationParamsInput,
+  GenerationParams,
   RecycleBinResponse,
   ProjectSummary,
   VolumeSummary,
@@ -21,6 +22,16 @@ import type {
 
 export function listProjects(): Promise<ProjectSummary[]> {
   return callSidecar<ProjectSummary[]>('/api/projects');
+}
+
+/**
+ * 会管住这一轮生成的项目参数。
+ *
+ * 后端这个端点返回完整 `ProjectView`，字段远多于 `GenerationParams`；
+ * 这里刻意只声明会真正生效的那几个（理由见类型定义）。
+ */
+export function fetchGenerationParams(projectId: string): Promise<GenerationParams> {
+  return callSidecar<GenerationParams>(`/api/projects/${encodeURIComponent(projectId)}`);
 }
 
 /**

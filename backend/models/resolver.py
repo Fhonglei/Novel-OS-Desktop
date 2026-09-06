@@ -30,6 +30,7 @@ from typing import Any
 
 from database.connection import Database
 from database.model_config_store import ModelConfigStore
+from providers.base import is_loopback_base_url, model_accepts_sampling_params
 from schemas.model_config import (
     OPTIONAL_SLOTS,
     REQUIRED_SLOTS,
@@ -177,7 +178,8 @@ class ModelResolver:
         agent = self._db.query_one(
             """
             SELECT agent_id, agent_name, agent_group, capability_slot,
-                   requires_structured_output, requires_streaming, allow_user_override
+                   requires_structured_output, requires_streaming, allow_user_override,
+                   max_cost, max_retries
             FROM agents WHERE agent_id = ?
             """,
             (agent_id,),
@@ -234,11 +236,23 @@ class ModelResolver:
 
         resolved = self._load_resolved_model(candidate_id, agent_id, resolved_by)
 
+        max_cost = agent["max_cost"]
+        max_cost = None if max_cost is None else float(max_cost)
+
+        # `max_retries` 一直有列有默认值（迁移 001），但在此之前没有任何读取方，
+        # Agent 那边写死了 `range(3)`。列名叫 retries、语义却是「总尝试次数」——
+        # 与 `BaseAgent.max_attempts` 对齐，不做 +1 转换：迁移 001 的默认值 3
+        # 对应的行为正是现状的三次尝试，若按字面理解成「重试 3 次」就会静默
+        # 变成四次调用，等于给所有 Agent 涨了一次上游费用。
+        max_retries = agent["max_retries"]
+        max_attempts = 3 if max_retries is None else max(1, int(max_retries))
+
         warnings = self._check_compatibility(
             resolved,
             requires_structured=bool(agent["requires_structured_output"]),
             requires_streaming=bool(agent["requires_streaming"]),
             required_context_tokens=required_context_tokens,
+            max_cost=max_cost,
         )
 
         resolution = ModelResolution(
@@ -247,6 +261,8 @@ class ModelResolver:
             resolved_model=resolved,
             resolved_by=resolved_by,
             warnings=warnings,
+            max_cost=max_cost,
+            max_attempts=max_attempts,
         )
 
         # 日志只记配置 id 与模型名，不记 Key（规格 19.3）。
@@ -332,6 +348,7 @@ class ModelResolver:
         requires_structured: bool,
         requires_streaming: bool,
         required_context_tokens: int | None,
+        max_cost: float | None = None,
     ) -> list[CompatibilityWarning]:
         """产出兼容性警告。
 
@@ -349,6 +366,21 @@ class ModelResolver:
                         f"模型 {model.wire_model_id} 未标记支持结构化输出，"
                         "但该 Agent 需要返回 JSON。可能出现 Schema 校验失败，"
                         "建议改用支持结构化输出的模型。"
+                    ),
+                )
+            )
+
+        if not model_accepts_sampling_params(model.wire_model_id):
+            warnings.append(
+                CompatibilityWarning(
+                    kind="sampling_params_unsupported",
+                    message=(
+                        f"模型 {model.wire_model_id} 不接受 temperature / top_p，"
+                        "本次调用会丢掉这两个参数并按模型默认值运行。生成仍可完成，"
+                        "但各 Agent 刻意设定的温度差异会失效——尤其红线检测与"
+                        "连续性校验原本按低温运行以保证结论稳定，改用默认值后"
+                        "同一段正文可能给出不一样的判定。若在意这一点，请换一个"
+                        "接受采样参数的模型。"
                     ),
                 )
             )
@@ -376,8 +408,63 @@ class ModelResolver:
                 )
             )
 
+        warnings.extend(self._cost_warnings(model, max_cost, required_context_tokens))
         warnings.extend(self._check_provider_health(model.provider_id))
         return warnings
+
+    @staticmethod
+    def _cost_warnings(
+        model: ResolvedModel,
+        max_cost: float | None,
+        required_context_tokens: int | None,
+    ) -> list[CompatibilityWarning]:
+        """成本上限相关的事前提示（`agents.max_cost`，规格 3.3）。
+
+        ## 为什么只是警告
+
+        这里能算的只是**输入侧**的估算：输出 token 数在调用前不可知，
+        而上下文 token 数本身也是估算（`HeuristicTokenEstimator`）。
+        用估算值阻断会在估算偏高时挡掉本来花得起的任务，那比超一点预算更糟。
+        真正的硬闸门在 `BaseAgent`：那里拿到的是每次调用的**真实** usage，
+        累计超限就停止重试。
+
+        ## 单价缺失时明说
+
+        没填单价时上限形同虚设——`_cost()` 会一律算成 0，永远不触发闸门。
+        这一条要讲出来，否则用户以为设了上限就有保护。
+        """
+        if max_cost is None:
+            return []
+        if model.price_input_per_1m is None or model.price_output_per_1m is None:
+            return [
+                CompatibilityWarning(
+                    kind="cost_limit_unenforceable",
+                    message=(
+                        f"该 Agent 设了单次成本上限 {max_cost}，但模型 "
+                        f"{model.wire_model_id} 没有填写输入或输出单价，"
+                        "无法计算实际花费，上限不会生效。"
+                        "请在模型配置里补上单价，或去掉上限以免误以为有保护。"
+                    ),
+                )
+            ]
+        if required_context_tokens is None:
+            return []
+        # 只按输入侧估：输出量调用前不可知。所以措辞是「已经接近/超过」，
+        # 不是「本次会花多少」——后者给不出诚实的数。
+        estimated_input = required_context_tokens * model.price_input_per_1m / 1_000_000
+        if estimated_input <= max_cost:
+            return []
+        return [
+            CompatibilityWarning(
+                kind="cost_limit_likely_exceeded",
+                message=(
+                    f"仅上下文输入的估算花费已达 {estimated_input:.4f}，"
+                    f"超过该 Agent 的单次成本上限 {max_cost}（还没算输出部分）。"
+                    "任务仍会启动，但很可能在成本闸门处中止。"
+                    "建议改用更便宜的模型、压缩上下文，或调高上限。"
+                ),
+            )
+        ]
 
     def _check_provider_health(self, provider_id: str) -> list[CompatibilityWarning]:
         """检查 Provider 的连接测试状态。
@@ -451,7 +538,67 @@ class ModelResolver:
             blocked_features=blocked,
             degraded_features=degraded,
             provider_issues=self._collect_provider_issues(),
+            binding_issues=self._collect_binding_issues(),
         )
+
+    def _collect_binding_issues(self) -> list[str]:
+        """复查**已经在库里**的槽位绑定。
+
+        ## 为什么写入口有校验还要复查
+
+        `bind_capability_slot()` 会拦住不合规的绑定，但校验是某一天才加的，
+        比它更早写进去的绑定不会被追溯检查。真实踩到过：embedding 槽位绑着
+        一条 `supports_embedding = 0` 的配置（2026-08-19 写入），而那条校验
+        2026-08-26 才加（`57e07e3`），于是 readiness 一直报 `ready: true`。
+        用户看到的是「配好了」，实际检索永远命不中。
+
+        推广一点：**加校验的那次提交，同时得回答「已经在库里的怎么办」。**
+        写入口负责挡住新的，这里负责让存量的坏数据可见。
+
+        不在这里自动改数据 —— 绑定是用户的选择，静默改掉比报出来更糟。
+        """
+        issues: list[str] = []
+
+        for row in self._db.query_all(
+            """
+            SELECT cb.capability_slot, mc.display_name, mc.model_name,
+                   mc.enabled AS config_enabled, mc.supports_embedding,
+                   mp.display_name AS provider_name, mp.enabled AS provider_enabled,
+                   COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id
+            FROM capability_bindings AS cb
+            JOIN model_configs AS mc ON mc.model_config_id = cb.model_config_id
+            JOIN model_providers AS mp ON mp.provider_id = mc.provider_id
+            LEFT JOIN model_config_identity AS mci
+                   ON mci.model_config_id = mc.model_config_id
+            WHERE cb.model_config_id IS NOT NULL
+            ORDER BY cb.capability_slot
+            """
+        ):
+            slot = row["capability_slot"]
+            # 报 wire ID 而不是显示名：显示名不保证唯一，而用户要去改的那条
+            # 配置是按 wire ID 认的（CLAUDE.md：显示名永不参与请求）。
+            label = row["wire_model_id"]
+
+            if not row["provider_enabled"]:
+                issues.append(
+                    f"槽位「{slot}」绑的模型「{label}」属于已停用的 "
+                    f"Provider「{row['provider_name']}」，该功能会解析失败。"
+                )
+                continue
+            if not row["config_enabled"]:
+                issues.append(
+                    f"槽位「{slot}」绑的模型配置「{label}」已停用，该功能会解析失败。"
+                )
+                continue
+            if slot == CapabilitySlot.EMBEDDING.value and not row["supports_embedding"]:
+                # 文案与 `bind_capability_slot()` 那条对齐：同一件事在两处
+                # 说两句不同的话，用户会以为是两种不同的问题。
+                issues.append(
+                    f"槽位「embedding」绑的模型「{label}」没有勾选「支持 embedding」，"
+                    "向量检索不会生效。请换成一个 embedding 模型。"
+                )
+
+        return issues
 
     def _collect_provider_issues(self) -> list[str]:
         """Provider 层面的问题清单。"""
@@ -459,7 +606,7 @@ class ModelResolver:
 
         for row in self._db.query_all(
             """
-            SELECT provider_id, display_name, api_key_ref, enabled
+            SELECT provider_id, display_name, api_key_ref, base_url, enabled
             FROM model_providers ORDER BY created_at
             """
         ):
@@ -468,8 +615,13 @@ class ModelResolver:
             if not row["enabled"]:
                 continue
 
-            if row["api_key_ref"] is None:
+            if row["api_key_ref"] is None and not is_loopback_base_url(row["base_url"]):
+                # 本机无鉴权端点不算「缺 Key」—— 它本来就不需要凭据，
+                # 报成待办会让就绪清单永远清不空，而清不空的清单等于没有清单。
+                # 判据与 `build_provider()` 保持同一条：看地址，不看填没填。
                 issues.append(f"Provider「{name}」尚未配置 API Key。")
+                # 缺凭据时不再查连接测试：那条一定也没做过，
+                # 两条一起报只是把同一个待办说两遍。
                 continue
 
             latest = self._db.query_one(
@@ -498,7 +650,8 @@ class ModelResolver:
         for row in self._db.query_all(
             """
             SELECT agent_id, agent_name, agent_group, capability_slot,
-                   requires_structured_output, requires_streaming
+                   requires_structured_output, requires_streaming,
+                   max_cost, max_retries
             FROM agents WHERE enabled = 1
             ORDER BY agent_group, agent_id
             """
@@ -525,6 +678,10 @@ class ModelResolver:
                     capability_slot=slot,
                     requires_structured_output=bool(row["requires_structured_output"]),
                     requires_streaming=bool(row["requires_streaming"]),
+                    max_cost=(
+                        None if row["max_cost"] is None else float(row["max_cost"])
+                    ),
+                    max_retries=int(row["max_retries"] or 3),
                     resolution=resolution,
                     error=error,
                 )

@@ -25,7 +25,7 @@ import { useState } from 'react';
 
 import { usePanelData } from '@/hooks/usePanelData';
 import {
-  bindEmbeddingModel, fetchMemoryStatus, testEmbeddingModel,
+  bindEmbeddingModel, fetchMemoryStatus, rebuildProjectIndex, testEmbeddingModel,
 } from '@/services/memoryClient';
 import type { EmbeddingTestResult, MemorySystemStatus } from '@/types/memory';
 
@@ -38,6 +38,13 @@ import type { EmbeddingTestResult, MemorySystemStatus } from '@/types/memory';
  */
 interface MemorySectionProps {
   disabled?: boolean;
+  /**
+   * 重建索引要指定项目：索引按项目分区，重建是项目级动作。
+   *
+   * 可选是因为这一屏其余内容（绑定、测试、状态）都不需要项目 —— 没有项目时
+   * 只是不显示重建按钮，而不是整屏不可用。
+   */
+  projectId?: string;
 }
 
 function messageOf(caught: unknown, fallback: string): string {
@@ -68,7 +75,7 @@ function Fact(
   </div>;
 }
 
-export function MemorySection({ disabled = false }: MemorySectionProps) {
+export function MemorySection({ disabled = false, projectId }: MemorySectionProps) {
   const { data, loading, error, reload } = usePanelData(
     () => fetchMemoryStatus(), [], '读取记忆系统状态失败。',
   );
@@ -282,6 +289,38 @@ export function MemorySection({ disabled = false }: MemorySectionProps) {
             向量库只是检索索引，删掉它不会丢任何设定或正文。所有事实都在 SQLite 里，
             索引可以随时从头重建。
           </p>
+
+          {/*
+            ---------------- 重建 ----------------
+
+            `rebuild_required` 后端一直在算，但这一屏原先**从不显示它**，
+            而且当时没有任何 HTTP 路由能真的重建。于是用户既不知道要重建、
+            也没法重建 —— 换了 embedding 模型之后维度不匹配，检索静默失效。
+
+            提示与按钮放在一起：分开会变成「告诉你有问题，自己找地方解决」。
+          */}
+          {data.rebuild_required && <p className="error-note" role="alert">
+            索引需要重建。换了 embedding 模型或维度变化后，旧向量与新模型算出来的
+            不在同一个空间里，检索结果会是错的。
+          </p>}
+
+          {projectId !== undefined && <div className="actions">
+            <button
+              type="button"
+              className="btn small"
+              disabled={disabled || busy !== '' || !data.slot_bound}
+              onClick={() => void run('rebuild', async () => {
+                const result = await rebuildProjectIndex(projectId);
+                await reload();
+                report(result.message, result.failed > 0);
+              })}
+            >{busy === 'rebuild' ? '重建中…' : '重建索引'}</button>
+            <span className="hint">
+              {data.slot_bound
+                ? '会为每条内容重算向量，条目多时需要等一会。事实源不受影响。'
+                : '需要先绑定 embedding 模型。'}
+            </span>
+          </div>}
         </div>
 
         {/*

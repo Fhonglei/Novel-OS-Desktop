@@ -17,7 +17,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MemorySection } from '@/features/settings/MemorySection';
 import {
-  bindEmbeddingModel, fetchMemoryStatus, testEmbeddingModel,
+  bindEmbeddingModel, fetchMemoryStatus, rebuildProjectIndex, testEmbeddingModel,
 } from '@/services/memoryClient';
 import type {
   EmbeddingModelView, EmbeddingTestResult, MemorySystemStatus,
@@ -27,12 +27,14 @@ vi.mock('@/services/memoryClient', () => ({
   fetchMemoryStatus: vi.fn(),
   bindEmbeddingModel: vi.fn(),
   testEmbeddingModel: vi.fn(),
+  rebuildProjectIndex: vi.fn(),
 }));
 
 const mocked = {
   fetchMemoryStatus: vi.mocked(fetchMemoryStatus),
   bindEmbeddingModel: vi.mocked(bindEmbeddingModel),
   testEmbeddingModel: vi.mocked(testEmbeddingModel),
+  rebuildProjectIndex: vi.mocked(rebuildProjectIndex),
 };
 
 function modelStub(overrides: Partial<EmbeddingModelView> = {}): EmbeddingModelView {
@@ -89,6 +91,7 @@ beforeEach(() => {
   mocked.fetchMemoryStatus.mockReset();
   mocked.bindEmbeddingModel.mockReset();
   mocked.testEmbeddingModel.mockReset();
+  mocked.rebuildProjectIndex.mockReset();
 });
 
 describe('MemorySection', () => {
@@ -341,5 +344,86 @@ describe('MemorySection', () => {
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('后端未启动');
     expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+});
+
+/**
+ * 重建索引。
+ *
+ * 这一组盯的是一个「说了却做不到」的状态：后端一直在算 `rebuild_required`，
+ * 但这一屏原先从不显示它，而且当时没有任何 HTTP 路由能真的重建。
+ * 用户既不知道要重建、也没法重建 —— 换了 embedding 模型之后检索静默失效。
+ */
+describe('MemorySection 重建索引', () => {
+  it('需要重建时显示告警而不是静默', async () => {
+    mocked.fetchMemoryStatus.mockResolvedValue(statusStub({ rebuild_required: true }));
+    render(<MemorySection projectId="p-1" />);
+
+    await screen.findByText('语义检索已启用');
+    const alerts = screen.getAllByRole('alert').map(node => node.textContent);
+    expect(alerts.some(text => text?.includes('索引需要重建'))).toBe(true);
+  });
+
+  it('点重建会带上项目 id 调后端，并把结果说给用户', async () => {
+    mocked.fetchMemoryStatus.mockResolvedValue(statusStub({ rebuild_required: true }));
+    mocked.rebuildProjectIndex.mockResolvedValue({
+      project_id: 'p-1', queued: 7, indexed: 7, failed: 0,
+      message: '重建完成，7 条已进索引，现在可以被检索到。',
+    });
+    render(<MemorySection projectId="p-1" />);
+
+    await screen.findByText('语义检索已启用');
+    fireEvent.click(screen.getByRole('button', { name: '重建索引' }));
+
+    await waitFor(() => {
+      expect(mocked.rebuildProjectIndex).toHaveBeenCalledWith('p-1');
+    });
+    expect(await screen.findByText(/7 条已进索引/)).toBeTruthy();
+  });
+
+  it('有失败条数时用告警样式，不报成纯成功', async () => {
+    mocked.fetchMemoryStatus.mockResolvedValue(statusStub());
+    mocked.rebuildProjectIndex.mockResolvedValue({
+      project_id: 'p-1', queued: 9, indexed: 7, failed: 2,
+      message: '重建完成，7 条成功、2 条失败。失败的会保留在队列里，下次提交章节时自动重试。',
+    });
+    render(<MemorySection projectId="p-1" />);
+
+    await screen.findByText('语义检索已启用');
+    fireEvent.click(screen.getByRole('button', { name: '重建索引' }));
+
+    const alert = await waitFor(() => {
+      const found = screen.getAllByRole('alert')
+        .find(node => node.textContent?.includes('2 条失败'));
+      expect(found).toBeTruthy();
+      return found;
+    });
+    expect(alert?.className).toContain('error-note');
+  });
+
+  it('未绑定时按钮置灰并说明先去绑定', async () => {
+    // 规格 3.2：不静默失败。按钮可点但什么都不做，比置灰更糟。
+    mocked.fetchMemoryStatus.mockResolvedValue(statusStub({
+      slot_bound: false,
+      embedding_model: null,
+      semantic_search_enabled: false,
+      degraded_reason: '还没有绑定 embedding 模型。',
+    }));
+    render(<MemorySection projectId="p-1" />);
+
+    await screen.findByText('语义检索未启用');
+    const button = screen.getByRole('button', { name: '重建索引' });
+    expect(button.hasAttribute('disabled')).toBe(true);
+    expect(screen.getByText('需要先绑定 embedding 模型。')).toBeTruthy();
+  });
+
+  it('没有项目时不显示重建按钮', async () => {
+    // 索引按项目分区，没有项目就没有可重建的对象。
+    // 这一屏其余内容照常可用，不整屏禁用。
+    mocked.fetchMemoryStatus.mockResolvedValue(statusStub());
+    render(<MemorySection />);
+
+    await screen.findByText('语义检索已启用');
+    expect(screen.queryByRole('button', { name: '重建索引' })).toBeNull();
   });
 });

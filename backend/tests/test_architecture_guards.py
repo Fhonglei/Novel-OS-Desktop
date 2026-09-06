@@ -127,15 +127,22 @@ def _scannable_files(
     return results
 
 
-def _sql_string_constants(path: Path) -> list[str]:
+def _string_constants(path: Path) -> list[str]:
     """提取文件里所有**非文档字符串**的字符串常量。
 
-    SQL 语句在 Python 里一定是字符串常量。用 ast 提取而非全文正则，
-    好处是自动排除注释与文档字符串——否则守卫会把「解释自己不违规」
-    的说明文字当成违规（早期版本就踩了这个坑）。
+    SQL 语句、写死的模型名在 Python 里都一定是字符串常量。用 ast 提取而非
+    全文正则，好处是自动排除注释与文档字符串——否则守卫会把「解释自己不违规」
+    的说明文字当成违规（早期版本就踩了这个坑，模型名那条守卫 2026-09-03
+    又踩了一次：`providers/base.py` 的 docstring 里记着「实测某个模型会在
+    litellm 本地被拒」，那是踩坑记录，不是硬编码）。
 
     做法：先收集所有模块、类、函数的文档字符串节点，
     再遍历全部字符串常量并排除它们。
+
+    f-string 的**字面量部分**也会被收进来：`ast.walk` 会走进 `JoinedStr`，
+    因此 `f"claude-sonnet-5-{suffix}"` 躲不过去。若把模型名拆进变量再在
+    运行时拼接，那已经是跨语句数据流问题，不能假装这个轻量守卫覆盖到了；
+    此处的职责是稳妥拦住直接硬编码，而不是靠误报注释来换取表面上的覆盖率。
     """
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
@@ -420,12 +427,21 @@ class TestAgentCapabilitySlotsAreReal:
         )
 
         class FakeResolution:
+            # 成本上限挂在解析结果上而不是模型上：它来自 `agents.max_cost`，
+            # 是「这个 Agent 单次能花多少」，同一个模型换个 Agent 上限就不同。
+            max_cost = None
+            # 总尝试次数同理，来自 `agents.max_retries`（规格 3.3）。
+            max_attempts = 3
+
             class resolved_model:  # noqa: N801 —— 只为凑 _create 读的字段
                 provider_type = type("T", (), {"value": "openai_compatible"})()
                 model_name = "fake-model"
                 model_config_id = "m1"
                 price_input_per_1m = None
                 price_output_per_1m = None
+                # 输出上限挂在**模型**上：它是用户填的
+                # `model_configs.max_output_tokens`，各 Agent 的偏好值要被它夹住。
+                max_output_tokens = None
 
         factory._resolver = type("R", (), {  # type: ignore[attr-defined]
             "resolve": lambda self, agent_id, job_id=None: FakeResolution(),
@@ -494,6 +510,187 @@ class TestAgentCapabilitySlotsAreReal:
             + "\n".join(f"  - {item}" for item in violations)
         )
 
+    def test_every_model_call_is_charged(self) -> None:
+        """调了 `_provider.complete()` 的模块必须也调 `self._charge()`（规格 3.3）。
+
+        ## 为什么必须结构化守住
+
+        成本闸门（`BaseAgent._over_budget`）拦的是**失败后的重试**，而失败路径
+        上 usage 拿不到——`_execute()` 抛异常时 `AgentExecutionResult` 根本没
+        构造出来。所以计费点只能落在「拿到 Provider 响应之后、解析之前」，
+        由每个 Agent 自己调一次。
+
+        靠人记住是不够的：新增 Agent 时漏掉不会有任何报错，只会让那个 Agent 的
+        `max_cost` 静默失效——而「静默失效的上限」比「没有上限」更糟，因为用户
+        以为自己设了防线。这正是本仓库反复出现的那类缺陷（参见
+        `test_async_bridge_calls_pass_the_executor` 的说明）。
+
+        只数模块级别的共现，不追函数内的控制流：`complete()` 与 `_charge()` 在
+        同一个 `_execute` 里是既有写法，跨函数拆分也仍然算对，而两者都不在
+        同一模块出现才是真漏。
+        """
+        violations: list[str] = []
+        for path in sorted((BACKEND_ROOT / "agents").glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=str(path))
+            calls_model = False
+            charges = False
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if not isinstance(func, ast.Attribute):
+                    continue
+                if func.attr == "complete" and ast.unparse(func).endswith(
+                    "_provider.complete"
+                ):
+                    calls_model = True
+                if func.attr == "_charge":
+                    charges = True
+            if calls_model and not charges:
+                violations.append(path.name)
+
+        assert not violations, (
+            "这些 Agent 调了模型却没记账，它们的 max_cost 是静默失效的。"
+            "在拿到 response 之后加一行 `self._charge(response.usage)`：\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+    def test_charge_guard_detects_a_missing_charge(self, tmp_path: Path) -> None:
+        """守卫本身要真能抓到——用一个故意漏掉 _charge 的模块验一次。"""
+        bad = tmp_path / "greedy_agent.py"
+        bad.write_text(
+            "class X:\n"
+            "    def _execute(self, prompt, retry_count):\n"
+            "        response = run_coroutine_sync(\n"
+            "            self._provider.complete(request), _bridge_executor\n"
+            "        )\n"
+            "        return response\n",
+            encoding="utf-8",
+        )
+        tree = ast.parse(bad.read_text(encoding="utf-8"))
+        calls_model = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and ast.unparse(node.func).endswith("_provider.complete")
+            for node in ast.walk(tree)
+        )
+        charges = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_charge"
+            for node in ast.walk(tree)
+        )
+        assert calls_model and not charges, (
+            "提取器没认出这种写法，那么上面那条断言对它也是失效的"
+        )
+
+    def test_max_cost_reaches_the_agent(self) -> None:
+        """两个 composition root 都要把用户配的那几项传下去。
+
+        查出来了却没传，等于 Agent 永远看不到它——这三个参数在
+        `BaseAgent.__init__` 里都有默认值，不传不会报错，只会静默变成
+        「不限成本 / 不夹输出长度 / 固定三次尝试」。也就是用户在界面上填的
+        数字毫无作用，而他以为自己配好了。
+        """
+        roots = [
+            BACKEND_ROOT / "workflows" / "agent_factory.py",
+            BACKEND_ROOT / "services" / "chat_agent_factory.py",
+        ]
+        # 判据用「传了单价」当锚点：单价是 Agent 构造点的标志性参数，
+        # 且它本身早就必传，不会因为新增字段而漂移。
+        required = ("max_cost", "model_max_output_tokens", "max_attempts")
+        violations: list[str] = []
+        for path in roots:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                names = {kw.arg for kw in node.keywords}
+                if "price_input_per_1m" not in names:
+                    continue
+                missing = [item for item in required if item not in names]
+                if missing:
+                    violations.append(f"{path.name}:{node.lineno} 缺 {'、'.join(missing)}")
+
+        assert not violations, (
+            "这些 Agent 构造点漏了用户配置项，对应的限制会静默失效：\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+    def test_no_agent_hardcodes_the_output_limit(self) -> None:
+        """请求里的 `max_output_tokens` 必须经 `self._output_tokens()` 夹一次。
+
+        ## 为什么
+
+        这个值原样进上游请求体的 `max_tokens`。各 Agent 自己那个数字是**需求**
+        （正文 8192、摘要 2048），而用户配的 `model_configs.max_output_tokens`
+        是**天花板**。写死等于无视天花板：绑一个上限 4096 的模型去写正文，
+        严格的服务商直接 400，宽松的静默截断。
+
+        400 那一支尤其难查——错误来自上游、文案是英文的、而用户的模型配置
+        「明明填对了」，于是先去怀疑服务商。规格 25.1.1 那条教训的同一形状。
+
+        ## 为什么必须结构化守住
+
+        新增 Agent 时照抄一个既有 Agent 是最自然的写法，而既有写法里那个数字
+        就摆在那里。漏掉不会有任何本地报错，只会在用户绑了小上限模型时才炸，
+        且炸在上游。
+        """
+        violations: list[str] = []
+        for path in sorted((BACKEND_ROOT / "agents").glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                for keyword in node.keywords:
+                    if keyword.arg != "max_output_tokens":
+                        continue
+                    # 允许的唯一形态：`self._output_tokens(<任意>)`。
+                    call = keyword.value
+                    ok = (
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "_output_tokens"
+                    )
+                    if not ok:
+                        violations.append(
+                            f"{path.name}:{keyword.value.lineno} "
+                            f"→ {ast.unparse(keyword.value)}"
+                        )
+
+        assert not violations, (
+            "这些请求写死了输出上限，会无视用户配的 max_output_tokens。"
+            "改成 `max_output_tokens=self._output_tokens(原来那个数)`：\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+    def test_output_limit_guard_detects_a_hardcoded_value(self, tmp_path: Path) -> None:
+        """守卫本身要真能抓到——用一个写死数字的模块验一次。"""
+        bad = tmp_path / "greedy_agent.py"
+        bad.write_text(
+            "class X:\n"
+            "    def _execute(self, prompt, retry_count):\n"
+            "        return self._provider.complete(\n"
+            "            CompletionRequest(max_output_tokens=8192)\n"
+            "        )\n",
+            encoding="utf-8",
+        )
+        tree = ast.parse(bad.read_text(encoding="utf-8"))
+        found = [
+            keyword
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            for keyword in node.keywords
+            if keyword.arg == "max_output_tokens"
+            and not (
+                isinstance(keyword.value, ast.Call)
+                and isinstance(keyword.value.func, ast.Attribute)
+                and keyword.value.func.attr == "_output_tokens"
+            )
+        ]
+        assert len(found) == 1, "提取器认不出写死的形态，上面那条断言对它也失效"
+
     def test_guard_detects_a_bogus_slot(self, tmp_path: Path) -> None:
         """守卫本身要真能抓到——一个永远通过的守卫比没有守卫更危险。"""
         bad = tmp_path / "bogus_agent.py"
@@ -542,7 +739,7 @@ class TestStateManagerIsSoleWriter:
 
         violations: list[str] = []
         for path, relative in _scannable_files(skip_tests=True, skip=allowed_files):
-            for sql in _sql_string_constants(path):
+            for sql in _string_constants(path):
                 normalized = " ".join(sql.lower().split())
                 for pattern in write_patterns:
                     if pattern in normalized:
@@ -570,7 +767,7 @@ class TestStateManagerIsSoleWriter:
 
         violations: list[str] = []
         for path, relative in _scannable_files(skip_tests=True, skip=allowed_files):
-            for sql in _sql_string_constants(path):
+            for sql in _string_constants(path):
                 normalized = " ".join(sql.lower().split())
                 if "insert into" in normalized and "'canon'" in normalized:
                     violations.append(f"{relative}：{normalized[:90]}")
@@ -596,7 +793,7 @@ class TestStateManagerIsSoleWriter:
 
         found_update = False
         found_insert = False
-        for sql in _sql_string_constants(bad_file):
+        for sql in _string_constants(bad_file):
             normalized = " ".join(sql.lower().split())
             if "set status = 'canon'" in normalized:
                 found_update = True
@@ -622,7 +819,7 @@ class TestStateManagerIsSoleWriter:
             encoding="utf-8",
         )
 
-        for sql in _sql_string_constants(innocent):
+        for sql in _string_constants(innocent):
             normalized = " ".join(sql.lower().split())
             assert "set status = 'canon'" not in normalized
             assert not ("insert into" in normalized and "'canon'" in normalized)
@@ -651,7 +848,7 @@ class TestStateManagerIsSoleWriter:
         for path, relative in _scannable_files(skip_tests=True):
             if not (relative.startswith("services/") or relative.startswith("api/")):
                 continue
-            for sql in _sql_string_constants(path):
+            for sql in _string_constants(path):
                 normalized = " ".join(sql.lower().split())
                 if not any(verb in normalized for verb in write_verbs):
                     continue
@@ -675,7 +872,7 @@ class TestStateManagerIsSoleWriter:
         )
 
         found = False
-        for sql in _sql_string_constants(bad_file):
+        for sql in _string_constants(bad_file):
             normalized = " ".join(sql.lower().split())
             if "update" in normalized and "bible_assets" in normalized:
                 found = True
@@ -696,7 +893,7 @@ class TestStateManagerIsSoleWriter:
         repo_file = BACKEND_ROOT / "database" / "repositories.py"
 
         violations: list[str] = []
-        for sql in _sql_string_constants(repo_file):
+        for sql in _string_constants(repo_file):
             normalized = " ".join(sql.lower().split())
             if "from bible_assets" not in normalized:
                 continue
@@ -725,7 +922,7 @@ class TestStateManagerIsSoleWriter:
         """
         violations: list[str] = []
         for path, relative in _scannable_files(skip_tests=True):
-            for sql in _sql_string_constants(path):
+            for sql in _string_constants(path):
                 normalized = " ".join(sql.lower().split())
                 if "chat_action_requests" not in normalized:
                     continue
@@ -748,7 +945,7 @@ class TestStateManagerIsSoleWriter:
             encoding="utf-8",
         )
         found = False
-        for sql in _sql_string_constants(probe):
+        for sql in _string_constants(probe):
             normalized = " ".join(sql.lower().split())
             if "chat_action_requests" in normalized and "replace" in normalized:
                 found = True
@@ -798,7 +995,7 @@ class TestJobsSoleWriter:
         for path, relative in _scannable_files(
             skip_tests=True, skip={"database/job_store.py"}
         ):
-            for sql in _sql_string_constants(path):
+            for sql in _string_constants(path):
                 normalized = " ".join(sql.lower().split())
                 if "jobs" in normalized and (
                     "insert into jobs" in normalized
@@ -815,7 +1012,7 @@ class TestJobsSoleWriter:
             encoding="utf-8",
         )
         found = False
-        for sql in _sql_string_constants(bad_file):
+        for sql in _string_constants(bad_file):
             normalized = " ".join(sql.lower().split())
             if "update jobs" in normalized:
                 found = True
@@ -893,23 +1090,100 @@ class TestNoHardcodedModels:
     SELF_PATH = "tests/test_architecture_guards.py"
 
     def test_no_real_model_names_in_production_code(self) -> None:
+        """生产代码的**字符串常量**里不得出现真实模型名。
+
+        ## 为什么扫字符串常量而不是全文
+
+        要违反原则 15，模型名必须成为一个值——进请求体的 `model` 字段、
+        进默认配置、进回退分支。那在 Python 里一定是字符串常量，所以
+        AST 扫得到（f-string 的字面量部分也算，见 `_string_constants`）。
+
+        而扫原始全文会把注释与 docstring 一起算进去，于是「记下某个模型
+        实测有什么坑」这件事变成违规。项目约定恰恰要求注释写「为什么」
+        并记录踩过的坑（CLAUDE.md），两条规则在全文扫描下直接对立。
+
+        2026-09-03 这条守卫就是这样红的：`providers/base.py` 的 docstring
+        里写着「实测某个模型会被 litellm 在本地拒掉」——那是最有价值的
+        那类注释，不是硬编码。改成扫常量之后，真正的硬编码照样拦得住，
+        `test_guard_catches_hardcoded_model_in_string` 反向钉住了这一点。
+
+        `tests/` 一并跳过，与本文件其余守卫一致：测试要构造违规输入才能
+        验证守卫本身，不排除的话守卫会把自己的证据当成违规。
+        """
         violations: list[str] = []
 
-        for path in BACKEND_ROOT.rglob("*.py"):
-            if "__pycache__" in path.parts or ".venv" in path.parts:
-                continue
-            relative = path.relative_to(BACKEND_ROOT).as_posix()
-            if relative == self.SELF_PATH:
-                continue
-
-            text = path.read_text(encoding="utf-8").lower()
-            for fragment in self.SUSPICIOUS_MODEL_FRAGMENTS:
-                if fragment in text:
-                    violations.append(f"{relative} 含 {fragment}")
+        for path, relative in _scannable_files(
+            skip_tests=True, skip={self.SELF_PATH}
+        ):
+            for constant in _string_constants(path):
+                lowered = constant.lower()
+                for fragment in self.SUSPICIOUS_MODEL_FRAGMENTS:
+                    if fragment in lowered:
+                        violations.append(f"{relative} 含 {fragment}")
 
         assert not violations, (
             "代码中不得出现任何真实模型名，模型一律由用户在 UI 中配置"
             "（规格最高原则 15、16）：\n" + "\n".join(f"  - {v}" for v in violations)
+        )
+
+    def test_guard_catches_hardcoded_model_in_string(self, tmp_path: Path) -> None:
+        """反向守卫：真把模型名写进字符串常量，必须被抓到。
+
+        上一条改成扫字符串常量之后，「它是不是把保护范围也一起缩小了」
+        这个问题必须由测试回答，而不是由 review 的印象回答。
+
+        三种直接硬编码位置都验：直接赋值、进 dict、含完整名称的 f-string。
+        第三种仍常被误以为能躲过 AST；`ast.walk` 会走进 `JoinedStr`，只要完整
+        模型片段在字面量部分就躲不过。把名字拆进变量再在运行时拼接属于跨语句
+        数据流，不把它写进这里的承诺，避免造出「守卫已经覆盖」的假象。
+        """
+        bad_file = tmp_path / "sneaky_defaults.py"
+        bad_file.write_text(
+            'PREFIX = "claude"\n'
+            'DEFAULT = "claude-opus-5"\n'
+            'TABLE = {"fallback": "gpt-4o"}\n'
+            'BUILT = f"claude-sonnet-5-{PREFIX}"\n',
+            encoding="utf-8",
+        )
+
+        found = [
+            fragment
+            for constant in _string_constants(bad_file)
+            for fragment in self.SUSPICIOUS_MODEL_FRAGMENTS
+            if fragment in constant.lower()
+        ]
+        assert "claude-opus" in found, "直接写死的模型名必须被抓到"
+        assert "gpt-4" in found, "藏在 dict 值里的模型名必须被抓到"
+        assert "claude-sonnet" in found, (
+            "含完整模型名称的 f-string 字面量必须被抓到——否则可以把写死值藏进插值式"
+        )
+
+    def test_guard_ignores_model_names_in_comments(self, tmp_path: Path) -> None:
+        """反向守卫：注释与 docstring 里提到模型名不算违规。
+
+        没有这一条，下次有人「顺手」把守卫改回全文扫描时不会有任何测试变红，
+        而代价是注释里再也不能记录实测踩坑——那类注释正是项目要求写的。
+        """
+        innocent = tmp_path / "documented.py"
+        innocent.write_text(
+            '"""解析采样参数能力。\n\n'
+            "实测 claude-opus-5 会被 litellm 在本地拒掉。\n"
+            '"""\n'
+            "# 那次踩的是 gpt-4o：能力表标了不支持 temperature。\n"
+            "def probe(model_id: str) -> bool:\n"
+            "    return bool(model_id)\n",
+            encoding="utf-8",
+        )
+
+        found = [
+            fragment
+            for constant in _string_constants(innocent)
+            for fragment in self.SUSPICIOUS_MODEL_FRAGMENTS
+            if fragment in constant.lower()
+        ]
+        assert found == [], (
+            f"注释与 docstring 里的模型名被当成了违规：{found}。"
+            "那会让「记录踩过的坑」与这条守卫直接对立。"
         )
 
     def test_no_hardcoded_api_keys(self) -> None:

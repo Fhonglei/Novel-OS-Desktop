@@ -28,12 +28,14 @@ const prepareCommit = vi.fn();
 const fetchPostcommitTasks = vi.fn();
 const commitChapter = vi.fn();
 const markConflictIntentional = vi.fn();
+const fetchUnappliedMemoryUpdates = vi.fn();
 
 vi.mock('@/services/phase9Client', () => ({
   prepareCommit: (...args: unknown[]) => prepareCommit(...args),
   fetchPostcommitTasks: (...args: unknown[]) => fetchPostcommitTasks(...args),
   commitChapter: (...args: unknown[]) => commitChapter(...args),
   markConflictIntentional: (...args: unknown[]) => markConflictIntentional(...args),
+  fetchUnappliedMemoryUpdates: (...args: unknown[]) => fetchUnappliedMemoryUpdates(...args),
   retryPostcommitTask: vi.fn(),
   runPostcommitTasks: vi.fn(),
 }));
@@ -43,7 +45,11 @@ beforeEach(() => {
   fetchPostcommitTasks.mockReset();
   commitChapter.mockReset();
   markConflictIntentional.mockReset();
+  fetchUnappliedMemoryUpdates.mockReset();
   fetchPostcommitTasks.mockResolvedValue({ items: [], pending_count: 0, message: null });
+  fetchUnappliedMemoryUpdates.mockResolvedValue({
+    items: [], total_updates: 0, message: '没有未应用的记忆更新。',
+  });
 });
 
 function proposalStub(
@@ -108,7 +114,11 @@ function response(overrides: Partial<PrepareCommitResponse> = {}): PrepareCommit
   };
 }
 
-function renderPanel(props: { onEditDraft?: () => void } = {}) {
+function renderPanel(props: {
+  onEditDraft?: () => void;
+  projectId?: string;
+  onOpenChapter?: (chapterId: string) => void;
+} = {}) {
   return render(<CanonConfirmPanel
     chapterId="chapter-1"
     disabled={false}
@@ -116,6 +126,8 @@ function renderPanel(props: { onEditDraft?: () => void } = {}) {
     onNotice={vi.fn()}
     onError={vi.fn()}
     onEditDraft={props.onEditDraft}
+    projectId={props.projectId}
+    onOpenChapter={props.onOpenChapter}
   />);
 }
 
@@ -410,5 +422,94 @@ describe('读取失败要说清数据有没有丢', () => {
     expect(alert.textContent).toContain('HTTP 503');
     expect(alert.textContent).toContain('Canon 没有被改动');
     expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+});
+
+/**
+ * 历史遗留的未应用记忆更新。
+ *
+ * 它要解决的是「看不见」：补丁的确认入口只有章提交这一份清单，且只列该章，
+ * 所以早先没勾的更新此后不再出现在任何界面上。这一节是它唯一的出口。
+ */
+describe('历史遗留的记忆更新', () => {
+  const BACKLOG = {
+    items: [{
+      entity_id: 'asset-1',
+      entity_label: '林烬',
+      earliest_chapter: 12,
+      updates: [
+        {
+          patch_id: 'p-1', chapter_id: 'chapter-12', chapter_number: 12,
+          field: '修为', old_value: '炼气三层', new_value: '炼气五层',
+          source: '本章事实提取', created_at: '2026-01-01T00:00:00Z',
+        },
+        {
+          patch_id: 'p-2', chapter_id: 'chapter-1', chapter_number: 40,
+          field: '所在位置', old_value: '青岚城', new_value: '黑风谷',
+          source: '本章事实提取', created_at: '2026-02-01T00:00:00Z',
+        },
+      ],
+    }],
+    total_updates: 2,
+    message: '有 2 笔记忆更新尚未应用，涉及 1 个实体。',
+  };
+
+  it('不用先读取当前章的清单就能看到积压', async () => {
+    // 分开加载正是重点：跨章积压不该因为当前章没读取而看不见。
+    fetchUnappliedMemoryUpdates.mockResolvedValue(BACKLOG);
+    renderPanel({ projectId: 'project-1' });
+
+    expect(await screen.findByText(/历史遗留的记忆更新（2 笔 · 1 个实体）/)).toBeTruthy();
+    expect(screen.getByText('林烬')).toBeTruthy();
+    expect(screen.getByText('最早第 12 章')).toBeTruthy();
+    expect(screen.getByText(/炼气三层 → 炼气五层/)).toBeTruthy();
+  });
+
+  it('不给项目 id 就整节不渲染', async () => {
+    renderPanel();
+    await waitFor(() => expect(fetchUnappliedMemoryUpdates).not.toHaveBeenCalled());
+    expect(screen.queryByText(/历史遗留的记忆更新/)).toBeNull();
+  });
+
+  it('没有积压时整节不渲染，不留一句「暂无」占位', async () => {
+    renderPanel({ projectId: 'project-1' });
+    await waitFor(() => expect(fetchUnappliedMemoryUpdates).toHaveBeenCalledWith('project-1'));
+    expect(screen.queryByText(/历史遗留的记忆更新/)).toBeNull();
+  });
+
+  it('跳转按钮只给别的章，当前章不给', async () => {
+    // chapter-1 是当前章：那一笔在下面的清单里就能勾，跳转按钮点了没反应。
+    fetchUnappliedMemoryUpdates.mockResolvedValue(BACKLOG);
+    const onOpenChapter = vi.fn();
+    renderPanel({ projectId: 'project-1', onOpenChapter });
+
+    await screen.findByText('林烬');
+    const buttons = screen.getAllByRole('button', { name: '去这一章' });
+    expect(buttons).toHaveLength(1);
+    await userEvent.setup().click(buttons[0] as HTMLButtonElement);
+    expect(onOpenChapter).toHaveBeenCalledWith('chapter-12');
+  });
+
+  it('不提供任何跨章批量应用的入口（最高原则 12、13）', async () => {
+    fetchUnappliedMemoryUpdates.mockResolvedValue(BACKLOG);
+    renderPanel({ projectId: 'project-1', onOpenChapter: vi.fn() });
+
+    await screen.findByText('林烬');
+    const labels = screen.getAllByRole('button').map(node => node.textContent ?? '');
+    expect(labels.some(text => /全部应用|批量应用|一键应用/.test(text))).toBe(false);
+    // 措辞也要说清写入路径仍然只有章提交那一条。
+    expect(screen.getByText(/回到对应章节的确认清单里勾选/)).toBeTruthy();
+  });
+
+  it('积压拉不到只在那一节里说，不挡住当前章的提交', async () => {
+    fetchUnappliedMemoryUpdates.mockRejectedValue(new Error('HTTP 503'));
+    prepareCommit.mockResolvedValue(response());
+    const user = userEvent.setup();
+    renderPanel({ projectId: 'project-1' });
+
+    expect(await screen.findByText(/没能读取历史未应用的记忆更新/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '读取确认清单' }));
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /林烬/ })).toBeTruthy());
+    expect(screen.getByRole('button', { name: /确认写入 Canon/ })).toBeTruthy();
   });
 });

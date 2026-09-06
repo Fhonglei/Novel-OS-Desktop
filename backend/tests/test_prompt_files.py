@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -93,6 +94,30 @@ _SECTION_PATTERN = re.compile(r"^## (.+)$", re.MULTILINE)
 #: 或更糟的「正例被当成反例跳过」，两者都不会让测试变红。
 _FENCE_PATTERN = re.compile(r"^```(json|json-bad)\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
+#: agent_id → 校验正例前需要补上的「调用方拥有」字段。
+#:
+#: 有些契约字段模型无从得知（正文的 SHA-256、本机时间），prompt 里明确写了
+#: 「由系统填写，你给的值会被忽略」，生产代码在校验**之前**注入它们。
+#: 于是那份正例单独拿出来并不是一个完整的契约实例——它就该不是。
+#:
+#: 补什么由生产代码的常量说话（`CALLER_OWNED_FIELDS`），不在这里抄字段名：
+#: 抄的那份在生产改动后会静默过期，表现为「prompt 与契约已经对不上，
+#: 而这条测试照旧全绿」。值只需合法，不需要真实——这里验的是形状。
+_CALLER_OWNED_STUBS: dict[str, dict[str, Any]] = {
+    "reviser": {
+        "base_draft_hash": "0" * 64,
+        "created_at": "2026-01-01T00:00:00Z",
+    },
+}
+
+
+def _fill_caller_owned(agent_id: str, payload: Any) -> Any:
+    """把生产代码会注入的字段补上，其余原样返回。"""
+    stub = _CALLER_OWNED_STUBS.get(agent_id)
+    if stub is None or not isinstance(payload, dict):
+        return payload
+    return {**stub, **payload}
+
 
 def _version_files(agent_dir: Path) -> list[Path]:
     return sorted(agent_dir.glob("v*.md"))
@@ -129,8 +154,10 @@ class TestPromptDirectoryLayout:
         登记表有而磁盘没有 = 引用了不存在的片段，加载期才炸。
 
         注意这条**不检查**「片段是否被某个 prompt 引用」。登记表是
-        「可用片段」的清单，`style_reminder` 当前没人引用是正常的
-        （规格 28.1 明列了三个文件，写手类 Agent 落地后会用）。
+        「可用片段」的清单，允许存在暂时无人引用的片段（规格 28.1 明列了
+        三个文件）。「谁必须引用哪个片段」由 test_prose_craft_wiring.py
+        单独钉——`style_reminder` 曾长期无人引用，那份测试防的就是它退回
+        那个状态。
         """
         on_disk = {path.name for path in SHARED_DIR.glob("*.md")}
         registered = set(SHARED_FRAGMENTS.values())
@@ -244,12 +271,30 @@ class TestPromptExamples:
             "新增 Agent 后必须在 OUTPUT_CONTRACTS 里添加对应的输出契约。"
         )
 
+    def test_caller_owned_stubs_match_production(self) -> None:
+        """补的字段必须与生产代码实际注入的字段完全一致。
+
+        少补一个：正例过不了校验，测试变红——这种失效看得见。
+        多补一个：正例里少写的那个字段被测试悄悄补上，于是「模型必须提供
+        某字段」这条约束再也没人验证，而测试全绿——这种失效看不见，
+        所以要正面钉住。
+        """
+        from agents.draft_revisor import CALLER_OWNED_FIELDS
+
+        assert set(_CALLER_OWNED_STUBS["reviser"]) == set(CALLER_OWNED_FIELDS), (
+            "reviser 的调用方字段清单与 draft_revisor.CALLER_OWNED_FIELDS 不一致。"
+            "生产代码改了注入哪些字段时，这里要跟着改。"
+        )
+
     @pytest.mark.parametrize("agent_id", sorted(OUTPUT_CONTRACTS))
     def test_positive_examples_validate(self, agent_id: str) -> None:
         """标为 `json` 的块必须通过该 Agent 的输出契约。
 
         一份解析期就被拒的「正例」比反例有害：反例标了「这是错的」，
         正例标了「照这样做」。
+
+        校验前先补上生产代码会注入的调用方字段（见 `_CALLER_OWNED_STUBS`）：
+        prompt 让模型别给这些值，正例也就不该有。
         """
         contract = OUTPUT_CONTRACTS[agent_id]
         checked = 0
@@ -259,7 +304,7 @@ class TestPromptExamples:
             for info, block in _FENCE_PATTERN.findall(text):
                 if info != "json":
                     continue
-                payload = json.loads(block)
+                payload = _fill_caller_owned(agent_id, json.loads(block))
                 contract.model_validate(payload)
                 checked += 1
 

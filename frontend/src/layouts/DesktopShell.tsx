@@ -124,8 +124,11 @@ export function DesktopShell(props: DesktopShellProps) {
    * useState，于是关掉行号切一次章节又回来了，设置页也改不到它。
    */
   const editorDisplay = useEditorDisplay();
+  const currentProject = novelTree.projects.find(item => item.project_id === props.projectId);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [bibleSection, setBibleSection] = useState('characters');
+  /** 打开设定库时要定位到哪一条（`view_character` 卡的 target_id）。 */
+  const [bibleAssetId, setBibleAssetId] = useState<string | null>(null);
   const [selection, setSelection] = useState<ManuscriptSelection | null>(null);
   const [dockSeed, setDockSeed] = useState<{ content: string; tags: string[] } | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
@@ -304,8 +307,25 @@ export function DesktopShell(props: DesktopShellProps) {
                 >›</button>
               </div>
             : <>
-                <div className="tree-head" style={{ padding: 'var(--s1) var(--s2) 0' }}>
-                  <span style={{ flex: 1 }} />
+                {/*
+                  栏头做成项目摘要，而不是一行空的折叠钮。
+
+                  原先折叠钮独占一整行 `tree-head`，下面 LeftRail 再写一次
+                  「项目管理」——两行栏头、零项目信息。参考工作台左栏是
+                  「项目名 + 体量」，坐标一眼能看见；项目名已经在顶栏选择器里，
+                  这里再写一遍是给「这棵树属于谁」当锚，不是再做一个选择器。
+                */}
+                <div className="pane-chrome">
+                  <div className="pane-chrome-copy">
+                    <span className="pane-kicker">项目</span>
+                    <span className="pane-title">
+                      {currentProject?.title
+                        ?? (props.projectId ? '当前项目' : '未选择项目')}
+                    </span>
+                    {currentProject !== undefined && <span className="pane-meta">
+                      {currentProject.volume_count} 卷 · {currentProject.chapter_count} 章
+                    </span>}
+                  </div>
                   <button
                     type="button"
                     className="btn-icon"
@@ -426,11 +446,14 @@ export function DesktopShell(props: DesktopShellProps) {
                 >⋮</button>
               </div>
             : <div className="side-pane-body">
-                <div className="dock-head" style={{ paddingBottom: 0 }}>
+                <div className="dock-head">
                   {/*
                     坞标签用设计稿的 `.dock-tabs`：激活态是顶部圆角的紫底
                     加一条下边线（类名 `on`），不是本项目原来的 `is-active`。
                     `mk` 是设计稿样式的作用域标记，见 styles/mockup.css。
+
+                    默认落点必须是「助手」。另外四态（审阅 / 编辑部 / 上下文 /
+                    日志）是切过去才看的工具，不能把助手换成 Agent 网格。
                   */}
                   <MkScope><div className="dock-tabs" role="group" aria-label="坞模式">
                     <button
@@ -490,6 +513,17 @@ export function DesktopShell(props: DesktopShellProps) {
                   onPendingCountChange={setPendingCount}
                   onOpenSettings={() => openOverlay('settings')}
                   onOpenContext={() => openOverlay('context')}
+                  onOpenWizard={chapterId => {
+                    // 先切章再开向导：向导用挂载时的 chapterId 去拉未完成任务
+                    // （ChapterWizard 的那段 effect），顺序反了它会先按旧章拉一次。
+                    props.onChapterIdChange(chapterId);
+                    openOverlay('wizard');
+                  }}
+                  onOpenCharacters={assetId => {
+                    setBibleSection('characters');
+                    setBibleAssetId(assetId);
+                    openOverlay('bible');
+                  }}
                 />}
 
                 {dockMode === 'inspector' && <ReviewDock
@@ -545,6 +579,7 @@ export function DesktopShell(props: DesktopShellProps) {
         onClose={() => openOverlay(null)}
         projectId={props.projectId}
         bibleSection={bibleSection}
+        bibleAssetId={bibleAssetId}
         operation={operation}
         readiness={props.readiness}
         cloudTransmission={props.cloudTransmission}

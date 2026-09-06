@@ -20,10 +20,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BibleOverlay } from '@/features/browser/BibleOverlay';
 import { BIBLE_SECTIONS } from '@/features/browser/bibleSections';
-import { fetchAssetHistory, fetchAssets, fetchBibleSummary, fetchOutline } from '@/services/inspectorClient';
+import { fetchAsset, fetchAssetHistory, fetchAssets, fetchBibleSummary, fetchOutline } from '@/services/inspectorClient';
 import type { AssetTypeSummary, AssetView } from '@/types/inspector';
 
 vi.mock('@/services/inspectorClient', () => ({
+  fetchAsset: vi.fn(),
   fetchAssets: vi.fn(),
   fetchBibleSummary: vi.fn(),
   fetchAssetHistory: vi.fn(),
@@ -31,12 +32,14 @@ vi.mock('@/services/inspectorClient', () => ({
   updateAssetPayload: vi.fn(),
 }));
 
+const mockedAsset = vi.mocked(fetchAsset);
 const mockedAssets = vi.mocked(fetchAssets);
 const mockedSummary = vi.mocked(fetchBibleSummary);
 const mockedHistory = vi.mocked(fetchAssetHistory);
 const mockedOutline = vi.mocked(fetchOutline);
 
 beforeEach(() => {
+  mockedAsset.mockReset();
   mockedAssets.mockReset();
   mockedSummary.mockReset();
   mockedHistory.mockReset();
@@ -348,5 +351,37 @@ describe('出处按需拉取', () => {
     await waitFor(() => expect(mockedHistory).toHaveBeenCalledWith('character', 'a-苏尘'));
     // reason 是后端强制字段，这里是它唯一的出口。
     expect(await screen.findByText(/修为由炼气三层改为炼气五层/)).toBeTruthy();
+  });
+});
+
+describe('按 asset_id 预选中', () => {
+  it('带 initialAssetId 时右栏直接显示那一条', async () => {
+    /*
+      对话里「查看角色」卡的落点。按 id 单取而不是在列表里找：
+      中栏是分页拉的，目标未必在已加载的那一页。
+    */
+    mockedAsset.mockResolvedValue(assetStub({ name: '苏尘', asset_id: 'char-1' }));
+    render(<BibleOverlay projectId="proj-1" initialSectionId="characters" initialAssetId="char-1" />);
+    await waitFor(() => expect(mockedAsset).toHaveBeenCalledWith('character', 'char-1'));
+    expect(await screen.findByRole('heading', { name: /苏尘/ })).toBeTruthy();
+  });
+
+  it('目标设定已被删时不报错，分类照常可用', async () => {
+    /*
+      那条设定可能已经删了，而覆盖层本身是好的。弹一条错误只会让用户
+      以为设定库坏了。
+    */
+    mockedAsset.mockRejectedValue(new Error('设定不存在'));
+    mockedAssets.mockResolvedValue([assetStub({ name: '别人' })]);
+    render(<BibleOverlay projectId="proj-1" initialSectionId="characters" initialAssetId="gone" />);
+    await waitFor(() => expect(mockedAsset).toHaveBeenCalled());
+    expect(await screen.findByRole('button', { name: /别人/ })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('不传 initialAssetId 时不发单条请求', async () => {
+    renderOverlay();
+    await waitFor(() => expect(mockedAssets).toHaveBeenCalled());
+    expect(mockedAsset).not.toHaveBeenCalled();
   });
 });

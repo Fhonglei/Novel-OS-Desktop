@@ -32,7 +32,7 @@
  */
 
 import {
-  Annotation, Compartment, EditorState, StateEffect, StateField,
+  Annotation, Compartment, EditorState, StateEffect, StateField, Transaction,
 } from '@codemirror/state';
 import { history, historyKeymap, redo, standardKeymap, undo } from '@codemirror/commands';
 import {
@@ -337,8 +337,28 @@ export function ProseSurface({
     if (current === value) return;
     view.dispatch({
       changes: { from: 0, to: current.length, insert: value },
-      // 标成外部载入：不回报给外层，因而不会被当成一次用户编辑。
-      annotations: externalLoad.of(true),
+      annotations: [
+        // 标成外部载入：不回报给外层，因而不会被当成一次用户编辑。
+        externalLoad.of(true),
+        /*
+          这一步绝不能进撤销栈。
+
+          进了会丢整章正文，实测链路：挂载时文档是空的（外层 `useState('')`，
+          正文要等异步请求回来），于是「填入正文」成了撤销栈里的一步。用户打
+          几个字再连按 Ctrl+Z，越过那一步就回到空文档——而撤销出来的空内容会
+          被 updateListener 当成用户编辑上报，1.2 秒后自动保存把空串写进
+          `draft_content`。之后每次打开都读到空草稿，正文再也显示不出来。
+
+          `addToHistory.of(false)` 让 CM6 的 history 字段跳过这次事务
+          （`@codemirror/commands` 只认这个注解与 `isolateHistory`，不认我们
+          自定义的 `externalLoad`）。于是撤销栈的底就是「这一章载入完成时的
+          正文」，Ctrl+Z 最多退回到那里，退不到空文档。
+
+          比清空整个 history 更可取：清空要重建 state 或换 compartment，会顺带
+          丢掉选区与滚动位置；而这里只需要让这一步不可撤销。
+        */
+        Transaction.addToHistory.of(false),
+      ],
     });
   }, [documentKey, value]);
 

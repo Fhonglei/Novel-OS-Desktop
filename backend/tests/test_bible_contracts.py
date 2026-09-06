@@ -28,6 +28,7 @@ from schemas.bible import (
     AssetPayloadError,
     AssetStatus,
     AssetType,
+    describe_payload_fields,
     payload_model_for,
     validate_payload,
 )
@@ -111,6 +112,107 @@ class TestRegistryConsistency:
         match = re.search(r"CHECK \(lifecycle IN \((.*?)\)\)", sql, re.DOTALL)
         assert match is not None
         assert set(re.findall(r"'([a-z_]+)'", match.group(1))) == {"rejected", "deleted"}
+
+
+# ============================================================================
+# payload 字段清单（喂给设定整理 Agent 的那一份）
+# ============================================================================
+
+
+class TestPayloadFieldDescription:
+    """`describe_payload_fields()` 是 prompt 与 payload 契约之间的唯一桥。
+
+    这组测试守的是同一件事：**prompt 里说的字段名必须落库时认。**
+    两边不一致的表现与本函数要修的缺陷完全相同——模型照着 prompt 填，
+    落库时 `extra="forbid"` 拒收，而错误信息只说「不认识这个字段」，
+    看不出是 prompt 骗了模型。所以不能靠人核对。
+    """
+
+    @pytest.fixture(scope="class")
+    def described(self) -> str:
+        return describe_payload_fields()
+
+    @pytest.mark.parametrize("asset_type", sorted(AssetType, key=lambda t: t.value))
+    def test_every_type_appears(self, described: str, asset_type: AssetType) -> None:
+        """17 类都要在清单里，缺一类那类就退回「凭空造字段名」。"""
+        assert f"### {asset_type.value} — {ASSET_TYPE_LABELS[asset_type]}" in described
+
+    @pytest.mark.parametrize("asset_type", sorted(AssetType, key=lambda t: t.value))
+    def test_every_field_name_appears(
+        self, described: str, asset_type: AssetType
+    ) -> None:
+        """每个真实字段名都要出现，漏掉的那个模型就不会填。"""
+        section = self._section(described, asset_type)
+        for name in PAYLOAD_MODELS[asset_type].model_fields:
+            if name in {"custom_fields", "notes"}:
+                continue  # 公共字段在 prompt 里单独说一次
+            assert name in section, (
+                f"{asset_type.value} 的字段 {name} 没进清单，"
+                "模型不会知道它存在"
+            )
+
+    @pytest.mark.parametrize("asset_type", sorted(AssetType, key=lambda t: t.value))
+    def test_required_fields_marked_required(
+        self, described: str, asset_type: AssetType
+    ) -> None:
+        """必填字段必须落在「必填」那一行。
+
+        标错的后果实测过：模型把主体描述写进自造的键、必填的
+        `description` 空着，于是同一条同时报「不认识这个字段」和
+        「缺少必填字段」两类错。
+        """
+        model = PAYLOAD_MODELS[asset_type]
+        required = {
+            name
+            for name, field in model.model_fields.items()
+            if field.is_required()
+        }
+        line = self._line(described, asset_type, "必填")
+        for name in required:
+            assert name in line, f"{asset_type.value} 的必填字段 {name} 没标成必填"
+        if not required:
+            assert line.strip() == "- 必填：无"
+
+    def test_enum_values_are_listed(self, described: str) -> None:
+        """枚举取值要全列出来，否则模型会往里写中文。
+
+        实测：`scope` 只收 global/volume/character/plot 四个英文值，
+        模型写进了「全书永久有效」，报错是「取值不在允许范围内」，
+        而用户完全看不出该填什么。
+        """
+        redline = self._section(described, AssetType.REDLINE)
+        assert "只能取 global|volume|character|plot" in redline
+
+    def test_public_fields_are_not_repeated(self, described: str) -> None:
+        """`custom_fields` 与 `notes` 不进每类的清单。
+
+        17 类各重复一遍是纯粹的 token 浪费，prompt 里已经统一说了一次。
+        """
+        # 逐项拆开比对，不用子串：`notes（` 会撞上 `usage_notes（`
+        # 与 `travel_notes（`，那两个是地点与术语的真实字段，不该被误判。
+        entries = {
+            entry.split("（", 1)[0]
+            for line in described.splitlines()
+            if line.startswith("- 必填：") or line.startswith("- 可选：")
+            for entry in line.split("：", 1)[1].split("、")
+        }
+        assert "custom_fields" not in entries
+        assert "notes" not in entries
+
+    @staticmethod
+    def _section(described: str, asset_type: AssetType) -> str:
+        blocks = described.split("### ")
+        for block in blocks:
+            if block.startswith(f"{asset_type.value} "):
+                return block
+        raise AssertionError(f"清单里没有 {asset_type.value} 这一段")
+
+    @classmethod
+    def _line(cls, described: str, asset_type: AssetType, prefix: str) -> str:
+        for line in cls._section(described, asset_type).splitlines():
+            if line.startswith(f"- {prefix}："):
+                return line
+        raise AssertionError(f"{asset_type.value} 缺「{prefix}」那一行")
 
 
 # ============================================================================

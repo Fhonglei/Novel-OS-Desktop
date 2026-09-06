@@ -44,22 +44,27 @@ def test_setting_structurer_uses_provider_structured_json():
 
 
 @pytest.mark.parametrize(
-    ("behavior", "status", "error_type"),
+    ("behavior", "status", "error_type", "attempts"),
     [
-        (FakeBehavior.TIMEOUT, AgentRunStatus.MODEL_ERROR, "provider_timeout"),
-        (FakeBehavior.RATE_LIMITED, AgentRunStatus.MODEL_ERROR, "provider_rate_limited"),
-        (FakeBehavior.INVALID_JSON, AgentRunStatus.SCHEMA_ERROR, "output_format_error"),
-        (FakeBehavior.EMPTY, AgentRunStatus.MODEL_ERROR, "provider_empty_response"),
+        # 超时与限流由 `RetryingProvider` 负责（规格 17.5），本层不再叠一遍：
+        # 两层相乘会让一个持续超时变成 9 次上游调用。所以只调一次就返回。
+        (FakeBehavior.TIMEOUT, AgentRunStatus.MODEL_ERROR, "provider_timeout", 1),
+        (FakeBehavior.RATE_LIMITED, AgentRunStatus.MODEL_ERROR, "provider_rate_limited", 1),
+        # 这两类换个 prompt 有可能改变结果，本层照旧重试满。
+        (FakeBehavior.INVALID_JSON, AgentRunStatus.SCHEMA_ERROR, "output_format_error", 3),
+        (FakeBehavior.EMPTY, AgentRunStatus.MODEL_ERROR, "provider_empty_response", 3),
     ],
 )
-def test_provider_failures_retry_three_times_without_output(behavior, status, error_type):
+def test_provider_failures_return_envelope_without_output(
+    behavior, status, error_type, attempts
+):
     provider = FakeProvider(FakeProviderConfig(behavior=behavior))
     envelope = IntentDispatcherAgent(provider, model_id="fake/unit").run("测试")
     assert envelope.status is status
     assert envelope.error_type == error_type
-    assert envelope.retry_count == 2
+    assert envelope.retry_count == attempts - 1
     assert envelope.output is None
-    assert len(provider.calls) == 3
+    assert len(provider.calls) == attempts
 
 
 @pytest.fixture

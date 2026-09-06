@@ -61,15 +61,33 @@ export function ConfigCheck({
   readiness, readinessLoading, readinessError, providers, models, bindings,
 }: ConfigCheckProps) {
   const state = resolveReadiness(readiness, readinessLoading, readinessError);
+  const bindingIssues = readiness?.binding_issues ?? [];
   const rows: CheckRow[] = [];
 
   // 1. Provider 与凭据。
-  const withKey = providers.filter(provider => provider.has_api_key);
+  //
+  // 「缺 Key」只对**需要** Key 的 Provider 成立。本机无鉴权端点（Ollama /
+  // llama.cpp / LM Studio 之类）压根不要凭据，把它算成待办会让这份清单永远
+  // 清不空 —— 而清不空的清单等于没有清单，用户会连真的问题一起忽略。
+  //
+  // 判据读后端下发的 requires_api_key，不在这里照 base_url 再判一遍。
+  const needsKey = providers.filter(provider => provider.requires_api_key);
+  const missingKey = needsKey.filter(provider => !provider.has_api_key);
+  const ready = providers.filter(
+    provider => provider.has_api_key || !provider.requires_api_key,
+  );
   rows.push(providers.length === 0
     ? { kind: 'block', label: 'Provider', value: '还没有添加任何 Provider' }
-    : withKey.length === 0
+    : ready.length === 0
       ? { kind: 'block', label: 'Provider', value: `${providers.length} 个 Provider，但都没有配置 API Key` }
-      : { kind: 'pass', label: 'Provider', value: `${providers.length} 个，其中 ${withKey.length} 个已配置 Key` });
+      : missingKey.length > 0
+        ? {
+          kind: 'advice',
+          label: 'Provider',
+          value: `${providers.length} 个，${ready.length} 个可用；`
+            + `${missingKey.length} 个还缺 API Key（${missingKey.map(p => p.display_name).join('、')}）`,
+        }
+        : { kind: 'pass', label: 'Provider', value: `${providers.length} 个，均已就绪` });
 
   // 2. 模型配置。手填的 wire ID 单独点出来——本轮故障就出在这里。
   const enabledModels = models.filter(model => model.enabled);
@@ -161,10 +179,13 @@ export function ConfigCheck({
     </ul>
 
     {readiness && (readiness.blocked_features.length > 0 || readiness.degraded_features.length > 0
-      || readiness.provider_issues.length > 0) && <div className="section-body">
+      || readiness.provider_issues.length > 0 || bindingIssues.length > 0) && <div className="section-body">
       {readiness.blocked_features.map(item => <p className="error-note" key={item}>被阻断的功能：{item}</p>)}
       {readiness.degraded_features.map(item => <p className="warning" key={item}>降级运行：{item}</p>)}
       {readiness.provider_issues.map(item => <p className="warning" key={item}>Provider 问题：{item}</p>)}
+      {/* 绑定问题用 error-note 而不是 warning：它表示「界面显示已配置，
+          但实际不会生效」，比「还没配」更需要用户立刻处理。 */}
+      {bindingIssues.map(item => <p className="error-note" key={item}>绑定问题：{item}</p>)}
     </div>}
   </div>;
 }

@@ -1,6 +1,8 @@
 import { callSidecar } from '@/services/sidecarClient';
 import type {
   AgentBindingRequest,
+  AgentLimitsRequest,
+  AgentLimitsView,
   AgentModelStatus,
   CapabilityBinding,
   CapabilityBindingRequest,
@@ -156,6 +158,16 @@ export function bindAgent(
   return callSidecar<{ agent_id: string; bound: boolean; message: string }>(
     `/api/agents/${encodeURIComponent(agentId)}/binding`,
     { method: 'PUT', body: JSON.stringify(payload) },
+  );
+}
+
+export function updateAgentLimits(
+  agentId: string,
+  payload: AgentLimitsRequest,
+): Promise<AgentLimitsView> {
+  return callSidecar<AgentLimitsView>(
+    `/api/agents/${encodeURIComponent(agentId)}/limits`,
+    { method: 'PATCH', body: JSON.stringify(payload) },
   );
 }
 

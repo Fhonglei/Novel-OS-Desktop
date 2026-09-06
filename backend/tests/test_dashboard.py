@@ -242,3 +242,200 @@ def test_suggested_entry_points_at_chapter_in_progress(client: TestClient) -> No
     assert body["suggested_project_id"] == project_id
     assert body["suggested_chapter_id"] == chapter_id
     assert "血月之夜" in body["suggested_chapter_label"]
+
+
+def _failed_job(client: TestClient, project_id: str, chapter_id: str, detail: str) -> None:
+    """造一条失败任务。走 JobStore 而不是 HTTP：真实的失败发生在工作流执行中途。"""
+    from database.job_store import JobStore
+    from schemas.jobs import JobStatus, JobType
+
+    store = JobStore(client.app.state.db)
+    job = store.create(
+        project_id=project_id,
+        chapter_id=chapter_id,
+        job_type=JobType.CHAPTER_CONTINUE,
+        progress_note="任务已开始执行",
+    )
+    store.transition(job["job_id"], JobStatus.RUNNING)
+    store.finish(
+        job["job_id"],
+        status=JobStatus.FAILED,
+        error_type="workflow_exception",
+        error_detail=detail,
+    )
+
+
+def test_failed_job_shows_error_detail_not_stale_progress_note(client: TestClient) -> None:
+    """失败任务的待办文案要给失败原因，不能是启动时那句过期的进度提示。
+
+    终态迁移只写 error_detail；progress_note 被 `COALESCE(?, progress_note)`
+    原样保留，通常还停在 `start_operation` 写的「任务已开始执行」。取值顺序反了
+    就会得到一行自相矛盾的字：「续写 · 已失败 · 任务已开始执行」——而真正的
+    原因明明已经在库里。真实数据里这条踩了 7 次。
+    """
+    project_id = client.post("/api/projects", json={"title": "九天剑主"}).json()["project_id"]
+    chapter_id = _make_chapter(client, project_id)
+    _failed_job(
+        client, project_id, chapter_id,
+        "工作流异常：TruthEvent 的 chapter_id 必须与当前草稿章节一致。",
+    )
+
+    body = client.get("/api/dashboard").json()
+    job_tasks = [task for task in body["tasks"] if task["kind"] == "job"]
+    assert len(job_tasks) == 1
+    label = job_tasks[0]["label"]
+    assert "已失败" in label
+    assert "TruthEvent" in label
+    assert "任务已开始执行" not in label
+    assert job_tasks[0]["needs_user"] is True
+
+
+def test_long_error_detail_is_marked_as_truncated(client: TestClient) -> None:
+    """超长失败原因截断后要留省略号，别让半句话看着像完整信息。"""
+    project_id = client.post("/api/projects", json={"title": "九天剑主"}).json()["project_id"]
+    chapter_id = _make_chapter(client, project_id)
+    _failed_job(client, project_id, chapter_id, "工作流异常：" + "很长的原因" * 30)
+
+    body = client.get("/api/dashboard").json()
+    label = [task for task in body["tasks"] if task["kind"] == "job"][0]["label"]
+    assert label.endswith("…")
+
+
+def test_short_error_detail_keeps_no_ellipsis(client: TestClient) -> None:
+    """没被截断就不该加省略号——那会让人以为还有没显示出来的内容。"""
+    project_id = client.post("/api/projects", json={"title": "九天剑主"}).json()["project_id"]
+    chapter_id = _make_chapter(client, project_id)
+    _failed_job(client, project_id, chapter_id, "上游返回 503")
+
+    body = client.get("/api/dashboard").json()
+    label = [task for task in body["tasks"] if task["kind"] == "job"][0]["label"]
+    assert label.endswith("上游返回 503")
+
+
+def test_needs_user_tasks_are_newest_first(client: TestClient) -> None:
+    """同组内按时间倒序：旧失败不能压在新失败前面。
+
+    原先两趟 sort 叠出来的是「由旧到新」，与上游 SQL 的 `ORDER BY updated_at DESC`
+    正好相反。真实库里 7 条失败任务全来自同一天，最早那条排在最前——而用户想
+    先看到的是最近发生的那次。
+    """
+    project_id = client.post("/api/projects", json={"title": "九天剑主"}).json()["project_id"]
+    chapter_id = _make_chapter(client, project_id)
+    for index in range(3):
+        _failed_job(client, project_id, chapter_id, f"第 {index} 次失败")
+
+    body = client.get("/api/dashboard").json()
+    job_tasks = [task for task in body["tasks"] if task["kind"] == "job"]
+    assert len(job_tasks) == 3
+    stamps = [task["updated_at"] for task in job_tasks]
+    assert stamps == sorted(stamps, reverse=True)
+    # 最后失败的那次排最前。
+    assert "第 2 次失败" in job_tasks[0]["label"]
+
+
+def test_awaiting_confirm_outranks_newer_failed_jobs(client: TestClient) -> None:
+    """等确认提交的章节要压过更晚发生的失败任务。
+
+    正文已经写完审完、只差点一下确认，卡在这里最容易被忘掉；失败任务重跑一次
+    就行。只按时间排的话，一串新失败会把它顶到列表底下，甚至被 MAX_TASKS 截掉。
+    """
+    project_id = client.post("/api/projects", json={"title": "九天剑主"}).json()["project_id"]
+    chapter_id = _make_chapter(client, project_id)
+    client.put(f"/api/chapters/{chapter_id}", json={"status": "awaiting_confirm"})
+
+    # 章节之后再造失败任务，保证它们的 updated_at 更晚。
+    for _ in range(2):
+        _failed_job(client, project_id, chapter_id, "上游返回 503")
+
+    body = client.get("/api/dashboard").json()
+    assert body["tasks"][0]["kind"] == "chapter"
+    assert "等你确认提交" in body["tasks"][0]["label"]
+
+
+def test_running_job_still_shows_progress_note(client: TestClient) -> None:
+    """非失败态仍以进度提示为主：那时 error_detail 可能是上一轮重试的残留。"""
+    from database.job_store import JobStore
+    from schemas.jobs import JobStatus, JobType
+
+    project_id = client.post("/api/projects", json={"title": "九天剑主"}).json()["project_id"]
+    chapter_id = _make_chapter(client, project_id)
+
+    store = JobStore(client.app.state.db)
+    job = store.create(
+        project_id=project_id,
+        chapter_id=chapter_id,
+        job_type=JobType.CHAPTER_CONTINUE,
+    )
+    store.transition(job["job_id"], JobStatus.RUNNING, progress_note="正在生成正文")
+
+    body = client.get("/api/dashboard").json()
+    job_tasks = [task for task in body["tasks"] if task["kind"] == "job"]
+    assert len(job_tasks) == 1
+    assert "正在生成正文" in job_tasks[0]["label"]
+    assert job_tasks[0]["needs_user"] is False
+
+
+def test_failed_job_without_any_detail_shows_type_and_status_only(client: TestClient) -> None:
+    """
+    error_detail 和 progress_note 都为空时，至少要显示类型与状态，不能整行空白。
+
+    虽然正常流程不太会出现这种情况（finish 总是传 error_detail，创建总是有
+    progress_note 或自动填 NULL），但 DB 层面没有 NOT NULL 约束，所以兜底要在。
+    """
+    from database.job_store import JobStore
+    from schemas.jobs import JobStatus, JobType
+
+    project_id = client.post("/api/projects", json={"title": "九天剑主"}).json()["project_id"]
+    chapter_id = _make_chapter(client, project_id)
+
+    store = JobStore(client.app.state.db)
+    job = store.create(
+        project_id=project_id,
+        chapter_id=chapter_id,
+        job_type=JobType.CHAPTER_CONTINUE,
+        progress_note=None,  # 显式传 None
+    )
+    store.transition(job["job_id"], JobStatus.RUNNING)
+    # finish 不传 error_detail，DB 里就是 NULL
+    db = client.app.state.db
+    db.execute(
+        "UPDATE jobs SET status = ?, error_type = ? WHERE job_id = ?",
+        (JobStatus.FAILED.value, "unknown_error", job["job_id"]),
+    )
+
+    body = client.get("/api/dashboard").json()
+    job_tasks = [task for task in body["tasks"] if task["kind"] == "job"]
+    assert len(job_tasks) == 1
+    # 至少有类型与状态，label 不是空的
+    assert "续写" in job_tasks[0]["label"]
+    assert "失败" in job_tasks[0]["label"]
+    # 但没有尾巴的详情段（没有第二个 ·）
+    parts = job_tasks[0]["label"].split(" · ")
+    assert len(parts) == 2  # 「章节续写 · 失败」，没有第三段
+
+
+def test_job_type_labels_cover_every_job_type() -> None:
+    """任务类型中文名必须覆盖 JobType 全部取值。
+
+    与槽位那条同一个理由：`.get(key, key)` 兜底不会报错，缺一个键就在待办里
+    显示成英文 `chapter_summarize`。加任务类型时最容易漏掉这份映射——迁移与
+    枚举有守卫盯着（见 JobType 的说明），这份文案表此前没有。
+    """
+    from schemas.jobs import JobType
+    from services.dashboard_service import _JOB_TYPE_LABELS
+
+    assert set(_JOB_TYPE_LABELS) == {job_type.value for job_type in JobType}
+
+
+def test_job_status_labels_cover_every_queried_status() -> None:
+    """待办 SQL 会取哪些状态，就必须有哪些状态的中文名。
+
+    completed / cancelled 刻意不在表里：那两种进不了待办查询。这条断言把
+    「查询条件」与「文案表」钉在一起，改了 WHERE 却忘了加文案会直接红。
+    """
+    from services.dashboard_service import _JOB_STATUS_LABELS, _NEEDS_USER_STATUSES
+
+    queried = {"pending", "running", "paused", "awaiting_user", "failed"}
+    assert set(_JOB_STATUS_LABELS) == queried
+    # 需要用户处理的那几档必须是被查出来的子集，否则永远不会出现在首屏。
+    assert set(_NEEDS_USER_STATUSES) <= queried

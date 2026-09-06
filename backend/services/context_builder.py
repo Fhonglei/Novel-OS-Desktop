@@ -41,6 +41,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Any
 
 from database.connection import Database
 from database.repositories import (
@@ -48,6 +49,7 @@ from database.repositories import (
     BibleRepository,
     ChapterRepository,
     ContextPacketRepository,
+    FactRepository,
     LorebookRepository,
     ProjectRepository,
 )
@@ -71,7 +73,13 @@ from schemas.context import (
     UnavailableReason,
     compute_content_hash,
 )
-from utils.tokens import DEFAULT_ESTIMATOR, HeuristicTokenEstimator, TokenEstimator
+from utils.tokens import (
+    DEFAULT_ESTIMATOR,
+    EstimatorCalibration,
+    HeuristicTokenEstimator,
+    TokenEstimator,
+    calibrate_estimator,
+)
 
 logger = logging.getLogger("novel_os.services.context_builder")
 
@@ -171,7 +179,26 @@ class ContextBuilder:
     流程：解析预算 → 查缓存 → 取数 → 排序 → 裁剪 → 建 manifest → 落库。
     """
 
-    def __init__(self, db: Database, *, estimator: TokenEstimator | None = None) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        estimator: TokenEstimator | None = None,
+        vector_index: Any = None,
+    ) -> None:
+        """
+        `vector_index` 是槽位 10（语义检索补充）的可选依赖。
+
+        不传就保持这一类整体不可用，并给出「未接线」而不是「暂缓」的原因——
+        五处生产构造点里只有 `main.py` 手上有那个句柄，其余（chat_router、
+        outline_router、adapters、chat_service）都只有 db。让它们隐式退化成
+        「没有语义补充」是刻意的：那四处要么本来就不该注入小说记忆（对话），
+        要么用的是同一份 packet 契约，少一类可选补充不影响正确性。
+
+        为什么是可选而不是必需：语义检索按规格 11.2 是「可选，仅在预算有余时」，
+        绝不能替代标签与 Canon。做成必需依赖会让「向量库坏了」升级成
+        「一章都生不出来」，那与它的地位完全不符。
+        """
         self._db = db
         self._estimator: TokenEstimator = estimator or DEFAULT_ESTIMATOR
         self._state = StateManager(db)
@@ -180,7 +207,9 @@ class ContextBuilder:
         self._chapters = ChapterRepository(db)
         self._projects = ProjectRepository(db)
         self._packets = ContextPacketRepository(db)
+        self._facts = FactRepository(db)
         self._resolver = ModelResolver(db)
+        self._vector_index = vector_index
 
     @property
     def builder_version(self) -> str:
@@ -458,7 +487,10 @@ class ContextBuilder:
         return f"[{entry['title']}] {entry['content']}"
 
     def _render_character(
-        self, record: AssetRecord, knowledge: list[AssetRecord]
+        self,
+        record: AssetRecord,
+        knowledge: list[AssetRecord],
+        assertions: list[dict] | None = None,
     ) -> str:
         payload = record.payload
         lines = [f"### {record.name}"]
@@ -495,7 +527,33 @@ class ContextBuilder:
             for item in knowledge:
                 lines.append(f"  {self._render_knowledge_line(item)}")
 
+        # 已确立事实（`fact_assertions`）。理由见 `_gather_fact_assertions`。
+        #
+        # 放在角色卡内部而不是单独一类：它是「关于这个角色的 canon 事实」，
+        # 与角色卡同生共死。分开成一类会让预算紧张时出现「事实还在、角色卡被裁了」
+        # ——那时模型读到一串不知道属于谁的属性值。
+        if assertions:
+            lines.append("已确立事实（与此矛盾即为写错，不是创作选择）：")
+            for item in assertions:
+                lines.append(f"  {self._render_assertion_line(item)}")
+
         return self._annotate(record, "\n".join(lines))
+
+    @staticmethod
+    def _render_assertion_line(assertion: dict) -> str:
+        """一条事实断言。
+
+        带上生效章号：模型需要知道这条事实是什么时候确立的，才能判断
+        「现在提到它」是否符合时间线。只给属性和值会让第 3 章确立的事实
+        和第 200 章确立的看起来一样新。
+        """
+        attribute = str(assertion.get("attribute") or "")
+        value = str(assertion.get("value") or "")
+        since = assertion.get("valid_from_chapter")
+        base = f"{attribute}：{value}"
+        if since:
+            return f"{base}（第 {since} 章起）"
+        return base
 
     @staticmethod
     def _render_knowledge_line(record: AssetRecord) -> str:
@@ -781,10 +839,18 @@ class ContextBuilder:
             if key:
                 by_character.setdefault(key, []).append(item)
 
+        assertions_by_entity = self._gather_fact_assertions(
+            project_id=project_id, chapter_number=chapter_number, cast=cast
+        )
+
         for index, record in enumerate(cast):
             add(self._make(
                 ContextSourceType.CHARACTER_CANON, record,
-                self._render_character(record, by_character.get(record.asset_id, [])),
+                self._render_character(
+                    record,
+                    by_character.get(record.asset_id, []),
+                    assertions_by_entity.get(record.asset_id),
+                ),
                 # 主角优先：裁剪时先丢龙套的角色卡。
                 group_priority=self._character_priority(record, index),
             ))
@@ -824,17 +890,71 @@ class ContextBuilder:
             recent_chapter_count=recent_chapter_count,
         )
 
-        # --- 10 语义检索补充：MVP 暂缓（规格 21.2） ---
-        gathered.unavailable[ContextSourceType.SEMANTIC_SEARCH] = (
-            "deferred_phase",
-            "语义检索属 MVP 暂缓项（规格 21.2），当前未启用。"
-            "标签命中与 Canon 已覆盖主要检索需求，语义检索只是补充"
-            "（规格 11.2 末句）。",
+        # --- 10 语义检索补充（规格 11.2 第 10 项：可选，仅在预算有余时） ---
+        self._gather_semantic(
+            gathered,
+            project_id=project_id,
+            chapter=chapter,
+            goal_body=goal_body,
+            effective_tags=effective_tags,
+            cast=cast,
         )
 
         return gathered
 
     # ---------- 第 9 类取数（三层） ----------
+
+    #: 单个角色最多注入几条已确立事实。
+    #:
+    #: 上限的作用是防止一个写了两百章的主角把角色卡撑成几千 token。取 12 是因为
+    #: `fact_assertions` 的属性是收敛的（修为、存活状态、所在地、关系之类），
+    #: 一个角色同时有效的属性上十几个已经算多；超出多半说明属性命名不一致，
+    #: 那是数据问题，不该靠预算去兜。
+    _ASSERTIONS_PER_ENTITY = 12
+
+    def _gather_fact_assertions(
+        self, *, project_id: str, chapter_number: int, cast: list[AssetRecord]
+    ) -> dict[str, list[dict]]:
+        """取出场角色在本章时点的有效事实断言，按 entity_id 分组。
+
+        ## 为什么要有这一层
+
+        `fact_assertions` 带 `valid_from_chapter` / `valid_to_chapter`，是本项目
+        唯一**全书范围、不受预算裁剪影响**的事实层。但在此之前它只有一个读取点：
+        `fact_validation_service`，而那是**草稿生成之后**的校验（规格 14.4）。
+
+        后果是模型先瞎写、再被纠：第 280 章要写某个角色，他在第 90 章立的誓、
+        第 150 章断的手都在库里躺着、随时可查，但生成时模型看不见，只能等写完
+        由连续性 Agent 报冲突，然后进修订循环。一次本可避免的返工要多花一轮
+        完整的正文生成。
+
+        规格 14.4 把断言定义成事后校验用，所以这一层是在它的定位之外**增加**了
+        一个生成前的读取点，不改变校验那条路：冲突检测照旧、blocker 照旧阻断提交。
+        两者不冲突——事前给模型看，是为了让事后少检出。
+
+        ## 只取出场角色
+
+        全书断言可能上千条，全注入会挤掉别的来源。出场角色（`cast`）是本章真正
+        会写到的人，其余角色的事实与本章无关。这也让注入量与书长无关、只与
+        出场人数有关——这是它能撑住百万字的关键。
+        """
+        if not cast:
+            return {}
+
+        wanted = {record.asset_id for record in cast}
+        grouped: dict[str, list[dict]] = {}
+        # 一次查全书有效断言再按实体过滤，而不是每个角色查一次：出场角色通常
+        # 三到八人，N 次查询换一次是明显的取舍。查询本身走
+        # `idx_fact_assertions_active`（迁移 002）。
+        for row in self._facts.list_effective_assertions(project_id, chapter_number):
+            entity_id = str(row.get("entity_id") or "")
+            if entity_id not in wanted:
+                continue
+            bucket = grouped.setdefault(entity_id, [])
+            if len(bucket) >= self._ASSERTIONS_PER_ENTITY:
+                continue
+            bucket.append(row)
+        return grouped
 
     def _gather_rolling_summary(
         self,
@@ -977,6 +1097,304 @@ class ContextBuilder:
                 f"第 {chapter_number} 章之前没有已提交的章节，"
                 "因此没有前情可注入。草稿不计入（草稿不是事实）。",
             )
+
+    # ---------- 第 10 类取数：语义检索补充 ----------
+
+    #: 一次最多补几条。
+    #:
+    #: 这个上限不是性能考虑，是地位考虑：规格 11.2 末句「语义检索只是补充，
+    #: 绝不能替代标签与 Canon」。不设上限时，一个查询词宽泛的章节会让这一类
+    #: 挤满预算余量，把「补充」变成主体——而它挑出来的东西没有任何人工确认过，
+    #: 只是向量距离近。
+    _SEMANTIC_LIMIT = 5
+
+    #: 距离上限。超过这个数的命中不注入。
+    #:
+    #: 没有阈值时，一个与本作无关的查询词照样会返回 5 条「最近的」——
+    #: 向量检索永远给得出答案，它不会说「没有相关的」。那 5 条会被当成
+    #: 「系统认为相关的前情」注入，比不注入更坏。
+    _SEMANTIC_MAX_DISTANCE = 0.75
+
+    def _gather_semantic(
+        self,
+        gathered: _Gathered,
+        *,
+        project_id: str,
+        chapter: dict,
+        goal_body: str,
+        effective_tags: list[str],
+        cast: list[AssetRecord],
+    ) -> None:
+        """第 10 类：语义检索补充（规格 11.2 第 10 项）。
+
+        ## 它补的是什么
+
+        前 9 类靠**标签**与**结构关系**取数：标签命中、出场角色、到期伏笔、
+        最近 N 章。凡是没被标签命中、又不在最近几章里的东西，前 9 类一律取不到
+        —— 比如第 12 章埋的一个设定，到第 80 章突然又相关了，而当初没人给它
+        打上这一章会用到的标签。那正是长篇最容易崩的地方，也正是这一类的用途。
+
+        ## 三条硬约束
+
+        1. **只取本作内部的四种来源**（`chapter` / `summary` / `bible_asset` /
+           `lorebook`）。知识库切块（`knowledge_chunk`）一律不进：那是别人的
+           小说与参考资料，`knowledge_documents` 与 `bible_assets` 是两张独立
+           的表，这正是最高原则 17 那道闸门。把参考资料注进写作提示等于让模型
+           拿着别人的原文往下写。
+        2. **内容一律从 SQLite 回读，索引只用来排序**（原则 14：向量库只是
+           可删除、可重建的检索索引）。索引里的文本可能是几个月前的旧版本，
+           而分层也可能已经从 canon 改成 candidate —— 直接用索引里的文本
+           就等于注入未确认内容，违反原则 13，且完全静默。
+        3. **前 9 类已经注入的不再注一遍**。同一张角色卡出现两次不只是浪费
+           预算，它会让模型以为这条设定被强调了。
+
+        ## 失败一律降级，绝不阻断
+
+        向量库坏了、embedding 没绑、查询本身抛异常，都只让这一类标记为
+        不可用并写清原因（规格 23.1）。它按规格是「可选，仅在预算有余时」，
+        把它做成能阻断生成的东西与它的地位完全不符。
+        """
+        if self._vector_index is None:
+            gathered.unavailable[ContextSourceType.SEMANTIC_SEARCH] = (
+                "not_configured",
+                "语义检索补充未接线：这条组装路径没有拿到向量索引句柄。"
+                "标签命中与 Canon 已覆盖主要检索需求，缺这一类不影响正确性"
+                "（规格 11.2 末句）。",
+            )
+            return
+
+        query = self._semantic_query(
+            chapter=chapter, goal_body=goal_body,
+            effective_tags=effective_tags, cast=cast,
+        )
+        if not query:
+            gathered.unavailable[ContextSourceType.SEMANTIC_SEARCH] = (
+                "no_data",
+                "这一章既没有章节目标也没有标签，没有可用的检索词。"
+                "先写一句本章目标，语义检索才知道该找什么。",
+            )
+            return
+
+        try:
+            raw_hits = self._vector_index.search(
+                project_id=project_id,
+                query=query,
+                # 多要一些再过滤：去重与分层校验会筛掉相当一部分，
+                # 按 limit 取就会在筛完之后只剩一两条。
+                limit=self._SEMANTIC_LIMIT * 4,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 不 raise：这一类不该有能力阻断生成。
+            logger.warning("语义检索补充取数失败，本次跳过这一类：%s", exc)
+            gathered.unavailable[ContextSourceType.SEMANTIC_SEARCH] = (
+                "not_configured",
+                "语义检索补充这次没取到：向量检索失败了。"
+                "最常见的原因是 embedding 槽位没绑模型，或索引还没建。"
+                "其余九类来源不受影响，本章照常生成。",
+            )
+            return
+
+        self._add_semantic_hits(gathered, raw_hits=raw_hits, project_id=project_id)
+
+    def _add_semantic_hits(
+        self,
+        gathered: _Gathered,
+        *,
+        raw_hits: Sequence[Any],
+        project_id: str,
+    ) -> None:
+        """把命中筛成候选段落。
+
+        `already` 收的是**前 9 类已注入的 source_id**，用来防重复注入。
+
+        这里有个陷阱值得写下来：第 9 类滚动摘要的 source_id 不是 chapter_id，
+        而是 `chapter:{章号}`（见 `_gather_rolling_summary`）。而 `summary`
+        命中给的是 chapter_id。两个口径不一样，光比 source_id 挡不住
+        「同一章的摘要注两遍」—— 所以每条命中要额外算一个**去重键**，
+        由 `_render_semantic_hit` 按来源类型给出。
+        """
+        already = {
+            candidate.section.source_id
+            for candidate in gathered.candidates
+            if candidate.section.source_id
+        }
+        accepted = 0
+        skipped_stale = 0
+
+        for hit in raw_hits:
+            if accepted >= self._SEMANTIC_LIMIT:
+                break
+            source_type = str(getattr(hit, "source_type", ""))
+            source_id = str(getattr(hit, "source_id", ""))
+            distance = float(getattr(hit, "distance", 1.0))
+
+            # 知识库切块永不进小说上下文（最高原则 17）。放在最前面，
+            # 因为这一条是安全约束，不是质量取舍。
+            if source_type == "knowledge_chunk":
+                continue
+            if not source_id or source_id in already:
+                continue
+            if distance > self._SEMANTIC_MAX_DISTANCE:
+                continue
+
+            rendered = self._render_semantic_hit(source_type, source_id, project_id)
+            if rendered is not None and rendered[3] in already:
+                # 去重键命中：这一条前 9 类已经给过了，只是 id 口径不同。
+                continue
+            if rendered is None:
+                # 索引里有、SQLite 里已经不算数了（改成 candidate、被停用、
+                # 被删）。这不是错误：索引是派生数据，允许滞后（原则 14）。
+                skipped_stale += 1
+                continue
+
+            label, content, status, dedup_key = rendered
+            gathered.candidates.append(_Candidate(
+                section=ContextSection(
+                    source_type=ContextSourceType.SEMANTIC_SEARCH,
+                    source_id=source_id,
+                    content=content,
+                    token_count=self._estimator.estimate(content),
+                    status=status,
+                    # 按命中顺序排，也就是按相关度。组内顺序稳定，
+                    # 否则同一份数据两次组装会得到不同的 content_hash。
+                    group_priority=accepted,
+                ),
+                label=label,
+            ))
+            already.add(source_id)
+            already.add(dedup_key)
+            accepted += 1
+
+        if accepted == 0:
+            gathered.unavailable[ContextSourceType.SEMANTIC_SEARCH] = (
+                "no_data",
+                "语义检索没有找到前九类之外的相关内容。"
+                + (
+                    f"有 {skipped_stale} 条命中在索引里还有、但按当前数据已经不该注入"
+                    "（分层改了、被停用或已删）。重建一次索引可以清掉它们。"
+                    if skipped_stale
+                    else "这通常说明标签命中已经覆盖了本章需要的设定。"
+                ),
+            )
+
+    def _render_semantic_hit(
+        self, source_type: str, source_id: str, project_id: str,
+    ) -> tuple[str, str, str, str] | None:
+        """按 id 从 SQLite 回读并渲染。不该注入时返回 None。
+
+        返回 `(label, content, status, dedup_key)`。
+
+        `status` 进 `ContextSection`，用于 plan 层的标注 —— 这里只会返回
+        canon：本方法把非 canon 全挡掉了。
+
+        `dedup_key` 是这条命中在**前 9 类**里会长成的样子。多数来源就是
+        source_id 本身，`summary` 那一档不是（第 9 类用 `chapter:{章号}`）。
+        由这里给而不是由调用方拼，是因为只有这里已经把行读出来了 ——
+        让调用方再查一次库只为了拿个章号，会把一次注入变成两次查询。
+
+        为什么不用索引里的文本：见 `_gather_semantic` 的约束 2。
+        """
+        if source_type == "bible_asset":
+            record = self._bible.get(source_id)
+            # 读的是 active_bible_assets 视图，所以归档的自然返回 None。
+            # 只收 canon：plan 与 candidate 都不是既定事实，而这一类是
+            # 「系统自己挑出来的补充」，没有任何人工确认环节能兜住它。
+            if record is None or record.status != "canon":
+                return None
+            body = self._render_semantic_asset(record)
+            # status 取自记录而不是写死 "canon"，理由同 `_make`：万一上面那道
+            # canon 判断被改坏，让 `ContextSection` 的类型校验炸掉，
+            # 比静默把 candidate 贴上 canon 标签注进去要好得多。
+            return (record.name, body, record.status, record.asset_id)
+
+        if source_type == "lorebook":
+            entry = self._lorebook.get(source_id)
+            if entry is None or not entry.get("enabled"):
+                # 停用的条目本来就不注入上下文，从语义这条路绕进来
+                # 等于绕过用户的停用动作。
+                return None
+            title = str(entry.get("title") or "")
+            content = str(entry.get("content") or "")
+            if not content.strip():
+                return None
+            return (title, f"- {title}\n  {content}", "canon", source_id)
+
+        if source_type == "summary":
+            row = self._chapters.get(source_id)
+            if row is None or row.get("status") != "committed":
+                return None
+            summary = str(row.get("summary") or "").strip()
+            if not summary:
+                return None
+            label = f"第 {row['chapter_number']} 章摘要"
+            # 去重键对齐第 9 类：那边不论给的是全文还是摘要，source_id
+            # 都是 `chapter:{章号}`，所以两层都能挡住。
+            return (
+                label, f"- {label}：{summary}", "canon",
+                f"chapter:{row['chapter_number']}",
+            )
+
+        # `chapter` 那一档刻意不接。
+        #
+        # 整章正文是这里最大的一块（三千字上下），而第 9 类已经给了「最近 N 章
+        # 原文尾部」。让语义检索再塞一整章进来，会一口吃掉预算余量，
+        # 把「补充」变成主体 —— 而摘要那一档表达的是同一件事、只要几十分之一
+        # 的预算。所以远处章节走摘要，近处章节走第 9 类，正文这一档不用。
+        return None
+
+    def _render_semantic_asset(self, record: AssetRecord) -> str:
+        """渲染一条语义命中的设定。
+
+        比第 5、6 类的角色卡与世界规则简略：这一类是补充，给的是「还有这条
+        设定与本章相关」，不是完整档案。真要完整档案，用户该给它打标签
+        让它走第 5 类 —— 那条路是他控制的，这条路不是。
+        """
+        payload = record.payload
+        lines = [f"- {record.name}"]
+        summary = str(payload.get("summary") or record.summary or "").strip()
+        if summary:
+            lines.append(f"  {summary}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _semantic_query(
+        *,
+        chapter: dict,
+        goal_body: str,
+        effective_tags: list[str],
+        cast: list[AssetRecord],
+    ) -> str:
+        """拼检索词：本章目标 + 标签 + 出场角色名，标题只作补充。
+
+        用目标而不是用上一章正文：目标写的是「这一章要发生什么」，那才是
+        「哪些旧设定现在相关」的判据。用上一章正文会把检索拉向刚写过的内容，
+        而刚写过的内容已经由第 9 类（最近 N 章）注进去了。
+
+        **标题单独不足以构成检索词。** 章节标题的默认值是自动生成的序号
+        （`第 30 章`），里面没有任何语义。而向量检索永远给得出答案 ——
+        拿一个无语义的词去检索，返回的是「离它最近的五条」，跟本章毫无关系，
+        却会以「系统认为相关的前情」身份进 prompt。距离阈值也挡不住它：
+        距离量的是与那个无意义查询词的距离，不是与本章的相关度。
+
+        所以判空看的是「有没有实质内容」（目标 / 标签 / 出场角色），
+        标题只在已经有实质内容时附上去 —— 用户真给了标题时它常常是
+        全章唯一写明地点或事件的地方，那时它有用。
+        """
+        substance: list[str] = []
+        if goal_body.strip():
+            substance.append(goal_body.strip())
+        if effective_tags:
+            substance.append(" ".join(effective_tags))
+        # 角色名单独加：目标里常常只写「他」。
+        names = [record.name for record in cast if record.name]
+        if names:
+            substance.append(" ".join(names))
+        if not substance:
+            return ""
+
+        title = str(chapter.get("title") or "").strip()
+        parts = ([title] if title else []) + substance
+        return "\n".join(parts).strip()
 
     # ---------- 取数辅助 ----------
 
@@ -1289,7 +1707,7 @@ class ContextBuilder:
                 excluded_reason=item.reason,
             ))
 
-        for kind, (reason, _note) in sorted(
+        for kind, (reason, note) in sorted(
             unavailable.items(), key=lambda item: item[0].value
         ):
             manifest.append(SourceManifestEntry(
@@ -1299,6 +1717,10 @@ class ContextBuilder:
                 original_tokens=0,
                 injected=False,
                 excluded_reason=reason,
+                # note 此前被丢在这里。每一处 unavailable 都写了一段
+                # 「发生了什么、可以怎么做」，而到达 UI 的只有枚举名 ——
+                # 于是十类来源的不可用理由在界面上全长一个样。
+                excluded_detail=note,
             ))
 
         return manifest
@@ -1601,6 +2023,55 @@ class ContextBuilder:
         if packet is None:
             raise ContextBuildError(f"上下文 {packet_id} 不存在。")
         return packet
+
+    def calibration_report(
+        self, *, project_id: str | None = None, limit: int = 200
+    ) -> EstimatorCalibration:
+        """用历史记录对比估算值与上游真实 token 数。
+
+        ## 数据本来就有，只是从没被合起来看
+
+        估算值在 `context_packets.total_tokens`，真实值在
+        `agent_runs.input_tokens`，两边都按 `job_id` 记着。此前没有任何地方
+        把它们 JOIN 起来，于是「估算准不准」这个问题在本项目里一直无法回答——
+        而全部预算与裁剪决策都建立在这个估算上。
+
+        ## 口径上的两个取舍
+
+        比的是**输入**侧：输出 token 与估算无关，估算器只管上下文。
+
+        一个 job 可能有多次 agent_run（重试、多 Agent 节点）。这里取
+        `MAX(input_tokens)`：同一份上下文喂给多个 Agent 时每次的输入都包含
+        它，取最大的那次最接近「这份 packet 值多少 token」。取 SUM 会把
+        同一份上下文重复计数，把真实值抬高，于是估算显得偏低——正好是
+        最危险方向上的假信号。
+        """
+        sql = """
+            SELECT p.total_tokens AS estimated,
+                   MAX(r.input_tokens) AS actual
+            FROM context_packets p
+            JOIN agent_runs r ON r.job_id = p.job_id
+        """
+        params: list[Any] = []
+        if project_id is not None:
+            # context_packets 没有 project_id（迁移 002 的遗留），
+            # 只能经章节回溯——对话模式的 packet 因此不参与按项目筛选。
+            sql += """
+            JOIN chapters c ON c.chapter_id = p.chapter_id
+            WHERE c.project_id = ?
+            """
+            params.append(project_id)
+        sql += """
+            GROUP BY p.packet_id
+            ORDER BY p.built_at DESC
+            LIMIT ?
+        """
+        params.append(max(1, min(limit, 2000)))
+
+        rows = self._db.query_all(sql, tuple(params))
+        return calibrate_estimator(
+            [(int(row["estimated"]), int(row["actual"] or 0)) for row in rows]
+        )
 
     # ========================================================================
     # 对话模式（chapter_id=None）

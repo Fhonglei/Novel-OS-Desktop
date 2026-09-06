@@ -78,8 +78,9 @@ class NarrativeLineService:
 
     def stalled_lines(self, project_id: str, *, current_chapter: int | None = None) -> NarrativeLineHealthReport:
         if current_chapter is None:
-            chapters = self._chapters.list_by_project(project_id)
-            current_chapter = max((int(row["chapter_number"]) for row in chapters), default=0)
+            # 只要一个最大章号，交给 SQL 的 MAX() ——全取再算 max 会把
+            # 几百段章节摘要读进来，而这里一个字都用不上。
+            current_chapter = self._chapters.max_chapter_number(project_id)
         alerts: list[NarrativeLineStallAlert] = []
         for line in self._bible.list_active_narrative_lines(project_id):
             payload = line.payload

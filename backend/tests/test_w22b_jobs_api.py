@@ -292,3 +292,75 @@ def test_candidate_selection_route_is_registered() -> None:
     ]
     assert len(routes) == 1
     assert routes[0].methods == {"POST"}
+
+
+class _BlueprintState(TypedDict, total=False):
+    chapter_blueprint: dict[str, Any]
+    # 真实工作流在进规划节点之前，检查点里早就有这些字段了。
+    # 只塞 chapter_blueprint 一个键的话，「蓝图还没到」会连带把整个
+    # channel_values 变成空——那是「压根没检查点」，验不到要验的那条分支。
+    current_node: str
+
+
+def _seed_blueprint_checkpoint(
+    client: TestClient, project_id: str, blueprint: dict[str, Any] | None
+) -> str:
+    """建一个带（或不带）章节蓝图的检查点。
+
+    `blueprint=None` 用来造「检查点有了但蓝图还没到」——它和「压根没检查点」
+    在前端看到的都是一个 null，而两者该说的话不同。
+    """
+    job_id = _create_job(client, project_id)
+    row = JobStore(client.app.state.db).get_required(job_id)
+    graph = StateGraph(_BlueprintState)
+    graph.add_node("seed", lambda _state: (
+        {"current_node": "plan_chapter", "chapter_blueprint": blueprint} if blueprint
+        else {"current_node": "build_context"}
+    ))
+    graph.add_edge("__start__", "seed")
+    graph.add_edge("seed", END)
+    graph.compile(
+        checkpointer=NovelOSCheckpointer(client.app.state.db, job_id=job_id)
+    ).invoke({}, {"configurable": {"thread_id": row["thread_id"]}})
+    return job_id
+
+
+def test_blueprint_endpoint_returns_checkpoint_blueprint(
+    client: TestClient, project_id: str
+) -> None:
+    """第 3 步要核对的是产物本身，不是任务状态。"""
+    blueprint = {
+        "chapter_goal": "主角进城",
+        "key_beats": ["盘查", "脱身"],
+        "scene_list": [{"summary": "城门"}],
+        "reader_pull": {"hook_type": "cliffhanger"},
+    }
+    job_id = _seed_blueprint_checkpoint(client, project_id, blueprint)
+    response = client.get(f"/api/jobs/{job_id}/blueprint")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["blueprint"] == blueprint
+    assert body["message"] is None
+
+
+def test_blueprint_endpoint_explains_why_it_is_empty(
+    client: TestClient, project_id: str
+) -> None:
+    """没有蓝图时必须说清原因，且要区分两种「没有」（规格 23.1）。"""
+    no_checkpoint = _create_job(client, project_id)
+    first = client.get(f"/api/jobs/{no_checkpoint}/blueprint").json()
+    assert first["blueprint"] is None
+    assert "还没有检查点" in first["message"]
+
+    empty_checkpoint = _seed_blueprint_checkpoint(client, project_id, None)
+    second = client.get(f"/api/jobs/{empty_checkpoint}/blueprint").json()
+    assert second["blueprint"] is None
+    assert "还没有章节蓝图" in second["message"]
+    # 两条说明必须不同，否则区分它们的那段代码等于没写。
+    assert first["message"] != second["message"]
+
+
+def test_blueprint_endpoint_rejects_unknown_job(client: TestClient) -> None:
+    response = client.get("/api/jobs/does-not-exist/blueprint")
+    assert response.status_code == 404
+    assert "任务不存在" in response.json()["detail"]

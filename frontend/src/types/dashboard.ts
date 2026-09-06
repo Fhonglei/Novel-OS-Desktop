@@ -22,6 +22,12 @@ export interface DashboardProjectCard {
   overdue_foreshadow_count: number;
   pending_foreshadow_count: number;
   pending_proposal_count: number;
+  /**
+   * 未应用的 MemoryPatch 数。与 pending_proposal_count 不同：
+   * 那个是「等你确认的提案」，这个是「你当时没勾、此后再没界面提过的更新」。
+   * 补丁的确认入口只在章提交面板里，且只列该章——所以要在首屏点出来。
+   */
+  unapplied_memory_patch_count: number;
   /** 键为 blocker / major / minor，含为 0 的档位。 */
   unresolved_findings: Record<string, number>;
   last_activity_at: string | null;

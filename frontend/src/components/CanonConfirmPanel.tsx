@@ -30,12 +30,13 @@
  * （规格 18.4：冲突项默认不勾选，必须显式处理）。
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
 import {
   commitChapter,
   fetchPostcommitTasks,
+  fetchUnappliedMemoryUpdates,
   markConflictIntentional,
   prepareCommit,
   retryPostcommitTask,
@@ -43,9 +44,11 @@ import {
 } from '@/services/phase9Client';
 import type {
   CanonChangeProposal,
+  CommitChapterResponse,
   ConflictView,
   PostcommitTaskView,
   PrepareCommitResponse,
+  UnappliedEntityUpdates,
 } from '@/types/phase9';
 
 /**
@@ -127,6 +130,32 @@ const RESOLUTION_LABEL: Record<ConflictView['resolution'], string> = {
   ignored: '已忽略',
 };
 
+/**
+ * 提交成功后的提示文案。
+ *
+ * 提交现在会顺带跑完提交后闭环（后端 `auto_run_postcommit` 默认开启），
+ * 所以文案必须说清闭环的结果——尤其是有失败项时。
+ *
+ * 原先这里只说「已排入 N 项后处理任务」，那是自动闭环之前的事实：任务确实只是
+ * 排进队列等人点按钮。现在照样那么说会让用户以为还得自己去点，而实际上已经跑完了；
+ * 反过来，有失败项时只说「已完成」会把摘要缺失这种记忆链缺口藏起来。
+ *
+ * 导出是为了让测试直接断言文案，不必渲染整个面板。
+ */
+export function commitNotice(result: CommitChapterResponse): string {
+  const base = result.message ?? '已确认写入 Canon。';
+  const batch = result.postcommit;
+  // 关掉了自动闭环，或幂等重提。此时任务确实停在队列里等人触发。
+  if (batch === null) {
+    return `${base} 已排入 ${result.postcommit_tasks_scheduled} 项后处理任务，需手动执行。`;
+  }
+  if (batch.failed > 0) {
+    return `${base} 后处理已自动执行：${batch.completed} 项成功、${batch.failed} 项失败。`
+      + '失败项多半是相关能力槽位还没绑模型，可在下方逐项查看原因并重试。';
+  }
+  return `${base} ${batch.completed} 项后处理已自动执行完成。`;
+}
+
 interface CanonConfirmPanelProps {
   chapterId: string;
   disabled: boolean;
@@ -139,10 +168,19 @@ interface CanonConfirmPanelProps {
    * 不传就不渲染那个按钮——画一个点了没反应的按钮比不画更糟（规格 18.5）。
    */
   onEditDraft?: (() => void) | undefined;
+  /**
+   * 项目 id。给的话就多显示一节「历史遗留的记忆更新」。
+   *
+   * 可选是因为 ChapterWizard 里也用这个组件，那里只关心当前章。
+   */
+  projectId?: string | undefined;
+  /** 跳到某一章去处理它的补丁。不传就只显示章号，不给跳转按钮。 */
+  onOpenChapter?: ((chapterId: string) => void) | undefined;
 }
 
 export function CanonConfirmPanel({
   chapterId, disabled, onBusyChange, onNotice, onError, onEditDraft,
+  projectId, onOpenChapter,
 }: CanonConfirmPanelProps) {
   const [prepared, setPrepared] = useState<PrepareCommitResponse | null>(null);
   const [tasks, setTasks] = useState<PostcommitTaskView[]>([]);
@@ -153,6 +191,15 @@ export function CanonConfirmPanel({
   const [loadedChapterId, setLoadedChapterId] = useState('');
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  /**
+   * 历史遗留的未应用更新。
+   *
+   * 与 `prepared` 分开加载、也分开失败：它是**跨章**的积压，
+   * 不该因为当前章的清单没读取就看不见——那正是这块要解决的问题。
+   */
+  const [backlog, setBacklog] = useState<UnappliedEntityUpdates[]>([]);
+  const [backlogTotal, setBacklogTotal] = useState(0);
+  const [backlogError, setBacklogError] = useState<string | null>(null);
 
   /**
    * 可勾选的提案。
@@ -169,6 +216,28 @@ export function CanonConfirmPanel({
   /** blocker 级冲突是硬闸门：后端 `commit_service` 直接拒绝提交。 */
   const blockerCount = prepared?.blocker_count ?? 0;
   const openConflicts = (prepared?.conflicts ?? []).filter(item => item.resolution === 'open');
+
+  /**
+   * 积压清单自己加载，不走 `run()`。
+   *
+   * 走了会把它的失败报成整屏错误，而它只是一节附加信息——拉不到不该妨碍
+   * 用户提交当前章。失败就在那一节里说明，其余部分照常可用。
+   */
+  const loadBacklog = useMemo(() => async (project: string) => {
+    try {
+      const response = await fetchUnappliedMemoryUpdates(project);
+      setBacklog(response.items);
+      setBacklogTotal(response.total_updates);
+      setBacklogError(null);
+    } catch (error) {
+      setBacklogError(messageOf(error));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!projectId?.trim()) return;
+    void loadBacklog(projectId);
+  }, [projectId, loadBacklog]);
 
   async function run(action: () => Promise<void>) {
     onBusyChange(true);
@@ -227,9 +296,10 @@ export function CanonConfirmPanel({
     )) return;
     await run(async () => {
       const result = await commitChapter(chapterId, prepared.draft_hash, [...selected]);
-      onNotice(result.message
-        ?? `已确认写入 Canon，并排入 ${result.postcommit_tasks_scheduled} 项后处理任务。`);
+      onNotice(commitNotice(result));
       await load();
+      // 刚应用的补丁要从积压清单里消失，否则用户会以为没生效又点一次。
+      if (projectId?.trim()) await loadBacklog(projectId);
     });
   }
 
@@ -286,6 +356,15 @@ export function CanonConfirmPanel({
       正文已经写好，但设定还没变。只有你在这里确认的项才会经 State Manager 写入 Canon。
       冲突项默认不勾选。
     </p>
+
+    <MemoryBacklog
+      items={backlog}
+      total={backlogTotal}
+      error={backlogError}
+      currentChapterId={chapterId}
+      onOpenChapter={onOpenChapter}
+      disabled={disabled}
+    />
 
     <div className="actions">
       <button type="button" onClick={() => void load()} disabled={disabled}>
@@ -420,6 +499,75 @@ export function CanonConfirmPanel({
             </section>
           </>}
   </div>;
+}
+
+/**
+ * 历史遗留的未应用记忆更新，按实体聚合。
+ *
+ * ## 为什么需要这一节
+ *
+ * 补丁的确认入口只有一个：提交某一章时的这份清单，而它只列**该章**的提案。
+ * 提交第 5 章时没勾的更新，此后再没有任何界面提到它——补丁在库里静静累积，
+ * 而角色的修为、存活状态停在旧值，正文继续往前写。写到几十章后才会表现为
+ * 「这个角色的状态怎么一直没变」，届时极难追查是哪一章漏勾的。
+ *
+ * ## 为什么这里没有「全部应用」
+ *
+ * Canon 写入绑在章提交的原子事务上，提交前要过人审闸门与冲突检查。
+ * 一个跨章批量写入按钮等于绕开那道闸门，与最高原则 12、13 直接冲突。
+ * 所以这一节只**呈现并导航**：告诉你有哪些笔、涉及谁、在哪一章，
+ * 点过去在那一章的清单里正常勾选。
+ *
+ * 全为零时整节不渲染：没有积压时它只是噪音。
+ */
+function MemoryBacklog({
+  items, total, error, currentChapterId, onOpenChapter, disabled,
+}: {
+  items: UnappliedEntityUpdates[];
+  total: number;
+  error: string | null;
+  currentChapterId: string;
+  onOpenChapter?: ((chapterId: string) => void) | undefined;
+  disabled: boolean;
+}) {
+  if (error !== null) {
+    return <p className="canon-backlog-error">
+      没能读取历史未应用的记忆更新：{error}
+      当前章的确认清单不受影响，可以照常提交。
+    </p>;
+  }
+  if (items.length === 0) return null;
+
+  return <section className="canon-backlog">
+    <h3>历史遗留的记忆更新（{total} 笔 · {items.length} 个实体）</h3>
+    <p className="hint">
+      这些是以前提交章节时没有勾选的更新。没应用就等于那个属性还停在旧值，
+      后面的章节会照旧值继续写。要应用得回到对应章节的确认清单里勾选
+      ——写入路径只有那一条。
+    </p>
+    {items.map(entity => <article className="canon-backlog-row" key={entity.entity_id}>
+      <div className="canon-backlog-h">
+        <b>{entity.entity_label}</b>
+        <span className="canon-backlog-since">最早第 {entity.earliest_chapter} 章</span>
+      </div>
+      <ul className="canon-backlog-list">
+        {entity.updates.map(update => <li key={`${update.patch_id}-${update.field}`}>
+          <span className="canon-backlog-ch">第 {update.chapter_number} 章</span>
+          <span className="canon-backlog-field">{update.field}</span>
+          <span className="canon-backlog-val">
+            {update.old_value ?? '（原本没有值）'} → {update.new_value ?? '（清空）'}
+          </span>
+          {/* 已经在这一章了就不给跳转按钮：点了没反应比不画更糟（规格 18.5）。 */}
+          {onOpenChapter !== undefined && update.chapter_id !== currentChapterId && <button
+            type="button"
+            className="btn small"
+            onClick={() => onOpenChapter(update.chapter_id)}
+            disabled={disabled}
+          >去这一章</button>}
+        </li>)}
+      </ul>
+    </article>)}
+  </section>;
 }
 
 /**

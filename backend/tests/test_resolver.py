@@ -85,6 +85,8 @@ def make_model(
     supports_streaming: bool = True,
     supports_embedding: bool = False,
     embedding_dimensions: int | None = None,
+    price_input_per_1m: float | None = None,
+    price_output_per_1m: float | None = None,
 ):
     """建一个模型配置。model_name 是明显的假名。"""
     return store.create_model_config(
@@ -95,6 +97,8 @@ def make_model(
         supports_streaming=supports_streaming,
         supports_embedding=supports_embedding,
         embedding_dimensions=embedding_dimensions,
+        price_input_per_1m=price_input_per_1m,
+        price_output_per_1m=price_output_per_1m,
     )
 
 
@@ -534,6 +538,108 @@ class TestCompatibilityWarnings:
             assert any("一" <= ch <= "鿿" for ch in warning.message), (
                 f"警告文案缺中文：{warning.message}"
             )
+
+
+class TestCostLimitWarnings:
+    """`agents.max_cost` 的事前提示（规格 3.3）。
+
+    硬闸门在 `BaseAgent`（见 tests/test_agent_cost_limit.py）。这里测的是
+    「任务还没启动就能看出要出事」那一层——规格 3.4 要求这类问题在任务开始前提示。
+    """
+
+    def _bind_with_cost_limit(
+        self,
+        db: Database,
+        store: ModelConfigStore,
+        *,
+        max_cost: float,
+        price_input_per_1m: float | None,
+        price_output_per_1m: float | None,
+    ) -> None:
+        provider = make_provider(store)
+        model = make_model(
+            store,
+            provider.provider_id,
+            price_input_per_1m=price_input_per_1m,
+            price_output_per_1m=price_output_per_1m,
+        )
+        store.bind_capability_slot(
+            CapabilitySlot.PLANNING_REASONING, model_config_id=model.model_config_id
+        )
+        # 直接写 agents.max_cost：这一列没有对外的配置接口（用户在 Agent 配置
+        # 界面改），测试要的是解析器读到它以后的行为。
+        db.execute(
+            "UPDATE agents SET max_cost = ? WHERE agent_id = ?",
+            (max_cost, "plot_planner"),
+        )
+
+    def test_missing_prices_make_the_limit_unenforceable(
+        self, resolver: ModelResolver, db: Database, store: ModelConfigStore
+    ) -> None:
+        """设了上限但没填单价——必须明说上限不生效。
+
+        不说的话用户以为有防线：`_cost()` 缺单价时一律算 0，闸门永远不触发。
+        """
+        self._bind_with_cost_limit(
+            db, store, max_cost=1.0, price_input_per_1m=None, price_output_per_1m=None
+        )
+        resolution = resolver.resolve("plot_planner")
+        warning = next(
+            w for w in resolution.warnings if w.kind == "cost_limit_unenforceable"
+        )
+        assert "上限不会生效" in warning.message
+        assert "补上单价" in warning.message
+
+    def test_input_side_estimate_over_limit_warns(
+        self, resolver: ModelResolver, db: Database, store: ModelConfigStore
+    ) -> None:
+        self._bind_with_cost_limit(
+            db, store, max_cost=0.5, price_input_per_1m=10.0, price_output_per_1m=10.0
+        )
+        # 100k token × 10/1M = 1.0，已经是上限的两倍。
+        resolution = resolver.resolve("plot_planner", required_context_tokens=100_000)
+        warning = next(
+            w for w in resolution.warnings if w.kind == "cost_limit_likely_exceeded"
+        )
+        assert "还没算输出部分" in warning.message
+
+    def test_affordable_task_gets_no_cost_warning(
+        self, resolver: ModelResolver, db: Database, store: ModelConfigStore
+    ) -> None:
+        self._bind_with_cost_limit(
+            db, store, max_cost=100.0, price_input_per_1m=1.0, price_output_per_1m=1.0
+        )
+        resolution = resolver.resolve("plot_planner", required_context_tokens=100_000)
+        kinds = {w.kind for w in resolution.warnings}
+        assert "cost_limit_likely_exceeded" not in kinds
+        assert "cost_limit_unenforceable" not in kinds
+
+    def test_no_limit_means_no_cost_warnings_at_all(
+        self, resolver: ModelResolver, store: ModelConfigStore
+    ) -> None:
+        """没设上限时连「缺单价」都不提：那时缺单价只影响统计，不影响防线。"""
+        provider = make_provider(store)
+        model = make_model(store, provider.provider_id)
+        store.bind_capability_slot(
+            CapabilitySlot.PLANNING_REASONING, model_config_id=model.model_config_id
+        )
+        resolution = resolver.resolve("plot_planner", required_context_tokens=100_000)
+        kinds = {w.kind for w in resolution.warnings}
+        assert not any(kind.startswith("cost_limit") for kind in kinds)
+
+    def test_limit_reaches_the_resolution(
+        self, resolver: ModelResolver, db: Database, store: ModelConfigStore
+    ) -> None:
+        """上限要出现在解析结果里，否则 composition root 传不下去。"""
+        self._bind_with_cost_limit(
+            db, store, max_cost=2.5, price_input_per_1m=1.0, price_output_per_1m=1.0
+        )
+        assert resolver.resolve("plot_planner").max_cost == pytest.approx(2.5)
+
+    def test_unset_limit_resolves_to_none(
+        self, resolver: ModelResolver, bound_slot
+    ) -> None:
+        assert resolver.resolve("plot_planner").max_cost is None
 
 
 class TestProviderHealthWarnings:

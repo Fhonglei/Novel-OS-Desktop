@@ -50,9 +50,18 @@ interface Options {
   save: (chapterId: string, content: string) => Promise<unknown>;
   /** 预览态不保存：纸是只读的，没有改动可言。 */
   disabled?: boolean;
+  /**
+   * 这一章载入时是否本来就有内容。
+   *
+   * 用来判断「清空」是不是异常：见 `doSave` 里那段说明。载入时是空的章节
+   * （新建的、或提交后草稿已清）传 false，此时空内容是正常的初始状态。
+   */
+  hadContentOnLoad?: () => boolean;
 }
 
-export function useAutoSave({ chapterId, getContent, save, disabled = false }: Options): AutoSaveController {
+export function useAutoSave({
+  chapterId, getContent, save, disabled = false, hadContentOnLoad,
+}: Options): AutoSaveController {
   const [state, setState] = useState<SaveState>('clean');
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -77,6 +86,29 @@ export function useAutoSave({ chapterId, getContent, save, disabled = false }: O
     // 内容与已落盘的一致就不发请求。切章时这一条让「没改过」的章节
     // 不会白发一次 PUT。
     if (content === savedContentRef.current) return true;
+    /*
+      整章被清空时不自动落盘。
+
+      这是数据丢失的最后一道闸。触发过一次真事故：撤销越过「载入正文」那一步
+      使文档回到空，自动保存随即把空串写进 `draft_content`，而读取用的是
+      `draft_content ?? content`——空串不是 nullish，于是赢过 `content`，
+      整章正文被永久遮住，刷新也回不来。
+
+      为什么按「载入时有内容」判断而不是一律禁止存空：新建章节、提交后草稿已清
+      （`state_manager` 提交时把 `draft_content` 置 NULL）这些情况下空内容是
+      正常的初始态，一律拦会让「本来就空」的章节保存不了。
+
+      真想清空整章的用户不会因此受阻：Ctrl+S 与失焦仍然只走这里，但删到空的
+      同时几乎总会接着写新内容，那时保存照常。而「先清空、就这样离开、并且指望
+      它被存成空章」这个意图，与「撤销撤过头了」在数据上完全同形，无法区分——
+      两者取其一时，保住已有正文是唯一可接受的选择。
+    */
+    if (content === '' && hadContentOnLoad?.()) {
+      // 状态回到 clean：不能留在 dirty，否则状态线一直说「即将保存」而永不发生。
+      clearTimer();
+      setState('clean');
+      return true;
+    }
     if (savingRef.current) {
       dirtyDuringSaveRef.current = true;
       return true;
@@ -112,7 +144,7 @@ export function useAutoSave({ chapterId, getContent, save, disabled = false }: O
     } finally {
       savingRef.current = false;
     }
-  }, [chapterId, clearTimer, disabled, getContent, save]);
+  }, [chapterId, clearTimer, disabled, getContent, hadContentOnLoad, save]);
 
   const markDirty = useCallback(() => {
     if (!chapterId || disabled) return;

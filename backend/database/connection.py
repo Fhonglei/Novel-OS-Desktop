@@ -61,6 +61,9 @@ class Database:
         # 可重入锁：transaction() 允许嵌套调用（外层已开事务时内层复用）。
         self._lock = threading.RLock()
         self._tx_depth = 0
+        #: 正持有事务的线程 id。只给 `read_snapshot()` 的防误用检查用，
+        #: 见那里的说明——它必须能区分「本线程在事务里」与「别的线程在事务里」。
+        self._tx_thread: int | None = None
         self._maintenance = False
 
         self._configure()
@@ -137,24 +140,109 @@ class Database:
             outermost = self._tx_depth == 0
             if outermost:
                 self._conn.execute("BEGIN IMMEDIATE")
+                self._tx_thread = threading.get_ident()
             self._tx_depth += 1
             try:
                 yield self._conn
             except Exception:
                 self._tx_depth -= 1
                 if outermost:
+                    self._tx_thread = None
                     self._conn.execute("ROLLBACK")
                     logger.warning("事务已回滚")
                 raise
             else:
                 self._tx_depth -= 1
                 if outermost:
+                    self._tx_thread = None
                     self._conn.execute("COMMIT")
 
     @property
     def in_transaction(self) -> bool:
         """当前是否处于本类管理的事务中。"""
         return self._tx_depth > 0
+
+    # ---------- 一致性快照读 ----------
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """开一条**独立只读连接**，在其上取一个一致性快照。
+
+        ## 什么时候用它
+
+        只用于「一次要读很多张表、且这些表之间必须互相一致」的场景，
+        目前就是项目导出。普通读走 `query_all` / `query_one`。
+
+        ## 为什么需要它
+
+        原先导出的做法是 `with self._db.lock:` 然后在锁内跑几十条全表
+        SELECT。锁是对的（要一致快照），但代价是**整个应用停住**：
+        `transaction()`、`execute()`、`query_all()` 全都要同一把锁，于是
+        导出期间前端所有轮询、编辑器自动保存、以及生成任务的检查点写入
+        一起排队。用户看到的是「点了导出，界面全死了」，而且不报错——
+        SQLite 的 `busy_timeout` 在这里完全不参与，因为排队发生在 Python
+        层，最后由前端 fetch 超时报成「后端连接失败」，指向完全错误的方向。
+
+        浏览器模式让这件事更糟：用户会开多个标签页，每页至少三四个轮询器。
+        导出一独占锁，这些请求全堵在 FastAPI 的同步线程池里；线程池打满
+        之后连异步端点（含 SSE）都拿不到调度，表现是「导出的时候连别的
+        标签页也一起死」。
+
+        WAL 的意义正在这里：**读不阻塞写，写不阻塞读**，前提是读用的是
+        另一条连接。所以这里开新连接，而不是共用那条带锁的。
+
+        ## 为什么用 BEGIN DEFERRED 而不是裸读
+
+        不开事务时，每条 SELECT 各自看一个快照，几十条读之间可能夹着别人
+        的提交——那正是导出最不能出的错（导出的章节是新的，事实是旧的）。
+        `BEGIN DEFERRED` 在第一条 SELECT 时把快照定住，之后所有读都看同一
+        个版本，且不取写锁、不阻塞 writer。
+
+        ## 不许在事务里调用它
+
+        独立连接看不到本线程外层事务里**尚未提交**的写入，会读到旧数据。
+        这种错不会报错，只会静默产出一份不含刚写内容的归档，事后极难反查，
+        所以这里直接拦掉——宁可抛异常。
+
+        注意判断的是「**本线程**是否在事务中」：别的线程正在写是完全正常的，
+        那恰恰是这个方法要支持的情形。
+        """
+        if self._tx_depth > 0 and self._tx_thread == threading.get_ident():
+            raise RuntimeError(
+                "read_snapshot() 不能在事务内调用：独立连接看不到本线程"
+                "未提交的写入，会静默读到旧数据。请把快照读移到事务之外。"
+            )
+
+        conn = sqlite3.connect(
+            self._db_path,
+            check_same_thread=False,
+            isolation_level=None,
+            timeout=30.0,
+        )
+        try:
+            # query_only 让「只读」由 SQLite 强制，不靠调用方自觉：
+            # 这条连接不在 _lock 保护下，一旦有人在这里写就绕过了
+            # 「State Manager 是唯一 Canon 写入口」（最高原则 11）。
+            #
+            # 不用 URI 的 mode=ro：WAL 需要能写 -shm/-wal 文件，
+            # 真只读打开会在某些情形下直接失败。query_only 达到同样效果
+            # 而不影响 WAL 自身的记账。
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN DEFERRED")
+            try:
+                yield conn
+            finally:
+                # 只读事务，COMMIT 与 ROLLBACK 等价；用 ROLLBACK 是因为
+                # 它对「什么都没改」这件事更诚实，也不会因 query_only 报错。
+                conn.execute("ROLLBACK")
+        finally:
+            # 必须关：读事务会把 WAL 钉在快照那一刻，不关会让 -wal 文件
+            # 一直长下去（checkpoint 无法推进到比它更新的位置）。
+            conn.close()
 
     @property
     def maintenance(self) -> bool:
@@ -191,9 +279,13 @@ class Database:
 
     def execute(self, sql: str, params: Sequence[Any] | dict[str, Any] = ()) -> int:
         """执行单条写语句，返回受影响行数。"""
-        if self._maintenance:
-            raise RuntimeError("数据库正在安全恢复，暂不接受新的写入，请稍后重试。")
         with self._lock:
+            # 检查放在锁内：`set_maintenance` 也在锁内改这个标志，锁外读会留
+            # 一个窗口——恢复流程刚置位、而一条写入已经过了检查还没执行，
+            # 于是那条写会落到正在被替换的库上。`transaction()` 一直是锁内查的，
+            # 这两个入口的行为必须一致。
+            if self._maintenance:
+                raise RuntimeError("数据库正在安全恢复，暂不接受新的写入，请稍后重试。")
             cur = self._conn.execute(sql, params)
             try:
                 return cur.rowcount
@@ -201,9 +293,10 @@ class Database:
                 cur.close()
 
     def execute_many(self, sql: str, seq_params: Sequence[Sequence[Any]]) -> int:
-        if self._maintenance:
-            raise RuntimeError("数据库正在安全恢复，暂不接受新的写入，请稍后重试。")
         with self._lock:
+            # 同 execute()：检查必须在锁内，理由见那里。
+            if self._maintenance:
+                raise RuntimeError("数据库正在安全恢复，暂不接受新的写入，请稍后重试。")
             cur = self._conn.executemany(sql, seq_params)
             try:
                 return cur.rowcount

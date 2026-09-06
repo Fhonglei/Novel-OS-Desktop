@@ -62,6 +62,9 @@ class MemoryExtractorAgent(BaseAgent[MemoryPatchProposal]):
         model_config_id: str | None = None,
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
+        max_cost: float | None = None,
+        model_max_output_tokens: int | None = None,
+        max_attempts: int = 3,
     ) -> None:
         super().__init__(
             agent_id="memory_extractor",
@@ -73,6 +76,9 @@ class MemoryExtractorAgent(BaseAgent[MemoryPatchProposal]):
             model_config_id=model_config_id,
             price_input_per_1m=price_input_per_1m,
             price_output_per_1m=price_output_per_1m,
+            max_cost=max_cost,
+            model_max_output_tokens=model_max_output_tokens,
+            max_attempts=max_attempts,
         )
         self._provider = provider
 
@@ -112,13 +118,16 @@ class MemoryExtractorAgent(BaseAgent[MemoryPatchProposal]):
                     # 四组各上限 50 条、每条含引文，4096 token 是留给「一章里
                     # 确实发生了很多变化」的余量。给小了会被截断成非法 JSON，
                     # 那时报出来的是「响应不是合法 JSON」，看不出是长度问题。
-                    max_output_tokens=4096,
+                    max_output_tokens=self._output_tokens(4096),
                     temperature=float(load_prompt_metadata(self.agent_id)["temperature_hint"]),
                     response_schema=self.output_schema.model_json_schema(),
                 )
             ),
             _bridge_executor,
         )
+
+        # 成本闸门要算上失败的那几次：解析失败也已经花了钱（规格 3.3）。
+        self._charge(response.usage)
 
         stripped = (response.text or "").strip()
         if not stripped:

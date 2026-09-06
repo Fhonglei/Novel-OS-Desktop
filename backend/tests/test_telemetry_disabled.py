@@ -128,3 +128,69 @@ class TestNoOutboundTelemetry:
         crew.kickoff()
 
         assert export_calls == [], "遥测 exporter 不应被调用"
+
+
+class TestCrewTracingDisabled:
+    """第 4 层：Crew 自己那条 tracing 通道。
+
+    与上面三层不是同一件事。上面关的是 OpenTelemetry（`CREWAI_DISABLE_TELEMETRY`
+    那一套）；CrewAI 另有一个 tracing 特性，经 `crewai.plus_api.PlusAPI` 把
+    Task description 与 Agent 输出成批 POST 到 CrewAI Enterprise。
+
+    本项目的 Task description 里嵌着 ContextPacket 的渲染结果，也就是用户的
+    正文与设定。所以这条通道必须与遥测一样被钉死（规格 9.8、19.4）。
+
+    判据取 `should_enable_tracing`——它是 CrewAI 自己的「要不要开」单一真相源，
+    断言它对我们构造出的每个 Crew 都返回 False，比检查某个环境变量更贴近行为。
+    """
+
+    def test_every_crew_factory_disables_tracing(self) -> None:
+        """三个 Crew 工厂产出的 Crew 都必须 tracing=False。
+
+        为什么不能靠默认值：默认是 None，含义是「去查环境变量与同意文件」，
+        而同意文件的判据是 `data.get("trace_consent", False) is not False`
+        ——文件里出现一个 null 就被判成同意。`tracing=False` 是
+        `should_enable_tracing` 的第一优先级覆盖，不经过那段判断。
+        """
+        from crewai.events.listeners.tracing.utils import should_enable_tracing
+
+        from tests.support.fake_llm import FakeCrewLLM
+        from workflows.crews.editorial_review_crew import (
+            EDITORIAL_REVIEW_MEMBERS,
+            build_editorial_review_crew,
+        )
+        from workflows.crews.planning_crew import (
+            PLANNING_CREW_MEMBERS,
+            build_planning_crew,
+        )
+
+        planning = build_planning_crew(
+            llms={m.agent_id: FakeCrewLLM() for m in PLANNING_CREW_MEMBERS},
+            task_descriptions={m.agent_id: "测试用描述。" for m in PLANNING_CREW_MEMBERS},
+            expected_output="一个 JSON 对象。",
+        )
+        editorial = build_editorial_review_crew(
+            llms={m.agent_id: FakeCrewLLM() for m in EDITORIAL_REVIEW_MEMBERS},
+            context={"chapter_text": "测试正文。"},
+        )
+
+        for name, crew in (("Planning Crew", planning), ("Editorial Review Crew", editorial)):
+            assert crew.tracing is False, (
+                f"{name} 没有显式设 tracing=False。"
+                "它会把 Task description（内含用户正文与设定）POST 到 CrewAI Enterprise。"
+            )
+            assert should_enable_tracing(override=crew.tracing) is False, (
+                f"{name} 的 tracing 判定结果不是 False。"
+            )
+
+    def test_roundtable_crew_disables_tracing(self) -> None:
+        """圆桌 Crew 单独一条：它的装配参数与上面两个不同源。"""
+        import inspect
+
+        from workflows.crews import roundtable_crew
+
+        source = inspect.getsource(roundtable_crew)
+        assert "tracing=False" in source, (
+            "roundtable_crew 没有显式设 tracing=False。"
+            "圆桌讨论的 Task description 里同样有用户的设定内容。"
+        )

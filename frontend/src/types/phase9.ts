@@ -63,6 +63,13 @@ export interface CommitChapterResponse {
   postcommit_tasks_scheduled: number;
   idempotent: boolean;
   message: string | null;
+  /**
+   * 随本次提交自动跑完的闭环结果。
+   *
+   * `null` 表示没跑：请求关掉了自动闭环，或本次是幂等重复提交。
+   * 形状与手动触发 `/postcommit-tasks/run` 完全一致，所以两处可共用同一段展示逻辑。
+   */
+  postcommit: PostcommitRunResponse | null;
 }
 
 export interface PostcommitTaskView {
@@ -111,5 +118,38 @@ export interface PostcommitRunResponse {
 
 export interface PostcommitRetryResponse {
   task: PostcommitTaskView;
+  message: string;
+}
+
+/** 一笔未应用的记忆更新，带它所在的章。 */
+export interface UnappliedMemoryUpdate {
+  patch_id: string;
+  chapter_id: string;
+  chapter_number: number;
+  field: string;
+  old_value: string | null;
+  new_value: string | null;
+  source: string | null;
+  created_at: string;
+}
+
+/**
+ * 某实体名下全部未应用的更新。
+ *
+ * 按实体聚合而不是按章：同一角色的三笔更新可能散在第 12、40、97 章，
+ * 按章列会把它们放到三个相隔很远的位置。
+ */
+export interface UnappliedEntityUpdates {
+  entity_id: string;
+  entity_label: string;
+  updates: UnappliedMemoryUpdate[];
+  /** 名下最早那一笔的章号。越早没处理的越该先看。 */
+  earliest_chapter: number;
+}
+
+export interface UnappliedMemoryUpdatesResponse {
+  items: UnappliedEntityUpdates[];
+  /** 更新笔数，不是实体数。 */
+  total_updates: number;
   message: string;
 }

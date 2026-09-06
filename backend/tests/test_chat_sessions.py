@@ -181,7 +181,11 @@ class TestMessageAppend:
         assert [c["position"] for c in cards] == [0, 1]
         assert cards[0]["requires_confirmation"] == 0
         assert cards[1]["requires_confirmation"] == 1
-        assert "条目X" in cards[1]["payload"]
+        # 读出来的是契约形状：参数提到顶层，`payload` 那一列不外露。
+        # 原先这里断言的是 `"条目X" in cards[1]["payload"]`（payload 是 JSON
+        # 字符串），但前端读的是顶层字段——两边不同形，卡刷新后就成了死钮。
+        assert cards[1]["target"] == "条目X"
+        assert "payload" not in cards[1]
 
     def test_intent_and_clarifying_question_are_stored(
         self, state: StateManager, repo: ChatRepository, project: str
@@ -389,3 +393,63 @@ class TestSessionDeletion:
     def test_delete_missing_session_errors(self, state: StateManager) -> None:
         with pytest.raises(CanonWriteError, match="不存在"):
             state.delete_chat_session("no-such-session")
+
+
+class TestSessionNaming:
+    """会话标题：用第一句话起名。
+
+    `chat_sessions.title` 从迁移 006 就在，但一直没人写、前端也写死了
+    「会话」两个字——三段对话在列表里长得一模一样，只有时间戳不同。
+    """
+
+    def test_first_message_becomes_the_title(
+        self, state: StateManager, repo: ChatRepository, project: str
+    ) -> None:
+        session = state.create_chat_session(project_id=project, mode="chat")
+        title = state.name_session_from_first_message(session, "帮我想想第三章的冲突")
+
+        assert title == "帮我想想第三章的冲突"
+        listed = repo.list_sessions(project, mode="chat")
+        assert listed[0]["title"] == "帮我想想第三章的冲突"
+
+    def test_long_message_is_truncated_with_ellipsis(
+        self, state: StateManager, project: str
+    ) -> None:
+        session = state.create_chat_session(project_id=project, mode="chat")
+        title = state.name_session_from_first_message(session, "一" * 80)
+
+        assert title is not None
+        # 侧栏放不下 80 个字，截断后要有省略号表明「还有」。
+        assert len(title) == state._SESSION_TITLE_MAX + 1
+        assert title.endswith("…")
+
+    def test_existing_title_is_not_overwritten(
+        self, state: StateManager, repo: ChatRepository, project: str
+    ) -> None:
+        """已有标题不覆盖——以后用户能自己改名时，不该被第二句话冲掉。"""
+        session = state.create_chat_session(
+            project_id=project, mode="chat", title="我自己起的名"
+        )
+        assert state.name_session_from_first_message(session, "随便说一句") is None
+        assert repo.list_sessions(project, mode="chat")[0]["title"] == "我自己起的名"
+
+    def test_second_call_does_not_rename(
+        self, state: StateManager, project: str
+    ) -> None:
+        """重复调用安全：服务层在每条用户消息上都调，不能每句都改名。"""
+        session = state.create_chat_session(project_id=project, mode="chat")
+        first = state.name_session_from_first_message(session, "第一句")
+        assert first == "第一句"
+        assert state.name_session_from_first_message(session, "第二句") is None
+
+    def test_blank_message_leaves_title_empty(
+        self, state: StateManager, repo: ChatRepository, project: str
+    ) -> None:
+        """只有空白的话不起名，留给下一句——总比一个空标题好。"""
+        session = state.create_chat_session(project_id=project, mode="chat")
+        assert state.name_session_from_first_message(session, "   \n  ") is None
+        assert not (repo.list_sessions(project, mode="chat")[0]["title"] or "")
+
+    def test_missing_session_returns_none(self, state: StateManager) -> None:
+        """不存在的会话不抛异常：起名是附带动作，不该让发消息整条失败。"""
+        assert state.name_session_from_first_message("no-such-session", "话") is None

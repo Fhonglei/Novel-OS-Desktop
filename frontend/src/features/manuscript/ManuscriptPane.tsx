@@ -179,6 +179,14 @@ export function ManuscriptPane({
   const draftRef = useRef('');
   /** 恢复光标要等内容渲染完；用它记住待恢复的目标章节。 */
   const pendingRecallRef = useRef<string | null>(null);
+  /**
+   * 这一章**载入时**的内容，只在读取/重载时写，用户打字不动它。
+   *
+   * 用途单一：判断「现在编辑器空了」是异常还是正常。载入时有字而此刻空了，
+   * 说明内容是被删掉或撤销掉的，此时自动保存不该把空串落盘（详见
+   * `useAutoSave` 的 `doSave`）。载入时本来就空则是新章节，空内容正常。
+   */
+  const loadedContentRef = useRef('');
 
   const chapterId = chapter.displayChapterId;
   const readOnly = chapter.isPreview;
@@ -188,6 +196,9 @@ export function ManuscriptPane({
     getContent: () => draftRef.current,
     save: saveChapterDraft,
     disabled: readOnly,
+    // 见 useAutoSave 里 doSave 的说明：载入时有正文的章节被清空是异常信号
+    // （撤销撤过头了），不能把空串落盘去遮住 content。
+    hadContentOnLoad: () => loadedContentRef.current !== '',
   });
 
   // draftRef 与 state 同步：autoSave 的 getContent 必须拿到最新内容，
@@ -236,7 +247,9 @@ export function ManuscriptPane({
     if (!chapterId) return false;
     try {
       const loaded = await getChapter(chapterId);
-      updateDraft(loaded.draft_content ?? loaded.content ?? '');
+      const reloaded = loaded.draft_content ?? loaded.content ?? '';
+      loadedContentRef.current = reloaded;
+      updateDraft(reloaded);
       setTitle(loaded.title);
       autoSave.reset();
       setLoadTick(tick => tick + 1);
@@ -266,6 +279,7 @@ export function ManuscriptPane({
     setNotice(null);
     setStaleDraft(false);
     if (!chapterId) {
+      loadedContentRef.current = '';
       updateDraft('');
       setTitle('');
       setLoadError(null);
@@ -278,6 +292,7 @@ export function ManuscriptPane({
     void getChapter(chapterId).then(loaded => {
       if (!active) return;
       const value = loaded.draft_content ?? loaded.content ?? '';
+      loadedContentRef.current = value;
       updateDraft(value);
       setTitle(loaded.title);
       autoSave.reset();
@@ -568,6 +583,8 @@ export function ManuscriptPane({
         return;
       }
       const result = await restoreChapterVersion(chapterId, versionId);
+      // 回滚也是一次载入：基线要换成回滚后的内容，否则清空保护会拿旧基线判断。
+      loadedContentRef.current = result.content;
       updateDraft(result.content);
       autoSave.reset();
       // 换文档身份，编辑面才会采纳这份内容（见 ProseSurface 的 documentKey）。
@@ -607,23 +624,37 @@ export function ManuscriptPane({
           : autoSave.savedAt !== null ? `自动保存 ${autoSave.savedAt}`
           : '尚未保存'}
       </span>
+
+      {/*
+        排版入口收进这一行，不再浮在手稿区右上角。
+
+        原先它是 `position: absolute; top: 8px; right: 12px`，而保存状态靠
+        `.sp{margin-left:auto}` 也贴右上——实测两者水平重叠 24px，按钮正好压住
+        「自动保存 hh:mm」的后半截。同时它作为绝对定位子元素会随内容滚走，
+        而上面那条头已经 sticky 常驻了，两者会脱节。
+
+        放进头条后位置由 flex 决定，不需要任何魔数（与 AI 坞的 ⋯ 菜单同一条
+        教训：`top: 68` 那种对齐一改栏高就错位）。
+
+        `.mk button{border:0}` 会剥掉 `.btn-icon` 那层透明边框——实测尺寸与
+        观感不变（左栏树里那两个图标钮本来就在 mk 内），所以不补样式。
+      */}
+      <span className="type-anchor">
+        <button
+          type="button"
+          className="btn-icon"
+          aria-label="排版设置"
+          aria-expanded={typeOpen}
+          onClick={() => setTypeOpen(!typeOpen)}
+        >Aa</button>
+
+        {typeOpen && <TypePopover
+          preferences={prose}
+          onChange={onProseChange}
+          onClose={() => setTypeOpen(false)}
+        />}
+      </span>
     </div></MkScope>}
-
-    {/* 排版入口。无章节时整个按钮不渲染——文档不存在，排版没有意义。 */}
-    {chapterId !== '' && <button
-      type="button"
-      className="btn-icon"
-      aria-label="排版设置"
-      aria-expanded={typeOpen}
-      style={{ position: 'absolute', top: 'var(--s2)', right: 'var(--s3)', zIndex: 2 }}
-      onClick={() => setTypeOpen(!typeOpen)}
-    >Aa</button>}
-
-    {typeOpen && <TypePopover
-      preferences={prose}
-      onChange={onProseChange}
-      onClose={() => setTypeOpen(false)}
-    />}
 
     <div className="manuscript-scroll">
       <div
@@ -695,12 +726,14 @@ export function ManuscriptPane({
               </p>
 
               {/*
-                章节目标清单（设计稿 `.chapter-goals`）。
-                组件早就写好了、也有测试，但**没有任何地方渲染它**——
-                于是「这一章要交代哪几件事」这个信息用户完全看不到。
+                章节目标清单（设计稿 `.chapter-goals`），挂在标题与字数下面、
+                正文工具栏上面。默认收起——纸是用来写字的，这块不该常占地方。
 
-                可以在「设置 · 编辑器 · 显示」里关掉：它占正文上方一块地方，
-                大纲已经烂熟的人不需要每章都看见。
+                只挂这一处。曾经在编辑态分支里又挂了一次，纸上就会叠两行
+                「章节目标」，折叠标题点哪一个都不清楚。对比视图也要看见
+                这一章要交代什么，所以放在 mode 分支外面。
+
+                可以在「设置 · 编辑器 · 显示」里关掉。
               */}
               {display.goal && <GoalChecklist chapterId={chapterId} readOnly={readOnly} />}
 
@@ -726,12 +759,6 @@ export function ManuscriptPane({
                           : <p className="helper" role="status">正在比对……</p>}
                       </div>)
                 : <>
-                    {/*
-                      章节目标在正文上方（图 1 的位置）。默认收起——
-                      纸是用来写字的，这块东西不该常占地方。
-                    */}
-                    {display.goal && <GoalChecklist chapterId={chapterId} readOnly={readOnly} />}
-
                     <SheetToolbar
                       versionsOpen={versionsOpen}
                       latestVersion={versions[0] ?? null}
@@ -779,6 +806,24 @@ export function ManuscriptPane({
                       projectId={projectId}
                       chapterId={chapterId}
                       readOnly={readOnly}
+                      /*
+                        生成跑完时重载：后端在人审批准后把定稿写进
+                        `chapters.draft_content`，而这一条在任务离开活跃状态的
+                        同一刻就整条卸掉，中栏那边没有任何东西通知它库里变了。
+                        不重载的话用户看到进度走完、候选条消失、纸面全白。
+
+                        编辑器里有未保存改动时不覆盖：那是用户自己的字。
+                      */
+                      onJobFinished={() => {
+                        if (autoSaveStateRef.current === 'dirty'
+                          || autoSaveStateRef.current === 'failed') {
+                          setStaleDraft(true);
+                          return;
+                        }
+                        void reloadChapter().then(ok => {
+                          if (ok) setNotice('生成已完成，正文已载入。');
+                        });
+                      }}
                     />
 
                     {/* 任务进度与取消（规格 18.6）。失败时错误原文不折叠。 */}
@@ -955,8 +1000,14 @@ function SheetToolbar({
 
     {/* 只读态没有可撤销的东西，两个按钮直接不渲染而不是置灰。 */}
     {!readOnly && <>
-      <button type="button" onClick={onUndo}>撤销</button>
-      <button type="button" onClick={onRedo}>重做</button>
+      <button type="button" onClick={onUndo} title="撤销（Ctrl+Z）">撤销</button>
+      {/*
+        标 Ctrl+Y 而不是 Ctrl+Shift+Z：CodeMirror 的 historyKeymap 里
+        `Ctrl-Shift-z` 只绑给 Linux，Windows 走的是 `Mod-y`。在 Windows 上按
+        Ctrl+Shift+Z 毫无反应，而用户会因此以为撤销不可逆——正是这个误解让人
+        接着去连按 Ctrl+Z 找回内容，把事情变得更糟。
+      */}
+      <button type="button" onClick={onRedo} title="重做（Ctrl+Y）">重做</button>
     </>}
 
     <button

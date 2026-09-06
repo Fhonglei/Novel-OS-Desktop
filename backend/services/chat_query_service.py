@@ -273,18 +273,15 @@ class ChatQueryService:
         草稿不是事实（规格最高原则 13）。
         """
         content = self._chapter_repo.get_committed_content(project_id, chapter_number)
+        # 按章号点查，不再全取项目章节表：原来的写法两条分支各扫一遍全表，
+        # 只为找出其中一行。百万字规模下那是把几百段摘要读两遍。
+        chapter_info = self._chapter_repo.get_meta_by_number(project_id, chapter_number) or {}
         if content is None:
-            chapters = self._chapter_repo.list_by_project(project_id)
-            matching = [ch for ch in chapters if ch["chapter_number"] == chapter_number]
-            if not matching:
+            if not chapter_info:
                 return {"error": f"第 {chapter_number} 章不存在"}
-            if matching[0]["status"] != "committed":
+            if chapter_info["status"] != "committed":
                 return {"error": f"第 {chapter_number} 章尚未提交，暂无正文"}
             return {"error": f"第 {chapter_number} 章无正文内容"}
-
-        chapters = self._chapter_repo.list_by_project(project_id)
-        matching = [ch for ch in chapters if ch["chapter_number"] == chapter_number]
-        chapter_info = matching[0] if matching else {}
 
         return {
             "chapter_number": chapter_number,

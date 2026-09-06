@@ -59,12 +59,12 @@ def committed_chapter_numbers(chapter_repo: ChapterRepository, project_id: str) 
     PUT 入口的改写保护、卷纲修订的下游风险标注都调这一个函数。
     口径落成两份的后果是其中一处会先漂移，而漂移的表现是「某条路径允许
     改写已写成正文的章节」，那正是最不能出错的地方。
+
+    走 `list_numbers_by_status` 而不是全取再筛：这个函数在写作过程中被
+    反复调用（每次卷纲滚动、每次 PUT 校验），全取会顺带把几百段章节摘要
+    读进内存，只为了得到几百个整数。
     """
-    return sorted(
-        int(row["chapter_number"])
-        for row in chapter_repo.list_by_project(project_id)
-        if row.get("status") == "committed"
-    )
+    return chapter_repo.list_numbers_by_status(project_id, "committed")
 
 
 class OutlineService:

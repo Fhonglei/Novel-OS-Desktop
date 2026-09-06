@@ -221,14 +221,20 @@ export function ProviderSection({
 
               {/*
                 Key 只显示掩码与尾四位（规格 19.1）。稿里是 `••••3f2a`。
-                没配 Key 的照实说「未配置」——稿那一行写的是「无需」，
-                那是本机模型的情况，这里分不出「本机不需要」和「忘了填」，
-                说「未配置」不会把后者说成前者。
+
+                稿另一行写的是「无需」——那是本机模型的情况。这一栏原先分不出
+                「本机不需要」和「忘了填」，只能一律说「未配置」；后端下发
+                requires_api_key 之后分得出了，就该照实分开说：把「无需」显示成
+                「未配置」，用户会去找一个根本不存在的问题。
               */}
               <span role="cell" className="mono">
                 {provider.has_api_key
                   ? `••••${provider.api_key_last4 ?? '????'}`
-                  : <span style={{ color: 'var(--faint)' }}>未配置</span>}
+                  : (
+                    <span style={{ color: 'var(--faint)' }}>
+                      {provider.requires_api_key ? '未配置' : '无需'}
+                    </span>
+                  )}
               </span>
 
               {/*

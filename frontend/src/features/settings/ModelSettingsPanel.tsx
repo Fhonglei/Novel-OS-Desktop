@@ -791,7 +791,7 @@ export function ModelSettingsPanel({
           记忆系统单独一页而不是挤进任务分配：embedding 的判断依据与聊天模型
           完全不同（只看维度与最大输入长度），且换模型要重建向量库。
         */}
-        {page === 'memory' && <MemorySection disabled={busy} />}
+        {page === 'memory' && <MemorySection disabled={busy} projectId={projectId} />}
 
         {page === 'fallback' && <FallbackPage models={models} disabled={busy} />}
 

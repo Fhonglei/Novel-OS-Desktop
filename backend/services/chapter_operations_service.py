@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from typing import Any, Protocol
 
 from database.job_store import JobStore
@@ -22,6 +23,11 @@ from schemas.chapter_operations import (
     UpdateBlueprintRequest,
 )
 from schemas.jobs import JobAcceptedResponse, JobStatus, JobType, JobView
+# 近纲跨度的唯一定义处。冷启动与滚动更新都用它，这里再抄一个 5 会让
+# 「近纲覆盖几章」变成两处各说一遍、迟早分叉的数字。
+from services.coldstart_service import NEAR_TERM_CHAPTER_COUNT
+
+logger = logging.getLogger("novel_os.chapter_operations")
 
 
 class ChapterOperationError(RuntimeError):
@@ -107,15 +113,88 @@ class ChapterOperationsService:
     def generate_chapter(
         self, chapter_id: str, request: GenerateChapterRequest
     ) -> JobAcceptedResponse:
-        self._chapter(chapter_id, request.project_id)
+        chapter = self._chapter(chapter_id, request.project_id)
         self._assert_generation_ready()
+        payload = request.model_dump(mode="json")
+        payload.update(self._generation_constraints(chapter, request))
         return self._start(
             chapter_id=chapter_id,
             project_id=request.project_id,
             job_type=JobType.CHAPTER_GENERATE,
             operation="chapter_generate",
-            payload=request.model_dump(mode="json"),
+            payload=payload,
         )
+
+    def _generation_constraints(
+        self, chapter: dict[str, Any], request: GenerateChapterRequest
+    ) -> dict[str, Any]:
+        """把确定性约束与项目创作参数算好塞进 payload。
+
+        ## 为什么必须在这一层算
+
+        规格 7.5：确定性任务用普通代码，不交给 Agent。`OutlineDirectorTask`
+        为此把 `objective` 设为必填、并要求近纲任务必须带覆盖章节范围——
+        它拒绝一个「你自己看着办」的输入。而工作流节点按设计不查库
+        （最高原则 12 的同源约束），拿不到章号与项目参数。所以这些值
+        只能由这里给出：服务层已经为了校验归属读过章节行。
+
+        ## 这里补的每一项都对应一个此前被忽略的用户设置
+
+        `candidate_count` / `revision_max_rounds` / `chapter_token_budget`
+        是规格 29.2 的项目级创作参数，用户在新建项目时填、之后可改。
+        节点读的是 `intent_request` 顶层的同名键，而在这条路径上那里
+        原本什么都没有——于是候选数恒为 1、修订轮数恒为 3、token 预算
+        恒为无限。UI 上那三个输入框看起来生效，实际一路被丢掉。
+        """
+        chapter_number = int(chapter["chapter_number"])
+        goal = (chapter.get("chapter_goal") or "").strip()
+        instruction = (request.instruction or "").strip()
+
+        # objective 必填且不许为空串。三档回退都是真话，最后一档也说得出
+        # 「这一章要干什么」——写「无」会让 Agent 拿着一句空指令去改近纲。
+        if goal and instruction:
+            objective = f"{goal}\n\n本次生成的额外要求：{instruction}"
+        elif goal:
+            objective = goal
+        elif instruction:
+            objective = instruction
+        else:
+            objective = (
+                f"推进第 {chapter_number} 章。本章尚未设定章节目标，"
+                "请依据近纲与已有正文判断本章应当承担的推进任务。"
+            )
+
+        project = self.project_repo.get(request.project_id) or {}
+        constraints: dict[str, Any] = {
+            "objective": objective,
+            "required_level": "near_term",
+            # 近纲窗口从本章开始，跨度沿用冷启动与滚动更新的同一个数
+            # （`NEAR_TERM_CHAPTER_COUNT`），不在这里另立一个 5。
+            "covers_from": chapter_number,
+            "covers_to": chapter_number + NEAR_TERM_CHAPTER_COUNT - 1,
+            "chapter_number": chapter_number,
+        }
+        # `chapter_target_words` / `chapter_word_tolerance` 也必须进 payload。
+        #
+        # 此前写手完全不知道要写多少字：它的 8 个入参里没有目标字数，提示词里
+        # 的 `word_count` 只是**输出**字段（报告写了多少）。而章节详情接口会拿
+        # `projects.chapter_target_words`（默认 3000）判定字数，低于一半直接报
+        # 「不到目标的一半，这通常意味着正文没写完」（规格 29.3 判为 blocker）。
+        #
+        # 也就是说：写手按一个它没见过的数字被评判。用户在 UI 上把目标改成
+        # 5000，写手依旧按自己的感觉写，然后被判超短——而那个判定说的是
+        # 「写手没写完」，把配置未传达说成了执行失败，排查方向完全错。
+        for key in (
+            "candidate_count",
+            "revision_max_rounds",
+            "chapter_token_budget",
+            "chapter_target_words",
+            "chapter_word_tolerance",
+        ):
+            value = project.get(key)
+            if value is not None:
+                constraints[key] = value
+        return constraints
 
     def generate_blueprint(
         self, chapter_id: str, request: GenerateBlueprintRequest
@@ -335,21 +414,33 @@ class ChapterOperationsService:
                 thread_id=job["thread_id"],
                 intent_request=intent,
             )
-        except Exception:
+        except Exception as start_error:
             try:
                 self.job_store.transition(
                     job["job_id"],
                     JobStatus.RUNNING,
                     progress_note="任务初始化失败",
                 )
+                # 带上真实原因：原先写死一句「任务初始化或调度失败」，等于把
+                # 唯一的线索丢在栈上。异常虽然会重新抛给 HTTP 层，但那只回给
+                # 发起的那一次请求；刷新页面后控制台与首页待办读的是这条记录，
+                # 到那时「为什么失败」已经无处可查。文案与 executor 的
+                # `工作流异常：{exc}` 保持一致，便于按前缀区分两个失败阶段。
                 self.job_store.finish(
                     job["job_id"],
                     status=JobStatus.FAILED,
                     error_type="operation_start_failed",
-                    error_detail="任务初始化或调度失败",
+                    error_detail=f"任务初始化或调度失败：{start_error}",
                 )
             except Exception:
-                pass
+                # 兜底的兜底：记账本身失败了。这里绝不能让二次异常盖住 start_error
+                # ——那才是用户要看的原因。但也不能完全静默：如果 job_store 出了
+                # 问题，这条任务在库里会停在一个说不通的状态（RUNNING 却没有执行
+                # 者），而唯一能解释它的线索就只剩这条日志。
+                logger.exception(
+                    "[chapter_operations] job=%s 调度失败后写入失败原因也失败了",
+                    job["job_id"],
+                )
             raise
         current = self.job_store.get_required(job["job_id"])
         return JobAcceptedResponse(

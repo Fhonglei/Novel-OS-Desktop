@@ -175,6 +175,37 @@ describe('轮询', () => {
     expect(onCompleted).not.toHaveBeenCalled();
   });
 
+  it('失败原因取 error_detail，不被过期的 progress_note 盖住', async () => {
+    /*
+     * 终态迁移只写 error_detail，progress_note 被 COALESCE 保留成旧值——
+     * 真库里 7 条失败任务全是「任务已开始执行」。先读 progress_note 的话，
+     * 界面显示的是一句过期进度提示，还自相矛盾：已失败，却说刚开始执行。
+     */
+    const { result } = setup();
+    getJob.mockResolvedValue(job({
+      status: 'failed',
+      progress_note: '任务已开始执行',
+      error_detail: '工作流异常：TruthEvent 的 chapter_id 必须与当前草稿章节一致。',
+    }));
+    await act(async () => { await result.current.run('rewrite', PAYLOAD); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(ONE_POLL); });
+
+    expect(result.current.error).toContain('TruthEvent');
+    expect(result.current.error).not.toContain('任务已开始执行');
+  });
+
+  it('没有 error_detail 时退回 progress_note，不丢掉唯一的线索', async () => {
+    const { result } = setup();
+    getJob.mockResolvedValue(job({
+      status: 'failed',
+      progress_note: '上游返回 404：模型 wrong-name 不存在',
+      error_detail: null,
+    }));
+    await act(async () => { await result.current.run('rewrite', PAYLOAD); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(ONE_POLL); });
+    expect(result.current.error).toContain('wrong-name');
+  });
+
   it('后端没给失败原因时说清去哪查，不留一句空话', async () => {
     const { result } = setup();
     getJob.mockResolvedValue(job({ status: 'failed', progress_note: null }));

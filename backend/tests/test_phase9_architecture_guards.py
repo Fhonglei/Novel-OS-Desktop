@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from database.state_manager import StateManager
-from tests.test_architecture_guards import _scannable_files, _sql_string_constants
+from tests.test_architecture_guards import _scannable_files, _string_constants
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 
@@ -49,7 +49,7 @@ CANON_WRITE_ALLOWED = {
 
 def _write_statements(path: Path) -> list[str]:
     statements: list[str] = []
-    for sql in _sql_string_constants(path):
+    for sql in _string_constants(path):
         normalized = " ".join(sql.lower().split())
         if any(
             verb in normalized
@@ -177,7 +177,7 @@ class TestVectorOutboxIsDerived:
             for path in candidates:
                 if ".venv" in path.parts:
                     continue
-                for sql in _sql_string_constants(path):
+                for sql in _string_constants(path):
                     normalized = " ".join(sql.lower().split())
                     if "from vector_outbox" in normalized:
                         pytest.fail(f"{name} 把 vector_outbox 当成了数据来源：{normalized[:90]}")
@@ -298,9 +298,30 @@ class TestPostcommitTaskContract:
         字段能放一段回复——于是闲聊、问设定、剧情讨论的回复长期是代码里的
         固定字符串。只 `INSERT OR IGNORE` 一行，不改任何表结构。
 
+        批量导入设定文档新增 020（`setting_import_sessions`、`setting_import_chunks`）。
+        补的是「已经写好十万字设定文档」这件事没有入口：在此之前唯一的抽取
+        触发点读的是已确认章节正文（最高原则 13）。两张新表，不动任何已有表。
+
+        命名知识库新增 021（`knowledge_libraries`）。补的是 016 的
+        `category` 只是个字符串标签、分组本身没有身份：没有说明，也没有
+        「这一组当前参与不参与检索」。一张新表，**不动 016 那两张**——
+        `category` 列被复用为指向 `library_id` 的外键，代价（列名与含义不一致）
+        记在 021 的文件头里。
+
+        每个库自己绑 embedding 模型新增 022（`knowledge_library_embeddings`）。
+        补的是一个 Chroma 约束造成的缺口：一个 collection 绑定一个 embedding
+        函数、因而只有一种维度，所以「这个库用另一个模型」必然意味着
+        「这个库进另一个 collection」。一张新表，不动 021——绑定关系是
+        另一个生命周期（换模型要作废整库向量，改名不用），塞进 021 会让
+        「改个库名」和「作废三千条向量」共用一条 UPDATE 路径。
+
         013 与 014 都刻意只用 `CREATE TABLE IF NOT EXISTS` + `INSERT OR IGNORE`
         + 条件 `UPDATE`，不用 `ALTER TABLE ADD COLUMN`：后者不幂等，而
         `runner.py` 在「脚本成功但版本记录失败」时会重跑整个脚本。
+        020 与 021 同样只有 `CREATE TABLE/INDEX IF NOT EXISTS`——021 连种子
+        数据都没有：内置库要按项目补，而迁移跑的时候项目可能一个都还没有。
+        022 同理，且它一行种子都不能有：绑定是用户在 UI 里做的选择，
+        迁移预设任何模型都等于硬编码模型（最高原则 15、16）。
 
         这份清单是写死的，所以加迁移必须显式改这里——那正是它的用途：
         让「悄悄多一个迁移」不可能发生。
@@ -329,6 +350,10 @@ class TestPostcommitTaskContract:
             "017_job_type_continue_summarize.sql",
             "018_chapter_recycle_bin.sql",
             "019_conversation_responder.sql",
+            "020_setting_import_sessions.sql",
+            "021_knowledge_libraries.sql",
+            "022_library_embeddings.sql",
+            "023_job_dismissal.sql",
         ]
 
     @pytest.mark.parametrize(
@@ -340,6 +365,11 @@ class TestPostcommitTaskContract:
             "016_knowledge_documents.sql",
             # 018 同样：侧表 + 视图 + 索引，全部 IF NOT EXISTS，不动已有表。
             "018_chapter_recycle_bin.sql",
+            # 023 是这条守卫直接改变过的一版：初稿写的是
+            # `ALTER TABLE jobs ADD COLUMN dismissed_at`，而那句不幂等
+            # （SQLite 没有 ADD COLUMN IF NOT EXISTS），重跑会抛
+            # duplicate column name 让后端起不来。改成侧表之后才是这个形状。
+            "023_job_dismissal.sql",
         ],
     )
     def test_new_migration_is_idempotent(self, filename: str) -> None:
@@ -497,7 +527,7 @@ class TestAuditIsNotASourceOfTruth:
         for path in BACKEND_ROOT.rglob(name):
             if ".venv" in path.parts:
                 continue
-            for sql in _sql_string_constants(path):
+            for sql in _string_constants(path):
                 normalized = " ".join(sql.lower().split())
                 if AUDIT_TABLE in normalized:
                     pytest.fail(f"{name} 引用了执行审计表：{normalized[:90]}")
@@ -514,7 +544,7 @@ class TestAuditIsNotASourceOfTruth:
         for path, relative in _scannable_files(skip_tests=True):
             if relative in allowed:
                 continue
-            for sql in _sql_string_constants(path):
+            for sql in _string_constants(path):
                 normalized = " ".join(sql.lower().split())
                 if f"from {AUDIT_TABLE}" in normalized or f"join {AUDIT_TABLE}" in normalized:
                     violations.append(f"{relative}：{normalized[:90]}")
@@ -627,7 +657,7 @@ class TestVectorOutboxDedupBoundaries:
         """去重规则只有一份实现：State Manager 走队列入口，不自己拼 SQL。"""
         source = (BACKEND_ROOT / "database" / "state_manager.py").read_text(encoding="utf-8")
         assert "PostcommitStore(self._db).enqueue_vector_op(" in source
-        for sql in _sql_string_constants(BACKEND_ROOT / "database" / "state_manager.py"):
+        for sql in _string_constants(BACKEND_ROOT / "database" / "state_manager.py"):
             normalized = " ".join(sql.lower().split())
             assert "delete from vector_outbox" not in normalized, (
                 "state_manager.py 自己删了 vector_outbox，去重规则出现第二份实现"

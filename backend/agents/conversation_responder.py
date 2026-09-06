@@ -70,6 +70,9 @@ class ConversationResponderAgent(BaseAgent[ConversationReply]):
         model_config_id: str | None = None,
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
+        max_cost: float | None = None,
+        model_max_output_tokens: int | None = None,
+        max_attempts: int = 3,
         prompt_version: str = "v1",
     ) -> None:
         """接收 composition root 已解析、已构造的 Provider。"""
@@ -81,6 +84,9 @@ class ConversationResponderAgent(BaseAgent[ConversationReply]):
             model_config_id=model_config_id,
             price_input_per_1m=price_input_per_1m,
             price_output_per_1m=price_output_per_1m,
+            max_cost=max_cost,
+            model_max_output_tokens=model_max_output_tokens,
+            max_attempts=max_attempts,
             prompt_version=prompt_version,
         )
         self._provider = provider
@@ -184,7 +190,7 @@ class ConversationResponderAgent(BaseAgent[ConversationReply]):
             model_name=self.model_id.split("/", 1)[-1],
             system_prompt=None,
             messages=[{"role": "user", "content": prompt}],
-            max_output_tokens=_DEFAULT_MAX_OUTPUT_TOKENS,
+            max_output_tokens=self._output_tokens(_DEFAULT_MAX_OUTPUT_TOKENS),
             temperature=self._temperature(),
             response_schema=ConversationReply.model_json_schema(),
         )
@@ -287,11 +293,13 @@ class ConversationResponderAgent(BaseAgent[ConversationReply]):
             model_name=self.model_id.split("/", 1)[-1],
             system_prompt=None,
             messages=[{"role": "user", "content": prompt}],
-            max_output_tokens=_DEFAULT_MAX_OUTPUT_TOKENS,
+            max_output_tokens=self._output_tokens(_DEFAULT_MAX_OUTPUT_TOKENS),
             temperature=self._temperature(),
             response_schema=ConversationReply.model_json_schema(),
         )
         response = run_coroutine_sync(self._provider.complete(request), _bridge_executor)
+        # 成本闸门要算上失败的那几次：解析失败也已经花了钱（规格 3.3）。
+        self._charge(response.usage)
         return AgentExecutionResult(
             output=ConversationReply(**self._parse_json_object(response.text)),
             usage=response.usage,

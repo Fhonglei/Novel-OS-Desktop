@@ -91,6 +91,7 @@ class OutlineDirectorService:
         bible_repo: BibleRepository,
         chapter_repo: ChapterRepository,
         context_builder: Any,
+        audit_store: Any = None,
     ) -> None:
         """
         Args:
@@ -100,6 +101,11 @@ class OutlineDirectorService:
             project_repo / bible_repo / chapter_repo: 只读取数。
             context_builder: ContextBuilder 实例。用 Any 标注是因为它在
                 `services.context_builder` 里，双向 import 会成环。
+            audit_store: `AgentRunAuditStore`。这个服务自己调 Agent（不经
+                `workflows/adapters.py` 那一层），而记账全在适配器层，所以
+                不传的话这两次调用的 token 与成本不会进 `agent_runs`——
+                首页成本统计与估算器校准都看不到它们。可选是为了不改既有
+                测试的构造，生产必须传。
         """
         self._agent = agent
         self._outlines = outline_service
@@ -108,6 +114,7 @@ class OutlineDirectorService:
         self._bible = bible_repo
         self._chapters = chapter_repo
         self._context = context_builder
+        self._audit = audit_store
 
     # ------------------------------------------------------------------
     # 第 5 步：第一卷卷纲
@@ -399,11 +406,23 @@ class OutlineDirectorService:
         return proposal
 
     def _require_ok(self, envelope: AgentEnvelope[OutlinePatch], *, step: str) -> OutlinePatch:
-        """信封必须是 ok 且带 output。
+        """信封必须是 ok 且带 output，顺手记一次运行审计。
 
         失败时把 Agent 的中文错误原样带出来——它已经区分了「调不通模型」
         与「输出不合契约」，再包一层只会盖掉归因（规格 23.1）。
+
+        记账放在这里而不是两个调用点：这个方法是两条路径（卷纲初拟、滚动近纲）
+        的共同收口，放这里就不会有下一条路径忘了记。写失败只 warning——审计是
+        旁路，不该让用户等了半分钟的提案一起失败。
         """
+        if self._audit is not None:
+            try:
+                self._audit.record(envelope)
+            except Exception:
+                logger.warning(
+                    "大纲导演运行审计写入失败（%s），本次调用不计入成本统计。",
+                    step, exc_info=True,
+                )
         if envelope.status is AgentRunStatus.OK and envelope.output is not None:
             return envelope.output
         raise OutlineDirectorError(

@@ -443,6 +443,49 @@ class TestErrorMapping:
         )
         assert exc.value.status_code == status
 
+    @pytest.mark.asyncio
+    async def test_swallowed_4xx_is_still_invalid_request_after_crew_string_llm(self) -> None:
+        """CrewAI 用字符串 llm 装配过一次后，litellm 会把 openai_compatible
+        的 422 吞成「成功但没有 choices」。
+
+        单独跑本文件全绿，全量跑会红——污染源是
+        `test_editorial_crew_gets_canon.py` 里 `"stub/not-a-real-model"`。
+        这里自己先装配一次，钉住 complete / stream_complete 那道状态码闸，
+        不依赖字母序。
+        """
+        from workflows.crews.editorial_review_crew import (
+            EDITORIAL_REVIEW_MEMBERS,
+            build_editorial_review_crew,
+        )
+
+        build_editorial_review_crew(
+            llms={member.agent_id: "stub/not-a-real-model" for member in EDITORIAL_REVIEW_MEMBERS},
+            context={"project_id": "p", "context_packet_id": "k"},
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(422, json={"error": {"message": "upstream said no"}})
+
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=httpx.MockTransport(handler),
+        )
+        with pytest.raises(ProviderError) as caught:
+            await provider.complete(make_request())
+
+        assert caught.value.error_type is ProviderErrorType.INVALID_REQUEST
+        assert caught.value.status_code == 422
+        assert "请确认 Base URL" not in (caught.value.message or "")
+
+        collected: list[str] = []
+        with pytest.raises(ProviderError) as streamed:
+            async for piece in provider.stream_complete(make_request()):
+                collected.append(piece)
+        assert not collected, collected
+        assert streamed.value.error_type is ProviderErrorType.INVALID_REQUEST
+        assert streamed.value.status_code == 422
+        assert "请确认 Base URL" not in (streamed.value.message or "")
+
     @pytest.mark.parametrize("status", [500, 502, 503, 504])
     @pytest.mark.parametrize("provider_type", ["anthropic", "openai_compatible"])
     @pytest.mark.asyncio

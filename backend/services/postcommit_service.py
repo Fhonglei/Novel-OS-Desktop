@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import uuid4
@@ -29,6 +29,13 @@ from database.postcommit_audit_store import PostcommitAuditStore, TaskAuditDraft
 from database.postcommit_store import PostcommitStore
 from database.repositories import BibleRepository
 from database.state_manager import StateManager, count_chinese_words, utcnow_iso
+# 从 chunker 里取而不是各写一份：同一份文本走知识库那条路与走小说这条路，
+# 必须算出同一个长度上限，否则「为什么这段被截了那段没被截」无从解释。
+from services.knowledge_chunker import (
+    DEFAULT_MAX_INPUT_TOKENS,
+    _CHARS_PER_TOKEN,
+    _TARGET_RATIO as _EMBEDDING_TARGET_RATIO,
+)
 
 logger = logging.getLogger("novel_os.postcommit_service")
 
@@ -47,6 +54,15 @@ class VectorIndexAdapter(Protocol):
     def drop_project(self, *, project_id: str) -> None: ...
 
 
+#: 重建时一次 embedding 请求塞多少条。
+#:
+#: 两个上限同时管：条数与总字符数，哪个先到就切批。只限条数不够——
+#: 章节摘要几百字，Lorebook 条目可能几千字，同样 32 条的 token 量差一个量级，
+#: 而 embedding 接口按 token 限流。
+VECTOR_BATCH_SIZE = 32
+VECTOR_BATCH_CHARS = 20_000
+
+
 class InMemoryVectorIndex:
     """本地测试 adapter；不联网、不依赖 Chroma。
 
@@ -55,9 +71,22 @@ class InMemoryVectorIndex:
 
     def __init__(self) -> None:
         self.records: dict[tuple[str, str, str], str] = {}
+        #: 每次批量写入的条数，按调用顺序。测试用它断言「真的批了」——
+        #: 只验最终记录数的话，逐条写和批量写的结果一模一样。
+        self.batch_sizes: list[int] = []
 
     def upsert(self, *, project_id: str, source_type: str, source_id: str, text: str) -> None:
         self.records[(project_id, source_type, source_id)] = text
+
+    def upsert_many(self, items: Sequence[Any]) -> None:
+        self.batch_sizes.append(len(items))
+        for item in items:
+            self.upsert(
+                project_id=item.project_id,
+                source_type=item.source_type,
+                source_id=item.source_id,
+                text=item.text,
+            )
 
     def delete(self, *, project_id: str, source_type: str, source_id: str) -> None:
         self.records.pop((project_id, source_type, source_id), None)
@@ -711,20 +740,48 @@ class PostcommitService:
         )
 
     def _handle_vector_outbox(self, task: dict[str, Any]) -> None:
-        """7. 消费该章的 vector_outbox；索引失败只影响 outbox，不影响 Canon。
+        """7. 消费本项目待索引的 vector_outbox；索引失败只影响 outbox，不影响 Canon。
 
         队列级去重发生在**入队**时（`PostcommitStore.enqueue_vector_op`），
-        所以这里通常只会看到该章的一条待消费意图。
+        所以该章通常只有一条待消费意图。
+
+        ## 为什么不只消费本章那一条
+
+        原先这里按 `source_id == chapter_id` 过滤，只清该章自己的那条。那在
+        「章节是唯一生产者」时是对的，但设定与 Lorebook 现在也会入队，而
+        **它们没有任何别的消费者**：`rebuild_project_index()` 在生产代码里零
+        调用者，也没有后台 drain 线程。结果是设定排进队之后一直躺在 pending，
+        写入侧看着通了，检索侧永远命不中 —— 又一次「不报错的坏」。
+
+        所以这里顺带把本项目积压的都清掉。章节提交是写作循环里必然发生的
+        动作，挂在它上面不需要引入调度器。
+
+        ## 本章那条与顺带清的那些，失败处理刻意不同
+
+        本章的向量失败照旧抛出去，让这个任务显式失败 —— 那是本次提交的
+        直接产物，用户该立刻知道。顺带清的那些只记进 outbox 不抛：一条几个月前
+        的陈旧设定嵌入失败，不该把今天这次章节提交拖成失败状态。
+        `consume_vector_op` 在抛之前已经 `fail_vector_op` 落了原因，
+        status 停在 failed 可被重试，不会静默丢数据。
         """
         chapter = self._chapter(task)
         pending = self._store.list_vector_ops(project_id=chapter["project_id"])
         consumed: list[dict[str, str]] = []
         for op in pending:
-            if op["source_id"] != chapter["chapter_id"]:
-                continue
             if op["status"] not in ("pending", "failed"):
                 continue
-            self.consume_vector_op(op["outbox_id"])
+            is_own = op["source_id"] == chapter["chapter_id"]
+            if is_own:
+                self.consume_vector_op(op["outbox_id"])
+            else:
+                try:
+                    self.consume_vector_op(op["outbox_id"])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "顺带索引 %s/%s 失败，已记进 outbox：%s",
+                        op["source_type"], op["source_id"], exc,
+                    )
+                    continue
             consumed.append({"outbox_id": op["outbox_id"], "operation": op["operation"]})
         self._record_task_note(
             task,
@@ -879,7 +936,7 @@ class PostcommitService:
             )
             if row is None:
                 raise PostcommitExecutionError("向量索引来源章节不存在。")
-            return str(row["content"] or "")
+            return self._bounded_for_embedding(str(row["content"] or ""))
         if op["source_type"] == "bible_asset":
             row = self._db.query_one(
                 "SELECT name, summary, payload FROM active_bible_assets WHERE asset_id = ?",
@@ -904,6 +961,68 @@ class PostcommitService:
                 raise PostcommitExecutionError("向量索引来源摘要不存在。")
             return str(row["summary"] or "")
         raise PostcommitExecutionError(f"未知向量来源类型：{op['source_type']}")
+
+    def _bounded_for_embedding(self, text: str) -> str:
+        """把整章正文截到 embedding 模型的输入上限之内。
+
+        ## 为什么只有这一档需要
+
+        另外三档（设定、Lorebook、摘要）天然是短文本，几百字量级。只有
+        `chapter` 是整章正文——三千字是常态，导入的旧稿里上万字的章节很常见。
+        知识库那条路早就有这道闸（`plan_chunks`，见 knowledge_chunker.py），
+        小说这条路一直没有：全文原样交给 embedding 接口。
+
+        后果分两种，都不好查：上限小的模型直接 413，一整章索引不进去，而
+        UI 上只显示「重建失败 1 条」；上限够但是很长时，一整章压成**一个**
+        向量，那个向量是全章语义的质心，检索时既不像开头也不像结尾。
+
+        ## 为什么是截断而不是切块
+
+        切块要让一个 `vector_outbox` 条目产出多个向量，而 outbox 的
+        `(project_id, source_type, source_id)` 是向量 id 的唯一键——
+        改成一对多要动 outbox 契约与全部四档的消费路径。
+
+        而这一档的实际用途撑不起那个改动：写作上下文的语义检索**刻意不接**
+        `chapter`（见 context_builder._render_semantic_hit 的结尾），远处章节
+        走摘要那一档。它现在唯一的消费者是知识库检索测试页
+        （`include_project_content=True`），那是排障用的，前段足够定位到章。
+
+        真要让整章正文可被语义检索，正确做法是给它切块并按块存 id，
+        那是另一件事，不该顺手塞进这里。
+
+        ## 上限取不到时按保守默认
+
+        与知识库同一套（`DEFAULT_MAX_INPUT_TOKENS`）：宁可多截一点，
+        也不要让重建在真实模型上 413。
+        """
+        if not text:
+            return text
+        limit = self._embedding_input_limit()
+        # 与 knowledge_chunker 同一个口径：那里的估算器按字符数保守估高，
+        # 这里不能换一套，否则同一份文本两条路算出两个长度。
+        target_chars = max(1, int(limit * _EMBEDDING_TARGET_RATIO * _CHARS_PER_TOKEN))
+        if len(text) <= target_chars:
+            return text
+        # 保留开头而不是结尾：这一档的用途是「定位到是哪一章」，
+        # 而章节开头通常有场景与人物的交代，比结尾更能指认本章。
+        # （摘要那一档才是「这章讲了什么」的正解。）
+        return text[:target_chars]
+
+    def _embedding_input_limit(self) -> int:
+        """已绑 embedding 模型声明的最大输入 token 数，取不到时给保守默认。
+
+        从库里读而不是从注入的 index 上读：`VectorIndexAdapter` 端口没有
+        「你的上限是多少」这一面，而给它加一面会让每个测试桩都要跟着实现。
+        """
+        window = self._db.query_scalar(
+            """
+            SELECT mc.context_window
+              FROM capability_bindings cb
+              JOIN model_configs mc ON mc.model_config_id = cb.model_config_id
+             WHERE cb.capability_slot = 'embedding'
+            """
+        )
+        return int(window) if window else DEFAULT_MAX_INPUT_TOKENS
 
     def delete_project_index(self, project_id: str) -> int:
         """删除派生索引并清掉未消费队列，Canon 不受影响。"""
@@ -936,7 +1055,162 @@ class PostcommitService:
             (project_id,),
         ):
             sources.append(("lorebook", row["entry_id"]))
+        # 章节摘要也要在册，理由与 Lorebook 那条完全相同：增量通道已经把摘要
+        # 送进索引，重建只排前三种的话，重建反而让索引**倒退**——旧摘要向量
+        # 还在（重建不删已有条目），但此后新增的摘要在下一次重建时又被漏掉，
+        # 于是「重建一次」变成一个让索引时新时旧的操作。
+        #
+        # 只取非空摘要：`upsert()` 遇空文本会转成 delete，排一条空摘要等于
+        # 排一次删除，白跑一趟 embedding 调用之前的那些流程。
+        for row in self._db.query_all(
+            "SELECT chapter_id FROM chapters "
+            "WHERE project_id = ? AND summary IS NOT NULL AND TRIM(summary) != ''",
+            (project_id,),
+        ):
+            sources.append(("summary", row["chapter_id"]))
         return self._store.enqueue_rebuild(project_id, sources)
+
+    def rebuild_project_index_now(self, project_id: str) -> dict[str, int]:
+        """重建并**立即消费**，返回 `{queued, indexed, failed}`。
+
+        入队与消费分成两个方法，是因为「重建索引」这个用户动作要的是结果，
+        而 `rebuild_project_index()` 只排队。只入队的接口会返回「已排 5 条」
+        然后什么都不发生 —— 用户看到成功提示、检索照样命不中，比报错更难查。
+
+        同步跑而不是丢给后台：本项目是单机自用工具，没有任务队列基础设施，
+        而重建的量级是一本书的 canon 条目，不是无界的。用户点了按钮该等着看
+        结果，而不是拿到一个「已开始」然后无从知道有没有成。
+
+        单条失败不中断其余：一条坏数据不该让整次重建半途而废。失败原因记进
+        outbox，status 停在 failed 可重试。
+
+        ## 为什么要批量
+
+        逐条消费时每条都是一次 embedding HTTP 往返。一本百万字的书重建时
+        待索引条目有几百条（每章一份摘要，加上全部 Canon 资产与 Lorebook），
+        按每次 300ms 算要几分钟，而用户面前只有一个转圈的按钮。
+        批量把同一批文本合成一次请求，往返次数降到几十分之一。
+        """
+        queued = self.rebuild_project_index(project_id)
+        pending = [
+            op
+            for op in self._store.list_vector_ops(project_id=project_id, limit=100000)
+            if op["status"] in ("pending", "failed")
+        ]
+        # `upsert_many` 是可选端口：外部注入的 adapter（含既有测试桩）没有它
+        # 也要能重建，所以这里探测而不是要求。
+        if not hasattr(self._vector_index, "upsert_many"):
+            return {"queued": queued, **self._consume_one_by_one(pending)}
+        return {"queued": queued, **self._consume_batched(pending)}
+
+    def _consume_one_by_one(self, ops: Sequence[dict[str, Any]]) -> dict[str, int]:
+        """逐条消费。批量不可用、或批量整体失败后的退路。"""
+        indexed = 0
+        failed = 0
+        for op in ops:
+            try:
+                self.consume_vector_op(op["outbox_id"])
+                indexed += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "重建索引时 %s/%s 失败：%s", op["source_type"], op["source_id"], exc
+                )
+                failed += 1
+        return {"indexed": indexed, "failed": failed}
+
+    def _consume_batched(self, ops: Sequence[dict[str, Any]]) -> dict[str, int]:
+        """把 upsert 攒成批，每批一次 embedding 调用。
+
+        取文本在进批之前逐条做：`_vector_source_text()` 会因为来源行不存在
+        而抛错，那是**这一条**的问题，不能让它把同批其余几十条一起判失败。
+        """
+        from services.vector_index import VectorUpsertItem
+
+        indexed = 0
+        failed = 0
+        batch: list[tuple[dict[str, Any], VectorUpsertItem]] = []
+        chars = 0
+
+        def flush() -> None:
+            nonlocal batch, chars, indexed, failed
+            if not batch:
+                return
+            current, batch, chars = batch, [], 0
+            ok, bad = self._write_batch(current)
+            indexed += ok
+            failed += bad
+
+        for op in ops:
+            # delete 不经 embedding，批量对它没有收益，也不该被同批一次失败的
+            # embedding 请求牵连成 failed。走既有逐条路径。
+            if op["operation"] == "delete":
+                result = self._consume_one_by_one([op])
+                indexed += result["indexed"]
+                failed += result["failed"]
+                continue
+            if not self._store.claim_vector_op(op["outbox_id"]):
+                continue
+            try:
+                text = self._vector_source_text(op)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "重建索引取文本失败 %s/%s：%s", op["source_type"], op["source_id"], exc
+                )
+                self._store.fail_vector_op(op["outbox_id"], str(exc))
+                failed += 1
+                continue
+            # 先判是否要切批再放进去，且只在批非空时切：单条本身就超字符上限
+            # （长 Lorebook 条目）时它自己成一批，不能因为放不下而被丢掉。
+            if batch and (
+                len(batch) >= VECTOR_BATCH_SIZE or chars + len(text) > VECTOR_BATCH_CHARS
+            ):
+                flush()
+            batch.append((
+                op,
+                VectorUpsertItem(
+                    project_id=op["project_id"],
+                    source_type=op["source_type"],
+                    source_id=op["source_id"],
+                    text=text,
+                ),
+            ))
+            chars += len(text)
+        flush()
+        return {"indexed": indexed, "failed": failed}
+
+    def _write_batch(
+        self, entries: Sequence[tuple[dict[str, Any], Any]]
+    ) -> tuple[int, int]:
+        """写一批，返回 `(成功数, 失败数)`。条目已 claim 过。
+
+        ## 批量整体失败后退回逐条
+
+        一次批量请求失败可能是其中某一条太长或含非法字符，也可能是整体限流。
+        把整批标成 failed 会让一条坏数据毁掉几十条好数据（它们要等下一次重建
+        才有机会）。退回逐条能把失败精确定位到那一条，其余照常写入。
+        代价是这一批多花一轮往返，而这只在出错时发生。
+
+        退回前先把状态从 processing 改成 failed：`consume_vector_op` 里的
+        `claim_vector_op` 只接受 pending / failed，不放开的话它会返回 False，
+        那些条目被静默跳过、outbox 永远停在 processing——界面上看不出
+        还有东西没写进去。
+        """
+        ops = [op for op, _ in entries]
+        items = [item for _, item in entries]
+        try:
+            self._vector_index.upsert_many(items)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "批量写入向量索引失败（%d 条），退回逐条：%s", len(items), exc
+            )
+            for op in ops:
+                self._store.fail_vector_op(op["outbox_id"], str(exc))
+            result = self._consume_one_by_one(ops)
+            return result["indexed"], result["failed"]
+
+        for op in ops:
+            self._store.complete_vector_op(op["outbox_id"])
+        return len(ops), 0
 
     def _record_task_note(
         self,

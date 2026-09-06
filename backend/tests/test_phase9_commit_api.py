@@ -5,12 +5,14 @@ TestClient 只在进程内跑 FastAPI app，不启动 sidecar，也不发真实�
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from main import create_app, generate_launch_token
 from services.commit_service import CommitService, GateState
+from tests.conftest_db import make_asset
 from utils.auth import TOKEN_HEADER
 from utils.paths import RuntimePaths
 
@@ -296,6 +298,13 @@ class TestExplicitPostcommitEndpoints:
     """W30：前台批量触发、pending 可见与结构化审计查询。"""
 
     def _commit(self, client: TestClient) -> tuple[str, str]:
+        """提交，但**不**跑自动闭环。
+
+        本类验的是显式触发那条路（`/postcommit-tasks/run`、逐项 retry、
+        pending 可见），前提是提交后任务停在 pending。提交默认会顺带跑完闭环
+        （`auto_run_postcommit`，见 `CommitChapterRequest`），所以这里必须显式关掉——
+        否则这些断言测的就不再是「手动触发能工作」，而是「自动跑完之后还剩什么」。
+        """
         project_id, chapter_id = _seed(client)
         prepared = client.post(f"/api/chapters/{chapter_id}/prepare-commit").json()
         response = client.post(
@@ -304,9 +313,11 @@ class TestExplicitPostcommitEndpoints:
                 "base_draft_hash": prepared["draft_hash"],
                 "selected_proposal_ids": [],
                 "explicit_confirmation": True,
+                "auto_run_postcommit": False,
             },
         )
         assert response.status_code == 200
+        assert response.json()["postcommit"] is None, "关掉自动闭环时不该有执行结果"
         return project_id, chapter_id
 
     def test_list_exposes_pending_count(self, tmp_path: Path) -> None:
@@ -472,3 +483,195 @@ class TestExplicitPostcommitEndpoints:
         with _client(tmp_path) as client:
             response = client.post("/api/postcommit-tasks/missing/retry")
             assert response.status_code == 404
+
+
+class TestAutoRunPostcommit:
+    """提交即闭环。
+
+    在此之前闭环唯一的触发点是确认面板上的按钮（前端 `runPending()`）。
+    漏点一次不会报错，但 `chapters.summary` 永久为空——而它是 ContextBuilder
+    第 9b 档的唯一数据源。写到几十章后表现为「AI 忘了中间那些章」，届时极难追查。
+    """
+
+    def _prepare(self, client: TestClient) -> tuple[str, str, str]:
+        project_id, chapter_id = _seed(client)
+        prepared = client.post(f"/api/chapters/{chapter_id}/prepare-commit").json()
+        return project_id, chapter_id, prepared["draft_hash"]
+
+    def test_commit_runs_closure_by_default(self, tmp_path: Path) -> None:
+        """不传 `auto_run_postcommit` 就应该跑完，且结果内嵌在提交响应里。"""
+        with _client(tmp_path) as client:
+            _project, chapter_id, draft_hash = self._prepare(client)
+            body = client.post(
+                f"/api/chapters/{chapter_id}/commit",
+                json={
+                    "base_draft_hash": draft_hash,
+                    "selected_proposal_ids": [],
+                    "explicit_confirmation": True,
+                },
+            ).json()
+
+            assert body["postcommit"] is not None, "默认必须跑闭环"
+            # 本章排了 10 项，limit 给的是 POSTCOMMIT_TASK_TYPES 的长度，
+            # 所以 10 项全部被尝试过，一项都不留给用户去点按钮。
+            assert len(body["postcommit"]["executed"]) == 10
+
+            # 一项 pending 都不该剩。注意不能断言 `pending_remaining == 0`：
+            # 那个计数把 failed 也算作未完成（见 `pending_count` 的说明），
+            # 而测试环境没绑任何模型，需要模型的几项必然 failed。
+            # 这里要证的是「没有任何一项没被尝试过」。
+            statuses = {item["status"] for item in body["postcommit"]["executed"]}
+            assert "pending" not in statuses
+            listing = client.get(
+                "/api/postcommit-tasks",
+                params={"chapter_id": chapter_id, "status": "pending"},
+            ).json()
+            assert listing["items"] == [], "提交后不该还有未尝试的任务"
+
+    def test_closure_failures_do_not_fail_the_commit(self, tmp_path: Path) -> None:
+        """没绑模型时闭环有失败项，但提交本身仍是 200。
+
+        Canon 已经在原子事务里落库，提交这件事已经成功。让摘要任务的失败把 200
+        变成 500，用户会以为 Canon 没写进去而重复提交。
+        """
+        with _client(tmp_path) as client:
+            _project, chapter_id, draft_hash = self._prepare(client)
+            response = client.post(
+                f"/api/chapters/{chapter_id}/commit",
+                json={
+                    "base_draft_hash": draft_hash,
+                    "selected_proposal_ids": [],
+                    "explicit_confirmation": True,
+                },
+            )
+            assert response.status_code == 200
+            body = response.json()
+            # 测试环境没绑任何模型，需要模型的那几项必然失败。
+            assert body["postcommit"]["failed"] > 0
+            # 提交结果字段不受闭环影响。
+            assert body["chapter_id"] == chapter_id
+            assert body["version_number"] >= 1
+
+            # 失败项仍可逐项重试：状态停在 failed，不是被吞掉。
+            failed = client.get(
+                "/api/postcommit-tasks",
+                params={"chapter_id": chapter_id, "status": "failed"},
+            ).json()["items"]
+            assert failed
+            assert client.post(
+                f"/api/postcommit-tasks/{failed[0]['task_id']}/retry"
+            ).status_code == 200
+
+    def test_idempotent_recommit_does_not_rerun_closure(self, tmp_path: Path) -> None:
+        """重复提交同一份正文不再跑闭环。
+
+        那一次没有新排任何任务，跑一遍只会把上次失败的项重试一次——
+        用户没要求重试，而重试要花模型调用的钱。
+        """
+        with _client(tmp_path) as client:
+            _project, chapter_id, draft_hash = self._prepare(client)
+            payload = {
+                "base_draft_hash": draft_hash,
+                "selected_proposal_ids": [],
+                "explicit_confirmation": True,
+            }
+            first = client.post(f"/api/chapters/{chapter_id}/commit", json=payload).json()
+            assert first["postcommit"] is not None
+
+            second = client.post(f"/api/chapters/{chapter_id}/commit", json=payload).json()
+            assert second["idempotent"] is True
+            assert second["postcommit"] is None, "幂等重提不该重跑闭环"
+
+    def test_opt_out_leaves_tasks_pending(self, tmp_path: Path) -> None:
+        with _client(tmp_path) as client:
+            _project, chapter_id, draft_hash = self._prepare(client)
+            body = client.post(
+                f"/api/chapters/{chapter_id}/commit",
+                json={
+                    "base_draft_hash": draft_hash,
+                    "selected_proposal_ids": [],
+                    "explicit_confirmation": True,
+                    "auto_run_postcommit": False,
+                },
+            ).json()
+            assert body["postcommit"] is None
+            listing = client.get(
+                "/api/postcommit-tasks", params={"chapter_id": chapter_id}
+            ).json()
+            assert listing["pending_count"] == 10
+
+
+class TestUnappliedMemoryUpdatesEndpoint:
+    """跨章未应用更新的只读清单。聚合逻辑在 test_unapplied_memory_updates.py。"""
+
+    def _seed_patch(self, client: TestClient, project_id: str, chapter_id: str) -> None:
+        db = client.app.state.db
+        # 资产直接入库：没有「新建单个资产」的接口（资产由抽取或提案路径产生），
+        # 而这里要验的是清单接口，不是资产创建。
+        asset_id = make_asset(db, project_id, name="林烬", status="canon")
+        db.execute(
+            """
+            INSERT INTO memory_patches
+                (patch_id, job_id, chapter_id, adds, updates, removes, conflicts,
+                 requires_user_confirm, applied, created_at)
+            VALUES ('p-cross', NULL, ?, '[]', ?, '[]', '[]', 1, 0,
+                    '2026-01-01T00:00:00Z')
+            """,
+            (
+                chapter_id,
+                json.dumps(
+                    [{
+                        "entity_id": asset_id,
+                        "field": "修为",
+                        "old_value": "炼气三层",
+                        "new_value": "炼气五层",
+                        "source": "本章事实提取",
+                        "confidence": 0.9,
+                    }],
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+
+    def test_lists_pending_updates_with_entity_label(self, tmp_path: Path) -> None:
+        with _client(tmp_path) as client:
+            project_id, chapter_id = _seed(client)
+            self._seed_patch(client, project_id, chapter_id)
+            response = client.get(f"/api/projects/{project_id}/unapplied-memory-updates")
+            assert response.status_code == 200
+            body = response.json()
+            assert body["total_updates"] == 1
+            assert len(body["items"]) == 1
+            entity = body["items"][0]
+            assert entity["entity_label"] == "林烬"
+            assert entity["earliest_chapter"] == 1
+            assert entity["updates"][0]["new_value"] == "炼气五层"
+            assert "尚未应用" in body["message"]
+
+    def test_empty_project_says_so(self, tmp_path: Path) -> None:
+        with _client(tmp_path) as client:
+            project_id, _chapter_id = _seed(client)
+            body = client.get(f"/api/projects/{project_id}/unapplied-memory-updates").json()
+            assert body["items"] == []
+            assert body["total_updates"] == 0
+            assert body["message"] == "没有未应用的记忆更新。"
+
+    def test_unknown_project_is_404(self, tmp_path: Path) -> None:
+        """写错 id 返回 404，不能用空列表冒充「没有待处理」。"""
+        with _client(tmp_path) as client:
+            response = client.get("/api/projects/missing/unapplied-memory-updates")
+            assert response.status_code == 404
+            assert "不存在" in response.json()["detail"]["message"]
+
+    def test_no_write_route_exists(self, tmp_path: Path) -> None:
+        """刻意不提供跨章批量应用：那会绕开章提交的人审闸门（原则 12、13）。"""
+        with _client(tmp_path) as client:
+            paths = {path for _method, path in _all_routes(client.app.router)}
+            assert not any("unapplied-memory-updates" in path and path.endswith("apply")
+                           for path in paths)
+            methods = {
+                method
+                for method, path in _all_routes(client.app.router)
+                if "unapplied-memory-updates" in path
+            }
+            assert methods == {"GET"}

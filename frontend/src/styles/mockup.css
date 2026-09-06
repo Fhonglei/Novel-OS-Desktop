@@ -53,10 +53,43 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke
 /* 通用件：原版 .btn / .tag / .dot / .icon-btn 原样 */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 12px;border-radius:7px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-weight:600;font-size:12px}
 .btn:hover{background:var(--surface-3)}
-.btn[disabled]{opacity:.45;cursor:not-allowed}
+/*
+ * 禁用态：降到 .62 而不是 .45。
+ *
+ * ## 为什么原来的值不行
+ *
+ * `.btn primary` 启用态是白字压 `--purple-2`，实算 5.33:1。乘上 .45 之后
+ * 前景与背景各自向底色靠拢，实算掉到 2.75:1——而它压在比 `--bg` 更暗的
+ * 输入区上时更低，实测截图里那个「发送」只有 1.73:1，等于看不见那里有个按钮。
+ *
+ * .62 把它抬到约 3.6:1。仍不到正文 4.5:1，但禁用控件按 WCAG 1.4.3 是豁免的，
+ * 而 3:1 以上足以看清「这里有个控件，只是现在不能点」——那才是禁用态要传达的
+ * 全部信息。不用 .7 以上是因为那样与启用态几乎分不出来，用户会以为它能点。
+ *
+ * ## 检查器看不见这一层
+ *
+ * `scripts/check-contrast.py` 算的是 tokens.css 里声明的色对，**看不穿
+ * opacity**。所以它报「245 个色对全部达标」的同时，界面上有个 1.73:1 的按钮。
+ * 改这个值时不要指望那个脚本会红——它测不到合成结果。
+ */
+.btn[disabled]{opacity:.62;cursor:not-allowed}
 .btn.primary{background:var(--purple-2);border-color:var(--purple-2);color:#fff;box-shadow:0 4px 12px rgba(109,85,216,.24)}
 .btn.primary:hover{background:var(--purple)}
-.btn.primary[disabled]{box-shadow:none}
+/*
+ * 主按钮的禁用态**不走 opacity**，给显式配色。
+ *
+ * 白字淡化在浅色主题下会与背景融合：实算 opacity .62 时只有 2.78:1，
+ * 而且这条路无解——调高到看得清，就与启用态分不出来了（用户会以为能点）。
+ * 深色主题勉强能用不代表这条路对，两套主题得同一个方案。
+ *
+ * 所以退成中性灰片：`--panel-3` 底配 `--ink-3` 字（实算深色 4.23:1、
+ * 浅色 4.45:1，远高于禁用控件所需的 3:1）。看上去明显不是可点的主按钮，
+ * 但仍然看得出「这里有个控件」——那才是禁用态要传达的全部信息。
+ *
+ * `opacity:1` 要显式写：上面 `.btn[disabled]` 那条的 .62 会继承过来，
+ * 叠上去又把这套配色压暗了。
+ */
+.btn.primary[disabled]{background:var(--panel-3);border-color:var(--line);color:var(--ink-3);box-shadow:none;opacity:1}
 .btn.subtle{background:transparent}
 .btn.small{height:29px;padding:0 9px;font-size:11px}
 .btn.danger{border-color:rgba(238,124,136,.28);color:var(--red);background:transparent;font-weight:500}
@@ -422,7 +455,7 @@ button.status-pill:hover{border-color:var(--purple-2);color:var(--text)}
 .mcard.on{border-color:var(--purple);box-shadow:0 0 0 1px rgba(146,119,255,.2)}
 .mcard-top{display:flex;align-items:center;gap:7px}
 .mcard-logo{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;background:var(--surface-3);color:var(--muted);font:700 10px var(--mono);flex:none}
-.mcard h3{font-size:12px;margin:0;font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mcard h3{font-size:12px;margin:0;font-weight:650;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mcard .st{margin-left:auto;font-size:10px;white-space:nowrap;display:flex;align-items:center;gap:5px}
 .mcard .wire{margin:5px 0 3px;font:10px var(--mono);color:var(--faint);word-break:break-all}
 .minfo{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line-soft);font-size:10.5px;color:var(--muted)}

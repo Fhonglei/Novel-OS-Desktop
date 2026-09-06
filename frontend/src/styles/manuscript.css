@@ -23,11 +23,47 @@
   background: var(--bg);
 }
 
+/*
+ * 章节头条（第几章 · 状态 · 存到什么时候）真的常驻。
+ *
+ * 它原先是滚动容器里的普通静态块，写着「常驻在手稿区顶部」，实际会跟正文
+ * 一起滚出视口——注释说的和做的不是一回事。而「有没有存上」是写的过程中
+ * 随时会问的问题，答案滚走了就等于没有。
+ *
+ * `flex: none` 挡住 shrink：它和纸是同级 flex 项，而下面那段说的那条规则曾把
+ * 两者的可用高度锁在视口高，于是 flex 去压所有能压的项——实测头条从 39px
+ * 被压到 26.8px，字和标签跟着挤扁。
+ *
+ * `sticky` + `z-index` 让它盖在纸上面而不是被纸压住。选择器带 `.manuscript`
+ * 是为了压过设计稿的 `.mk .ed-tab`（同特异度，本文件在 mockup.css 之后）。
+ */
+.manuscript .ed-tab {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex: none;
+}
+
+/*
+ * 纸所在的滚动内容层。它和章节头条分开：头条固定在 `.manuscript` 顶部，纸的上下
+ * 间距与正文一起滚动，因此不会把头条高度错误地算进纸的最小高度。
+ *
+ * 用 `flex: 1` 而不是 `min-height: 100%`。
+ *
+ * `100%` 是按滚动容器 `.manuscript` 的**整高**算的，可它上面还有个同级的
+ * 章节头条 `.ed-tab`（39px）。旧写法表面上只多出约 44px 可滚距离，实际却
+ * 是把 `.sheet` 压短了约 114px，正文从纸底溢出约 50px；空白下内边距也被吃掉。
+ * 两个现象看着像「死滚动」，其实是同一个百分比基准与 flex shrink 叠加的结果。
+ *
+ * `flex: 1` 的 grow 负责「内容短时也铺满一屏」（原本 100% 想要的效果），
+ * 而列向 flex 项默认 `min-height: auto` 会兜住纸的真实内容高度，所以正文长时
+ * 纸完整展开并滚动，不会被 shrink 压扁。短内容实测死滚动为 0。
+ */
 .manuscript-scroll {
   display: flex;
+  flex: 1;
   flex-direction: column;
   align-items: center;
-  min-height: 100%;
   padding: var(--s5) var(--s4) var(--s6);
 }
 
@@ -953,6 +989,36 @@
   color: var(--warn);
 }
 
+/*
+ * 禁用的命令（没选区、只读预览）。
+ *
+ * 稿里 `.tool[disabled]{opacity:.4}` 把 `--muted` 再压暗一档，实测压在
+ * 工具栏底 `#0d1320` 上只有约 1.7:1——「续写 / 改写 / 插入设定」那一排
+ * 看起来像没画出来。检查器按令牌色对算，看不穿 opacity，所以那条路
+ * 报全绿的同时界面上有一排看不见的字。
+ *
+ * 不走透明度：直接用 `--ink-3`（深色面上 5.40:1）。禁用控件按 WCAG 1.4.3
+ * 豁免 4.5，但 3:1 以上才看得出「这里有个控件，只是现在不能点」。
+ * `opacity:1` 要显式写，否则稿那条 .4 会叠上来把这套配色再压暗。
+ *
+ * 写在本文件而不是改 mockup.css：稿文件的价值是与设计稿逐字一致，
+ * 下次搬运会覆盖掉那里的改动。
+ *
+ * 选择器必须带祖先：稿是 `.mk .tool[disabled]`（0,2,1），裸 `.tool[disabled]`
+ * （0,1,1）打不过。工具栏的外壳是 `.ed-toolbar`，本文件排在 mockup.css 之后，
+ * 同特异度下这里胜出。
+ */
+.ed-toolbar .tool[disabled] {
+  opacity: 1;
+  color: var(--ink-3);
+  cursor: not-allowed;
+}
+
+.ed-toolbar .tool[disabled]:hover {
+  background: none;
+  color: var(--ink-3);
+}
+
 .ai-tool-tag {
   margin-left: 3px;
   padding: 0 3px;
@@ -1170,10 +1236,22 @@
 
 /* --------------------------------------------------- 排版浮层 */
 
+/*
+ * 排版钮与它的浮层共用一个定位锚。
+ *
+ * 浮层原先是 `top: var(--s2); right: var(--s3)`——那是照着按钮当时的绝对坐标
+ * 手抄的一份，按钮一挪就分家。锚在按钮上之后位置由布局给出。
+ */
+.type-anchor {
+  position: relative;
+  display: flex;
+  flex: none;
+}
+
 .type-popover {
   position: absolute;
-  top: var(--s2);
-  right: var(--s3);
+  top: calc(100% + 4px);
+  right: 0;
   z-index: var(--z-overlay);
   display: flex;
   flex-direction: column;

@@ -10,6 +10,13 @@
 复用 5.2 的链路而不是新造 Agent：变的只是源文本从「用户敲的自然语言」
 换成「某一章的正文」，抽取契约（`SettingProposal`）完全一样。
 
+## 两个入口，一份实现
+
+`extract()`（某一章的已确认正文）与 `extract_from_text()`（任意一段文本，
+供批量导入设定文档用）共用同一份落库逻辑。差别只有两处：源文本从哪来，
+以及写进变更历史的那句话。别再为新的源头复制一份——分叉的后果是其中
+一条路悄悄绕开 Canon 闸门，而那种缺陷要等几十章后才显形。
+
 ## 和规格 5.4 不是一件事
 
 5.4 是「用户确认章节后 Memory Agent **自动**提取」的提交后闭环，产出 MemoryPatch，
@@ -39,12 +46,30 @@ Memory Agent 自动提取」），这一层没有理由更松。从未确认的�
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 from database.repositories import ChapterRepository
 from schemas.bible import AssetStatus, AssetType, AssetView
 from schemas.extraction import ExtractionResult, ExtractionSkip
 from services.bible_service import BibleService, BibleServiceError
+
+
+@dataclass(frozen=True)
+class TextExtraction:
+    """一次文本抽取的产物。
+
+    不用 `ExtractionResult`：那个 DTO 有 `chapter_id` / `chapter_number` 两个
+    必填字段，而这一层的源文本可能来自一份 markdown 文件的某一块，没有章节
+    可填。给它们塞占位值会让「这条设定出自第 0 章」出现在变更历史里。
+
+    是 dataclass 而不是 Pydantic 模型：它不过 HTTP 边界，各调用方会把它包成
+    自己的响应 DTO（`ExtractionResult` / `SettingImportChunkResult`）。
+    """
+
+    created: list[AssetView] = field(default_factory=list)
+    skipped: list[ExtractionSkip] = field(default_factory=list)
+    open_questions: list[str] = field(default_factory=list)
 
 
 class ExtractionError(RuntimeError):
@@ -91,8 +116,52 @@ class AssetExtractionService:
         """从一章的已确认正文提取设定提案。"""
         prose, chapter_number = self._read_confirmed_prose(project_id, chapter_id)
 
-        envelope = self._run_structurer(
+        outcome = self.extract_from_text(
+            project_id=project_id,
             source_text=prose,
+            source_label=f"第 {chapter_number} 章正文",
+            target_asset_type=target_asset_type,
+        )
+
+        return ExtractionResult(
+            chapter_id=chapter_id,
+            chapter_number=chapter_number,
+            created=outcome.created,
+            skipped=outcome.skipped,
+            open_questions=outcome.open_questions,
+            message=self._summarize(chapter_number, outcome.created, outcome.skipped),
+        )
+
+    def extract_from_text(
+        self,
+        *,
+        project_id: str,
+        source_text: str,
+        source_label: str,
+        target_asset_type: AssetType | None = None,
+    ) -> TextExtraction:
+        """从任意一段文本提取设定提案。**这是这条链路的唯一实现。**
+
+        ## 为什么把它抽成公开方法
+
+        批量导入设定文档（`services/setting_import_service.py`）需要的正是
+        这件事，只是源文本来自一份 markdown 文件的某一块，而不是某一章正文。
+        另写一份会立刻产生两处需要同步的落库逻辑：`target_asset_type` 过滤、
+        逐条 try、reason 拼装、candidate 强制。这个仓库反复记着
+        「两份实现迟早分叉」，而这里分叉的后果是其中一条路悄悄绕开
+        Canon 闸门。
+
+        Args:
+            source_label: 这段文本是什么，会写进资产的变更历史
+                （「从第 3 章正文提取」/「从《02_文明档案》第 5 块「01 人类」提取」）。
+                几十章后回看，没有这一句就只剩一个孤立结论。
+
+        Raises:
+            StructurerOutputError: Agent 没给出可用输出。调用方决定这是
+                整次失败（单章提取）还是这一块失败（批量导入）。
+        """
+        envelope = self._run_structurer(
+            source_text=source_text,
             target_asset_type=target_asset_type.value if target_asset_type else "",
             context_packet="",
         )
@@ -110,18 +179,14 @@ class AssetExtractionService:
 
         created, skipped = self._persist(
             project_id=project_id,
-            chapter_number=chapter_number,
+            source_label=source_label,
             items=list(proposal.items),
             target_asset_type=target_asset_type,
         )
-
-        return ExtractionResult(
-            chapter_id=chapter_id,
-            chapter_number=chapter_number,
+        return TextExtraction(
             created=created,
             skipped=skipped,
             open_questions=list(proposal.open_questions),
-            message=self._summarize(chapter_number, created, skipped),
         )
 
     def _read_confirmed_prose(self, project_id: str, chapter_id: str) -> tuple[str, int]:
@@ -154,7 +219,7 @@ class AssetExtractionService:
         self,
         *,
         project_id: str,
-        chapter_number: int,
+        source_label: str,
         items: list[Any],
         target_asset_type: AssetType | None,
     ) -> tuple[list[AssetView], list[ExtractionSkip]]:
@@ -187,7 +252,7 @@ class AssetExtractionService:
                     status=AssetStatus.CANDIDATE,
                     tags=list(item.tags),
                     proposed_by_agent="setting_structurer",
-                    reason=self._reason_for(chapter_number, item),
+                    reason=self._reason_for(source_label, item),
                 ))
             except BibleServiceError as exc:
                 # payload 抽得不全是常态而非异常，见模块注释。原样带上
@@ -202,14 +267,14 @@ class AssetExtractionService:
         return created, skipped
 
     @staticmethod
-    def _reason_for(chapter_number: int, item: Any) -> str:
+    def _reason_for(source_label: str, item: Any) -> str:
         """写进变更历史的原因。
 
         原文片段与旁注都拼进 reason，而不是塞进 payload：payload 有 `extra="forbid"`
         的契约，多一个键就是 422；而变更历史正是「这条设定当初凭什么来的」该待的
         地方——几十章后回看，没有原文片段就只剩一个孤立结论。
         """
-        parts = [f"从第 {chapter_number} 章正文提取。"]
+        parts = [f"从{source_label}提取。"]
         evidence = (getattr(item, "evidence", None) or "").strip()
         if evidence != "":
             # 截断：变更历史是给人读的，整段正文糊进去反而看不清。

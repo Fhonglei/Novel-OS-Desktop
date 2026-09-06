@@ -379,7 +379,12 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
             <span className="ord">—</span>
             <span className="ty">{item.source_type}</span>
             <span className="nm">{item.label ?? item.source_type}</span>
-            <span className="why">{reasonText(item.excluded_reason)}</span>
+            {/* 有后端给的具体说明就用它。`reasonText` 是四个枚举名的兜底
+                翻译，同一个 `no_data` 在十类来源上都译成同一句话，
+                而用户要做的事其实各不相同（规格 23.1）。 */}
+            <span className="why" title={item.excluded_detail ?? undefined}>
+              {item.excluded_detail ?? reasonText(item.excluded_reason)}
+            </span>
             <span className="mono">{n(item.original_tokens)}</span>
           </div>)}
         </div>

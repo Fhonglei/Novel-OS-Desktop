@@ -47,15 +47,39 @@ import { AssetForm } from '@/features/browser/AssetForm';
 import { AssetList } from '@/features/browser/AssetList';
 import { ExtractPanel } from '@/features/browser/ExtractPanel';
 import { OutlineList } from '@/features/browser/OutlineList';
+import { SettingImportPanel } from '@/features/browser/SettingImportPanel';
 import { isFormSupported } from '@/features/browser/assetFormFields';
 import { BIBLE_SECTIONS, findBibleSection } from '@/features/browser/bibleSections';
-import { fetchBibleSummary } from '@/services/inspectorClient';
+import { fetchAsset, fetchBibleSummary } from '@/services/inspectorClient';
 import type { AssetTypeSummary, AssetView } from '@/types/inspector';
+
+/**
+ * 右栏四种形态的可访问名。
+ *
+ * 各不相同是为了让读屏用户知道右栏此刻是什么：全叫「设定详情」的话，
+ * 焦点移进去只听到一个不变的名字，分不出自己是在看详情还是在填表单。
+ */
+const SIDE_PANE_LABEL = {
+  detail: '设定详情',
+  form: '设定录入',
+  extract: '从正文提取',
+  import: '批量导入设定文档',
+} as const;
 
 interface Props {
   projectId: string;
   /** 初始定位到哪一类。 */
   initialSectionId: string;
+  /**
+   * 初始选中哪一条设定（对话里「查看角色」卡带的 asset_id）。
+   *
+   * 与 `initialSectionId` 是两回事：分类决定中栏列哪些，这个决定右栏详情
+   * 一进来就显示哪一条。只给分类的话用户还得自己在几十条里找那个角色——
+   * 而卡片明明已经知道是哪一条了。
+   *
+   * 按 id 单取而不是在列表里找：中栏是分页拉的，目标不一定在已加载的那页。
+   */
+  initialAssetId?: string | undefined;
   /** 打开知识库覆盖层。详情右栏「相关知识」与对照卡的出口。 */
   onOpenKnowledge?: (() => void) | undefined;
   /** 打开 Canon 确认覆盖层。待确认提案的出口。 */
@@ -63,7 +87,7 @@ interface Props {
 }
 
 export function BibleOverlay({
-  projectId, initialSectionId, onOpenKnowledge, onOpenCanon,
+  projectId, initialSectionId, initialAssetId, onOpenKnowledge, onOpenCanon,
 }: Props) {
   const [sectionId, setSectionId] = useState(
     findBibleSection(initialSectionId) ? initialSectionId : BIBLE_SECTIONS[0]!.id,
@@ -83,22 +107,19 @@ export function BibleOverlay({
   const [summaryError, setSummaryError] = useState<string | null>(null);
 
   /**
-   * 录入表单开着没有。开着时右栏显示表单而不是详情。
+   * 右栏此刻是哪一种形态。四种互斥：看详情、手动录入、从正文提取、批量导入。
    *
-   * `editing` 为 null 是新建，有值是编辑那一条。两个状态分开存而不是用
-   * 「editing 是否为 null」单独判断开关：新建时 editing 本来就是 null，
-   * 合成一个状态就分不出「关着」和「正在新建」。
+   * 用一个枚举而不是三个布尔量：三个布尔有八种组合而合法状态只有四种，
+   * 剩下四种（同时开着两个面板）在界面上表现为「我填的东西要存到哪里去」
+   * 说不清，而那种错状态只要有一处漏了复位就会出现。
    */
-  const [formOpen, setFormOpen] = useState(false);
-  const [editing, setEditing] = useState<AssetView | null>(null);
+  const [sidePane, setSidePane] = useState<'detail' | 'form' | 'extract' | 'import'>('detail');
 
   /**
-   * 提取面板开着没有。
-   *
-   * 与录入表单共用右栏，互斥：两个都是「正在录入」的形态，同时开会让用户
-   * 分不清自己填的东西要存到哪里去。
+   * `editing` 为 null 是新建，有值是编辑那一条。与 `sidePane` 分开存：
+   * 新建时 editing 本来就是 null，合成一个就分不出「没在录入」和「正在新建」。
    */
-  const [extractOpen, setExtractOpen] = useState(false);
+  const [editing, setEditing] = useState<AssetView | null>(null);
 
   /**
    * 列表刷新计数。保存成功后加一,让 `AssetList` 重新拉数据。
@@ -127,6 +148,39 @@ export function BibleOverlay({
       });
     return () => { cancelled = true; };
   }, [projectId]);
+
+  /*
+    按 asset_id 预选中（对话里「查看角色」卡的落点）。
+
+    只在挂载时按初始值取一次：之后用户在中栏点选就该由他说了算，
+    再跟着这个 prop 走会把他刚点开的那条顶掉。
+
+    取不到就不选中，也不报错——那条设定可能已经被删了，而这个覆盖层
+    本身是好的，弹一条错误只会让用户以为设定库坏了。分类仍旧对，
+    列表照常可用。
+  */
+  useEffect(() => {
+    if (!initialAssetId || section.assetType === null) return;
+    let cancelled = false;
+    fetchAsset(section.assetType, initialAssetId)
+      .then(asset => { if (!cancelled) setSelected(asset); })
+      .catch(() => { /* 见上：删掉的设定不该表现成设定库故障。 */ });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只跟初始值，理由见上
+  }, [initialAssetId]);
+
+  /**
+   * 有新提案落库之后刷新中栏列表与左栏计数。
+   *
+   * **不关面板**：提取与导入的结果（存下的、没存下的、疑问、逐块状态）
+   * 还要看，关掉就等于把「有 2 条没存下」这件事一起关掉了。
+   */
+  function refreshAfterExtraction() {
+    setRefreshToken(token => token + 1);
+    fetchBibleSummary(projectId)
+      .then(loaded => setSummary(loaded))
+      .catch(() => { /* 计数失败不影响已存下的提案，静默即可。 */ });
+  }
 
   /** asset_type → 计数。大纲那一类 assetType 为 null，不在这张表里。 */
   const counts = useMemo(() => {
@@ -199,13 +253,12 @@ export function BibleOverlay({
             setSelected(null);
             setQuery('');
             /*
-             * 两个录入形态都要关。表单里填了一半的角色字段留到「地点」分类下，
-             * 提交时会撞地点的 payload 契约；提取面板的「只抽这一类」也跟着
-             * 分类变了，留着会让用户以为抽的还是刚才那一类。
+             * 录入形态一律退回详情。表单里填了一半的角色字段留到「地点」分类下，
+             * 提交时会撞地点的 payload 契约；提取与导入面板的「只抽这一类」
+             * 也跟着分类变了，留着会让用户以为抽的还是刚才那一类。
              */
-            setFormOpen(false);
+            setSidePane('detail');
             setEditing(null);
-            setExtractOpen(false);
           }}
         >
           {item.label}
@@ -253,11 +306,7 @@ export function BibleOverlay({
           <button
             type="button"
             className="btn primary small"
-            onClick={() => {
-              setEditing(null);
-              setExtractOpen(false);
-              setFormOpen(true);
-            }}
+            onClick={() => { setEditing(null); setSidePane('form'); }}
           >
             <Icon name="plus" small />新建{section.label}
           </button>
@@ -269,12 +318,19 @@ export function BibleOverlay({
           <button
             type="button"
             className="btn small"
-            onClick={() => {
-              setFormOpen(false);
-              setEditing(null);
-              setExtractOpen(true);
-            }}
+            onClick={() => { setEditing(null); setSidePane('extract'); }}
           >从正文提取</button>
+          {/*
+            「导入设定文档」与前两条并排。三条录入路径的地位是平的：
+            手动一条条敲（5.1）、从已写正文回头抽（5.2）、把已经写好的设定
+            文档整份导进来（5.3）。第三条对「已经攒了十万字设定」的用户是
+            唯一可行的入口，藏起来等于没有。
+          */}
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => { setEditing(null); setSidePane('import'); }}
+          >导入设定文档</button>
         </>}
       </div>
 
@@ -299,36 +355,31 @@ export function BibleOverlay({
     </div>
 
     {/* 右：详情（设计稿 `.ov-side`）。大纲那一类没有单条详情。 */}
-    <aside
-      className="ov-side"
-      aria-label={extractOpen ? '从正文提取' : formOpen ? '设定录入' : '设定详情'}
-    >
-      {extractOpen && section.assetType !== null
+    <aside className="ov-side" aria-label={SIDE_PANE_LABEL[sidePane]}>
+      {sidePane === 'import' && section.assetType !== null
+        ? <SettingImportPanel
+            projectId={projectId}
+            targetAssetType={section.assetType}
+            label={section.label}
+            onExtracted={refreshAfterExtraction}
+            onClose={() => setSidePane('detail')}
+          />
+        : sidePane === 'extract' && section.assetType !== null
         ? <ExtractPanel
             projectId={projectId}
             targetAssetType={section.assetType}
             label={section.label}
-            onExtracted={() => {
-              /*
-               * 提取面板不关：结果三段（存下的、没存下的、疑问）还要看，
-               * 关掉就等于把「有 2 条没存下」这件事一起关掉了。
-               * 只刷新列表与计数，让新提案在中栏立刻出现。
-               */
-              setRefreshToken(token => token + 1);
-              fetchBibleSummary(projectId)
-                .then(loaded => setSummary(loaded))
-                .catch(() => { /* 计数失败不影响已存下的提案，静默即可。 */ });
-            }}
-            onClose={() => setExtractOpen(false)}
+            onExtracted={() => refreshAfterExtraction()}
+            onClose={() => setSidePane('detail')}
           />
-        : formOpen && section.assetType !== null
+        : sidePane === 'form' && section.assetType !== null
         ? <AssetForm
             projectId={projectId}
             assetType={section.assetType}
             label={section.label}
             editing={editing}
             onSaved={saved => {
-              setFormOpen(false);
+              setSidePane('detail');
               setEditing(null);
               /*
                * 保存成功后选中刚存的那条：用户接着要做的事通常是核对一眼，
@@ -342,7 +393,7 @@ export function BibleOverlay({
                 .then(loaded => setSummary(loaded))
                 .catch(() => { /* 计数失败不影响刚保存的结果，静默即可。 */ });
             }}
-            onCancel={() => { setFormOpen(false); setEditing(null); }}
+            onCancel={() => { setSidePane('detail'); setEditing(null); }}
           />
         : section.assetType === null
           ? <StateBlock
@@ -358,7 +409,7 @@ export function BibleOverlay({
               onOpenCanon={onOpenCanon}
               onEdit={
                 selected !== null && isFormSupported(section.assetType)
-                  ? () => { setEditing(selected); setFormOpen(true); }
+                  ? () => { setEditing(selected); setSidePane('form'); }
                   : undefined
               }
             />}

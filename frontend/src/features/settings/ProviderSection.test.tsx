@@ -32,6 +32,7 @@ function provider(overrides: Partial<ProviderView> = {}): ProviderView {
     enabled: true,
     has_api_key: true,
     api_key_last4: 'a1b2',
+    requires_api_key: true,
     model_count: 1,
     last_test_success: null,
     last_tested_at: null,
@@ -95,6 +96,27 @@ describe('Provider 列表', () => {
     // 不标的话，它看起来和能用的一模一样，但它不参与任何调用。
     renderSection({ providers: [provider({ enabled: false })] });
     expect(screen.getByText('已停用')).toBeTruthy();
+  });
+
+  it('没配 Key 时区分「未配置」与「无需」', () => {
+    /*
+     * 本机无鉴权端点（Ollama / llama.cpp / LM Studio 之类）本来就不要凭据。
+     * 把「无需」显示成「未配置」，用户会去找一个根本不存在的问题；
+     * 而反过来把「未配置」说成「无需」，会掩盖一个真的漏填。
+     */
+    renderSection({
+      providers: [
+        provider({ has_api_key: false, requires_api_key: true }),
+        provider({
+          provider_id: 'p2', display_name: '本机嵌入',
+          base_url: 'http://127.0.0.1:11434',
+          has_api_key: false, requires_api_key: false,
+        }),
+      ],
+    });
+
+    expect(screen.getByText('未配置')).toBeTruthy();
+    expect(screen.getByText('无需')).toBeTruthy();
   });
 
   it('点一个 Provider 上报选择', async () => {

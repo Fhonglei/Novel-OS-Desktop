@@ -46,6 +46,7 @@ import gc
 import hashlib
 import logging
 import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -69,6 +70,16 @@ class TextEmbedding(Protocol):
     """embedding 端口。实现方必须是可注入的，测试才能完全离线。"""
 
     def __call__(self, input: list[str]) -> list[list[float]]: ...
+
+
+@dataclass(frozen=True)
+class VectorUpsertItem:
+    """批量写入的一条。字段与单条 `upsert()` 的四个参数一一对应。"""
+
+    project_id: str
+    source_type: str
+    source_id: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -249,6 +260,56 @@ class ChromaVectorIndex:
             ],
         )
 
+    def upsert_many(self, items: "Sequence[VectorUpsertItem]") -> None:
+        """一次写入多条，**一次 embedding 调用**。
+
+        这是重建索引唯一能接受的写法：Chroma 每次 `upsert()` 调一次 EF，
+        而 EF 背后是一次网络请求。一本百万字的书重建时有几百条待索引条目，
+        逐条写就是几百次串行 HTTP 往返——按每次 300ms 算要几分钟，
+        而用户面前只有一个转圈的按钮。
+
+        空文本的条目转成 delete（与单条版本同一口径），因此这里可能既发
+        一次批量 upsert 又发若干次 delete。delete 不经 embedding，不算代价。
+
+        批次大小由调用方控制：embedding 接口通常同时限制条数与总 token，
+        本类不知道上游的限额是多少，因此不在这里再切一层。
+        """
+        payload: list[VectorUpsertItem] = []
+        for item in items:
+            normalized = (item.text or "").strip()
+            if not normalized:
+                self.delete(
+                    project_id=item.project_id,
+                    source_type=item.source_type,
+                    source_id=item.source_id,
+                )
+                continue
+            payload.append(
+                VectorUpsertItem(
+                    project_id=item.project_id,
+                    source_type=item.source_type,
+                    source_id=item.source_id,
+                    text=normalized,
+                )
+            )
+        if not payload:
+            return
+        self._collection.upsert(
+            ids=[
+                self._doc_id(item.project_id, item.source_type, item.source_id)
+                for item in payload
+            ],
+            documents=[item.text for item in payload],
+            metadatas=[
+                {
+                    "project_id": item.project_id,
+                    "source_type": item.source_type,
+                    "source_id": item.source_id,
+                }
+                for item in payload
+            ],
+        )
+
     def delete(self, *, project_id: str, source_type: str, source_id: str) -> None:
         """删除一条派生条目。条目不存在时是空操作，重复消费 delete 不报错。"""
         self._collection.delete(ids=[self._doc_id(project_id, source_type, source_id)])
@@ -413,6 +474,13 @@ class LazyVectorIndex:
             project_id=project_id, source_type=source_type, source_id=source_id, text=text
         )
 
+    def upsert_many(self, items: Sequence[VectorUpsertItem]) -> None:
+        # 空批次不触发 `_ensure()`：那会在未绑定 embedding 时把「没有要写的东西」
+        # 报成「未绑定模型」，而这两件事的下一步完全不同。
+        if not items:
+            return
+        self._ensure().upsert_many(items)
+
     def delete(self, *, project_id: str, source_type: str, source_id: str) -> None:
         self._ensure().delete(
             project_id=project_id, source_type=source_type, source_id=source_id
@@ -463,6 +531,7 @@ __all__ = [
     "LazyVectorIndex",
     "TextEmbedding",
     "VectorHit",
+    "VectorUpsertItem",
     "delete_index_directory",
     "resolve_chroma_dir",
 ]

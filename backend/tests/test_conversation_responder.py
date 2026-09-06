@@ -379,13 +379,13 @@ class TestBrainstormIsDiscussedNotGated:
 
 
 class TestRequestedActionReachesTheDispatcher:
-    """输入框旁边那个「回答 / 写正文」下拉必须能影响判定。
+    """输入框旁边那个「回答 / 派活」下拉必须能影响判定。
 
     ## 它原先影响不了任何事
 
     前端把档位塞进 `tags` 发成 `intent:prose`，而 `tags` 的去向是
     `build_for_chat` → `LorebookRepository.find_by_tags` —— 按标签检索设定条目。
-    档位到不了意图分发那一层，于是用户选了「写正文」再说一句话，写不写正文
+    档位到不了意图分发那一层，于是用户选了「派活」再说一句话，写不写
     仍然全凭措辞。**一个看起来能决定行为的控件其实决定不了行为**，
     这比没有这个控件更糟。
     """
@@ -405,7 +405,9 @@ class TestRequestedActionReachesTheDispatcher:
             requested_action="prose",
         )
 
-        assert "写正文" in calls[0]["requested_action"]
+        # 「派活」是界面上那个档位的名字。断言它才能钉住渲染出来的是 prose
+        # 那一档，而不只是「渲染了某个字符串」。改档位名时这里要跟着改。
+        assert "派活" in calls[0]["requested_action"]
 
     def test_answer_action_tells_dispatcher_not_to_write(
         self, service: ChatService, db: Database
@@ -447,7 +449,7 @@ class TestRequestedActionReachesTheDispatcher:
     def test_action_is_a_prior_not_a_verdict(self) -> None:
         """档位措辞必须说清它盖不过用户这句话。
 
-        否则模型会把档位当成指令：用户选着「写正文」问「第 3 章讲了什么」，
+        否则模型会把档位当成指令：用户选着「派活」问「第 3 章讲了什么」，
         它会去写正文。档位常常是上一轮留下的。
         """
         rendered = ChatService._render_requested_action("prose")

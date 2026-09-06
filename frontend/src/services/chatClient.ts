@@ -1,6 +1,6 @@
 import { callSidecar, callSidecarStream } from '@/services/sidecarClient';
 import { consumeSse } from '@/services/sseClient';
-import type { ChatMessage, ChatMode, ChatSession, MessageSendResponse } from '@/types/chat';
+import type { ChatMessage, ChatMode, ChatSession, MessageSendResponse, MessageStructureResponse } from '@/types/chat';
 
 export function listSessions(projectId: string, mode: ChatMode): Promise<ChatSession[]> {
   return callSidecar(`/api/chat/sessions?project_id=${encodeURIComponent(projectId)}&mode=${mode}`);
@@ -14,6 +14,18 @@ export function deleteSession(sessionId: string): Promise<{ ok: boolean }> {
 export function listMessages(sessionId: string): Promise<ChatMessage[]> {
   return callSidecar(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`);
 }
+
+/**
+ * 把一条 AI 回复整理成待确认的设定提案卡。
+ *
+ * 不是直接保存：后端只新增一条 assistant 产物消息及其卡片；用户仍须先批准
+ * 卡片，再在设定库中批准 candidate，才可能成为 Canon（最高原则 17）。
+ */
+export function structureMessage(messageId: string): Promise<MessageStructureResponse> {
+  return callSidecar(`/api/chat/messages/${encodeURIComponent(messageId)}/structure`, {
+    method: 'POST',
+  });
+}
 /**
  * 发一句话。
  *
@@ -25,7 +37,7 @@ export function listMessages(sessionId: string): Promise<ChatMessage[]> {
  * 刻意不塞进 `tags`：tags 进 ContextPacket 参与检索（规格 11.2），
  * 而章节与选区是「这次请求的对象」，不是检索线索。混进去会污染上下文。
  *
- * `requestedAction` 是输入框旁边的档位（「回答」/「写正文」），同理单列一个
+ * `requestedAction` 是输入框旁边的档位（「回答」/「派活」），同理单列一个
  * 字段。它原先也塞在 `tags` 里发成 `intent:prose` —— 那条通路的终点是
  * Lorebook 按标签检索，档位到不了意图分发那一层，于是那个下拉其实决定不了
  * 任何事。后端把它当强先验交给意图分发，仍以用户这句话为判据。

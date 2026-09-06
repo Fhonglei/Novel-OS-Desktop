@@ -425,10 +425,15 @@ class ChapterWorkflowExecutor:
         )
         from services.craft_reference_service import CraftReferenceService
         from services.style_profile_service import StyleProfileService
-        threshold = CraftReferenceService(self._db).hook_threshold(project_id)
-        payoff = CraftReferenceService(self._db).pacing_threshold(project_id)
-        foreshadow = CraftReferenceService(self._db).foreshadow_threshold(project_id)
+        craft_service = CraftReferenceService(self._db)
+        threshold = craft_service.hook_threshold(project_id)
+        payoff = craft_service.pacing_threshold(project_id)
+        foreshadow = craft_service.foreshadow_threshold(project_id)
         style_profile = StyleProfileService(self._db).current(project_id)
+        # 整份基线给写手看（阈值三项只是它的三个数字，见 state 里的说明）。
+        # 复用同一个 service 实例：原先每行 new 一个，等于把同一份 Canon
+        # 查了三遍，而每次 get_current 都要扫 bible_assets。
+        craft_current = craft_service.get_current(project_id)
         state = ChapterWorkflowState(
             job_id=job_id,
             project_id=project_id,
@@ -445,6 +450,11 @@ class ChapterWorkflowExecutor:
             foreshadow_threshold_source=foreshadow.source,
             foreshadow_threshold_reason=foreshadow.reason,
             style_profile=style_profile.model_dump(mode="json") if style_profile else None,
+            craft_reference=(
+                craft_current.craft_reference.model_dump(mode="json", exclude_none=True)
+                if craft_current
+                else None
+            ),
         ).model_dump()
 
         self._invoke(job_id=job_id, state=state, note="章节规划")

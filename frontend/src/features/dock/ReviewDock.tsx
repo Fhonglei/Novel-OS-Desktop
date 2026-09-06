@@ -76,8 +76,8 @@ export function ReviewDock({ projectId, onOpenCanon }: Props) {
   const overdue = chapter.context?.foreshadows.filter(item => item.overdue) ?? [];
 
   return <div className="dock" style={{ overflowY: 'auto' }}>
-    <div className="dock-head">
-      <span className="tree-head-title" style={{ flex: 1 }}>审阅</span>
+    <div className="dock-subhead">
+      <span className="tree-head-title">审阅</span>
     </div>
 
     {/*

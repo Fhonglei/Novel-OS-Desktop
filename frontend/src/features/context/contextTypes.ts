@@ -70,6 +70,14 @@ export interface SourceManifestEntry {
   injected: boolean;
   section_index: number | null;
   excluded_reason: ExcludedReason | null;
+  /**
+   * 这条原因的中文说明：发生了什么、可以怎么做（规格 23.1）。
+   *
+   * `excluded_reason` 只有四个字面量，同一个 `no_data` 背后可能是
+   * 「这一章还没写目标」，也可能是「索引里有几条已经过期、重建一次能清掉」——
+   * 用户要做的事完全不同。后端一直在算这段文字，之前没有字段带出来。
+   */
+  excluded_detail: string | null;
 }
 
 export interface ContextSection {

@@ -1,7 +1,7 @@
 /**
  * 中栏候选条测试。
  *
- * ## 这里守的四件事
+ * ## 这里守的五件事
  *
  * 1. **没有真数据就整条不渲染**。这一条当初被暂缓的理由就是「放上去是个
  *    永远空的壳」；解除暂缓的前提是壳只在有活跃任务且有候选时出现。
@@ -9,6 +9,9 @@
  * 3. **换稿丢审校结论要先确认**（与向导三卡同一条规矩），没有结论不多问。
  * 4. **文案说清「不直接替换正文」**——select_candidate 改的是进入审校的稿，
  *    不动 chapters.draft_content，用户点完纸面不变不是坏了。
+ * 5. **任务跑完要通知中栏重载**。后端在人审批准后把定稿写进
+ *    `chapters.draft_content`，而这条候选条在同一刻就卸掉了；不回调的话
+ *    用户看到进度走完、条消失、纸面全白，只能切走再切回来。
  */
 
 import { render, screen, waitFor } from '@testing-library/react';
@@ -57,10 +60,14 @@ function candidateStub(overrides: Partial<Candidate> = {}): Candidate {
 }
 
 function renderBar(props: Partial<Parameters<typeof CandBar>[0]> = {}) {
+  // onJobFinished 用展开而不是直接传：`exactOptionalPropertyTypes` 下
+  // 显式传 undefined 与不传是两回事，前者不符合可选属性的类型。
+  const optional = props.onJobFinished ? { onJobFinished: props.onJobFinished } : {};
   return render(<CandBar
     projectId={props.projectId ?? 'p1'}
     chapterId={props.chapterId ?? 'c1'}
     readOnly={props.readOnly ?? false}
+    {...optional}
   />);
 }
 
@@ -211,4 +218,46 @@ describe('换稿的确认规矩', () => {
     expect(await screen.findByRole('alert')).not.toBeNull();
     expect(screen.getByText(/该候选已失效/)).not.toBeNull();
   });
+});
+
+describe('任务跑完要通知中栏重载', () => {
+  /*
+   * 判据是「上一轮见过活跃任务，这一轮没了」。`listUnfinishedJobs` 只列未完成
+   * 任务，所以「跑完了」与「压根没有过任务」在返回值上完全一样——不记住上一轮
+   * 就分不开，而分不开的代价是每次切章都白重载一次。
+   */
+  it('活跃任务从未完成列表里消失 → 回调一次', async () => {
+    const onJobFinished = vi.fn();
+    listUnfinishedJobs.mockResolvedValue([jobStub({ status: 'running' })]);
+    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
+    renderBar({ onJobFinished });
+
+    await screen.findByRole('button', { name: /方案 A/ });
+    expect(onJobFinished).not.toHaveBeenCalled();
+
+    // 任务完成：它不再出现在未完成列表里。
+    listUnfinishedJobs.mockResolvedValue([]);
+    await waitFor(() => expect(onJobFinished).toHaveBeenCalledTimes(1), { timeout: 8000 });
+    expect(document.querySelector('.cand-bar')).toBeNull();
+  }, 12000);
+
+  it('一直没有任务时不回调——否则每次切章都白重载一次', async () => {
+    const onJobFinished = vi.fn();
+    listUnfinishedJobs.mockResolvedValue([]);
+    renderBar({ onJobFinished });
+
+    await waitFor(() => expect(listUnfinishedJobs).toHaveBeenCalled());
+    expect(onJobFinished).not.toHaveBeenCalled();
+  });
+
+  it('不传回调也不报错（中栏之外的调用方可以不关心）', async () => {
+    listUnfinishedJobs.mockResolvedValue([jobStub({ status: 'running' })]);
+    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
+    renderBar();
+    await screen.findByRole('button', { name: /方案 A/ });
+
+    listUnfinishedJobs.mockResolvedValue([]);
+    await waitFor(() => expect(document.querySelector('.cand-bar')).toBeNull(),
+      { timeout: 8000 });
+  }, 12000);
 });

@@ -25,11 +25,12 @@
  * 3. **「等你处理」用强调色，机器自己在跑的用灰调**（--needs / --auto 分工）。
  */
 
-import { useEffect } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
 import { usePanelData } from '@/hooks/usePanelData';
 import { fetchDashboard } from '@/services/dashboardClient';
+import { dismissJob } from '@/services/inspectorClient';
 import type { DashboardProjectCard, DashboardTask } from '@/types/dashboard';
 import type { CapabilitySlot, ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
@@ -79,6 +80,67 @@ function formatTime(iso: string | null): string {
   });
 }
 
+/**
+ * 同名项目的区分标记。返回 project_id → 标记文本，不需要标记的不进表。
+ *
+ * 为什么需要：真实库里出现过 4 个项目标题完全一样（同一批测试造出来的），
+ * 而行上显示的是「标题 + 类型 · 字数 · 章数」——这些也一样，于是 4 行像素级
+ * 相同，点哪一行进哪个项目全凭猜。用户给两个项目起同一个名字是完全正常的，
+ * 所以这不是脏数据的问题，是这一行给的信息不够。
+ *
+ * 判据是「整行可见文本」而不是「标题」：同名但字数不同的两行本来就分得开，
+ * 给它们加标记只是白添噪声。所以先按可见文本分组，只有真撞了才加。
+ */
+function ambiguityMarks(items: DashboardProjectCard[]): Map<string, string> {
+  const byText = new Map<string, DashboardProjectCard[]>();
+  for (const item of items) {
+    // JSON.stringify 而不是拼分隔符：标题里可以有任何字符，用 `|` 之类拼接会让
+    // 「A|B + C」和「A + B|C」撞成同一个键，把本来能分辨的两行误判成同名。
+    const key = JSON.stringify([
+      item.title, item.genre, item.committed_words,
+      item.committed_chapter_count, item.chapter_count,
+      item.overdue_foreshadow_count,
+    ]);
+    const group = byText.get(key);
+    if (group) group.push(item); else byText.set(key, [item]);
+  }
+
+  const marks = new Map<string, string>();
+  for (const group of byText.values()) {
+    if (group.length < 2) continue;
+    // last_activity_at 可空，而最需要区分的恰恰是 0 字 0 章、大概率没有活动
+    // 记录的那批；updated_at 类型上非空，兜得住。只用前者等于对它们没修。
+    const stamped = group.map(item => ({
+      item, text: formatTime(item.last_activity_at ?? item.updated_at),
+    }));
+    const times = new Map<string, number>();
+    for (const one of stamped) times.set(one.text, (times.get(one.text) ?? 0) + 1);
+
+    // 时间还撞就补 id。不是偷懒：字数、章数、更新时间全都一样的两个项目，在
+    // 内容上就是不可区分的，此时唯一诚实的区分依据只剩身份本身。这一级也自限
+    // ——只在前面全撞时才出现（同一批脚本造的项目常落在同一分钟）。
+    //
+    // id 取「够用的最短长度」而不是写死 6 位：这一级存在的意义就是保证同屏可
+    // 区分，写死长度等于取一个数然后祈祷不撞。真实 id 是 32 位 hex，前 6 位撞
+    // 的概率虽低但不为零，而一旦撞了，这一行就退回到「两行完全一样」——恰好
+    // 是整个函数要解决的那个问题。
+    const collided = stamped.filter(one => (times.get(one.text) ?? 0) > 1);
+    let idLen = 6;
+    while (idLen < 32) {
+      const cut = new Set(collided.map(one => one.item.project_id.slice(0, idLen)));
+      if (cut.size === collided.length) break;
+      idLen += 2;
+    }
+
+    for (const one of stamped) {
+      marks.set(one.item.project_id, times.get(one.text) === 1
+        ? one.text
+        : `${one.text} · ${one.item.project_id.slice(0, idLen)}`);
+    }
+  }
+  return marks;
+}
+
 /** 眉题里的日期，设计稿格式 2026.08.23。 */
 function todayLabel(): string {
   const now = new Date();
@@ -109,6 +171,32 @@ export function HomeDashboard(props: HomeDashboardProps) {
   const { data, loading, error, reload } = usePanelData(
     () => fetchDashboard(), [], '读取首页数据失败。',
   );
+
+  /** 正在划掉的 job_id。用来把那个按钮置为进行中，避免连点发两次请求。 */
+  const [dismissingJobId, setDismissingJobId] = useState<string | null>(null);
+  const [dismissError, setDismissError] = useState<string | null>(null);
+
+  /**
+   * 划掉一条已结束的任务，然后重新拉一次驾驶舱数据。
+   *
+   * 为什么成功后要 reload 而不是本地把那一行删掉：待办是**取前 8 条**的结果，
+   * 划掉一条会让第 9 条浮上来。本地删只会留下一个空格子，用户以为待办变少了，
+   * 其实还有没显示的。
+   */
+  const dismissTask = useCallback(async (jobId: string) => {
+    setDismissingJobId(jobId);
+    setDismissError(null);
+    try {
+      await dismissJob(jobId);
+      await reload();
+    } catch (caught) {
+      // 常见的一种是 409：前端以为它已结束，实际它又跑起来了（另一个标签页
+      // 重跑过）。此时不该静默——用户点了没反应会一直点。
+      setDismissError(caught instanceof Error ? caught.message : '划掉失败，请重试。');
+    } finally {
+      setDismissingJobId(null);
+    }
+  }, [reload]);
 
   // 主项目回传必须在任何 early return 之前（hooks 规则），所以从 data 推导。
   const { onSuggestedProject } = props;
@@ -184,6 +272,14 @@ export function HomeDashboard(props: HomeDashboardProps) {
     item => item.project_id === data.suggested_project_id,
   ) ?? data.projects[0] as DashboardProjectCard;
   const others = data.projects.filter(item => item.project_id !== card.project_id);
+  // 只在 others 范围内判重：当前项目不在这个列表里，把它算进去会让「只跟当前
+  // 项目同名」的那一行凭空多出标记，而它在列表里本来就是独一份。
+  //
+  // 刻意不用 useMemo：这一行在若干早退分支之后（sidecar error / loading /
+  // 空项目等），在这里调 Hook 会让两次渲染的 hook 数量不一致，React 直接渲染
+  // 失败。而且 others 是 filter 的新数组，[others] 作依赖每次都变，memo 根本
+  // 不生效。others 通常个位数，一次线性分组的成本远低于这些风险。
+  const marks = ambiguityMarks(others);
   const isEmptyProject = card.chapter_count === 0;
   const needsCount = data.tasks.filter(task => task.needs_user).length;
   const runningCount = data.tasks.length - needsCount;
@@ -346,6 +442,9 @@ export function HomeDashboard(props: HomeDashboardProps) {
       <section className="home-panel">
         <header className="home-panel-head"><h2>待你处理</h2></header>
         <div className="home-panel-body">
+          {/* 划掉失败了必须说出来：点了没反应用户只会一直点。
+              放在列表上方而不是那一行里——重新拉数据后行的身份可能已经变了。 */}
+          {dismissError !== null && <p className="helper is-error" role="alert">{dismissError}</p>}
           <PendingList
             card={card}
             tasks={data.tasks}
@@ -355,6 +454,8 @@ export function HomeDashboard(props: HomeDashboardProps) {
             onOpenSettings={props.onOpenSettings}
             onOpenInProject={props.onOpenInProject}
             onEnterWorkspace={props.onEnterWorkspace}
+            onDismissTask={dismissTask}
+            dismissingJobId={dismissingJobId}
           />
         </div>
       </section>
@@ -373,6 +474,18 @@ export function HomeDashboard(props: HomeDashboardProps) {
             <button
               type="button"
               className="home-project-row"
+              /*
+               * 悬停能看到完整身份。标记那一段做过截断与取前 6 位的压缩，
+               * 真要核对「到底是哪个项目」时得有个地方看全量。
+               *
+               * 时间必须标明取的是哪个字段。真机上照出过自相矛盾：标记按
+               * `last_activity_at ?? updated_at` 兜底显示了「8/19 23:21」，
+               * 这里却只读 last_activity_at 写着「最近活动 未记录」——同一行
+               * 给了两个互相打脸的说法，用户悬停本来就是为了核对。
+               */
+              title={item.last_activity_at === null
+                ? `${item.title}\n最近活动 未记录 · 更新于 ${formatTime(item.updated_at)}\nID ${item.project_id}`
+                : `${item.title}\n最近活动 ${formatTime(item.last_activity_at)}\nID ${item.project_id}`}
               onClick={() => props.onEnterWorkspace(item.project_id, '')}
             >
               <span className="home-project-title">{item.title}</span>
@@ -380,6 +493,14 @@ export function HomeDashboard(props: HomeDashboardProps) {
                 {item.genre} · {formatNumber(item.committed_words)} 字
                 · {item.committed_chapter_count}/{item.chapter_count} 章
               </span>
+              {/*
+                放在 meta 之后、且不参与收缩：meta 是 flex: 1 + 省略号截断，
+                标记拼进它末尾的话，空间一紧就是第一个被省略号吃掉的部分——
+                而它恰恰是这一行唯一不能丢的信息。宁可让类型与字数先被截断。
+              */}
+              {marks.has(item.project_id) && <span className="home-project-mark">
+                {marks.get(item.project_id)}
+              </span>}
               {item.overdue_foreshadow_count > 0 && <span className="tag tag-warn">
                 ⚠ {item.overdue_foreshadow_count} 伏笔过期
               </span>}
@@ -395,6 +516,20 @@ export function HomeDashboard(props: HomeDashboardProps) {
  * 待你处理列表。来源有四类，按「需要人」优先排序：
  * 等用户的任务 → 未绑定槽位 → Canon 待确认 → 过期伏笔 → 在跑的任务（灰调）。
  */
+/**
+ * 任务是否已经结束。
+ *
+ * 与后端 `JobStatus.terminal` 同口径（`schemas/jobs.py`）。这里写成前端自己的
+ * 常量而不是从接口读：判断「这一行能不能划掉」只是决定要不要渲染一个按钮，
+ * 为它多发一次请求不值得；而真正的权限判断在后端——前端漏判会拿到 409，
+ * 那条路径也有处理（见 `dismissTask` 的 catch）。
+ */
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+function isTerminalJobStatus(status: string): boolean {
+  return TERMINAL_JOB_STATUSES.has(status);
+}
+
 function PendingList(props: {
   card: DashboardProjectCard;
   tasks: DashboardTask[];
@@ -404,13 +539,18 @@ function PendingList(props: {
   onOpenSettings: () => void;
   onOpenInProject: (projectId: string, view: OverlayView) => void;
   onEnterWorkspace: (projectId: string, chapterId: string) => void;
+  /** 划掉一条任务。完成后由上层重新拉一次驾驶舱数据。 */
+  onDismissTask: (jobId: string) => Promise<void>;
+  /** 正在划掉的那条 job_id，用来把按钮置为进行中。 */
+  dismissingJobId: string | null;
 }) {
   const needs = props.tasks.filter(task => task.needs_user);
   const running = props.tasks.filter(task => !task.needs_user);
   const { card } = props;
 
   const hasAny = needs.length > 0 || running.length > 0 || !props.readinessReady
-    || card.pending_proposal_count > 0 || card.overdue_foreshadow_count > 0;
+    || card.pending_proposal_count > 0 || card.overdue_foreshadow_count > 0
+    || card.unapplied_memory_patch_count > 0;
 
   if (!hasAny) {
     return <StateBlock
@@ -423,20 +563,59 @@ function PendingList(props: {
   }
 
   return <ul className="home-task-list">
-    {needs.map(task => <li key={`${task.kind}-${task.ref_id}`}>
-      <button
-        type="button"
-        className="home-task-row is-needs"
-        onClick={() => props.onEnterWorkspace(task.project_id ?? '', task.chapter_id ?? '')}
-      >
+    {needs.map(task => {
+      /*
+        终态任务多给一个「不用管了」。
+
+        为什么必须有这个出口：failed 是终态，不会自己走掉，而待办只有
+        MAX_TASKS = 8 个格子。实机上出现过 7 条同一天调试留下的失败常驻首页，
+        新来的待办被挤出上限看不见——待办区的价值全在「这里列的都是还要我做的
+        事」，掺进不会消失的历史噪音之后用户就不再读它了。
+
+        只对终态给：pending/running/awaiting_user 那些**真的**还没完，
+        划掉只会让人以为它停了而它还在花钱。那几种要的是暂停或取消。
+      */
+      const dismissible = task.kind === 'job' && isTerminalJobStatus(task.status);
+      const row = <>
         <span className="home-task-ico" aria-hidden="true">!</span>
         <span className="home-task-main">
           <b>{task.label}</b>
           <span>{formatTime(task.updated_at)}</span>
         </span>
         <span className="home-task-act">处理</span>
-      </button>
-    </li>)}
+      </>;
+
+      if (!dismissible) {
+        return <li key={`${task.kind}-${task.ref_id}`}>
+          <button
+            type="button"
+            className="home-task-row is-needs"
+            onClick={() => props.onEnterWorkspace(task.project_id ?? '', task.chapter_id ?? '')}
+          >{row}</button>
+        </li>;
+      }
+
+      // 按钮不能嵌套按钮，所以这一行退化成 div 承载视觉，里面放两个真按钮。
+      return <li key={`${task.kind}-${task.ref_id}`}>
+        <div className="home-task-line">
+          <button
+            type="button"
+            className="home-task-row is-needs"
+            onClick={() => props.onEnterWorkspace(task.project_id ?? '', task.chapter_id ?? '')}
+          >{row}</button>
+          <button
+            type="button"
+            className="home-task-dismiss"
+            disabled={props.dismissingJobId === task.ref_id}
+            // 标签要带上是哪一条：一列里会有好几个「不用管了」，
+            // 读屏逐个念过去时光说「不用管了」分不出在说哪一行。
+            aria-label={`不用管了：${task.label}`}
+            title="从待办里划掉。任务记录与失败原因都留着，运行日志仍能查到。"
+            onClick={() => { void props.onDismissTask(task.ref_id); }}
+          >{props.dismissingJobId === task.ref_id ? '处理中…' : '不用管了'}</button>
+        </div>
+      </li>;
+    })}
 
     {!props.readinessReady && <li>
       <button type="button" className="home-task-row is-needs" onClick={props.onOpenSettings}>
@@ -461,6 +640,26 @@ function PendingList(props: {
           <span>确认后才会写入正式设定</span>
         </span>
         <span className="home-task-act">确认</span>
+      </button>
+    </li>}
+
+    {/*
+      与上一条不同：那是「这一章等你确认」，这是「以前那些章你没勾的更新」。
+      补丁的确认入口只在章提交面板里且只列该章，所以历史遗留的更新在别处
+      看不见——首屏这一行是它唯一的出口。
+    */}
+    {card.unapplied_memory_patch_count > 0 && <li>
+      <button
+        type="button"
+        className="home-task-row is-needs"
+        onClick={() => props.onOpenInProject(card.project_id, 'canon')}
+      >
+        <span className="home-task-ico" aria-hidden="true">◇</span>
+        <span className="home-task-main">
+          <b>{card.unapplied_memory_patch_count} 份记忆更新一直没应用</b>
+          <span>来自更早的章节，没应用就等于角色状态停在旧值</span>
+        </span>
+        <span className="home-task-act">查看</span>
       </button>
     </li>}
 

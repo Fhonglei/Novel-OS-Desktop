@@ -27,12 +27,14 @@ describe('mk 专属类名的作用域守卫', () => {
 
   it('两边都有定义的类名不算专属——它在 .mk 外照样拿得到样式', () => {
     /*
-      `log-ok` 在 mockup.css:359 与 panels.css 各有一份。后者是这一轮补的，
-      正是为了让控制台（不在 MkScope 里）能拿到颜色。
+      `log-warn` / `log-info` 在 mockup.css 与 panels.css 各有一份。后者是
+      给控制台（不在 MkScope 里）补的颜色。`.log-ok` 曾经也是，后来从
+      panels.css 删了——ConsoleLevel 没有「已完成」这一档，绿勾会让用户
+      以为操作已经成功。删掉之后它只剩稿里那份，所以**是** mk 专属；
+      用它当「两边都有」的样本会把这条断言钉在一个已经不成立的事实上。
     */
-    expect(mkOnly.has('log-ok')).toBe(false);
     expect(mkOnly.has('log-warn')).toBe(false);
-    expect(mkOnly.has('log-err')).toBe(false);
+    expect(mkOnly.has('log-info')).toBe(false);
   });
 
   it('抓出「用了 mk 专属类名但祖先里没有 .mk」的元素', () => {
@@ -82,5 +84,22 @@ describe('mk 专属类名的作用域守卫', () => {
   it('没有 class 属性的元素不参与检查', () => {
     const found = findMkScopeViolations(tree('<div><p>纯文本</p></div>'), mkOnly);
     expect(found).toHaveLength(0);
+  });
+
+  it('注释里出现的类名不算「有非 mk 定义」', () => {
+    /*
+     * 缺陷原状：`classesIn` 不剥注释。controls.css 文件头写着
+     * 「统一到 `.btn primary`」，于是 `.btn` / `.primary` 被当成全局可用，
+     * 守卫对它们永远闭嘴。主按钮在 `.mk` 外一条稿规则都吃不到。
+     *
+     * 现在 `.btn` 已在 controls.css 里有真实定义，差集把它减掉是对的。
+     * 这条钉的是「剥注释」这件事本身：稿里专属、全局文件只在注释里提过
+     * 的名字，必须仍算 mk 专属。`.send` 是稿输入区那个 39px 图标钮，
+     * 项目刻意没用它（Composer 用文字「发送」），全局样式表里没有真实规则。
+     */
+    expect(mkOnly.has('send')).toBe(true);
+    // 对照：有了全局定义之后，`.btn` 不再专属——否则这条守卫会把所有没包
+    // MkScope 的按钮全标红，而它们现在拿得到样式。
+    expect(mkOnly.has('btn')).toBe(false);
   });
 });

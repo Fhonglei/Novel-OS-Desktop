@@ -44,10 +44,28 @@ const GLOBAL_SHEETS = [
   'stats.css', 'home.css',
 ];
 
-/** 从一段 CSS 里取出所有出现过的类名。 */
+/**
+ * 从一段 CSS 里取出所有出现过的类名。
+ *
+ * **注释必须先剥掉。** 本项目的样式表注释密度很高，而且惯例是在注释里直接
+ * 写类名讨论决策（「统一到 `.btn primary`」「原先是 `.home-quick .btn-primary`」）。
+ * 不剥的话这些名字会被算成「有非 mk 定义」，从 mkOnly 差集里减掉——于是
+ * 守卫对它们永远闭嘴。
+ *
+ * 这不是假想：`.btn` / `.primary` / `.small` 三个名字就是这么被漏掉的。它们
+ * 的真实定义只在 mockup.css 的 `.mk {}` 内，而 controls.css 的文件头注释里
+ * 出现过 `.btn primary`，守卫因此判定它们全局可用。实测后果是 `.mk` 外 10 处
+ * `.btn` 一条稿规则都没吃到，主按钮与次按钮同色同高（修法见 controls.css
+ * 那份全局定义）。
+ *
+ * 字符串也一起剥：`content: '.foo'` 里的点不是选择器。
+ */
 function classesIn(css: string): Set<string> {
+  const code = css
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/'[^']*'|"[^"]*"/g, ' ');
   const found = new Set<string>();
-  for (const match of css.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) {
+  for (const match of code.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) {
     found.add(match[1]!);
   }
   return found;
@@ -56,9 +74,9 @@ function classesIn(css: string): Set<string> {
 /**
  * 只在 `.mk` 后代位置有定义的类名。
  *
- * 用差集而不是逐条判断：同一个类名在两边都有定义（`log-ok` 现在就是这样，
- * mockup.css 与 panels.css 各有一份）时，它在 `.mk` 外照样拿得到样式，
- * 不该算违规。差集天然处理这种情况。
+ * 用差集而不是逐条判断：同一个类名在两边都有定义（`log-warn` /
+ * `log-info` 就是这样，mockup.css 与 panels.css 各有一份）时，它在
+ * `.mk` 外照样拿得到样式，不该算违规。差集天然处理这种情况。
  */
 export function computeMkOnlyClasses(): Set<string> {
   const scoped = new Set<string>();

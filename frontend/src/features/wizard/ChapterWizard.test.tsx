@@ -1,21 +1,34 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChapterWizard } from '@/features/wizard/ChapterWizard';
+import { fetchAssets } from '@/services/inspectorClient';
+import type { AssetView } from '@/types/inspector';
 import {
-  cancelJob, generateBlueprint, generateChapter, getCandidates, getFindings,
+  cancelJob, generateBlueprint, generateChapter, getBlueprint, getCandidates, getFindings,
   listUnfinishedJobs, rerunNode, saveBlueprint, selectCandidate, streamJob,
 } from '@/services/wizardClient';
 import type { OperationController } from '@/hooks/useOperation';
 import type { ReadinessReport } from '@/types/models';
 
 vi.mock('@/services/wizardClient', () => ({
+  getBlueprint: vi.fn(async () => ({ blueprint: null, message: '任务还没有检查点。' })),
   cancelJob: vi.fn(async () => ({})), generateBlueprint: vi.fn(), generateChapter: vi.fn(),
   getCandidates: vi.fn(async () => ({ items: [], message: null })), getFindings: vi.fn(async () => ({ items: [] })),
   getJob: vi.fn(async () => ({ job_id: 'job-1', status: 'running' })), listUnfinishedJobs: vi.fn(async () => []), pauseJob: vi.fn(), rerunNode: vi.fn(),
   resumeJob: vi.fn(), saveBlueprint: vi.fn(), selectCandidate: vi.fn(), streamJob: vi.fn(),
 }));
 vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: () => <div>Canon 面板</div> }));
+// 第 1 步的 PlanPicker 会拉 plan 层大纲资产。不 mock 的话它走真 fetch，
+// 失败态还会在面板里渲染一条 role="alert"，把别的用例的断言搅乱。
+vi.mock('@/services/inspectorClient', () => ({ fetchAssets: vi.fn(async () => []) }));
+// 第 4 步进入时自动拉项目参数。不 mock 会走真 fetch，失败后弹一条 role="alert"。
+vi.mock('@/services/novelClient', () => ({
+  fetchGenerationParams: vi.fn(async () => ({
+    candidate_count: 3, revision_max_rounds: 2, chapter_token_budget: null,
+    chapter_target_words: 3000, chapter_word_tolerance: 0.2,
+  })),
+}));
 
 const operation = { busy: false, run: vi.fn(), reportError: vi.fn(), reportNotice: vi.fn(), operation: { status: 'idle', label: null, error: null, notice: null, cancellable: false }, entries: [], cancel: vi.fn(), beginBusy: vi.fn(), endBusy: vi.fn(), clearConsole: vi.fn() } as unknown as OperationController;
 const ready: ReadinessReport = { ready: true, unbound_required_slots: [], unbound_optional_slots: [], blocked_features: [], degraded_features: [], provider_issues: [] };
@@ -38,8 +51,8 @@ describe('ChapterWizard 步骤纪律', () => {
     renderWizard({ ...ready, ready: false, unbound_required_slots: ['creative_longform'] }, true);
     fireEvent.click(screen.getByRole('button', { name: '确认目标，下一步' }));
     fireEvent.click(screen.getByRole('button', { name: '完成 Blueprint，下一步' }));
-    fireEvent.click(screen.getByRole('button', { name: '完成计划查看，下一步' }));
-    fireEvent.click(screen.getByRole('button', { name: '确认选项，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成核对，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认参数，下一步' }));
     const generate = screen.getByRole('button', { name: '开始生成' });
     expect((generate as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(generate);
@@ -74,13 +87,30 @@ describe('ChapterWizard 步骤纪律', () => {
     expect(await screen.findByText('模型服务不可用')).toBeTruthy();
   });
 
-  it('Blueprint 尚无可编辑产物时禁用保存且不会发送错误契约', async () => {
+  it('没有蓝图产物时根本不给保存入口，也不会发出非法契约', async () => {
+    /*
+      原先这条测的是第 2 步那个「保存调整」按钮永久置灰。
+      那个按钮已经拆掉——它判的是 `!jobId || !blueprint`，而 `blueprint`
+      在当时没有任何地方写过值，所以谁也点不开，处理函数也只是弹一句
+      「暂不可用」。
+
+      它守的不变量仍然有效：没有蓝图时不能向 PUT 发出残缺的 ChapterBlueprint。
+      但现在这个保证是结构性的——保存按钮只存在于 BlueprintView 内部，
+      而它只在 blueprint 非 null 时渲染。所以改成验这一点。
+    */
     vi.mocked(generateBlueprint).mockResolvedValue({ job: { job_id: 'blueprint-1' }, stream_url: '/api/jobs/blueprint-1/stream' } as never);
+    vi.mocked(getBlueprint).mockResolvedValue({ blueprint: null, message: '检查点里还没有章节蓝图（当前节点：build_context）。' });
     renderWizard();
     fireEvent.click(screen.getByRole('button', { name: '确认目标，下一步' }));
     fireEvent.click(screen.getByRole('button', { name: '生成 Blueprint' }));
-    await vi.waitFor(() => expect((screen.getByRole('button', { name: '保存调整' }) as HTMLButtonElement).disabled).toBe(true));
-    fireEvent.click(screen.getByRole('button', { name: '保存调整' }));
+    await vi.waitFor(() => expect(generateBlueprint).toHaveBeenCalled());
+    expect(screen.queryByRole('button', { name: '保存' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '完成 Blueprint，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '读取蓝图' }));
+    // 后端说清了为什么没有，界面就得把这句话显出来，而不是留一句「无此产物」。
+    expect(await screen.findByText(/还没有章节蓝图/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '编辑目标与节拍' })).toBeNull();
     expect(saveBlueprint).not.toHaveBeenCalled();
   });
 
@@ -193,13 +223,134 @@ describe('ChapterWizard 步骤纪律', () => {
     renderWizard();
     fireEvent.click(screen.getByRole('button', { name: '确认目标，下一步' }));
     fireEvent.click(screen.getByRole('button', { name: '完成 Blueprint，下一步' }));
-    fireEvent.click(screen.getByRole('button', { name: '完成计划查看，下一步' }));
-    fireEvent.click(screen.getByRole('button', { name: '确认选项，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成核对，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认参数，下一步' }));
     fireEvent.click(screen.getByRole('button', { name: '开始生成' }));
     await screen.findByRole('button', { name: '取消' });
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     expect(await screen.findByText('已发送取消请求，等待服务端确认。')).toBeTruthy();
     expect(cancelJob).toHaveBeenCalledWith('job-1');
     expect(screen.queryByText('已取消。')).toBeNull();
+  });
+});
+
+describe('第 1 步引用已有 Plan', () => {
+  /*
+    必须自己复位 listUnfinishedJobs。
+    setup.ts 里的 `vi.restoreAllMocks()` 只还原 spy，对 `vi.mock` 工厂里的
+    `vi.fn()` 不清 mockResolvedValue——上面「发现未完成任务」那几条用例设过的
+    返回值会漏到这里，让向导挂载时直接跳到第 5 步。那时第 1 步根本没渲染，
+    失败信息却是「找不到 引用已有 Plan 按钮」，看上去像组件没写对。
+  */
+  beforeEach(() => {
+    vi.mocked(listUnfinishedJobs).mockResolvedValue([]);
+  });
+
+  const plan: AssetView = {
+    asset_id: 'asset-1', project_id: 'project-1', asset_type: 'outline',
+    name: '第五章计划', summary: '主角进城', payload: { content: '主角进城，遇到守卫盘查。' },
+    status: 'plan', lifecycle: 'active', proposed_by_agent: null, proposed_in_run: null,
+    canon_since_chapter: null, tags: [], created_at: null, updated_at: null,
+    allowed_transitions: [], affects_generation: true,
+  };
+
+  it('只取 plan 层的 outline 资产', async () => {
+    vi.mocked(fetchAssets).mockResolvedValue([plan]);
+    renderWizard();
+    fireEvent.click(screen.getByRole('button', { name: '引用已有 Plan' }));
+    await screen.findByText('第五章计划');
+    // candidate 混进这个列表等于把未确认设定摆在生成入口上（最高原则 17）。
+    expect(fetchAssets).toHaveBeenCalledWith('project-1', 'outline', { status: 'plan' });
+  });
+
+  it('填入时追加而不是清掉用户已经写的内容', async () => {
+    vi.mocked(fetchAssets).mockResolvedValue([plan]);
+    renderWizard();
+    const textarea = screen.getByRole('textbox');
+    fireEvent.change(textarea, { target: { value: '先写一句我自己的' } });
+    fireEvent.click(screen.getByRole('button', { name: '引用已有 Plan' }));
+    fireEvent.click(await screen.findByRole('button', { name: '填入目标' }));
+    const value = (textarea as HTMLTextAreaElement).value;
+    expect(value).toContain('先写一句我自己的');
+    expect(value).toContain('主角进城，遇到守卫盘查。');
+  });
+
+  it('没有 plan 资产时说清楚怎么才能有', async () => {
+    vi.mocked(fetchAssets).mockResolvedValue([]);
+    renderWizard();
+    fireEvent.click(screen.getByRole('button', { name: '引用已有 Plan' }));
+    expect(await screen.findByText(/还没有 plan 层的大纲资产/)).toBeTruthy();
+  });
+
+  it('第 3 步显示蓝图内容而不是任务状态对象', async () => {
+    vi.mocked(listUnfinishedJobs).mockResolvedValue([
+      { job_id: 'job-1', project_id: 'project-1', chapter_id: 'chapter-1', status: 'running', current_node: null, progress_note: null },
+    ]);
+    vi.mocked(getBlueprint).mockResolvedValue({
+      blueprint: {
+        chapter_goal: '主角进城', key_beats: ['盘查', '脱身'],
+        scene_list: [{ summary: '城门口' }], reader_pull: { hook_type: 'cliffhanger' },
+      },
+      message: null,
+    });
+    renderWizard();
+    await screen.findByRole('button', { name: '步骤 6' });
+    fireEvent.click(screen.getByRole('button', { name: '步骤 3' }));
+    fireEvent.click(screen.getByRole('button', { name: '读取蓝图' }));
+    // 这三样原先在第 3 步一个都看不到：那里显示的是 JobView，产物字段全无。
+    expect(await screen.findByText('主角进城')).toBeTruthy();
+    expect(screen.getByText('盘查')).toBeTruthy();
+    expect(screen.getByText('城门口')).toBeTruthy();
+  });
+
+  it('保存蓝图时把未编辑的字段原样带上', async () => {
+    vi.mocked(listUnfinishedJobs).mockResolvedValue([
+      { job_id: 'job-1', project_id: 'project-1', chapter_id: 'chapter-1', status: 'running', current_node: null, progress_note: null },
+    ]);
+    const scene_list = [{ summary: '城门口', mood: '紧张' }];
+    const reader_pull = { hook_type: 'cliffhanger' };
+    vi.mocked(getBlueprint).mockResolvedValue({
+      blueprint: { chapter_goal: '主角进城', key_beats: ['盘查'], scene_list, reader_pull },
+      message: null,
+    });
+    vi.mocked(saveBlueprint).mockResolvedValue({} as never);
+    renderWizard();
+    await screen.findByRole('button', { name: '步骤 6' });
+    fireEvent.click(screen.getByRole('button', { name: '步骤 3' }));
+    fireEvent.click(screen.getByRole('button', { name: '读取蓝图' }));
+    fireEvent.click(await screen.findByRole('button', { name: '编辑目标与节拍' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '一行一条' }), {
+      target: { value: '盘查\n脱身\n入城' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await vi.waitFor(() => expect(saveBlueprint).toHaveBeenCalled());
+    const [, payload] = vi.mocked(saveBlueprint).mock.calls[0] as [string, Record<string, unknown>];
+    const sent = payload.blueprint as Record<string, unknown>;
+    expect(sent.key_beats).toEqual(['盘查', '脱身', '入城']);
+    // PUT 收的是整份 ChapterBlueprint，漏传这两项会被 Schema 拒。
+    expect(sent.scene_list).toEqual(scene_list);
+    expect(sent.reader_pull).toEqual(reader_pull);
+  });
+
+  it('第 4 步显示真正会生效的参数值', async () => {
+    renderWizard();
+    fireEvent.click(screen.getByRole('button', { name: '确认目标，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成 Blueprint，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成核对，下一步' }));
+    // 原先这一步只说「候选数量只读来自项目设置」，却一个数字都不显示。
+    expect(await screen.findByText('3')).toBeTruthy();
+    expect(screen.getByText(/3000（允许偏差 ±20%）/)).toBeTruthy();
+    expect(screen.getByText('不限')).toBeTruthy();
+  });
+
+  it('正文为空的 Plan 不给点，且说明原因', async () => {
+    vi.mocked(fetchAssets).mockResolvedValue([
+      { ...plan, payload: {}, summary: null },
+    ]);
+    renderWizard();
+    fireEvent.click(screen.getByRole('button', { name: '引用已有 Plan' }));
+    const fill = await screen.findByRole('button', { name: '填入目标' }) as HTMLButtonElement;
+    expect(fill.disabled).toBe(true);
+    expect(fill.title).toBe('这条 Plan 没有可填充的正文');
   });
 });

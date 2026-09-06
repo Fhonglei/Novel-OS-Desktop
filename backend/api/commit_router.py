@@ -4,9 +4,13 @@
 """
 from __future__ import annotations
 
+import logging
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from database.connection import Database
+from database.state_manager import StateManager
 from database.postcommit_store import (
     PostcommitStore,
     PostcommitTaskNotFoundError,
@@ -27,6 +31,7 @@ from schemas.commit import (
     PostcommitTaskListResponse,
     PostcommitTaskView,
     PrepareCommitResponse,
+    UnappliedMemoryUpdatesResponse,
 )
 from services.commit_service import (
     CommitBlockedError,
@@ -36,6 +41,8 @@ from services.commit_service import (
     CommitService,
 )
 from services.postcommit_service import PostcommitService
+
+logger = logging.getLogger("novel_os.api.commit")
 
 
 def build_commit_router() -> APIRouter:
@@ -94,6 +101,32 @@ def build_commit_router() -> APIRouter:
             detail={"error": "commit_failed", "message": "提交操作失败，请查看运行日志。"},
         )
 
+    def to_run_response(result: Any) -> PostcommitRunResponse:
+        """把 `PostcommitBatchResult` 投影成响应视图。
+
+        提取成函数是因为有两个调用点：显式的 `/postcommit-tasks/run`，
+        以及提交成功后的自动执行。两处必须给出完全一样的形状，
+        否则前端要为「自动跑的结果」和「手动跑的结果」写两套解析。
+        """
+        return PostcommitRunResponse(
+            executed=[
+                PostcommitRunResultView(
+                    task_id=item.task_id,
+                    task_type=item.task_type,
+                    status=item.status,
+                    attempt_no=item.attempt_no,
+                    audit_id=item.audit_id,
+                    error=item.error,
+                )
+                for item in result.executed
+            ],
+            completed=result.completed,
+            failed=result.failed,
+            pending_remaining=result.pending_remaining,
+            limit=result.limit,
+            message=result.message,
+        )
+
     def to_task_view(row: dict[str, object]) -> PostcommitTaskView:
         return PostcommitTaskView(
             task_id=str(row["task_id"]),
@@ -118,14 +151,80 @@ def build_commit_router() -> APIRouter:
     def commit_chapter(
         chapter_id: str, payload: CommitChapterRequest, request: Request
     ) -> CommitChapterResponse:
+        """提交 Canon，并默认在同一请求里跑完本章的提交后闭环。
+
+        ## 为什么闭环放在路由层而不是 CommitService 里
+
+        `CommitService` 不持有 `PostcommitService`，让它持有会形成
+        service 层的互相引用（闭环里的 handler 反过来要读提交结果）。
+        而路由层本来就同时拿得到两者，是唯一天然的汇合点。
+
+        ## 闭环失败绝不影响提交结果
+
+        Canon 已经在 `commit_chapter()` 的原子事务里落库了，提交这件事**已经成功**。
+        闭环是派生数据的补齐，它失败只意味着摘要之类要重跑。所以这里把异常吞掉、
+        只记日志：让一个摘要任务的失败把 200 变成 500，会让用户以为 Canon 没写进去，
+        进而重复提交（然后撞上幂等分支或冲突检查），比缺一份摘要坏得多。
+
+        单项失败本来就已经被 `run_task()` 隔离在该任务的 failed 状态里，
+        这里的 try 兜的是更外层的意外（比如闭环服务自身构造失败）。
+        """
         try:
-            return service(request).commit_chapter(
+            result = service(request).commit_chapter(
                 chapter_id,
                 base_draft_hash=payload.base_draft_hash,
                 selected_proposal_ids=payload.selected_proposal_ids,
             )
         except Exception as exc:
             raise map_error(exc) from exc
+
+        # 幂等重复提交不再跑闭环：那一次没有新排任何任务，跑一遍只会把上次
+        # 失败的项重试一次——用户没要求重试，而重试要花模型调用的钱。
+        if not payload.auto_run_postcommit or result.idempotent:
+            return result
+
+        try:
+            batch = postcommit_service(request).run_pending(
+                chapter_id=chapter_id,
+                # 上限给足本章排的任务数（当前 10 项），让「提交即闭环」真的跑完
+                # 一章。给小了会留下 pending，那就退回成需要用户记得点按钮。
+                limit=len(StateManager.POSTCOMMIT_TASK_TYPES),
+            )
+        except Exception:
+            logger.exception(
+                "章节 %s 提交成功，但自动执行提交后闭环时出错；"
+                "任务仍在队列里，可在确认面板手动重跑。", chapter_id,
+            )
+            return result
+
+        return result.model_copy(update={"postcommit": to_run_response(batch)})
+
+    @router.get(
+        "/projects/{project_id}/unapplied-memory-updates",
+        response_model=UnappliedMemoryUpdatesResponse,
+    )
+    def list_unapplied_memory_updates(
+        project_id: str, request: Request
+    ) -> UnappliedMemoryUpdatesResponse:
+        """全项目未应用的 MemoryPatch 更新，按实体聚合。
+
+        只读。应用路径仍然只有章提交那一条（见服务层同名方法的说明）。
+        """
+        try:
+            items = service(request).list_unapplied_memory_updates(project_id)
+        except Exception as exc:
+            raise map_error(exc) from exc
+        total = sum(len(entity.updates) for entity in items)
+        if total:
+            message = (
+                f"有 {total} 笔记忆更新尚未应用，涉及 {len(items)} 个实体。"
+                "它们要在对应章节的确认面板里勾选后才会写入 Canon。"
+            )
+        else:
+            message = "没有未应用的记忆更新。"
+        return UnappliedMemoryUpdatesResponse(
+            items=items, total_updates=total, message=message
+        )
 
     @router.post("/conflicts/{conflict_id}/mark-intentional", response_model=ConflictView)
     def mark_intentional(
@@ -201,24 +300,7 @@ def build_commit_router() -> APIRouter:
             )
         except Exception as exc:
             raise map_error(exc) from exc
-        return PostcommitRunResponse(
-            executed=[
-                PostcommitRunResultView(
-                    task_id=item.task_id,
-                    task_type=item.task_type,
-                    status=item.status,
-                    attempt_no=item.attempt_no,
-                    audit_id=item.audit_id,
-                    error=item.error,
-                )
-                for item in result.executed
-            ],
-            completed=result.completed,
-            failed=result.failed,
-            pending_remaining=result.pending_remaining,
-            limit=result.limit,
-            message=result.message,
-        )
+        return to_run_response(result)
 
     @router.get("/postcommit-tasks/audits", response_model=PostcommitTaskAuditListResponse)
     def list_postcommit_audits(

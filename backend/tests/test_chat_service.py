@@ -79,14 +79,22 @@ def _mock_intent(
     *,
     confidence: float = 0.9,
     clarifying_question: str | None = None,
+    chapter_number: int | None = None,
 ) -> Mock:
-    """构造一个 mock 的 AgentEnvelope，output 是 IntentResult 形状。"""
+    """构造一个 mock 的 AgentEnvelope，output 是 IntentResult 形状。
+
+    `chapter_number` 必须显式设成 `None` 而不是留给 Mock 自动生成：裸 Mock 的
+    未设属性返回的是另一个 Mock，它会一路传到 `get_meta_by_number()` 的 SQL
+    参数里，报「type 'Mock' is not supported」——一个指向数据库的错误，
+    而真正的原因是这个夹具没跟上契约。
+    """
     envelope = Mock()
     result = Mock()
     result.intent = intent
     result.confidence = confidence
     result.needs_clarification = intent is IntentType.UNKNOWN
     result.clarifying_question = clarifying_question
+    result.chapter_number = chapter_number
     envelope.output = result
     return envelope
 
@@ -317,7 +325,9 @@ def test_handle_write_intent_returns_action_card(
     card = response["cards"][0]
     assert card["card_type"] == "structure_as_character"
     assert card["requires_confirmation"] is True
-    assert card["payload"]["suggested_name"] == "张三"
+    # 顶层：契约里卡片参数都是顶层字段，`payload` 只是存储列
+    # （详见 `ChatService._contract_shaped_cards`）。
+    assert card["suggested_name"] == "张三"
 
 
 def test_handle_create_plan_proposal(
@@ -395,8 +405,8 @@ def test_handle_review_chapter(
     card = response["cards"][0]
     assert card["card_type"] == "review_chapter"
     assert card["requires_confirmation"] is True
-    #: payload 里必须带上当前章：这张卡确认后要按它去建审校 job。
-    assert card["payload"]["chapter_id"] == chapter_id
+    #: 必须带上当前章：这张卡确认后要按它去建审校 job。
+    assert card["chapter_id"] == chapter_id
 
 
 def test_handle_polish_selection(
@@ -424,8 +434,8 @@ def test_handle_polish_selection(
     assert card["requires_confirmation"] is True
     #: 选区卡要一对字符偏移，字段名是 span_start / span_end——执行层按这两个键
     #: 翻译成 SelectionOperationRequest 的 selection_start / selection_end。
-    assert card["payload"]["span_start"] == 3
-    assert card["payload"]["span_end"] == 7
+    assert card["span_start"] == 3
+    assert card["span_end"] == 7
 
 
 @pytest.mark.parametrize(
@@ -486,7 +496,9 @@ def test_no_card_for_selection_without_span(
 
 
 def test_open_chapter_wizard_needs_no_confirmation(
-    chat_service: ChatService, project_with_session: tuple[str, str, str]
+    chat_service: ChatService,
+    project_with_session: tuple[str, str, str],
+    chapter_id: str,
 ) -> None:
     """进入章节向导的卡片不触发需确认操作（CARD_TO_ACTION 为 None）。"""
     project_id, chat_session_id, _ = project_with_session
@@ -498,12 +510,92 @@ def test_open_chapter_wizard_needs_no_confirmation(
             session_id=chat_session_id,
             project_id=project_id,
             user_input="开始写下一章。",
+            chapter_id=chapter_id,
         )
 
     assert len(response["cards"]) == 1
     card = response["cards"][0]
     assert card["card_type"] == "open_chapter_wizard"
     assert card["requires_confirmation"] is False
+
+
+def test_wizard_card_carries_chapter_id_from_spoken_number(
+    chat_service: ChatService,
+    project_with_session: tuple[str, str, str],
+    chapter_id: str,
+) -> None:
+    """用户说「生成第 1 章」时，卡片带上那一章的 id。
+
+    这是「别让用户把同一句话说两遍」的落点：payload 原先是 `{}`，
+    章号在意图分类那一步就丢了。
+    """
+    project_id, chat_session_id, _ = project_with_session
+
+    envelope = _mock_intent(IntentType.START_CHAPTER_CREATION, chapter_number=1)
+
+    with patch.object(chat_service._intent_agent, "run", return_value=envelope):
+        response = chat_service.handle_user_message(
+            session_id=chat_session_id,
+            project_id=project_id,
+            user_input="生成第 1 章。",
+        )
+
+    assert len(response["cards"]) == 1
+    card = response["cards"][0]
+    assert card["card_type"] == "open_chapter_wizard"
+    # 章号解析成了具体章节，而不是留给向导再问一遍。
+    #
+    # 断言顶层而不是 `card["payload"]["chapter_id"]`：契约（`ChapterWizardCard`）
+    # 里 chapter_id 是顶层字段，`payload` 只是存储列。这条断言原先写的是嵌套
+    # 形状，于是它绿着、而前端读顶层拿到 undefined——功能是坏的。
+    # 这就是那类「两侧单测各自用手写 fixture 都过、真链路不通」的缝隙。
+    assert card["chapter_id"] == chapter_id
+    assert "payload" not in card
+    assert "第 1 章" in response["content"]
+
+
+def test_wizard_card_not_sent_when_chapter_number_missing(
+    chat_service: ChatService, project_with_session: tuple[str, str, str]
+) -> None:
+    """章号不存在时不发卡，并说清要先建章。
+
+    发一张空卡的话用户点进去会停在别的章上，而向导第 1 步不会提醒他
+    章号是兜底来的——跑完一整条工作流才发现写错章，代价是整章重来。
+    """
+    project_id, chat_session_id, _ = project_with_session
+
+    envelope = _mock_intent(IntentType.START_CHAPTER_CREATION, chapter_number=99)
+
+    with patch.object(chat_service._intent_agent, "run", return_value=envelope):
+        response = chat_service.handle_user_message(
+            session_id=chat_session_id,
+            project_id=project_id,
+            user_input="生成第 99 章。",
+        )
+
+    assert response["cards"] == []
+    assert "第 99 章" in response["content"]
+    # 规格 23.1：要说清下一步动作，不只说「不存在」。
+    assert "新建" in response["content"]
+
+
+def test_wizard_card_not_sent_without_any_chapter_target(
+    chat_service: ChatService, project_with_session: tuple[str, str, str]
+) -> None:
+    """既没点明章号、也没有当前章时，反问要写哪一章。"""
+    project_id, chat_session_id, _ = project_with_session
+
+    envelope = _mock_intent(IntentType.START_CHAPTER_CREATION)
+
+    with patch.object(chat_service._intent_agent, "run", return_value=envelope):
+        response = chat_service.handle_user_message(
+            session_id=chat_session_id,
+            project_id=project_id,
+            user_input="开始写吧。",
+        )
+
+    assert response["cards"] == []
+    assert "哪一章" in response["content"]
 
 
 def test_cards_persisted_with_message(
@@ -566,3 +658,49 @@ def test_message_seq_increments(
     assert [m["seq"] for m in messages] == [1, 2, 3, 4, 5, 6]
     assert messages[0]["role"] == "user"
     assert messages[1]["role"] == "assistant"
+
+
+def test_send_response_and_history_give_the_same_card_shape(
+    chat_service: ChatService,
+    project_with_session: tuple[str, str, str],
+    chapter_id: str,
+) -> None:
+    """发送响应里的卡与从历史读回来的卡必须同形。
+
+    ## 为什么单独钉这一条
+
+    不同形的表现是「卡刚发出来能点，刷新一下变死钮」——复现要求先刷新，
+    所以这个洞能在两侧单测全绿的情况下活很久。它真的发生过（2026-09-02）：
+    服务层把 `chapter_id` 塞进 `payload`，前端读顶层，两边各用手写的 fixture
+    都过，只有 `scripts/e2e` 跑在真 HTTP 上才照出来。
+
+    `test_seam_guards.py` 里那条是静态守卫，防的是「展开那步被删掉」；
+    这一条验形状本身对不对，两条缺一不可。
+    """
+    project_id, chat_session_id, _ = project_with_session
+    envelope = _mock_intent(IntentType.START_CHAPTER_CREATION, chapter_number=1)
+
+    with patch.object(chat_service._intent_agent, "run", return_value=envelope):
+        response = chat_service.handle_user_message(
+            session_id=chat_session_id,
+            project_id=project_id,
+            user_input="生成第 1 章。",
+        )
+
+    from database.repositories import ChatRepository
+
+    history = ChatRepository(chat_service._db).list_cards(response["message_id"])
+    sent = response["cards"][0]
+    read_back = history[0]
+
+    assert sent["chapter_id"] == chapter_id
+    assert read_back["chapter_id"] == chapter_id
+    # 两条出口对同一张卡给出的契约字段必须一致。只比 chapter_id 不够——
+    # 下次新增字段时漏掉一条出口，这里要红。
+    contract_keys = {"card_type", "title", "chapter_id"}
+    assert {k: sent[k] for k in contract_keys} == {
+        k: read_back[k] for k in contract_keys
+    }
+    # `payload` 是存储列，两条出口都不该外露它。
+    assert "payload" not in sent
+    assert "payload" not in read_back

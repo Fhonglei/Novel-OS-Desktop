@@ -239,6 +239,14 @@ class SourceManifestEntry(BaseModel):
     section_index: int | None = None
     #: 未注入或被截断的原因。
     excluded_reason: TruncationReason | UnavailableReason | None = None
+    #: 这条原因的中文说明：发生了什么、可以怎么做（规格 23.1）。
+    #
+    # 光有 `excluded_reason` 不够用。它是枚举，只有四个字面量
+    # （`not_configured` / `no_data` / `deferred_phase` / `disabled_by_user`），
+    # 而同一个 `no_data` 背后可能是「这一章还没写目标」，也可能是
+    # 「索引里有几条已经不该注入了、重建一次能清掉」——用户要做的事完全不同。
+    # Builder 一直在算这段文字，但此前没有字段承载，写完就被丢掉了。
+    excluded_detail: str | None = None
 
     @model_validator(mode="after")
     def check_reason_consistency(self) -> SourceManifestEntry:

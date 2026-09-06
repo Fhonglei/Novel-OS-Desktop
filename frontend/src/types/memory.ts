@@ -55,6 +55,17 @@ export interface MemorySystemStatus {
   message: string;
 }
 
+/** 项目级向量索引重建结果。 */
+export interface IndexRebuildResult {
+  project_id: string;
+  /** 排进队列的来源条数（已去重）。 */
+  queued: number;
+  /** 实际写进索引的条数。与 queued 不一定相等，所以分开报。 */
+  indexed: number;
+  failed: number;
+  message: string;
+}
+
 export interface EmbeddingTestResult {
   success: boolean;
   model_config_id: string | null;

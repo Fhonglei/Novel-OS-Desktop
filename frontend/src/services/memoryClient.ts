@@ -1,5 +1,7 @@
 import { callSidecar } from '@/services/sidecarClient';
-import type { EmbeddingTestResult, MemorySystemStatus } from '@/types/memory';
+import type {
+  EmbeddingTestResult, IndexRebuildResult, MemorySystemStatus,
+} from '@/types/memory';
 
 /** 记忆系统状态（规格 3.1、11.2）。 */
 export const fetchMemoryStatus = () =>
@@ -25,3 +27,16 @@ export const bindEmbeddingModel = (modelConfigId: string | null) =>
 /** 实测一次 embedding 调用，返回实际向量维度（规格 25.1.1 第 4 条）。 */
 export const testEmbeddingModel = () =>
   callSidecar<EmbeddingTestResult>('/api/memory/embedding/test', { method: 'POST' });
+
+/**
+ * 重建这个项目的向量索引。
+ *
+ * 后端同步执行并返回实际索引条数，不是「已开始」：只入队的接口会让用户
+ * 看到成功提示而检索照样命不中。换 embedding 模型（维度变了）之后必须重建，
+ * 状态里的 `rebuild_required` 就是这个信号。
+ */
+export const rebuildProjectIndex = (projectId: string) =>
+  callSidecar<IndexRebuildResult>(
+    `/api/memory/projects/${encodeURIComponent(projectId)}/rebuild`,
+    { method: 'POST' },
+  );

@@ -191,6 +191,19 @@ export function cancelJob(jobId: string): Promise<unknown> {
   return callSidecar(`/api/jobs/${q(jobId)}/cancel`, { method: 'POST', body: JSON.stringify({}) });
 }
 
+/**
+ * 把一条已结束的任务从首页待办里划掉。
+ *
+ * 与 `cancelJob` 是两件事：取消是让还在跑的任务停下，这个是让已经结束的任务
+ * 别再占待办的格子。后端只写一个时间戳，状态与失败原因都留着，运行日志照样
+ * 能翻到（详见 `JobStore.dismiss`）。
+ *
+ * 没有请求体：这个动作没有参数。
+ */
+export function dismissJob(jobId: string): Promise<unknown> {
+  return callSidecar(`/api/jobs/${q(jobId)}/dismiss`, { method: 'POST' });
+}
+
 // ========================================================================
 // 设定资产（左栏分类）
 // ========================================================================
@@ -348,6 +361,16 @@ export function extractAssetsFromChapter(
  */
 export function fetchBibleSummary(projectId: string): Promise<AssetTypeSummary[]> {
   return callSidecar(`/api/projects/${q(projectId)}/bible`);
+}
+
+/**
+ * 取单条设定。
+ *
+ * 对话里的「查看角色」卡带的是 asset_id，而中栏列表是按分类分页拉的——
+ * 那条角色不一定在已加载的那一页里。所以按 id 直接取，不靠在列表里找。
+ */
+export function fetchAsset(assetType: string, assetId: string): Promise<AssetView> {
+  return callSidecar<AssetView>(`/api/bible/${q(assetType)}/${q(assetId)}`);
 }
 
 /**

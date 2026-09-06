@@ -48,10 +48,90 @@ export interface KnowledgeCategoryCount {
   document_count: number;
 }
 
+/**
+ * 一个命名知识库（后端迁移 021）。
+ *
+ * ## retrieval_enabled 管的是检索范围，不是权限
+ *
+ * 关掉它，这个库里的资料就不出现在检索结果里；资料、切块、向量都还在，
+ * 打开就恢复，不用重建索引。
+ *
+ * 它**不是**「防止外部资料变成设定」的那道闸门——那道闸门是后端
+ * `knowledge_documents` 与 `bible_assets` 是两张独立的表（最高原则 17）。
+ * 开关开着也不会让参考资料成为 Canon。
+ */
+export interface KnowledgeLibrary {
+  library_id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  /** 参与检索。关掉时这个库检索不到，但数据与索引都保留。 */
+  retrieval_enabled: boolean;
+  document_count: number;
+  chunk_count: number;
+  indexed_chunk_count: number;
+  sort_order: number;
+  /** 内置库不能删，只能改名与关检索。 */
+  is_builtin: boolean;
+  /** 这个库单独绑的 embedding 模型配置。null = 跟随全局槽位。 */
+  embedding_model_config_id: string | null;
+  /** 上面那个配置的 wire ID 与展示名。未绑定时都是 null。 */
+  embedding_wire_model_id: string | null;
+  embedding_display_name: string | null;
+  /**
+   * 绑定当时记下的 wire ID 与配置现在的不一致——用户原地把配置换成了
+   * 另一个模型，于是这个库的向量是上一个模型算的。
+   *
+   * 为真时界面必须要求重建这个库的索引。不提示的表现是「检索突然全是
+   * 不相关的结果」，而没有任何地方说明原因。
+   */
+  embedding_stale: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 能给知识库绑的 embedding 模型候选。 */
+export interface KnowledgeEmbeddingOption {
+  model_config_id: string;
+  /** 发给上游的 wire ID。两份配置显示名相同时，只有它能区分。 */
+  wire_model_id: string;
+  display_name: string;
+  provider_name: string;
+  /** 模型与 Provider 都启用。false 的也会列出来，但要标出来。 */
+  usable: boolean;
+  /** 用户自己在模型配置里声明的「这是个 embedding 模型」。只做提示不做过滤。 */
+  declares_embedding: boolean;
+  /** 用户声明的维度。null = 没填。 */
+  dimensions: number | null;
+}
+
+export interface KnowledgeLibraryEmbeddingResult {
+  library: KnowledgeLibrary;
+  /** 改绑后被标成待索引的切块数。 */
+  invalidated_chunks: number;
+  /** 从旧 collection 清掉的向量数。 */
+  removed_vectors: number;
+  message: string;
+}
+
+export interface KnowledgeLibraryDeleteResult {
+  library_id: string;
+  /** 移到「外部资料」的资料数。删库不删资料。 */
+  moved_documents: number;
+  message: string;
+}
+
 export interface KnowledgeOverview {
   project_id: string;
   documents: KnowledgeDocument[];
   categories: KnowledgeCategoryCount[];
+  /**
+   * 命名知识库。与 `categories` 一一对应，多了名字、说明与检索开关。
+   *
+   * `categories` 留给既有筛选逻辑（它读的是文档上的 `category` 那一列，
+   * 而那一列存的就是 `library_id`）。新代码读这个。
+   */
+  libraries: KnowledgeLibrary[];
   /** 已绑定的 embedding 模型 wire ID。未绑定时 null。 */
   embedding_wire_model_id: string | null;
   /** 语义检索当前是否真的可用。绑定成功不等于在工作。 */
@@ -112,5 +192,14 @@ export interface KnowledgeSearchResult {
   available: boolean;
   unavailable_reason: string | null;
   hits: KnowledgeSearchHit[];
+  /**
+   * 这次检索实际覆盖了哪些库。空数组 = 没有任何库参与检索。
+   *
+   * 要显示出来：用户看到「命中 0 条」时，第一件要排除的事是「是不是我把库的
+   * 检索开关关了」。不给范围的话这件事看不出来。
+   */
+  searched_library_ids: string[];
+  /** 被开关排除在外的库名。有内容时要显示。 */
+  excluded_library_names: string[];
   message: string;
 }

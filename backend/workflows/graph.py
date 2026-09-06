@@ -75,12 +75,12 @@ from workflows.nodes import (
     make_plan_chapter,
     make_plan_foreshadow,
     make_plan_pacing,
+    make_prepare_canon_proposals,
     make_review_editorial,
     make_update_outline,
     make_detect_ai_style,
     make_revise_draft,
     make_write_prose,
-    prepare_canon_proposals,
     quality_gate_revision,
     reset_review_cycle,
     aggregate_findings,
@@ -101,6 +101,7 @@ from workflows.ports import (
     ProseWriterPort,
     AiStyleDetectorPort,
     DraftRevisorPort,
+    DraftWriterPort,
     FactValidationPort,
     ProseContinuerPort,
     SelectionPatchWriterPort,
@@ -143,6 +144,12 @@ class WorkflowDependencies:
     prose_continuer: ProseContinuerPort | None = None
     summarizer: SummarizerPort | None = None
     selection_patch_writer: SelectionPatchWriterPort | None = None
+    #: 人审批准后把整章草稿落到 `chapters.draft_content` 的端口。
+    #:
+    #: 允许为 None：不接线时整章链照样跑完，只是正文停留在检查点里，用户既看不到
+    #: 也提交不了（见 `DraftWriterPort`）。这里刻意不用 `_missing` 占位，因为
+    #: 那会把「装配漏了」变成运行时才暴露的失败。
+    draft_writer: DraftWriterPort | None = None
     #: 选区改写用的修订端口。
     #:
     #: 与 `draft_revisor` 分开而不是复用同一个字段：两者都调 reviser Agent，
@@ -292,7 +299,12 @@ def build_chapter_workflow_graph(
     graph.add_node("apply_revision", apply_revision)
     graph.add_node("reset_review_cycle", reset_review_cycle)
     graph.add_node("human_review_gate", human_review_gate)
-    graph.add_node("prepare_canon_proposals", prepare_canon_proposals)
+    # draft_writer 不给 `_missing` 兜底：没接线时 `make_prepare_canon_proposals`
+    # 只跳过落库，图照样跑完——而那恰好是要修的缺陷。用 None 让「没接线」在
+    # 装配处就看得见，而不是等到运行时才炸一句依赖未接线。
+    graph.add_node("prepare_canon_proposals", make_prepare_canon_proposals(
+        deps.draft_writer
+    ))
 
     # ------------------------------------------------------------------
     # 选区 / 光标分支的节点。见 nodes.py 里那一段分节注释。

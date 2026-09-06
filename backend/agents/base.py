@@ -1,17 +1,27 @@
-"""Agent 基类（规格 17.5 三次重试逻辑）。
+"""Agent 基类（规格 17.5 重试逻辑）。
 
 BaseAgent 是所有具体 Agent 的抽象基类，统一处理：
-1. 三次重试逻辑（第二次追加严格输出要求，第三次追加错误上下文）
+1. 重试逻辑（第二次追加严格输出要求，第三次追加错误上下文）
 2. Schema 校验失败的处理
 3. Provider 调用失败（超时 / 限流 / 空响应等）的归一化处理
 4. AgentEnvelope 的构造与真实 token 用量传递
+5. 单次运行的成本闸门（`agents.max_cost`，规格 3.3）
 
 子类必须实现 `_execute()`，返回已通过 Pydantic 校验的业务输出及该次
 Provider 调用的 TokenUsage。原始 CompletionResponse 与 raw_meta 不跨越此边界。
 
-模型输出不合契约归为 schema_error；调不通模型归为 model_error。两类失败
-都走同一套三次重试，最终返回统一信封而非伪造业务 output。retry_count 保持
-0-indexed：第三次也是最后一次失败时为 2。
+模型输出不合契约归为 schema_error；调不通模型归为 model_error。两类失败最终
+都返回统一信封而非伪造业务 output。retry_count 保持 0-indexed：第三次也是
+最后一次失败时为 2。
+
+## 重试次数不是固定的三次
+
+上限来自 `agents.max_retries`（规格 3.3），由 composition root 传入
+`max_attempts`，默认 3 与迁移 001 的列默认值一致。
+
+而且不是所有失败都重试：只有「换个 prompt 有可能改变结果」的失败才重试，
+判据见 `_AGENT_RETRYABLE_PROVIDER_ERRORS`。超时与限流由 `RetryingProvider`
+负责，本层不再叠一遍。
 """
 
 from __future__ import annotations
@@ -26,10 +36,38 @@ from pydantic import BaseModel, ValidationError
 
 from agents.envelope import AgentEnvelope, AgentRunStatus
 from agents.prompt_loader import load_prompt
-from providers.base import ProviderError, TokenUsage
+from providers.base import ProviderError, ProviderErrorType, TokenUsage
 
 # 子类的输出类型（必须是 Pydantic BaseModel）。
 OutputT = TypeVar("OutputT", bound=BaseModel)
+
+#: 本层值得重试的 Provider 错误类型。**其余一律立刻失败，不再重试。**
+#:
+#: ## 为什么必须收窄
+#:
+#: 重试有两层：`RetryingProvider`（规格 17.5，最多 3 次调用）在内，本层在外。
+#: 两层相乘 = 一个持续超时最多 9 次上游调用，每次都计费、每次都要等退避。
+#: `providers/retrying.py` 的模块 docstring 自己写着「重试必须由本项目控制，
+#: 且只能有一层」——那条约定此前被本层违反了。
+#:
+#: ## 判据：换个 prompt 有没有可能改变结果
+#:
+#: 本层重试做的唯一一件事是给 prompt 追加「请严格遵守上述 JSON Schema」
+#: （见 `_build_prompt_for_retry`）。所以它只对「模型没按契约输出」有意义：
+#:
+#: - TIMEOUT / RATE_LIMITED / UPSTREAM_UNAVAILABLE：内层已经带退避重试过了，
+#:   本层再试是把同样的等待乘三。更糟的是追加提醒让 prompt 变长，而超时本就
+#:   可能是长度引起的。
+#: - AUTH_FAILED / NOT_FOUND / INVALID_REQUEST / NETWORK：Key 错了、模型名错了、
+#:   本机断网了——没有哪句提醒能修好，只会让用户多等两轮才看到真正的错误。
+#:   规格 25.1.1 那条教训（404 要立刻把请求 URL 摆出来）在这里同样成立。
+#: - EMPTY_RESPONSE / INVALID_RESPONSE：**保留**。内层刻意不重试它们（原样重发
+#:   大概率还是一样），但本层重发的不是同一个请求——prompt 变了。空响应与
+#:   不可解析响应恰恰常由「模型被 schema 绕晕了」引起，这是本层唯一能救的那类。
+_AGENT_RETRYABLE_PROVIDER_ERRORS: frozenset[ProviderErrorType] = frozenset({
+    ProviderErrorType.EMPTY_RESPONSE,
+    ProviderErrorType.INVALID_RESPONSE,
+})
 
 
 @dataclass(frozen=True)
@@ -79,8 +117,22 @@ class BaseAgent(ABC, Generic[OutputT]):
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
         prompt_version: str = "v1",
+        max_cost: float | None = None,
+        model_max_output_tokens: int | None = None,
+        max_attempts: int = 3,
     ) -> None:
-        """初始化运行审计所需的不可变模型元数据。"""
+        """初始化运行审计所需的不可变模型元数据。
+
+        `max_cost` 是本次运行（含全部重试）的成本上限，来自 `agents.max_cost`
+        （规格 3.3）。由外部按解析结果传入——架构守卫禁止本目录访问数据库。
+
+        `model_max_output_tokens` 是**模型**声明的输出上限
+        （`model_configs.max_output_tokens`，用户填的）。同样由外部传入，
+        用途见 `_output_tokens()`。
+
+        `max_attempts` 是本次运行的总尝试次数上限（`agents.max_retries`，
+        规格 3.3）。默认 3 与迁移 001 的列默认值一致。
+        """
         self.agent_id = agent_id
         self.capability_slot = capability_slot
         self.output_schema = output_schema
@@ -89,6 +141,11 @@ class BaseAgent(ABC, Generic[OutputT]):
         self.price_input_per_1m = price_input_per_1m
         self.price_output_per_1m = price_output_per_1m
         self.prompt_version = prompt_version
+        self.max_cost = max_cost
+        self.model_max_output_tokens = model_max_output_tokens
+        # 至少 1：0 或负数意味着「一次都不许调」，那不是重试策略而是禁用，
+        # 库里那一列没有表达禁用的意图（它的 CHECK 只保证非空）。
+        self.max_attempts = max(1, int(max_attempts))
 
     def run(
         self,
@@ -96,13 +153,16 @@ class BaseAgent(ABC, Generic[OutputT]):
         job_id: str | None = None,
         node_name: str | None = None,
     ) -> AgentEnvelope[OutputT]:
-        """运行 Agent，处理三次重试并返回唯一的统一信封。"""
+        """运行 Agent，按 `max_attempts` 重试并返回唯一的统一信封。"""
         input_packet_hash = self._compute_input_hash(context)
         base_prompt = load_prompt(self.agent_id, context, self.prompt_version)
         errors: list[str] = []
         last_failure: tuple[AgentRunStatus, str] | None = None
+        # 本次 run 的累计花费从零起算：上限是「单次任务」的上限（规格 3.3），
+        # 不是进程生命期的。
+        self._spent = 0.0
 
-        for retry_count in range(3):
+        for retry_count in range(self.max_attempts):
             prompt = self._build_prompt_for_retry(base_prompt, retry_count, errors)
             start_time = time.time()
             try:
@@ -124,8 +184,20 @@ class BaseAgent(ABC, Generic[OutputT]):
                 errors.append(
                     f"第 {retry_count + 1} 次尝试失败：{self._describe_failure(error)}"
                 )
-                if retry_count == 2:
+                # 成本闸门在**重试之前**判：这一次的钱已经花掉了，拦不住；
+                # 能拦的是下一次。判在这里而不是循环顶部，是因为只有失败路径
+                # 才会再花一次钱——成功路径直接返回了。
+                over_budget = self._over_budget()
+                if (
+                    retry_count >= self.max_attempts - 1
+                    or over_budget is not None
+                    or not self._worth_retrying(error)
+                ):
                     status, error_type = last_failure
+                    if over_budget is not None:
+                        errors.append(over_budget)
+                        status = AgentRunStatus.MODEL_ERROR
+                        error_type = "cost_limit_exceeded"
                     return self._envelope(
                         job_id=job_id,
                         node_name=node_name,
@@ -139,7 +211,76 @@ class BaseAgent(ABC, Generic[OutputT]):
                         retry_count=retry_count,
                     )
 
-        raise RuntimeError("三次尝试全部失败，但未正确返回失败信封。")
+        raise RuntimeError(
+            f"{self.max_attempts} 次尝试全部失败，但未正确返回失败信封。"
+        )
+
+    def _output_tokens(self, preferred: int) -> int:
+        """把本 Agent 想要的输出长度夹到模型声明的上限之内。
+
+        ## 为什么必须夹
+
+        `max_output_tokens` 原样进上游请求体的 `max_tokens`
+        （litellm_provider.py:599）。各 Agent 此前都写死自己的数字——正文 8192、
+        审稿 4096、摘要 2048——而这些数字与**用户配的模型**毫无关系。
+
+        用户填的 `model_configs.max_output_tokens` 一直只有 CrewAI 那条路在读
+        （crew_llm.py:123）。于是绑一个输出上限 4096 的模型去写正文，请求带着
+        `max_tokens=8192` 发出去：严格的服务商直接 400，宽松的静默截断。
+
+        400 那一支尤其难查——错误来自上游、文案是英文的、而用户的模型配置
+        「明明填对了」。这正是规格 25.1.1 那条教训的同一形状：本地请求构造有
+        差异，却先去怀疑服务商。
+
+        ## 为什么取 min 而不是直接用模型的上限
+
+        Agent 想要的数字是**需求**（摘要要不了 8192），模型的数字是**天花板**。
+        直接用天花板会让摘要也去申请一万多 token 的额度，在按额度预留显存的
+        本地推理后端上会明显变慢。
+
+        模型没填上限时不猜，用 Agent 自己的偏好值：那一列可空，猜一个数字
+        与写死无异。
+        """
+        ceiling = self.model_max_output_tokens
+        if ceiling is None or ceiling <= 0:
+            return preferred
+        return min(preferred, int(ceiling))
+
+    def _charge(self, usage: TokenUsage) -> None:
+        """记一次真实调用的花费，供成本闸门累计（`agents.max_cost`，规格 3.3）。
+
+        ## 为什么要子类显式调一次
+
+        闸门要拦的是**失败后的重试**：一次 Schema 校验失败意味着钱已经花了、
+        还要再花一次。而失败路径上 usage 拿不到——`_execute()` 抛异常时
+        `AgentExecutionResult` 根本没构造出来，那次调用的 usage 就丢了。
+        只按成功路径累计的话，「三次都失败」这条最贵的路径恰好完全不计费。
+
+        所以每个 Agent 在拿到 Provider 响应之后、解析之前调一次本方法。
+        这条约定由 `test_architecture_guards.py` 的结构守卫静态强制：
+        调了 `_provider.complete()` 却没调 `_charge()` 会直接测试失败。
+        靠人记住是不够的——新增 Agent 时漏掉不会有任何报错，
+        只会让那个 Agent 的成本上限静默失效。
+        """
+        self._spent = getattr(self, "_spent", 0.0) + self._cost(usage)
+
+    def _over_budget(self) -> str | None:
+        """超限说明，未超限返回 None。
+
+        单价缺失时 `_cost()` 一律返回 0，因此永远不会超限——那是刻意的：
+        算不出花费就不该凭空拦人。解析阶段已经就此发过
+        `cost_limit_unenforceable` 警告。
+        """
+        if self.max_cost is None:
+            return None
+        spent = getattr(self, "_spent", 0.0)
+        if spent <= self.max_cost:
+            return None
+        return (
+            f"已累计花费 {spent:.4f}，超过该 Agent 的单次成本上限 "
+            f"{self.max_cost}，已停止重试。"
+            "可在 Agent 配置里调高上限，或换用更便宜的模型后重跑。"
+        )
 
     def _envelope(
         self,
@@ -191,6 +332,21 @@ class BaseAgent(ABC, Generic[OutputT]):
         self, prompt: str, retry_count: int
     ) -> AgentExecutionResult[OutputT]:
         """执行一次真实调用，返回已校验输出与 Provider usage。"""
+
+    @staticmethod
+    def _worth_retrying(error: Exception) -> bool:
+        """这个失败换个 prompt 再试有没有可能成功。
+
+        非 `ProviderError` 一律值得重试：`ValidationError` 与
+        `AgentOutputFormatError` 说的正是「模型没按契约输出」，而本层重试
+        追加的就是契约提醒。
+
+        `ProviderError` 只重试白名单里那两类，理由见
+        `_AGENT_RETRYABLE_PROVIDER_ERRORS` 的注释。
+        """
+        if isinstance(error, ProviderError):
+            return error.error_type in _AGENT_RETRYABLE_PROVIDER_ERRORS
+        return True
 
     @staticmethod
     def _classify_failure(error: Exception) -> tuple[AgentRunStatus, str]:

@@ -81,6 +81,9 @@ class ProseContinuerAgent(BaseAgent[ProseDraft]):
         model_config_id: str | None = None,
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
+        max_cost: float | None = None,
+        model_max_output_tokens: int | None = None,
+        max_attempts: int = 3,
     ) -> None:
         super().__init__(
             agent_id="prose_writer",
@@ -90,6 +93,9 @@ class ProseContinuerAgent(BaseAgent[ProseDraft]):
             model_config_id=model_config_id,
             price_input_per_1m=price_input_per_1m,
             price_output_per_1m=price_output_per_1m,
+            max_cost=max_cost,
+            model_max_output_tokens=model_max_output_tokens,
+            max_attempts=max_attempts,
             # prompt 用 `prompts/prose_writer/v1_continue.md`。
             #
             # `BaseAgent.run` 按 `load_prompt(self.agent_id, ..., prompt_version)`
@@ -133,7 +139,7 @@ class ProseContinuerAgent(BaseAgent[ProseDraft]):
                     system_prompt=None,
                     messages=[{"role": "user", "content": prompt}],
                     # 续写上限 2000 字符（INSERTION_MAX_CHARS），留足 token。
-                    max_output_tokens=4096,
+                    max_output_tokens=self._output_tokens(4096),
                     # 温度取 prose_writer 那份 meta.yaml（0.9）：续写与写整章
                     # 是同一种创作任务，没有理由用不同的温度。
                     temperature=float(load_prompt_metadata(self.agent_id)["temperature_hint"]),
@@ -142,6 +148,9 @@ class ProseContinuerAgent(BaseAgent[ProseDraft]):
             ),
             _bridge_executor,
         )
+
+        # 成本闸门要算上失败的那几次：解析失败也已经花了钱（规格 3.3）。
+        self._charge(response.usage)
 
         stripped = (response.text or "").strip()
         if not stripped:

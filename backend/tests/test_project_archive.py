@@ -47,6 +47,41 @@ def test_project_archive_round_trip_preserves_content_and_creates_new_project(db
     assert db.query_scalar("SELECT COUNT(*) FROM bible_assets WHERE project_id = ?", (imported.project_id,)) == 1
 
 
+def test_dismissed_jobs_stay_dismissed_after_round_trip(db):
+    """划掉过的任务在导入端仍然是划掉状态，不重新爬回待办。
+
+    只靠表清单那条守卫不够：清单一致只保证「导出端与导入端说的是同一批表」，
+    不保证这张表的行真的走过去了、且 job_id 被重映射到了新 job 上。
+    映射错的表现很隐蔽——导入成功，但那条划掉标记指向旧 job，于是新项目的
+    待办里失败任务原样复活，用户得把同一批再划一遍。
+    """
+    from database.job_store import JobStore
+    from schemas.jobs import JobStatus
+
+    project_id, _chapter_id = _project(db)
+    store = JobStore(db)
+    job = store.create(project_id=project_id, job_type="chapter_generate")
+    store.transition(job["job_id"], JobStatus.RUNNING)
+    store.transition(job["job_id"], JobStatus.FAILED, error_detail="工作流异常：测试用")
+    store.dismiss(job["job_id"])
+
+    service = ProjectArchiveService(db)
+    result = service.export_project(project_id, db.path.parent / "exports")
+    bundle = service.inspect_archive(Path(result.path))
+    assert bundle.manifest.table_counts["job_dismissals"] == 1
+
+    imported = service.import_archive(Path(result.path))
+
+    # 新项目里那条 job 必须存在，且它自己有一条划掉标记（不是指向旧 job 的）。
+    new_job_id = db.query_scalar(
+        "SELECT job_id FROM jobs WHERE project_id = ?", (imported.project_id,)
+    )
+    assert new_job_id is not None and new_job_id != job["job_id"]
+    assert db.query_scalar(
+        "SELECT COUNT(*) FROM job_dismissals WHERE job_id = ?", (new_job_id,)
+    ) == 1
+
+
 def test_export_and_import_table_sets_are_identical(db):
     """导出的表集合必须与导入端要求的集合完全一致。
 

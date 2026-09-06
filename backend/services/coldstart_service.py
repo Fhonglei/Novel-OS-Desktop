@@ -493,12 +493,7 @@ class ColdstartService:
         空壳章节（`status='planned'`、字数 0）不算：那是排了个章节号，
         不是「已有前几章旧文」。
         """
-        for chapter in self._chapters.list_by_project(project_id):
-            if chapter.get("status") == "committed":
-                return True
-            if int(chapter.get("word_count") or 0) > 0:
-                return True
-        return False
+        return self._chapters.has_written_chapter(project_id)
 
     def _missing_requirements(
         self, project_id: str, *, statuses: frozenset[str] | None

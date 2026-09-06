@@ -25,6 +25,7 @@ from providers.base import ProviderError
 from schemas.memory import (
     EmbeddingBindRequest,
     EmbeddingTestResult,
+    IndexRebuildResult,
     MemorySystemStatus,
 )
 from services.memory_service import MemoryConfigError, MemoryService
@@ -193,6 +194,83 @@ def build_memory_router() -> APIRouter:
             request_url=resolution.resolved_model.base_url,
             message=message,
             tested_at=tested_at,
+        )
+
+    @router.post("/projects/{project_id}/rebuild", response_model=IndexRebuildResult)
+    def rebuild_index(request: Request, project_id: str) -> IndexRebuildResult:
+        """重建这个项目的向量索引。
+
+        ## 为什么需要这个入口
+
+        `status()` 一直会报 `rebuild_required`（换了 embedding 模型、维度变了
+        都会置位），但在此之前**没有任何 HTTP 路由能真的重建** ——
+        `rebuild_project_index()` 在生产代码里零调用者。界面能告诉用户
+        「需要重建」，用户点不到任何东西。
+
+        同步执行，返回实际索引条数而不是「已开始」：见
+        `PostcommitService.rebuild_project_index_now` 的说明。
+        """
+        service = getattr(request.app.state, "postcommit_service", None)
+        if service is None:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "postcommit_not_ready",
+                    "message": "提交后服务尚未初始化，请稍后重试。",
+                },
+            )
+
+        memory = _service(request)
+        status = memory.status()
+        if not status.slot_bound:
+            # 未绑定就不要开工：LazyVectorIndex 会拒绝建空索引目录，
+            # 这里先给一句能照着做的话，而不是让用户拿到一个底层报错。
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "embedding_not_bound",
+                    "message": "还没有绑定 embedding 模型，无法重建索引。"
+                               "请先在「记忆系统」里选一个 embedding 模型。",
+                },
+            )
+
+        try:
+            counts = service.rebuild_project_index_now(project_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("重建向量索引失败：%s", exc)
+            raise HTTPException(
+                status_code=500,
+                detail={"error": "rebuild_failed", "message": f"重建索引失败：{exc}"},
+            ) from exc
+
+        queued, indexed, failed = counts["queued"], counts["indexed"], counts["failed"]
+        if queued == 0:
+            message = (
+                "没有可索引的内容。索引只收已提交的章节、canon 分层的设定"
+                "与启用的 Lorebook 条目 —— 草稿与候选设定不进索引。"
+            )
+        elif failed == 0:
+            message = f"重建完成，{indexed} 条已进索引，现在可以被检索到。"
+        else:
+            message = (
+                f"重建完成，{indexed} 条成功、{failed} 条失败。"
+                "失败的会保留在队列里，下次提交章节时自动重试。"
+            )
+
+        # 重建完写指纹：不写的话 status() 会继续报 rebuild_required，
+        # 用户点了按钮、看到成功、提示却不消失。
+        if indexed > 0 and status.embedding_model is not None:
+            memory.write_fingerprint(
+                wire_model_id=status.embedding_model.wire_model_id,
+                dimensions=status.embedding_model.embedding_dimensions,
+            )
+
+        return IndexRebuildResult(
+            project_id=project_id,
+            queued=queued,
+            indexed=indexed,
+            failed=failed,
+            message=message,
         )
 
     return router

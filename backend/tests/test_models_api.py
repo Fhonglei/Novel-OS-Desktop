@@ -574,6 +574,136 @@ class TestAgentsEndpoint:
 
 
 # ============================================================================
+# PATCH /api/agents/{agent_id}/limits（规格 3.3）
+# ============================================================================
+
+
+class TestAgentLimits:
+    """`agents.max_cost` / `max_retries` 的写入路径。
+
+    这两列从迁移 001 起就有，但既不在种子里也没有接口。于是 `max_cost` 对
+    全部 Agent 恒为 NULL，`BaseAgent` 那道成本闸门永远不可能触发——代码是
+    真的，用户却没有任何办法把值填进去。这一组测试盯的就是「闸门能被用上」。
+    """
+
+    def test_defaults_before_any_write(self, client: TestClient) -> None:
+        """出厂状态：没有成本上限，三次尝试。"""
+        agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
+
+        assert agents["plot_planner"]["max_cost"] is None
+        assert agents["plot_planner"]["max_retries"] == 3
+
+    def test_set_cost_limit_reaches_the_resolution(self, client: TestClient) -> None:
+        """写进去的上限必须出现在解析结果里——那是 Agent 唯一的获取途径。"""
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": model["model_config_id"]},
+        )
+
+        response = client.patch(
+            "/api/agents/plot_planner/limits", json={"max_cost": 0.5}
+        )
+        assert response.status_code == 200
+        assert response.json()["max_cost"] == 0.5
+
+        resolution = client.get("/api/agents/plot_planner/resolution").json()
+        assert resolution["max_cost"] == 0.5
+
+    def test_set_attempt_count_reaches_the_resolution(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        client.put(
+            "/api/capability-bindings/planning_reasoning",
+            json={"model_config_id": model["model_config_id"]},
+        )
+
+        client.patch("/api/agents/plot_planner/limits", json={"max_retries": 5})
+
+        resolution = client.get("/api/agents/plot_planner/resolution").json()
+        assert resolution["max_attempts"] == 5
+
+    def test_listing_reflects_the_write(self, client: TestClient) -> None:
+        """未绑定模型也要能看到限制值。
+
+        运行限制与绑定无关。只在 `resolution` 里给，未绑定时用户就看不到自己
+        填过什么——那正是「以为设了防线」的来源。
+        """
+        client.patch(
+            "/api/agents/plot_planner/limits",
+            json={"max_cost": 2.5, "max_retries": 2},
+        )
+
+        agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
+        assert agents["plot_planner"]["resolution"] is None  # 确实没绑
+        assert agents["plot_planner"]["max_cost"] == 2.5
+        assert agents["plot_planner"]["max_retries"] == 2
+
+    def test_omitted_field_is_left_alone(self, client: TestClient) -> None:
+        """只改一项不该把另一项冲掉。"""
+        client.patch(
+            "/api/agents/plot_planner/limits",
+            json={"max_cost": 1.0, "max_retries": 4},
+        )
+        client.patch("/api/agents/plot_planner/limits", json={"max_retries": 2})
+
+        agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
+        assert agents["plot_planner"]["max_cost"] == 1.0
+        assert agents["plot_planner"]["max_retries"] == 2
+
+    def test_clearing_needs_an_explicit_flag(self, client: TestClient) -> None:
+        """取消上限要用 `clear_max_cost`，不能靠传 null。
+
+        `max_cost: null` 的意思是「这一项不改」。若同一个值兼表「取消」，
+        取消上限就没法通过接口做到——而「以为取消了实际还在」比「没有上限」
+        更糟。
+        """
+        client.patch("/api/agents/plot_planner/limits", json={"max_cost": 1.0})
+
+        client.patch("/api/agents/plot_planner/limits", json={"max_cost": None})
+        agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
+        assert agents["plot_planner"]["max_cost"] == 1.0, "null 被当成了取消"
+
+        response = client.patch(
+            "/api/agents/plot_planner/limits", json={"clear_max_cost": True}
+        )
+        assert response.json()["max_cost"] is None
+
+    def test_zero_cost_is_rejected_with_a_chinese_reason(
+        self, client: TestClient
+    ) -> None:
+        """0 不是「取消上限」，是「一分钱都不许花」。"""
+        response = client.patch(
+            "/api/agents/plot_planner/limits", json={"max_cost": 0}
+        )
+        assert response.status_code == 422
+
+    def test_zero_attempts_is_rejected(self, client: TestClient) -> None:
+        response = client.patch(
+            "/api/agents/plot_planner/limits", json={"max_retries": 0}
+        )
+        assert response.status_code == 422
+
+    def test_unknown_agent_rejected_with_spec_pointer(self, client: TestClient) -> None:
+        response = client.patch(
+            "/api/agents/no_such_agent/limits", json={"max_retries": 2}
+        )
+        assert response.status_code == 400
+        assert "第 27 章" in response.json()["detail"]["message"]
+
+    def test_message_warns_when_prices_are_missing(self, client: TestClient) -> None:
+        """上限设了但模型没单价时，闸门不会生效——这件事必须说出来。
+
+        沉默地接受一个不会生效的上限，正是「静默失效的防线」。
+        """
+        response = client.patch(
+            "/api/agents/plot_planner/limits", json={"max_cost": 1.0}
+        )
+        assert "单价" in response.json()["message"]
+
+
+# ============================================================================
 # GET /api/readiness（规格 18.5）
 # ============================================================================
 

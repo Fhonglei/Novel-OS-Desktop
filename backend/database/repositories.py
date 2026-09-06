@@ -109,6 +109,12 @@ class ChapterRepository:
         return dict(row) if row else None
 
     def list_by_project(self, project_id: str) -> list[dict[str, Any]]:
+        """项目全部章节的元数据（不含正文，但**含 summary**）。
+
+        `summary` 是这个方法唯一的重量级列：一章几百字，百万字规模的书
+        有几百章，一次全取是几十万字符。只有真的要摘要时才用它——
+        只需要章号、状态或字数的地方走下面那三个专用方法。
+        """
         rows = self._db.query_all(
             """
             SELECT chapter_id, volume_id, chapter_number, title, word_count,
@@ -120,6 +126,61 @@ class ChapterRepository:
             (project_id,),
         )
         return [dict(row) for row in rows]
+
+    def list_numbers_by_status(self, project_id: str, status: str) -> list[int]:
+        """某状态的章号，升序。
+
+        替代「全取再在 Python 里筛 status」：那个写法为了几百个整数
+        把几百段摘要一起读出来，而调用点（卷纲滚动窗口、改写保护）
+        在写作过程中会反复触发。
+        """
+        rows = self._db.query_all(
+            """
+            SELECT chapter_number FROM active_chapters
+            WHERE project_id = ? AND status = ?
+            ORDER BY chapter_number
+            """,
+            (project_id, status),
+        )
+        return [int(row["chapter_number"]) for row in rows]
+
+    def max_chapter_number(self, project_id: str) -> int:
+        """项目内最大章号。没有章节时返回 0。"""
+        value = self._db.query_scalar(
+            "SELECT MAX(chapter_number) FROM active_chapters WHERE project_id = ?",
+            (project_id,),
+        )
+        return int(value) if value is not None else 0
+
+    def has_written_chapter(self, project_id: str) -> bool:
+        """项目里有没有「已写过的章」：已提交，或有字数。
+
+        空壳章节（`status='planned'`、字数 0）不算——那是排了个章节号，
+        不是已有旧文。LIMIT 1 让它在第一条命中就停，不必扫完全表。
+        """
+        return self._db.query_scalar(
+            """
+            SELECT 1 FROM active_chapters
+            WHERE project_id = ? AND (status = 'committed' OR word_count > 0)
+            LIMIT 1
+            """,
+            (project_id,),
+        ) is not None
+
+    def get_meta_by_number(
+        self, project_id: str, chapter_number: int
+    ) -> dict[str, Any] | None:
+        """按章号取单章元数据（不含正文）。"""
+        row = self._db.query_one(
+            """
+            SELECT chapter_id, volume_id, chapter_number, title, word_count,
+                   status, summary, committed_at
+            FROM active_chapters
+            WHERE project_id = ? AND chapter_number = ?
+            """,
+            (project_id, chapter_number),
+        )
+        return dict(row) if row else None
 
     def get_committed_content(self, project_id: str, chapter_number: int) -> str | None:
         """取已提交章节的正文。
@@ -1637,8 +1698,13 @@ class JobRepository:
             params.append(status)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         total = int(self._db.query_scalar(f"SELECT COUNT(*) FROM jobs{where}", params) or 0)
+        # LEFT JOIN 带出 dismissed_at（迁移 023 的 job_dismissals）。
+        # 这个列表不按它过滤——划掉只影响首页待办，运行日志要能翻到所有任务；
+        # 但要把值报出来，界面才能标出「这条已经划掉了」。
         rows = self._db.query_all(
-            f"SELECT * FROM jobs{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            f"SELECT jobs.*, d.dismissed_at FROM jobs"
+            f" LEFT JOIN job_dismissals AS d ON d.job_id = jobs.job_id"
+            f"{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         )
         return [dict(row) for row in rows], total
@@ -2177,12 +2243,49 @@ class ChatRepository:
         )
     """
 
+    @staticmethod
+    def _card_row_to_contract(row: Any) -> dict[str, Any]:
+        """把库里那一行还原成卡片契约的形状。
+
+        ## 为什么要展开 payload
+
+        存储把卡片参数塞进一个 `payload` TEXT 列，但契约里它们是**顶层字段**
+        —— `ChapterWizardCard.chapter_id`、`ViewCharacterCard.target_id` 都是
+        `_CardBase` 子类上的字段。发送响应那条路由由服务层直接返回内存里的
+        dict，历史那条路由从库里读；两条路必须给出同一个形状，否则「刚发出来
+        能点、刷新一下变死钮」——这种半失效比一直失效难查得多。
+
+        展开而不是让前端自己解 JSON 字符串：前端拿到的应该是契约，
+        `payload` 是哪一列存的属于存储细节。
+
+        顶层同名键优先：`request_id` 来自 JOIN，真在表上，不该被 payload 里
+        万一同名的键盖掉。
+        """
+        card = dict(row)
+        raw = card.pop("payload", None)
+        if isinstance(raw, str) and raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                # 存进去时是 json.dumps 的产物，解不开说明库被外部改过。
+                # 这时给出没有参数的卡，让前端按「缺参数」置灰并说明，
+                # 而不是让整条历史消息读取失败。
+                parsed = {}
+        elif isinstance(raw, dict):
+            parsed = raw
+        else:
+            parsed = {}
+        if isinstance(parsed, dict):
+            for key, value in parsed.items():
+                card.setdefault(key, value)
+        return card
+
     def list_cards(self, message_id: str) -> list[dict[str, Any]]:
         rows = self._db.query_all(
             f"{self._CARD_SELECT} WHERE c.message_id = ? ORDER BY c.position ASC",
             (message_id,),
         )
-        return [dict(row) for row in rows]
+        return [self._card_row_to_contract(row) for row in rows]
 
     def get_card(self, card_id: str) -> dict[str, Any] | None:
         row = self._db.query_one(

@@ -51,6 +51,35 @@ from workflows.ports import (
 logger = logging.getLogger("novel_os.workflows.adapters")
 
 
+def _record(audit_store: AgentRunAuditStore | None, envelope: Any) -> None:
+    """记一次 Agent 运行，写失败不影响业务。
+
+    ## 为什么允许 audit_store 为 None
+
+    这些适配器原本不收审计入口，改成必填会让每个既有测试替身都要多传一个参数。
+    留成可选 + 集中在这里判空，让「漏传」只丢审计、不改行为。生产装配是否真的
+    传了，由 `test_agent_run_accounting.py` 扫 `main.py` 钉住。
+
+    ## 为什么写失败只记日志
+
+    审计是旁路：因为记不上一行运行记录而让用户已经等了半分钟的正文失败，代价
+    比少一行统计大得多。但必须 warning 到日志里，否则「统计为什么少了」无从查。
+    """
+    if audit_store is None:
+        return
+    try:
+        audit_store.record(envelope)
+    except Exception:
+        logger.warning(
+            "Agent 运行审计写入失败：agent=%s node=%s job=%s，"
+            "本次调用的 token 与成本不会计入统计。",
+            getattr(envelope, "agent_id", "?"),
+            getattr(envelope, "node_name", "?"),
+            getattr(envelope, "job_id", "?"),
+            exc_info=True,
+        )
+
+
 class OutlineDirectorAdapter:
     """把 OutlineDirectorAgent 接入 workflow 端口并追加运行审计。"""
 
@@ -274,9 +303,32 @@ class AgentCheckerAdapter:
 
 
 class ProseWriterAdapter:
-    def __init__(self, factory: Any, bridge: ContextPacketBridgePort) -> None:
+    """正文写手。
+
+    ## 为什么这里必须记账
+
+    实测一次整章生成：上游收到 23 次请求，`agent_runs` 只有 9 行——写正文、
+    AI 味检测、修订这三个 Agent 的运行**完全没进账**。而正文写手是全链里
+    prompt 最大、输出最长的一个（那次实测 12315 字 prompt / 4096 上限），
+    也就是说漏掉的恰好是最贵的一次调用。
+
+    后果不是少一行审计：首页的成本与 token 统计、估算器校准
+    （`test_estimator_calibration`）、失败后的降级建议（`FallbackGateService`）
+    读的都是 `agent_runs`。少记 = 用户看到的花费系统性偏低，而这类偏差不会
+    报错，只会在账单上出现。
+
+    记账放在**状态判断之前**：失败的调用照样烧了 token，不记等于让失败免费。
+    """
+
+    def __init__(
+        self,
+        factory: Any,
+        bridge: ContextPacketBridgePort,
+        audit_store: AgentRunAuditStore | None = None,
+    ) -> None:
         self._factory = factory
         self._bridge = bridge
+        self._audit = audit_store
 
     def write(self, *, context: dict[str, Any], job_id: str, node_name: str) -> str:
         packet = self._bridge.get(packet_id=context["context_packet_id"], project_id=context["project_id"])
@@ -287,17 +339,28 @@ class ProseWriterAdapter:
             foreshadow_plan=context.get("foreshadow_plan") or {},
             character_constraints=context.get("character_constraints") or [],
             worldbuilding_constraints=context.get("worldbuilding_constraints") or [],
+            chapter_target_words=context.get("chapter_target_words"),
+            chapter_word_tolerance=context.get("chapter_word_tolerance"),
+            # 文笔控制的两个输入。缺省 None 而不是 {}：写手要区分
+            # 「未配置」与「配置了但字段为空」，前者按通用文风写，
+            # 后者说明用户建过档案但没填，措辞不同（见 _render_* 两个函数）。
+            style_profile=context.get("style_profile"),
+            craft_reference=context.get("craft_reference"),
             job_id=job_id,
             node_name=node_name,
         )
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(f"正文写手未能产出合规正文：{envelope.error_detail or '未提供失败详情。'}")
         return envelope.output.content
 
 
 class AiStyleDetectorAdapter:
-    def __init__(self, factory: Any) -> None:
+    """AI 味规则检测。记账理由见 `ProseWriterAdapter`。"""
+
+    def __init__(self, factory: Any, audit_store: AgentRunAuditStore | None = None) -> None:
         self._factory = factory
+        self._audit = audit_store
 
     def detect(self, *, prose_draft: str, job_id: str, node_name: str, style_profile: dict[str, Any] | None = None) -> dict[str, Any]:
         from schemas.style_profile import StyleProfile
@@ -305,14 +368,18 @@ class AiStyleDetectorAdapter:
         envelope = self._factory(job_id).detect_ai_style(
             prose_draft=prose_draft, style_profile=profile, job_id=job_id, node_name=node_name
         )
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(f"AI 味规则检测失败：{envelope.error_detail or '未提供失败详情。'}")
         return envelope.output.model_dump(mode="json")
 
 
 class DraftRevisorAdapter:
-    def __init__(self, factory: Any) -> None:
+    """按审校意见修整章。记账理由见 `ProseWriterAdapter`。"""
+
+    def __init__(self, factory: Any, audit_store: AgentRunAuditStore | None = None) -> None:
         self._factory = factory
+        self._audit = audit_store
 
     def revise(self, *, context: dict[str, Any], job_id: str, node_name: str) -> dict[str, Any]:
         envelope = self._factory(job_id).revise_draft(
@@ -322,6 +389,7 @@ class DraftRevisorAdapter:
             job_id=job_id,
             node_name=node_name,
         )
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(f"修订 Agent 未能产出合规补丁：{envelope.error_detail or '未提供失败详情。'}")
         output = envelope.output
@@ -339,10 +407,14 @@ class SelectionRevisorAdapter:
 
     返回 `{"revised_text": ...}`：节点只要新文那一段，不需要补丁包装——
     补丁由 `persist_selection_patch` 用选区坐标自己拼。
+
+    记账理由见 `ProseWriterAdapter`：选区润色是写作时点得最频繁的操作，
+    一次不记就等于一整天的零散改写全部不计成本。
     """
 
-    def __init__(self, factory: Any) -> None:
+    def __init__(self, factory: Any, audit_store: AgentRunAuditStore | None = None) -> None:
         self._factory = factory
+        self._audit = audit_store
 
     def revise(
         self, *, context: dict[str, Any], job_id: str, node_name: str
@@ -363,6 +435,7 @@ class SelectionRevisorAdapter:
             job_id=job_id,
             node_name=node_name,
         )
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(
                 "改写 Agent 未能产出结果："
@@ -377,10 +450,11 @@ class SelectionRevisorAdapter:
 
 
 class ProseContinuerAdapter:
-    """续写：光标前文 → 一段新文。"""
+    """续写：光标前文 → 一段新文。记账理由见 `ProseWriterAdapter`。"""
 
-    def __init__(self, factory: Any) -> None:
+    def __init__(self, factory: Any, audit_store: AgentRunAuditStore | None = None) -> None:
         self._factory = factory
+        self._audit = audit_store
 
     def continue_prose(
         self, *, context: dict[str, Any], job_id: str, node_name: str
@@ -393,6 +467,7 @@ class ProseContinuerAdapter:
             job_id=job_id,
             node_name=node_name,
         )
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(
                 f"续写未能产出结果：{envelope.error_detail or '未提供失败详情。'}"
@@ -401,10 +476,11 @@ class ProseContinuerAdapter:
 
 
 class SummarizerAdapter:
-    """整章或选区摘要（规格 7.4）。"""
+    """整章或选区摘要（规格 7.4）。记账理由见 `ProseWriterAdapter`。"""
 
-    def __init__(self, factory: Any) -> None:
+    def __init__(self, factory: Any, audit_store: AgentRunAuditStore | None = None) -> None:
         self._factory = factory
+        self._audit = audit_store
 
     def summarize(
         self, *, context: dict[str, Any], job_id: str, node_name: str
@@ -415,6 +491,7 @@ class SummarizerAdapter:
             job_id=job_id,
             node_name=node_name,
         )
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(
                 f"总结未能产出结果：{envelope.error_detail or '未提供失败详情。'}"
@@ -449,8 +526,9 @@ class ChapterSummarizerAdapter:
     #: 砍掉一半，而摘要的最后一句往往正是「这一章收在哪里」。
     TARGET_CHARS = 400
 
-    def __init__(self, factory: Any) -> None:
+    def __init__(self, factory: Any, audit_store: AgentRunAuditStore | None = None) -> None:
         self._factory = factory
+        self._audit = audit_store
 
     def __call__(self, chapter: dict[str, Any]) -> dict[str, Any]:
         """`PostcommitService` 的 `ChapterSummarizer` 契约：章节 → 摘要字典。"""
@@ -471,6 +549,10 @@ class ChapterSummarizerAdapter:
             ),
             node_name="postcommit_summary",
         )
+        # 提交后闭环没有 job，`agent_runs.job_id` 因此为 NULL（那一列可空）。
+        # 不记的话「提交一章之后自动跑的那些调用」在成本统计里完全不存在，
+        # 而用户看到的是提交后花费凭空多了一截却查不到来源。
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(
                 f"章节摘要未能产出结果：{envelope.error_detail or '未提供失败详情。'}"
@@ -521,9 +603,12 @@ class MemoryPatchExtractorAdapter:
     #: 单个字段值的截断长度。长背景故事对「这一章之后变了什么」没有帮助。
     MAX_FIELD_CHARS = 200
 
-    def __init__(self, factory: Any, bible_repo: Any) -> None:
+    def __init__(
+        self, factory: Any, bible_repo: Any, audit_store: AgentRunAuditStore | None = None
+    ) -> None:
         self._factory = factory
         self._bible = bible_repo
+        self._audit = audit_store
 
     def __call__(self, chapter: dict[str, Any]) -> dict[str, Any]:
         """`PostcommitService` 的 `MemoryPatchExtractor` 契约：章节 → patch 字典。
@@ -552,6 +637,7 @@ class MemoryPatchExtractorAdapter:
             known_entities=self._known_entities(str(chapter["project_id"])),
             node_name="postcommit_memory_patch",
         )
+        _record(self._audit, envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(
                 f"事实变更提取未能产出结果：{envelope.error_detail or '未提供失败详情。'}"
@@ -700,7 +786,40 @@ class NearTermOutlineUpdaterAdapter:
             bible_repo=bible,
             chapter_repo=chapters,
             context_builder=ContextBuilder(self._db),
+            # 提交后闭环第 9 项也真调一次模型。这个服务不经本模块的适配器，
+            # 所以审计入口要在这里补上，否则它的花费不进 `agent_runs`。
+            audit_store=AgentRunAuditStore(self._db),
         )
+
+
+class DraftWriterAdapter:
+    """把人审批准的整章草稿写进 `chapters.draft_content`。
+
+    经 State Manager 而不是直接 UPDATE：写章节行只有一个入口（最高原则 11）。
+    `save_chapter_draft()` 明确只动草稿列，不写 `content`、不产生
+    `chapter_versions`、不碰 FTS 索引，所以这一步不越过原则 13。
+
+    状态推到 `awaiting_confirm` 而不是留在 `planned`：仪表盘的「等你确认提交」
+    那一档筛的就是这个状态（`dashboard_service._CHAPTER_NEEDS_USER`）。留在
+    `planned` 的话，一章明明写完了、正等着用户确认，首页却完全不提它。
+
+    状态写失败不连带丢正文：稿子已经落库是主要目的，状态只是提醒用途。
+    """
+
+    def __init__(self, state_manager: Any) -> None:
+        self._state = state_manager
+
+    def save_approved_draft(self, *, chapter_id: str, draft_content: str) -> None:
+        self._state.save_chapter_draft(chapter_id, draft_content)
+        try:
+            self._state.update_chapter_meta(chapter_id, status="awaiting_confirm")
+        except Exception:
+            logger.warning(
+                "章节 %s 草稿已保存，但状态未能推到 awaiting_confirm，"
+                "首页「等你确认提交」可能不显示这一章。",
+                chapter_id,
+                exc_info=True,
+            )
 
 
 class SelectionPatchWriterAdapter:
@@ -778,14 +897,80 @@ class PlanningCrewAdapter:
     解析 LLM 要用 ModelResolver / SecretStore / build_provider，
     那三个名字在 crews 层被架构守卫禁止——所以这一步必须留在这一层。
 
+    ## 已知缺口：这条链不进 `agent_runs`
+
+    实测一次整章生成，上游 23 次调用里有 11 次来自两个 Crew（本 Crew 6 个成员 +
+    Editorial 3 个成员），它们**全都不在 `agent_runs` 里**，所以首页成本统计、
+    估算器校准、降级建议都看不见这部分花费。
+
+    这不是漏了一行 `_record`：Crew 走 `crew.kickoff()`，拿不到 `AgentEnvelope`。
+    `crew.usage_metrics` 确实有，但只是**聚合** token（无 per-member 拆分、无
+    cost），而 `agent_runs.agent_id` 是 `agents` 表外键、provider / model_name /
+    capability_slot 三列非空。也就是说要记必须先定「一个聚合数怎么归属到 6 个
+    成员」的规则——那是产品决定，不是接线，所以留在这里写明而不是随手编一条
+    分摊规则（编出来的数会被当成真花费看）。
+
+    ## 为什么这里要解析 ContextPacket
+
+    节点传下来的 `context` 里只有 `context_packet_id`，而这里对整个 context 做
+    `json.dumps` 塞进任务描述——于是六个成员收到的是那串 id，一个它们没有任何
+    办法解开的字符串（Agent 不得访问数据库，最高原则 12 的同源约束）。
+
+    这对本 Crew 尤其要紧：成员里「世界观」的职责写着「守护世界规则的一致性」、
+    「人物」写着「熟记每个角色的性格与已知信息，反对任何越过其认知的行为」。
+    要它们守约束，却不给约束。产出的蓝图是正文写手的执行依据，所以一份违规的
+    蓝图会直接变成违规的正文——写手自己拿到了红线，但它被要求执行的是这份计划。
+
+    解析放在这一层而不是 crews 层：取包要碰数据库，那在 crews 层被架构守卫
+    禁止。`AgentReviewerAdapter` 已经是这个形状，照它对齐。
+
     Args:
         llm_factory: 形如 `build_crew_llm` 的可调用对象，
             签名 `(agent_id: str, job_id: str | None) -> NovelOSCrewLLM`。
             测试注入返回 Fake Provider 包装的假实现。
+        bridge: ContextPacket 取包端口。生产必须传；留 None 时降级为不注入
+            设定，并在任务描述里明说缺依据（不静默降级——静默会让成员继续
+            以为手里有 Canon，产出看似有据的假判断）。
     """
 
-    def __init__(self, llm_factory: Any) -> None:
+    def __init__(
+        self, llm_factory: Any, bridge: ContextPacketBridgePort | None = None
+    ) -> None:
         self._llm_factory = llm_factory
+        self._bridge = bridge
+
+    #: 取不到包时给成员看的说明。措辞要让模型知道「别猜」。
+    _NO_PACKET_NOTE = (
+        "（本次未能注入 ContextPacket。没有设定依据时，"
+        "不要臆测角色设定、世界规则或红线，只依据上面的意图与指令作业。）"
+    )
+
+    def _render_packet(self, context: dict[str, Any]) -> str:
+        """取包并渲染成文本块；失败时返回明确的缺依据说明。
+
+        取包失败不抛：策划失败会让整章生成失败，而缺一轮设定注入只是质量下降。
+        但必须留日志、且让模型看见缺口。
+        """
+        packet_id = context.get("context_packet_id")
+        if self._bridge is None or not packet_id:
+            logger.warning(
+                "策划 Crew 未注入 ContextPacket（bridge=%s packet_id=%s）。",
+                "无" if self._bridge is None else "有",
+                packet_id or "无",
+            )
+            return self._NO_PACKET_NOTE
+        try:
+            packet = self._bridge.get(
+                packet_id=packet_id, project_id=context.get("project_id")
+            )
+            return packet.render()
+        except Exception:
+            logger.warning(
+                "策划 Crew 取 ContextPacket 失败（packet=%s）。",
+                str(packet_id)[:12],
+                exc_info=True,
+            )
+            return self._NO_PACKET_NOTE
 
     def plan_chapter(
         self, *, context: dict[str, Any], job_id: str, node_name: str
@@ -799,9 +984,13 @@ class PlanningCrewAdapter:
         }
 
         rendered = json.dumps(context, ensure_ascii=False, sort_keys=True)
+        # 包单独作文本块，不进 JSON：`render()` 已按规格 11.2 的固定顺序加好
+        # 中文小标题，`json.dumps` 会把换行压成 `\n` 转义、把那层结构抹掉。
+        packet_text = self._render_packet(context)
         task_descriptions = {
             member.agent_id: (
                 f"你是{member.role}。请基于以下上下文完成你的部分：\n{rendered}"
+                f"\n\n以下是本章的设定依据（ContextPacket）：\n{packet_text}"
             )
             for member in PLANNING_CREW_MEMBERS
         }

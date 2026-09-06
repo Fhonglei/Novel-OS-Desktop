@@ -80,7 +80,24 @@ from providers.base import (
 
 logger = logging.getLogger("novel_os.providers.litellm")
 
-DEFAULT_TIMEOUT_SECONDS = 120.0
+#: 单次模型调用的超时上限。
+#:
+#: ## 为什么是 600 而不是 120
+#:
+#: 120 秒对「写一章小说」这档任务不够。实测同一个上游：输出 2138 token
+#: （约 1200 中文字）耗时 76.6 秒，吞吐约 28 tok/s。而正文写手的输出上限是
+#: 8192 token，规划 Agent 要产出的结构化蓝图也常在两三千 token——按这个吞吐，
+#: 一次正常调用就能超过 120 秒。
+#:
+#: 这个值此前从未暴露问题，因为桩上游瞬间返回。接真实模型后症状是
+#: `litellm.Timeout: Connection timed out`，而它看起来像网络故障或服务商
+#: 故障——实际是本地把一次正常的长文生成掐断了。误诊方向与规格 25.1.1
+#: 那条教训同形。
+#:
+#: 600 秒的取值依据：8192 token ÷ 28 tok/s ≈ 293 秒，留一倍余量给更慢的
+#: 服务商与网络抖动。不设成无限：超时是防线，真正挂死的连接必须能被掐断，
+#: 否则任务会永远停在 running 而用户看不出所以然。
+DEFAULT_TIMEOUT_SECONDS = 600.0
 
 #: 走 Anthropic Messages 协议的类型。
 _ANTHROPIC_TYPES = frozenset({"anthropic"})
@@ -392,6 +409,36 @@ def map_litellm_error(
     return ProviderError(error_type, message, request_url=request_url, status_code=status_code)
 
 
+def _raise_if_http_error_swallowed(
+    recorder: "_RecordingTransport",
+    *,
+    request_url: str | None,
+    timeout_seconds: float,
+    streaming: bool = False,
+) -> None:
+    """litellm 把错误状态码吞成成功响应时，按真实状态码分类。
+
+    实测：CrewAI 用字符串 llm 装配过一次之后，openai_compatible 的 422
+    不再抛异常，而是返回没有 choices 的 ModelResponse。随后
+    `_parse_response` 会把它报成「响应格式不对、请确认 Base URL」——
+    用户去查协议路径，真正该改的却是请求本身。流式路径更糟：空流被当成
+    「生成了空草稿」。传输层已经记下真实状态码，按它分类。
+    """
+    if recorder.last_status is None or recorder.last_status < 400:
+        return
+    raise map_litellm_error(
+        RuntimeError(
+            f"上游返回 HTTP {recorder.last_status}，"
+            "但 litellm 没有把它作为异常抛出。"
+        ),
+        request_url=request_url,
+        timeout_seconds=timeout_seconds,
+        observed_status=recorder.last_status,
+        observed_transport_error=recorder.last_error,
+        streaming=streaming,
+    )
+
+
 # ============================================================================
 # Provider
 # ============================================================================
@@ -603,6 +650,37 @@ class LiteLLMProvider(ModelProvider):
             "num_retries": 0,
             # 不上报任何遥测（规格 9.8、19.4）。
             "litellm_call_id": None,
+            # 采样参数不被模型接受时丢掉它，而不是让整条链失败。
+            #
+            # ## 为什么必须加这一条
+            #
+            # 实测：绑一个 litellm 内置能力表标了
+            # `supports_sampling_params: false` 的模型（那次是 claude-opus-5），
+            # 第一个 Agent 就 HTTP 400，整条生成链 6 秒内失败：
+            #   claude-opus-5 does not support temperature=0.6.
+            #   Only temperature=1 is supported.
+            # 而这个 400 **是 litellm 在本地抛的**，请求根本没发出去——同一个
+            # base_url 直连发 temperature=0.6 返回 200。也就是说本项目会因为
+            # 第三方的一张表而拒绝一个上游明明接受的请求。
+            #
+            # 这与规格 25.1.1 那条教训同形：错误文案把用户指向「确认服务商
+            # 支持什么」，真正该改的却是本地请求构造。
+            #
+            # ## 为什么丢弃是可接受的，以及代价
+            #
+            # 九个 Agent 的温度差异是刻意的（写手 0.9、检查器 0.1）。丢掉温度
+            # 意味着检查器按模型默认值跑，确定性下降——这是真实代价，所以
+            # **不能静默**：解析层会同时给出 `sampling_params_unsupported`
+            # 告警（models/resolver.py），UI 必须显示。
+            #
+            # 只按调用传、不设 `litellm.drop_params` 全局开关：全局标志会影响
+            # 同进程内所有调用方（含 CrewAI 那条路），而那条路的参数不由这里
+            # 决定。作用域越小，将来出问题越容易定位。
+            #
+            # 丢弃范围经查证只涉及采样参数与 speed / reasoning effort / stop：
+            # `response_format` 在 anthropic 适配器的支持清单里，不会被丢，
+            # 所以结构化输出不受影响（Agent 全靠它，这一点必须确认过再开）。
+            "drop_params": True,
         }
 
         if request.temperature is not None:
@@ -633,18 +711,21 @@ class LiteLLMProvider(ModelProvider):
         kwargs, recorder = self._build_kwargs(request)
         try:
             response = await litellm.acompletion(**kwargs)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as orig:  # noqa: BLE001
             # 全部翻译成 ProviderError。这里必须 catch 宽泛的 Exception：
             # litellm 的异常层次会随版本变化，漏掉一类就会让原始异常
             # 穿透到 Agent 层，破坏 providers.base 的契约。
             raise map_litellm_error(
-                exc,
+                orig,
                 request_url=url,
                 timeout_seconds=self._timeout,
                 observed_status=recorder.last_status,
                 observed_transport_error=recorder.last_error,
-            ) from exc
+            ) from orig
 
+        _raise_if_http_error_swallowed(
+            recorder, request_url=url, timeout_seconds=self._timeout,
+        )
         return self._parse_response(response, request, url)
 
     def _parse_response(
@@ -702,6 +783,10 @@ class LiteLLMProvider(ModelProvider):
 
         try:
             stream = await litellm.acompletion(**kwargs)
+            _raise_if_http_error_swallowed(
+                recorder, request_url=url, timeout_seconds=self._timeout,
+                streaming=True,
+            )
             async for chunk in stream:
                 delta = _chunk_text(chunk)
                 if delta:
@@ -794,6 +879,49 @@ class LiteLLMProvider(ModelProvider):
                 request_url=url,
             )
         return [item["embedding"] for item in data]
+
+    async def test_embedding_with_model(self, model_name: str) -> dict[str, Any]:
+        """给 embedding 模型做连接测试：发 embeddings 请求，不发聊天。
+
+        ## 为什么不能复用 `test_connection_with_model`
+
+        那个方法固定发一次 chat completion。对 embedding 模型来说这是**发错
+        了协议**：上游会回 404 或「该模型不支持 chat」，而这条错误与「模型名
+        写错了」「Base URL 多带了 /v1」长得一模一样 —— 用户拿到的结论是
+        「测试失败」，方向却全指错了。
+
+        规格 25.1.1 第 4 条要求连接测试真发一次最小请求并断言响应有内容。
+        这里照办，只是请求类型换成正确的那种：真发一次 embeddings，断言
+        **拿到了非空向量**。只探测主机可达是不够的 —— 那样「服务活着但没
+        加载这个模型」会测试通过、实际检索时才炸。
+
+        返回里带上 `dimensions`：换 embedding 模型时维度变了必须重建索引
+        （`MemoryService` 会检测到不一致），把它摆在测试结果里，用户当场就
+        知道这次换模型要不要重建。
+        """
+        started = time.perf_counter()
+        vectors = await self.embed(["ping"], model_name=model_name)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        first = vectors[0] if vectors else []
+        if not first:
+            # `embed()` 只保证 data 非空，没保证向量本身非空。空向量进了索引
+            # 是「静默的坏」：写入不报错，检索永远命不中。
+            raise ProviderError(
+                ProviderErrorType.EMPTY_RESPONSE,
+                "embedding 接口返回了空向量，无法用于检索。"
+                "请确认该模型确实是嵌入模型，且服务端已加载它。",
+                request_url=self.embeddings_url,
+            )
+
+        return {
+            "ok": True,
+            "provider_type": self.provider_type,
+            "latency_ms": latency_ms,
+            "request_url": f"{self.api_base}/embeddings",
+            "model_name": model_name,
+            "dimensions": len(first),
+        }
 
 
 def _strip_provider_prefix(model: str) -> str:

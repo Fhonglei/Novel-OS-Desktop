@@ -20,7 +20,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   })),
 }));
 
-import { callSidecar, connectToSidecar, downloadFile, resetConnection } from '@/services/sidecarClient';
+import { callSidecar, callSidecarStream, connectToSidecar, downloadFile, resetConnection } from '@/services/sidecarClient';
 
 /** 与 backend/web_main.py 的 CONN_GLOBAL 一致。 */
 const INJECTED_KEY = '__NOVEL_OS_CONN__';
@@ -81,6 +81,36 @@ describe('callSidecar 错误透出', () => {
     } as unknown as Response);
 
     await expect(callSidecar('/api/providers')).rejects.toThrow(/HTTP 502/);
+  });
+});
+
+describe('callSidecarStream 错误透出', () => {
+  beforeEach(() => {
+    resetConnection();
+    vi.stubGlobal('fetch', vi.fn());
+  });
+
+  it('流开始前的 4xx 也要把中文原因显示出来，而不是只剩 HTTP 404', async () => {
+    /*
+     * 对话流是 POST .../stream。会话不存在、选区不合法这类错误在构造
+     * StreamingResponse **之前**就定了状态码，响应体是 JSON 不是 SSE。
+     * 只拼状态码的话，对话坞里只剩「HTTP 404」，规格 23.1 要求的原因全丢。
+     */
+    vi.mocked(fetch).mockResolvedValue(jsonResponse(404, { detail: '会话不存在' }));
+
+    await expect(callSidecarStream('/api/chat/sessions/s1/stream', undefined, { content: '你好' }))
+      .rejects.toThrow(/会话不存在/);
+    await expect(callSidecarStream('/api/chat/sessions/s1/stream', undefined, { content: '你好' }))
+      .rejects.not.toThrow(/HTTP 404$/);
+  });
+
+  it('对象形态的 detail 同样透出', async () => {
+    vi.mocked(fetch).mockResolvedValue(jsonResponse(422, {
+      detail: { error: 'span_invalid', message: '选区必须同时给出起始与结束位置，只给一个无法定位。' },
+    }));
+
+    await expect(callSidecarStream('/api/chat/sessions/s1/stream', undefined, { content: '你好' }))
+      .rejects.toThrow(/选区必须同时给出起始与结束位置/);
   });
 });
 

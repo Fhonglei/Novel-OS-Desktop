@@ -298,3 +298,50 @@ describe('预算口径', () => {
     expect(container.querySelector('.mini-bar')).toBeNull();
   });
 });
+
+describe('不可用理由要给具体说明（规格 23.1）', () => {
+  /**
+   * `excluded_reason` 只有四个枚举字面量，`reasonText` 把它们各译成一句话。
+   * 问题是同一个 `no_data` 在十类来源上译出来完全一样，而用户要做的事不同：
+   * 语义检索的 `no_data` 可能是「这一章还没写目标」，也可能是「索引里有几条
+   * 已经过期、重建一次能清掉」。后端一直在算这段具体说明，此前没有字段带出来。
+   */
+  function excludedPacket(detail: string | null) {
+    return {
+      packet: packetStub({
+        source_manifest: [{
+          source_type: 'semantic_search',
+          source_id: null,
+          label: '语义检索补充',
+          status: null,
+          original_tokens: 0,
+          injected: false,
+          section_index: null,
+          excluded_reason: 'no_data' as const,
+          excluded_detail: detail,
+        }],
+      }),
+      breakdown: breakdownStub(),
+    };
+  }
+
+  it('有具体说明时显示它，而不是枚举的通用译文', async () => {
+    mockedFetch.mockResolvedValue(excludedPacket(
+      '这一章既没有章节目标也没有标签，没有可用的检索词。先写一句本章目标。',
+    ));
+    renderReport();
+
+    expect(await screen.findByText(/先写一句本章目标/)).toBeTruthy();
+  });
+
+  it('没有具体说明时退回枚举译文，不显示空白', async () => {
+    mockedFetch.mockResolvedValue(excludedPacket(null));
+    const { container } = render(<ContextReport chapterId="c35" />);
+
+    // 兜底必须有内容：空白的「原因」列等于静默失败。
+    await waitFor(() => {
+      const why = container.querySelector('.why');
+      expect(why?.textContent?.trim()).toBeTruthy();
+    });
+  });
+});

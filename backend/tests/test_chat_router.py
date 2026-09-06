@@ -278,7 +278,8 @@ def test_send_message_write_intent(client: TestClient, project_id: str):
     assert len(data["cards"]) == 1
     # character 类型走 STRUCTURE_AS_CHARACTER 入口
     assert data["cards"][0]["card_type"] == CardType.STRUCTURE_AS_CHARACTER.value
-    assert data["cards"][0]["payload"]["suggested_name"] == "张三"
+    # 顶层：见 `ChatService._contract_shaped_cards`。
+    assert data["cards"][0]["suggested_name"] == "张三"
 
 
 def test_send_message_unknown_intent(client: TestClient, project_id: str):
@@ -626,3 +627,135 @@ def test_unknown_requested_action_is_rejected(client: TestClient, project_id: st
         json={"content": "写", "tags": [], "requested_action": "写正文"},
     )
     assert resp.status_code == 422
+
+
+# ========================================================================
+# 把 AI 回复整理成设定（POST /messages/{id}/structure）
+# ========================================================================
+
+
+def _session_with_assistant_reply(client: TestClient, project_id: str) -> tuple[str, str]:
+    """造一个会话并让它产出一条 assistant 回复。返回 `(会话 id, 回复 id)`。
+
+    走真实的 POST messages 而不是直接往库里插行：这条链的价值就在于
+    「AI 说的那段能不能存下来」，用手写行绕过发送路径就等于不验它。
+    """
+    create_resp = client.post(
+        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
+    )
+    session_id = create_resp.json()["session_id"]
+
+    send_resp = client.post(
+        f"/api/chat/sessions/{session_id}/messages",
+        json={"content": "帮我想一个反派的来历", "tags": []},
+    )
+    assert send_resp.status_code == 200
+    return session_id, send_resp.json()["message_id"]
+
+
+def test_structure_message_turns_ai_reply_into_proposal_cards(
+    client: TestClient, project_id: str
+):
+    """正常路径：AI 回复 → 待确认的整理卡。
+
+    这条路径此前**根本到不了**：服务层写完了但没有任何 router 暴露它，
+    前端也就无从调用。
+    """
+    _, message_id = _session_with_assistant_reply(client, project_id)
+
+    resp = client.post(f"/api/chat/messages/{message_id}/structure")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    # 产物是一条新消息，不是就地改写原回复——原回复是历史，改它等于篡改记录
+    assert data["message_id"] != message_id
+    assert data["cards"], "整理出的设定必须落在卡片上，只给一段文字用户无法确认"
+    assert "测试角色" in data["content"]
+
+    card = data["cards"][0]
+    assert card["requires_confirmation"] is True, "整理结果必须等用户拍板"
+    assert isinstance(card.get("request_id"), str) and card["request_id"], (
+        "没有 request_id 的卡在前端是死钮（点了没反应）"
+    )
+
+
+def test_structure_message_cards_are_contract_shaped(
+    client: TestClient, project_id: str
+):
+    """卡片参数必须在顶层，且不带 `payload`。
+
+    第四条出口。前三条（非流式发送、流式 done 帧、历史读取）的形状漂移
+    已经由 `test_seam_guards.py` 与 `test_chat_service.py` 钉住；这条新加的
+    路径同样返回卡片，漏掉展开就又是「刚整理出来的卡能点、刷新后变死钮」。
+    """
+    _, message_id = _session_with_assistant_reply(client, project_id)
+
+    resp = client.post(f"/api/chat/messages/{message_id}/structure")
+    assert resp.status_code == 200
+    cards = resp.json()["cards"]
+    assert cards
+
+    for card in cards:
+        assert "payload" not in card, (
+            "契约里没有 payload 字段，参数一律顶层"
+            "（见 ChatService._contract_shaped_cards）"
+        )
+        # 整理卡的三个参数在契约里都是顶层字段
+        assert card["source_text"], "缺 source_text，确认后无从整理"
+        assert card["target_asset_type"]
+        assert card["suggested_name"]
+
+
+def test_structure_message_rejects_user_message(client: TestClient, project_id: str):
+    """只能整理 AI 的回复。
+
+    用户自己的话已经有通路（说出来就会被判成 `input_setting`），
+    给它再开一条等价路径只会多一处要维护的语义。
+    """
+    create_resp = client.post(
+        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
+    )
+    session_id = create_resp.json()["session_id"]
+    client.post(
+        f"/api/chat/sessions/{session_id}/messages",
+        json={"content": "这是我自己说的话", "tags": []},
+    )
+
+    messages = client.get(f"/api/chat/sessions/{session_id}/messages").json()
+    user_msg = next(m for m in messages if m["role"] == "user")
+
+    resp = client.post(f"/api/chat/messages/{user_msg['message_id']}/structure")
+    assert resp.status_code == 400
+    # 文案要告诉用户「可以怎么做」，不能只说不行（规格 23.1）
+    assert "发出来" in resp.json()["detail"]
+
+
+def test_structure_message_unknown_id_is_400_not_500(client: TestClient):
+    """消息不存在时给 4xx 与中文说明。
+
+    这条曾经会抛 `NameError: ChatServiceError`——异常类只有 raise 没有定义，
+    于是四条错误分支全部炸成 500，用户看到的是「内部错误」而不是原因。
+    """
+    resp = client.post("/api/chat/messages/msg-does-not-exist/structure")
+    assert resp.status_code == 400
+    assert "不存在" in resp.json()["detail"]
+
+
+def test_structure_message_result_survives_reload(client: TestClient, project_id: str):
+    """整理产物必须能从历史里原样读回来。
+
+    这一条是形状缝隙的真正判据：只断言响应体的话，「刷新后变死钮」照样
+    能溜过去——历史读取是另一条出口（`ChatRepository.list_cards`）。
+    """
+    session_id, message_id = _session_with_assistant_reply(client, project_id)
+    posted = client.post(f"/api/chat/messages/{message_id}/structure").json()
+
+    messages = client.get(f"/api/chat/sessions/{session_id}/messages").json()
+    reloaded = next(m for m in messages if m["message_id"] == posted["message_id"])
+
+    assert len(reloaded["cards"]) == len(posted["cards"])
+    for from_history, from_post in zip(reloaded["cards"], posted["cards"], strict=True):
+        assert "payload" not in from_history
+        assert from_history["source_text"] == from_post["source_text"]
+        assert from_history["target_asset_type"] == from_post["target_asset_type"]
+        assert from_history["request_id"] == from_post["request_id"]

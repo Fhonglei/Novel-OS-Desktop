@@ -51,7 +51,13 @@ class RevisionPatchService:
         """保存一个 pending 补丁；创建前验证正文版本和重叠区间。"""
         current = self._chapter_text(chapter_id)
         if self.draft_hash(current) != base_draft_hash:
-            raise RevisionPatchConflictError("草稿哈希已变化，无法创建基于旧版本的补丁。")
+            # 同 CommitService：浏览器模式的多标签页是最常见成因，要点名，
+            # 否则用户只看到「哈希已变化」这种实现术语（规格 23.1）。
+            raise RevisionPatchConflictError(
+                "草稿哈希已变化，无法创建基于旧版本的补丁。"
+                "常见原因是本章在另一个标签页或窗口里被改过。"
+                "请刷新本章正文后重新生成补丁。"
+            )
         patch = RevisionPatch(
             patch_id=new_id(), target_finding_id=target_finding_id,
             original_text=original_text, replacement_text=replacement_text,
@@ -148,7 +154,11 @@ class RevisionPatchService:
 
     def _validate_against_text(self, patch: RevisionPatch, current: str) -> None:
         if self.draft_hash(current) != patch.base_draft_hash:
-            raise RevisionPatchConflictError("草稿哈希冲突，补丁已过期，请重新生成。")
+            raise RevisionPatchConflictError(
+                "草稿哈希冲突，补丁已过期，请重新生成。"
+                "本章正文在补丁生成之后被改过——可能来自另一个标签页、"
+                "也可能是先应用了另一个补丁。"
+            )
         if patch.end_offset > len(current):
             raise RevisionPatchConflictError("补丁 offset 越界，无法应用。")
         if patch.original_text != current[patch.start_offset:patch.end_offset]:

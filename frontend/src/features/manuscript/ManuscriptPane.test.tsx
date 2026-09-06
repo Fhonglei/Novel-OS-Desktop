@@ -836,6 +836,23 @@ describe('切章记住光标与滚动位置', () => {
 
 });
 
+describe('章节目标清单', () => {
+  it('纸上只挂一份，不会叠两行「章节目标」', async () => {
+    /*
+     * 缺陷原状：标题下挂一次，编辑态正文上再挂一次。折叠标题出现两次，
+     * 点哪一个都不清楚；live 截图 y277 / y316 各有一条。
+     *
+     * 守「按钮个数」而不是文案：折叠按钮的可访问名就是「章节目标」，
+     * getAllByRole 正好对应屏幕上那几行。
+     */
+    render(<Bench />);
+    await ready();
+    expect(screen.getAllByRole('button', { name: /章节目标/ })).toHaveLength(1);
+    // 两处挂载会打两次同一接口。次数也钉住，避免以后又在别处加一份。
+    expect(fetchChapterGoal).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('行号', () => {
   it('默认显示行号，可关掉', async () => {
     const { container } = render(<Bench />);

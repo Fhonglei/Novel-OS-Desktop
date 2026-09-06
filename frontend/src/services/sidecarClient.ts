@@ -143,6 +143,21 @@ function formatApiError(body: ApiErrorBody | null): string | null {
 }
 
 /**
+ * 从失败响应里取出中文原因。
+ *
+ * `callSidecar` / `callSidecarStream` / `downloadFile` 三条出口共用：
+ * 流式那条曾经只拼 `HTTP ${status}`，会话不存在、选区不合法这类 4xx
+ * 在对话坞里就只剩状态码，规格 23.1 要求的「发生了什么、可以怎么做」全丢了。
+ */
+async function errorDetailFrom(response: Response, fallback: string): Promise<string> {
+  try {
+    return formatApiError((await response.json()) as ApiErrorBody) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
  * 调用 sidecar 接口。自动附带启动令牌。
  *
  * 所有后端调用都必须走这个函数，不要在别处手写 fetch，
@@ -176,14 +191,7 @@ export async function callSidecar<T>(
   const response = await fetchOrExplain(url, { ...init, headers });
 
   if (!response.ok) {
-    // 后端的错误体是中文的，直接透出给用户（规格 23.1）。
-    let detail = `HTTP ${response.status}`;
-    try {
-      const body = (await response.json()) as ApiErrorBody;
-      detail = formatApiError(body) ?? detail;
-    } catch {
-      // 响应体不是 JSON 时保留状态码信息，不要吞掉错误。
-    }
+    const detail = await errorDetailFrom(response, `HTTP ${response.status}`);
     throw new Error(`调用后端接口 ${path} 失败：${detail}`);
   }
 
@@ -217,7 +225,13 @@ export async function callSidecarStream(
   if (signal) init.signal = signal;
   const response = await fetchOrExplain(`http://${conn.host}:${conn.port}${normalized}`, init);
   if (!response.ok) {
-    throw new Error(`流式请求 ${path} 失败：HTTP ${response.status}`);
+    /*
+     * 4xx/5xx 在流开始之前就定了状态码（会话 404、选区 422、鉴权 401）。
+     * 这些响应体是 JSON，不是 SSE。只报状态码的话，对话坞里只剩
+     * 「流式请求 … 失败：HTTP 404」，中文原因全丢。
+     */
+    const detail = await errorDetailFrom(response, `HTTP ${response.status}`);
+    throw new Error(`流式请求 ${path} 失败：${detail}`);
   }
   if (!response.body) {
     throw new Error(`流式请求 ${path} 未返回响应流。`);
@@ -253,12 +267,7 @@ export async function downloadFile(path: string, fallbackName: string): Promise<
   const response = await fetchOrExplain(buildUrl(conn, path), { headers });
 
   if (!response.ok) {
-    let detail = `HTTP ${response.status}`;
-    try {
-      detail = formatApiError((await response.json()) as ApiErrorBody) ?? detail;
-    } catch {
-      // 错误体不是 JSON 时保留状态码，不要吞掉。
-    }
+    const detail = await errorDetailFrom(response, `HTTP ${response.status}`);
     throw new Error(`下载失败：${detail}`);
   }
 

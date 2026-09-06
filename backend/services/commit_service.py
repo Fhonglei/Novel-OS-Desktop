@@ -487,6 +487,82 @@ class CommitService:
         self._chapter(chapter_id)
         return self._memory_patches(chapter_id)
 
+    def list_unapplied_memory_updates(self, project_id: str) -> list[Any]:
+        """全项目未应用的 MemoryPatch 字段更新，按实体聚合。
+
+        ## 为什么需要一个跨章视图
+
+        补丁的确认入口只有一个：**提交某一章时**的确认面板，而它只列该章的提案
+        （`prepare_commit` 按 chapter_id 取数）。提交第 5 章时没勾的更新，此后
+        再没有任何界面会提到它。补丁在库里静静累积，而角色的修为、存活状态就停在
+        旧值，正文继续往前写——写到第几十章才会表现为「这个角色的状态怎么没变过」。
+
+        ## 为什么不做「跨章批量应用」
+
+        Canon 写入绑在章提交的原子事务上（`StateManager.commit_chapter`），
+        提交前还要过人审闸门与冲突检查。一个跨章批量写入接口等于绕开那道闸门，
+        与最高原则 12、13 直接冲突。
+
+        所以这里只**呈现**：告诉用户有哪些笔、涉及谁、在哪一章，让他能逐章去处理。
+        决定权与写入路径都不变。
+
+        按实体聚合而不是按章：用户关心的是「林烬的修为到底是哪个值」，
+        而那笔更新可能散在第 12、40、97 章。按章列会让同一个实体的三笔更新
+        出现在三个相隔很远的位置。
+        """
+        from schemas.commit import UnappliedEntityUpdates, UnappliedMemoryUpdate
+
+        # 先确认项目存在：项目 id 写错时空列表会被读成「没有待处理的更新」，
+        # 那正是这个接口要消灭的误判，不能自己制造一个。
+        if self._db.query_scalar(
+            "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
+        ) is None:
+            raise CommitNotFoundError(f"项目 {project_id} 不存在。")
+
+        rows = self._db.query_all(
+            """
+            SELECT p.patch_id, p.chapter_id, p.updates, p.created_at,
+                   c.chapter_number
+              FROM memory_patches p
+              JOIN chapters c ON c.chapter_id = p.chapter_id
+             WHERE c.project_id = ? AND p.applied = 0
+             ORDER BY c.chapter_number, p.created_at, p.patch_id
+            """,
+            (project_id,),
+        )
+
+        by_entity: dict[str, list[UnappliedMemoryUpdate]] = {}
+        for row in rows:
+            for item in json.loads(row["updates"] or "[]"):
+                update = MemoryPatchUpdate.model_validate(item)
+                by_entity.setdefault(update.entity_id, []).append(
+                    UnappliedMemoryUpdate(
+                        patch_id=row["patch_id"],
+                        chapter_id=row["chapter_id"],
+                        chapter_number=int(row["chapter_number"]),
+                        field=update.field,
+                        old_value=update.old_value,
+                        new_value=update.new_value,
+                        source=update.source,
+                        created_at=row["created_at"],
+                    )
+                )
+
+        result: list[UnappliedEntityUpdates] = []
+        for entity_id, updates in by_entity.items():
+            result.append(
+                UnappliedEntityUpdates(
+                    entity_id=entity_id,
+                    entity_label=self._entity_name(entity_id),
+                    updates=updates,
+                    # 最早那一笔的章号：用来排序，越早没处理的越该先看
+                    # ——它被后续章节引用的次数最多。
+                    earliest_chapter=min(item.chapter_number for item in updates),
+                )
+            )
+        result.sort(key=lambda item: (item.earliest_chapter, item.entity_label))
+        return result
+
     # ------------------------------------------------------------------
     # 逐项裁决
     # ------------------------------------------------------------------
@@ -566,8 +642,16 @@ class CommitService:
         if not text:
             raise CommitBlockedError("本章没有正文，无法提交。")
         if self.draft_hash(text) != base_draft_hash:
+            # 点名「另一个标签页」：浏览器模式下地址可收藏，用户会真的开多个
+            # 标签页，而每页各自缓存了自己那一刻的 draft_hash。此时最常见的
+            # 成因就是在另一页改过或提交过——原文案只说「刷新后重试」，用户
+            # 照做后又撞一次（因为那一页还开着），会以为是 bug。
+            # 规格 23.1：错误信息要说明「发生了什么、可以怎么做」。
             raise CommitConflictError(
-                "草稿已变化，提交请求基于旧版本。请刷新确认界面后重新提交。"
+                "草稿已变化，提交请求基于旧版本。"
+                "常见原因是本章在另一个标签页或窗口里被改过、提交过，"
+                "也可能是修订补丁刚刚应用。"
+                "请关掉其他正在编辑本章的标签页，刷新确认界面后重新提交。"
             )
 
         job = self._latest_job(chapter_id, chapter["project_id"])

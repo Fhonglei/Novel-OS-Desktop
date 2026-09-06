@@ -54,6 +54,7 @@ from workflows.ports import (
     ContextPacketBridgePort,
     ContextPacketUnavailableError,
     DraftRevisorPort,
+    DraftWriterPort,
     ForeshadowTrackerPort,
     GateRejectedError,
     OutlineDirectorPort,
@@ -93,6 +94,30 @@ def _mark_done(state: ChapterWorkflowState, node_name: str) -> list[str]:
     if node_name in state.completed_nodes:
         return list(state.completed_nodes)
     return [*state.completed_nodes, node_name]
+
+
+def intent_params(state: ChapterWorkflowState) -> dict[str, Any]:
+    """取本次操作的参数，屏蔽 `intent_request` 的两种形状。
+
+    ## 为什么需要这个函数
+
+    生产路径的 `intent_request` 是 `ChapterOperationIntent` 的序列化结果，
+    形如 `{"operation": ..., "payload": {...}}`——参数全在 `payload` 里。
+    而 W23 时期的节点（以及大量测试替身）直接读顶层同名键。
+
+    两种读法并存的后果不是「有的地方读不到」这么轻：读不到时取的是
+    默认值，于是候选数恒为 1、修订轮数恒为 3、token 预算恒为无限，
+    **看起来一切正常**。近纲那一处更严重，它读不到 objective 就构造出
+    空串，被 Pydantic 的 `min_length=1` 拒掉，整个生成在第 3 个节点崩掉。
+
+    所以统一在这里合并：`payload` 优先，顶层作为回退。两种形状都能读，
+    不必把所有测试替身改成嵌套形状。
+    """
+    merged = {k: v for k, v in state.intent_request.items() if k != "payload"}
+    payload = state.intent_request.get("payload")
+    if isinstance(payload, dict):
+        merged.update(payload)
+    return merged
 
 # ============================================================================
 # 节点 1：confirm_intent（网关）
@@ -222,14 +247,29 @@ def make_update_outline(
                 packet_id=state.context_packet_id,
                 project_id=state.project_id,
             )
+            params = intent_params(state)
+            objective = str(
+                params.get("objective") or params.get("request") or ""
+            ).strip()
+            if not objective:
+                # `OutlineDirectorTask.objective` 是 min_length=1，空串会被
+                # Pydantic 拒掉，而那个报错是英文的、指向 schema 名，用户
+                # 看到的是「工作流异常」而不是「谁没给目标」。这里先抛一个
+                # 说得清的：objective 由服务层计算（规格 7.5），缺了就是
+                # 上游少填，不是模型的问题。
+                raise GateRejectedError(
+                    node_name,
+                    "本次生成没有可用的章节目标，无法更新近纲。"
+                    "请为本章填写章节目标，或在生成时给出具体要求。",
+                )
             task = OutlineDirectorTask(
                 project_id=state.project_id,
                 patch_id=state.job_id,
-                objective=str(state.intent_request.get("objective") or state.intent_request.get("request") or ""),
-                required_level=state.intent_request.get("required_level", "near_term"),
-                covers_from=state.intent_request.get("covers_from"),
-                covers_to=state.intent_request.get("covers_to"),
-                volume_number=state.intent_request.get("volume_number"),
+                objective=objective,
+                required_level=params.get("required_level", "near_term"),
+                covers_from=params.get("covers_from"),
+                covers_to=params.get("covers_to"),
+                volume_number=params.get("volume_number"),
             )
             director_input = OutlineDirectorInput(
                 task=task,
@@ -900,13 +940,24 @@ def make_write_prose(
             "foreshadow_plan": state.foreshadow_plan or {},
             "character_constraints": state.character_constraints or [],
             "worldbuilding_constraints": state.worldbuilding_constraints or [],
+            # 目标字数必须告诉写手：章节详情接口会按它判「严重超短 = 写手
+            # 没写完」（规格 29.3），而写手此前根本收不到这个数。
+            # 节点不查库，所以由服务层算进 payload（见
+            # `chapter_operations_service._generation_constraints`）。
+            "chapter_target_words": intent_params(state).get("chapter_target_words"),
+            "chapter_word_tolerance": intent_params(state).get("chapter_word_tolerance"),
+            # 文笔控制的两个输入（由入口查库后放进 state，节点不查库）。
+            # 缺了它们，写手只剩结构约束，产出会是「结构合规但读不下去」——
+            # 而那种稿子缺陷类审校查不出问题，只能靠 flat 维度拦。
+            "style_profile": state.style_profile,
+            "craft_reference": state.craft_reference,
         }
 
         written = prose_writer_port.write(
             context=context, job_id=state.job_id, node_name=node_name
         )
         drafts = written if isinstance(written, list) else [written]
-        requested_count = int(state.intent_request.get("candidate_count", 1) or 1)
+        requested_count = int(intent_params(state).get("candidate_count", 1) or 1)
         requested_count = min(max(requested_count, 1), 3)
         drafts = drafts[:requested_count]
         if not drafts or any(not isinstance(item, str) or not item.strip() for item in drafts):
@@ -1286,6 +1337,24 @@ def apply_revision(state: ChapterWorkflowState) -> dict[str, Any]:
 # 节点 16：quality_gate_revision（质量网关 + B2/B4 终止判定）
 # ============================================================================
 
+#: 达标退出允许的**缺陷类** major 上限。原有值，不改。
+MAX_DEFECT_MAJOR_FOR_QUALITY_MET = 3
+
+#: 达标退出允许的**平庸类** major 上限。
+#:
+#: 为什么比缺陷类严：flat/major 的语义是「明显低于本作品既有水平」
+#: （增补文档 4.3 的语义表），不是「小瑕疵」。允许三条等于允许交出一章
+#: 明显退步的稿子，而平庸是弃书主因（增补文档 1.3）。
+#:
+#: 为什么不设成 0：flat 判定来自 LLM 审校，本身有波动，卡到 0 会让修订循环
+#: 每次都跑满 3 轮再以 MAX_ROUNDS 退出——那样 QUALITY_MET 就永远达不到，
+#: 「达标」这个信号会失去意义。留 1 条是「允许一处有提升空间」，
+#: 不是「允许整章平庸」。
+#:
+#: 注意 flat/blocker 不在这里：它由 `blocker_count == 0` 覆盖，
+#: 语义是「该段无法完成叙事功能」，一条都不允许。
+MAX_FLAT_MAJOR_FOR_QUALITY_MET = 1
+
 
 def quality_gate_revision(state: ChapterWorkflowState) -> dict[str, Any]:
     """质量网关：确定性计算当前轮的自动修订路由依据。"""
@@ -1303,13 +1372,36 @@ def quality_gate_revision(state: ChapterWorkflowState) -> dict[str, Any]:
         if item.get("severity") == "blocker"
         and item.get("finding_kind", "defect") == "defect"
     )
+    # flat 与 defect 必须分开统计（增补文档 4.3 与 §898：每处对 Findings 的统计
+    # 都要显式声明过滤哪一类）。
+    #
+    # 分开的实际后果：原先终止条件是 `major_count <= 3`，而 major_count 混着
+    # 两类。三条 flat/major（语义是「明显低于本作品既有水平」）可以凑满配额
+    # 却依然判 QUALITY_MET —— 一章「逻辑严密、无错、毫无吸引力」的稿子就这样
+    # 通过了。增补文档 1.3 把平庸列为弃书主因，网关却没为它设过阈值。
+    defect_major_count = sum(
+        1 for item in findings
+        if item.get("severity") == "major"
+        and item.get("finding_kind", "defect") == "defect"
+    )
+    flat_blocker_count = sum(
+        1 for item in findings
+        if item.get("severity") == "blocker"
+        and item.get("finding_kind") == "flat"
+    )
+    flat_major_count = sum(
+        1 for item in findings
+        if item.get("severity") == "major"
+        and item.get("finding_kind") == "flat"
+    )
     ai_style_blockers = sum(
         1 for item in findings
         if item.get("source_agent") == "ai_style_detector"
         and item.get("severity") in {"blocker", "major"}
     )
-    max_rounds = int(state.intent_request.get("revision_max_rounds", 3) or 0)
-    token_budget = state.intent_request.get("chapter_token_budget")
+    params = intent_params(state)
+    max_rounds = int(params.get("revision_max_rounds", 3) or 0)
+    token_budget = params.get("chapter_token_budget")
     used_tokens = int((state.usage or {}).get("tokens_in", 0) + (state.usage or {}).get("tokens_out", 0))
     history = state.defect_blocker_history or [defect_blocker_count]
 
@@ -1317,7 +1409,15 @@ def quality_gate_revision(state: ChapterWorkflowState) -> dict[str, Any]:
     quality_met = False
     if state.human_review_decision == "abort":
         reason = TerminationReason.USER_ABORTED
-    elif blocker_count == 0 and major_count <= 3 and ai_style_blockers == 0:
+    elif (
+        blocker_count == 0
+        # 缺陷类 major 沿用原有配额 3。
+        and defect_major_count <= MAX_DEFECT_MAJOR_FOR_QUALITY_MET
+        # 平庸类单独设阈值，比缺陷类严：flat/major 的语义是「明显低于本作品
+        # 既有水平」，允许三条就等于允许交出一章明显退步的稿子。
+        and flat_major_count <= MAX_FLAT_MAJOR_FOR_QUALITY_MET
+        and ai_style_blockers == 0
+    ):
         reason = TerminationReason.QUALITY_MET
         quality_met = True
     elif token_budget is not None and used_tokens >= int(token_budget):
@@ -1335,6 +1435,11 @@ def quality_gate_revision(state: ChapterWorkflowState) -> dict[str, Any]:
         "blocker_count": blocker_count,
         "defect_blocker_count": defect_blocker_count,
         "major_count": major_count,
+        # 拆开报出来，UI 才能告诉用户「这章没过是因为平庸，不是因为出错」——
+        # 两者的下一步动作完全不同：缺陷改细节，平庸要重写段落。
+        "defect_major_count": defect_major_count,
+        "flat_blocker_count": flat_blocker_count,
+        "flat_major_count": flat_major_count,
         "minor_count": sum(1 for item in findings if item.get("severity") == "minor"),
         "ai_style_issues": ai_style_blockers,
         "defect_blocker_history": history,
@@ -1342,7 +1447,32 @@ def quality_gate_revision(state: ChapterWorkflowState) -> dict[str, Any]:
         "chapter_token_budget": token_budget,
     }
     if reason is None:
-        details["continue_reason"] = "仍存在可自动修订的问题。"
+        # 说清是哪一类在拦，否则用户看到「仍存在可自动修订的问题」而
+        # Findings 里全是 flat，会以为网关坏了。两类的下一步动作也不同：
+        # 缺陷改细节，平庸要重写段落（规格 23.1：错误信息要说明「可以怎么做」）。
+        if flat_blocker_count or flat_major_count > MAX_FLAT_MAJOR_FOR_QUALITY_MET:
+            continue_reason = (
+                f"存在平庸问题（{flat_blocker_count} 处无法完成叙事功能、"
+                f"{flat_major_count} 处明显低于既有水平），继续修订。"
+            )
+        else:
+            continue_reason = "仍存在可自动修订的问题。"
+        details["continue_reason"] = continue_reason
+        # 必须落日志：本分支不返回 details（未达标时不产出 QualityAssessment，
+        # 否则 UI 会把「还在改」显示成「已终止」），所以 details 到此就被丢掉。
+        # 不记的话这段判断等于没写——查「为什么这章跑满了三轮」时无迹可循。
+        logger.info(
+            "[%s] job=%s 第 %d 轮未达标：%s（blocker=%d defect_major=%d "
+            "flat_blocker=%d flat_major=%d）",
+            node_name,
+            state.job_id,
+            state.revision_round,
+            continue_reason,
+            blocker_count,
+            defect_major_count,
+            flat_blocker_count,
+            flat_major_count,
+        )
         return {
             "current_node": node_name,
             "termination_reason": None,
@@ -1486,8 +1616,64 @@ def make_prepare_canon_proposals_adapter(
     return prepare_canon_proposals_node
 
 
+def make_prepare_canon_proposals(draft_writer: DraftWriterPort | None = None):
+    """构造 prepare_canon_proposals 节点：冻结可提交草稿，并把它落到草稿列。
+
+    ## 为什么这一步要写库
+
+    实测一整条整章生成链跑到 completed 之后，章节仍然是「planned，草稿 0 字」：
+    那份正文全程只待在 LangGraph 检查点的 `prose_draft` 里，没有任何节点把它
+    写到 `chapters.draft_content`。后果是三重的——手稿区读 `draft_content ??
+    content` 所以纸面全白；`CommitService` 读 `draft_content or content` 所以
+    提交被「本章还没有草稿正文」挡住；而检查点里的候选只在任务未完成时可达
+    （`list_unfinished` 只列 running/paused/awaiting_user），任务一旦 completed，
+    那份稿子在 UI 上再也找不回来。
+
+    也就是说生成越顺利，结果越不可达：失败还能重试，成功则是一条死路。
+    这类缺陷不会报错，所以既有测试全绿——它们断言的是节点返回的 state 更新，
+    而 state 更新一直是对的。详见 `DraftWriterPort` 文档。
+
+    ## 为什么写在这个节点而不是别处
+
+    这里是「人审已批准」唯一成立的位置：往前一步（human_review_gate）用户还没
+    表态，往后一步就是 END。写在这里的另一个好处是幂等——`already_done` 已经
+    挡住重复执行，续跑不会重复写。
+
+    ## 为什么保留不落库的那条形状
+
+    `draft_writer` 为 None 时只跳过写库，state 更新一字不变。W24 时期的调用形状
+    与既有测试直接调下面的 `prepare_canon_proposals`，它们断言的是 state 更新，
+    与落库无关；把落库做成必需依赖会让那批断言全都要改成带替身，而它们钉住的
+    边界（「传了 StateManager 也写不进 Canon」）本身仍然有效。
+    """
+
+    def prepare_canon_proposals_node(state: ChapterWorkflowState) -> dict[str, Any]:
+        if already_done(state, "prepare_canon_proposals"):
+            return {}
+        # 先跑门禁再写库：未获批准或稿子为空时不能留下任何痕迹。
+        result = prepare_canon_proposals(state)
+
+        if draft_writer is not None and state.chapter_id:
+            # 写库失败必须让节点失败：静默跳过等于回到「生成完成但正文不见了」，
+            # 而那正是这个端口存在的理由。用户看到红色失败还能重跑，看到绿色
+            # 完成却空白只会以为整个功能坏了。
+            draft_writer.save_approved_draft(
+                chapter_id=state.chapter_id,
+                draft_content=state.prose_draft,
+            )
+            logger.info(
+                "[prepare_canon_proposals] job=%s 草稿已落库 chapter=%s（%d 字），"
+                "等待用户显式提交",
+                state.job_id, state.chapter_id, len(state.prose_draft),
+            )
+
+        return result
+
+    return prepare_canon_proposals_node
+
+
 def prepare_canon_proposals(state: ChapterWorkflowState) -> dict[str, Any]:
-    """在人审批准后冻结可提交草稿，不写正文或任何 Canon 数据。"""
+    """人审批准后的门禁与 state 更新。**不写库**，落库见上面的工厂。"""
     node_name = "prepare_canon_proposals"
     if already_done(state, node_name):
         return {}

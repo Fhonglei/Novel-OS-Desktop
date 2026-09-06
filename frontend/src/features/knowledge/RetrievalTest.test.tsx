@@ -18,7 +18,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RetrievalTest } from '@/features/knowledge/RetrievalTest';
 import { searchKnowledge } from '@/services/knowledgeClient';
-import type { KnowledgeSearchResult } from '@/types/knowledge';
+import type { KnowledgeLibrary, KnowledgeSearchResult } from '@/types/knowledge';
 
 vi.mock('@/services/knowledgeClient', () => ({ searchKnowledge: vi.fn() }));
 
@@ -33,7 +33,34 @@ function resultStub(overrides: Partial<KnowledgeSearchResult> = {}): KnowledgeSe
     available: true,
     unavailable_reason: null,
     hits: [],
+    // 默认给五个内置库：后端在没有显式范围时用各库的检索开关，
+    // 而五个内置库默认都是开着的。
+    searched_library_ids: ['novel', 'character', 'worldbuilding', 'chapter', 'external'],
+    excluded_library_names: [],
     message: '',
+    ...overrides,
+  };
+}
+
+/** 一个命名知识库（迁移 021）。默认开着检索、里面有资料。 */
+function libraryStub(overrides: Partial<KnowledgeLibrary> = {}): KnowledgeLibrary {
+  return {
+    library_id: 'novel',
+    project_id: 'p1',
+    name: '小说资料',
+    description: '',
+    retrieval_enabled: true,
+    document_count: 2,
+    chunk_count: 12,
+    indexed_chunk_count: 12,
+    sort_order: 0,
+    is_builtin: true,
+    embedding_model_config_id: null,
+    embedding_wire_model_id: null,
+    embedding_display_name: null,
+    embedding_stale: false,
+    created_at: '2026-08-21T10:00:00',
+    updated_at: '2026-08-21T10:00:00',
     ...overrides,
   };
 }
@@ -41,12 +68,14 @@ function resultStub(overrides: Partial<KnowledgeSearchResult> = {}): KnowledgeSe
 function renderTest(options: {
   semanticEnabled?: boolean;
   degradedReason?: string | null;
+  libraries?: KnowledgeLibrary[];
   onOpenModelSettings?: () => void;
 } = {}) {
   return render(<RetrievalTest
     projectId="p1"
     semanticEnabled={options.semanticEnabled ?? true}
     degradedReason={options.degradedReason ?? null}
+    libraries={options.libraries}
     onOpenModelSettings={options.onOpenModelSettings}
   />);
 }
@@ -118,6 +147,45 @@ describe('三种结果各自可辨', () => {
     expect(screen.getByText(/云长老是苏尘的授业恩师/)).toBeTruthy();
     // 原始距离挂在 title 上供排查——相关度是加工后的数。
     expect(screen.getByTitle('原始距离 0.0842')).toBeTruthy();
+  });
+
+  /*
+   * 后端真会发的五种 source_type 都要有中文名。
+   *
+   * 原先那张表的键是 `chapter_summary` / `volume_summary` / `chapter_content`
+   * —— 后端一个都不发；而后端真发的四种一个条目都没有。表现是类型标签显示成
+   * 英文标识符，又正好被「未知值原样显示」那条兜底盖住，看起来像是故意的。
+   *
+   * 所以这里按值逐一钉住。这五个值来自 `vector_outbox` 的 CHECK 加知识库
+   * 自己的 `knowledge_chunk`，后端加第六种时这条会漏掉它 —— 那种漏检只能
+   * 靠改 CHECK 时同步改这里，无法在前端测出来，故在注释里点明。
+   */
+  it.each([
+    ['knowledge_chunk', '知识库切块'],
+    ['chapter', '章节正文'],
+    ['summary', '章节摘要'],
+    ['bible_asset', '设定'],
+    ['lorebook', 'Lorebook'],
+  ])('%s 显示成中文「%s」，不是英文标识符', async (sourceType, label) => {
+    mockedSearch.mockResolvedValue(resultStub({
+      hits: [{
+        source_type: sourceType,
+        source_id: 's-1',
+        snippet: '片段。',
+        distance: 0.1,
+        relevance: 0.9,
+      }],
+      message: '命中 1 条。',
+    }));
+    const user = userEvent.setup();
+    renderTest();
+
+    await user.type(screen.getByLabelText('检索查询词'), '查询');
+    await user.click(screen.getByRole('button', { name: '开始检索' }));
+
+    await waitFor(() => expect(screen.getByText(label)).toBeTruthy());
+    // 兜底那条路径不该被走到：原样显示英文说明这个键没配上。
+    expect(screen.queryByText(sourceType)).toBeNull();
   });
 
   it('跑通但零命中，与「没开」的措辞不同', async () => {
@@ -208,7 +276,9 @@ describe('输入闸门', () => {
 
     await user.type(screen.getByLabelText('检索查询词'), '  师父  ');
     await user.click(screen.getByRole('button', { name: '开始检索' }));
-    await waitFor(() => expect(mockedSearch).toHaveBeenCalledWith('p1', '师父'));
+    // 第四个参数是分域范围。这里没传 libraries，所以没有范围可选，应当是
+    // undefined —— 而不是空数组：空数组在后端的含义是「一个库都不检索」。
+    await waitFor(() => expect(mockedSearch).toHaveBeenCalledWith('p1', '师父', 5, undefined));
   });
 
   it('回车也能触发检索', async () => {
@@ -218,5 +288,101 @@ describe('输入闸门', () => {
 
     await user.type(screen.getByLabelText('检索查询词'), '师父{Enter}');
     await waitFor(() => expect(mockedSearch).toHaveBeenCalled());
+  });
+});
+
+/**
+ * 分域检索（迁移 021）。
+ *
+ * 这一组守的是：**范围必须看得见**。检索测试的用途是回答「这个库的资料能不能
+ * 被检索到」，而「这次到底搜了哪些库」是那个答案的前提。看不见范围时，
+ * 零命中会被解读成「资料没进索引」——一个完全错误的排查方向。
+ */
+describe('检索范围', () => {
+  const twoLibraries = [
+    libraryStub({ library_id: 'novel', name: '小说资料' }),
+    libraryStub({ library_id: 'character', name: '人物资料' }),
+  ];
+
+  it('只有一个库时不出现范围下拉', () => {
+    renderTest({ libraries: [libraryStub()] });
+
+    // 只有一个选项的下拉是噪音：点开只能选到已经选中的那一项。
+    expect(screen.queryByLabelText('检索范围')).toBeNull();
+  });
+
+  it('默认是「按各库的检索开关」，不传范围参数', async () => {
+    mockedSearch.mockResolvedValue(resultStub({ message: '命中 0 条。' }));
+    const user = userEvent.setup();
+    renderTest({ libraries: twoLibraries });
+
+    expect((screen.getByLabelText('检索范围') as HTMLSelectElement).value).toBe('');
+    await user.type(screen.getByLabelText('检索查询词'), '师父{Enter}');
+
+    // undefined 而不是空数组：空数组在后端的含义是「一个库都不搜」，
+    // 会直接返回「没有任何知识库参与检索」。
+    await waitFor(() => expect(mockedSearch).toHaveBeenCalledWith('p1', '师父', 5, undefined));
+  });
+
+  it('选定一个库后只把那一个 id 发出去', async () => {
+    mockedSearch.mockResolvedValue(resultStub({ message: '命中 0 条。' }));
+    const user = userEvent.setup();
+    renderTest({ libraries: twoLibraries });
+
+    await user.selectOptions(screen.getByLabelText('检索范围'), 'character');
+    await user.type(screen.getByLabelText('检索查询词'), '师父{Enter}');
+
+    await waitFor(() => expect(mockedSearch)
+      .toHaveBeenCalledWith('p1', '师父', 5, ['character']));
+  });
+
+  it('指定一个关着开关的库时说明这次照样会搜它', async () => {
+    const user = userEvent.setup();
+    renderTest({
+      libraries: [
+        libraryStub({ library_id: 'novel', name: '小说资料' }),
+        libraryStub({ library_id: 'character', name: '人物资料', retrieval_enabled: false }),
+      ],
+    });
+
+    await user.selectOptions(screen.getByLabelText('检索范围'), 'character');
+
+    /*
+     * 不说的话用户会以为「开关是关的所以这次也搜不到」，于是把零命中解读成
+     * 「资料没进索引」，跑去重建索引——而问题根本不在那里。
+     */
+    expect(screen.getByText(/开关是关着的/)).toBeTruthy();
+    expect(screen.getByText(/所以这次/).textContent).toContain('会');
+  });
+
+  it('结果里写出这次覆盖了哪几个库，用库名不用 id', async () => {
+    mockedSearch.mockResolvedValue(resultStub({
+      searched_library_ids: ['novel', 'character'],
+      message: '命中 0 条。',
+    }));
+    const user = userEvent.setup();
+    renderTest({ libraries: twoLibraries });
+
+    await user.type(screen.getByLabelText('检索查询词'), '师父{Enter}');
+
+    // 零命中时这一行是最有用的信息。库 id 对用户没有意义，要换成他起的名字。
+    const line = await screen.findByText(/这次检索覆盖了/);
+    expect(line.textContent).toContain('2 个库');
+    expect(line.textContent).toContain('小说资料、人物资料');
+  });
+
+  it('没传 libraries 时覆盖行降级成 id，但冒号不能丢', async () => {
+    mockedSearch.mockResolvedValue(resultStub({
+      searched_library_ids: ['novel'],
+      message: '命中 0 条。',
+    }));
+    const user = userEvent.setup();
+    renderTest();
+
+    await user.type(screen.getByLabelText('检索查询词'), '师父{Enter}');
+
+    // 「1 个库novel」这种拼法看起来像文案写坏了，用户会怀疑整段信息的可信度。
+    const line = await screen.findByText(/这次检索覆盖了/);
+    expect(line.textContent).toContain('1 个库：novel');
   });
 });

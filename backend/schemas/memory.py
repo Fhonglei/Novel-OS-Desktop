@@ -121,6 +121,26 @@ class EmbeddingBindRequest(BaseModel):
     model_config_id: str | None = None
 
 
+class IndexRebuildResult(BaseModel):
+    """项目级向量索引重建结果（`POST /api/memory/projects/{id}/rebuild`）。
+
+    `queued` 与 `indexed` 分开报，因为两者不一定相等：入队会做去重，
+    而消费可能有单条失败。只报一个数字会让「排了 5 条、成了 3 条」
+    显示成「成功 5」。
+    """
+
+    model_config = _DTO
+
+    project_id: str
+    #: 本次排进队列的来源条数（已去重）。
+    queued: int
+    #: 实际写进索引的条数。
+    indexed: int = 0
+    #: 失败条数。失败原因记在 vector_outbox，可重试。
+    failed: int = 0
+    message: str
+
+
 class EmbeddingTestResult(BaseModel):
     """embedding 连通性测试结果。
 

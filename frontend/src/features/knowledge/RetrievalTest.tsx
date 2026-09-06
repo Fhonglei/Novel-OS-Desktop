@@ -24,14 +24,28 @@ import { useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
 import { searchKnowledge } from '@/services/knowledgeClient';
-import type { KnowledgeSearchResult } from '@/types/knowledge';
+import type { KnowledgeLibrary, KnowledgeSearchResult } from '@/types/knowledge';
 
-/** 派生条目类型的中文名。来自后端 `source_type`，未知值原样显示。 */
+/**
+ * 派生条目类型的中文名。未知值原样显示。
+ *
+ * 这些键必须与后端实际发来的 `source_type` 逐字一致，也就是
+ * `vector_outbox` 的 CHECK 那四个（`chapter` / `bible_asset` / `lorebook` /
+ * `summary`）加上知识库自己的 `knowledge_chunk` —— 五个值，没有别的。
+ *
+ * 原先这里写的是 `chapter_summary` / `volume_summary` / `chapter_content`，
+ * 三个键后端一个都不发；反过来后端真会发的四个又都没有条目。表现是检索结果
+ * 里类型标签显示成英文标识符，而「未知值原样显示」这条兜底让它看起来像是
+ * 故意的，所以一直没人发现。
+ */
 const SOURCE_TYPE_LABEL: Record<string, string> = {
   knowledge_chunk: '知识库切块',
-  chapter_summary: '章节摘要',
-  volume_summary: '卷摘要',
-  chapter_content: '章节正文',
+  chapter: '章节正文',
+  // 摘要与正文分开列：命中摘要说明「这一章讲了什么」对得上，命中正文说明
+  // 原话对得上。排查检索质量时这两者要分得开。
+  summary: '章节摘要',
+  bible_asset: '设定',
+  lorebook: 'Lorebook',
 };
 
 interface Props {
@@ -40,24 +54,39 @@ interface Props {
   semanticEnabled: boolean;
   /** 不可用的原因，由 overview 给出。 */
   degradedReason: string | null;
+  /**
+   * 可选的检索范围。
+   *
+   * 传空数组或不传 = 用各库自己的检索开关（后端的默认范围）。
+   */
+  libraries?: KnowledgeLibrary[] | undefined;
   /** 去绑 embedding 模型。不传就不渲染那个按钮。 */
   onOpenModelSettings?: (() => void) | undefined;
 }
 
 export function RetrievalTest({
-  projectId, semanticEnabled, degradedReason, onOpenModelSettings,
+  projectId, semanticEnabled, degradedReason, libraries, onOpenModelSettings,
 }: Props) {
   const [query, setQuery] = useState('');
   const [result, setResult] = useState<KnowledgeSearchResult | null>(null);
   const [running, setRunning] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  /**
+   * 限定在哪一个库里搜。null = 按各库的开关（默认范围）。
+   *
+   * 只让选一个而不是多选：这是个**测试**，用途是「验证这个库的资料能不能
+   * 被检索到」。多选的结果里各库混在一起，恰恰答不出那个问题。
+   */
+  const [scope, setScope] = useState<string | null>(null);
 
   async function run() {
     if (query.trim() === '') return;
     setRunning(true);
     setFailed(null);
     try {
-      setResult(await searchKnowledge(projectId, query.trim()));
+      setResult(await searchKnowledge(
+        projectId, query.trim(), 5, scope === null ? undefined : [scope],
+      ));
     } catch (caught) {
       setResult(null);
       setFailed(caught instanceof Error ? caught.message : '检索测试请求失败。');
@@ -65,6 +94,10 @@ export function RetrievalTest({
       setRunning(false);
     }
   }
+
+  const options = libraries ?? [];
+  /** 选中的那个库现在关着检索开关吗。要提示：显式指定时后端不看开关。 */
+  const scopedLibrary = options.find(item => item.library_id === scope) ?? null;
 
   return <section className="kb-test">
     <h4>检索测试</h4>
@@ -89,6 +122,23 @@ export function RetrievalTest({
           onKeyDown={event => { if (event.key === 'Enter') void run(); }}
         />
       </label>
+      {/* 范围选择只在真有多个库时出现：一个库时那个下拉只有一个选项，是噪音。 */}
+      {options.length > 1 && <label className="field">
+        <span className="sr-only">检索范围</span>
+        <select
+          value={scope ?? ''}
+          aria-label="检索范围"
+          disabled={!semanticEnabled || running}
+          onChange={event => setScope(event.target.value === '' ? null : event.target.value)}
+        >
+          <option value="">按各库的检索开关</option>
+          {options.map(item => (
+            <option key={item.library_id} value={item.library_id}>
+              只搜「{item.name}」
+            </option>
+          ))}
+        </select>
+      </label>}
       <button
         type="button"
         className="btn primary small"
@@ -97,6 +147,16 @@ export function RetrievalTest({
         onClick={() => void run()}
       >{running ? '检索中…' : '开始检索'}</button>
     </div>
+
+    {/*
+      显式指定一个关着开关的库时要说明它照样会搜。
+      不说的话用户会以为「开关是关的所以这次也搜不到」，于是把这次结果
+      解读成「资料没进索引」——而实际上这次真的搜了那个库。
+    */}
+    {scopedLibrary !== null && !scopedLibrary.retrieval_enabled && <p className="hint">
+      「{scopedLibrary.name}」的检索开关是关着的，但你在这里指定了它，
+      所以这次<b>会</b>搜它。开关管的是不指定范围时的默认行为。
+    </p>}
 
     {/*
       未绑定时说明为什么不能测、去哪配，并明确「不影响什么」——
@@ -152,6 +212,24 @@ export function RetrievalTest({
         这一句是最高原则 17 在这一屏的落点：检索命中不等于这些内容成了设定。
         检索测试恰恰是用户最容易产生这个误解的地方——他刚看到 AI「找到」了内容。
       */}
+      {/*
+        这次覆盖了哪几个库要写出来。零命中时这一行是最有用的信息：
+        用户第一个要排除的猜测是「是不是范围里根本没有我要找的那个库」。
+      */}
+      {/*
+        冒号只看有没有库名要列，不看 options 有没有传：没传 libraries 时
+        名字降级成 library_id，那也是要列出来的内容。按 options 判断会拼出
+        「5 个库novel、character」——少一个冒号，看起来像文案写坏了。
+      */}
+      {result.available && <p className="hint">
+        这次检索覆盖了 {result.searched_library_ids.length} 个库
+        {result.searched_library_ids.length > 0 && '：'}
+        {result.searched_library_ids
+          .map(id => options.find(item => item.library_id === id)?.name ?? id)
+          .join('、')}
+        。
+      </p>}
+
       {result.available && result.hits.length > 0 && <p className="hint">
         这些是<b>知识库资料</b>，被检索到<b>不会</b>成为本作的设定，也不会改动 Canon。
       </p>}

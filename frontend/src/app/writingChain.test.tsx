@@ -627,3 +627,26 @@ describe('写作链路的失败路径', () => {
     expect(proseValue()).toBe('还没存住的一段');
   });
 });
+
+describe('mk 专属类名不能落在作用域外', () => {
+  it('工作区整棵树里，mk 专属类名的祖先都有 .mk', async () => {
+    /*
+     * `mkClassScope.test.ts` 只在合成的小树上测守卫本身。真实组件树才是
+     * 事故发生的地方：Composer 的 `.btn primary`、首页的「继续创作」都曾
+     * 写了稿的类名却不在 MkScope 里，主按钮与次按钮同色同高。
+     *
+     * 服务层是 mock 的，所以这条**不替代**真浏览器量颜色。它守的是结构：
+     * 只要有一个元素带了只在 mockup.css 的 `.mk {}` 内定义的类名、祖先却
+     * 没有 `.mk`，那条规则就匹配不上。
+     */
+    const { computeMkOnlyClasses, findMkScopeViolations } = await import('@/test/mkClassScope');
+    const user = userEvent.setup();
+    const { container } = render(<App initialPlace="workspace" />);
+    await selectProject(user);
+    await user.dblClick(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await waitFor(() => expect(proseReadOnly()).toBe(false));
+
+    const found = findMkScopeViolations(container, computeMkOnlyClasses());
+    expect(found).toEqual([]);
+  });
+});

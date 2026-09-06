@@ -46,9 +46,122 @@ button:active:not(:disabled) {
   transform: translateY(.5px);
 }
 
+/*
+ * 禁用态：换色，不降透明度。
+ *
+ * 原先是 `opacity: .45`。opacity 作用在整个元素上，前景与背景一起混向父层底色，
+ * 于是两者的差被同比压缩——右坞四个建议钮实测只剩 2.30:1（AA 要 4.5），
+ * 屏幕上是「这儿有个钮但读不出写的什么」。而禁用钮上写的往往正是用户最需要
+ * 读到的东西（「开始写这一章」旁边就是一句为什么现在不能写）。
+ *
+ * 逐档算过，opacity 要到 0.80 才够 4.47:1，那时已经看不出禁用了；而沿
+ * --ink-3 色相再压暗一档就破 AA。所以禁用改为：字色用 --ink-disabled、
+ * 底色掉一档、cursor 变 not-allowed。可读性优先——看不出禁用最多是点一下
+ * 没反应，读不出字则是信息直接丢失。
+ */
 button:disabled {
-  opacity: .45;
+  border-color: var(--border);
+  background: var(--panel-2);
+  color: var(--ink-disabled);
   cursor: not-allowed;
+}
+
+/* ============================================================================
+ * `.btn` 那套的**全局**定义。
+ *
+ * ## 为什么这里要再写一份
+ *
+ * 稿的 `.btn` / `.btn.primary` / `.btn.small` / `.btn.danger`
+ * 全都定义在 `mockup.css` 的 `.mk {}` 内，编译出来是 `.mk .btn`——**祖先里
+ * 必须有 `.mk` 才生效**。而动作区已经全项目统一到这套类名（见本文件头），
+ * 于是凡是没包 `MkScope` 的地方，写了 `class="btn primary small"` 却一条
+ * 规则都吃不到，只剩上面那条裸 `button {}` 兜底。
+ *
+ * 真浏览器实测（安装态 CDP，`.mk` 外的 `.btn` 共 10 处）：
+ *
+ *   发送        btn primary small  26px  底 #202329  字 #9ca3af   ← 该是紫底白字
+ *   继续创作    btn primary small  26px  底 #202329  字 #9ca3af
+ *   打开编辑器  btn primary small  26px  底 #202329  字 #9ca3af
+ *   新建会话    btn small          26px  底 #202329  字 #9ca3af
+ *
+ * 也就是说**主按钮和次按钮长得一模一样**，全页找不到主操作；高度也停在裸
+ * button 的 26px，而 `.btn.small` 是 29px、`.btn` 是 34px。纸面空态那两个
+ * 看着像紫的，是 manuscript.css 的 `.sheet-empty .empty-actions .btn.primary`
+ * 单独补的色，高度照样错。
+ *
+ * ## 为什么不是逐个包 MkScope
+ *
+ * 包一层 `.mk` 会把稿的**整棵子树规则**一起带进来（`.mk button{border:0}`、
+ * `.mk .composer textarea{...}` 这类），对结构不同的元素是新的塌陷风险——
+ * mockup.css 文件头记的「顶栏塌掉」就是这么来的。缺的是「这套按钮在全局可用」，
+ * 那就把它定义成全局，一处修完十处。
+ *
+ * ## 与稿那份的关系
+ *
+ * 取值与 mockup.css 逐条一致（那边用的 --line/--surface/--text/--purple-2
+ * 本身就是本项目令牌的别名，见 mockup-tokens.css）。`.mk` 内两份都命中时
+ * `.mk .btn` (0,2,0) 高一档，稿说话——所以这份不会改动已迁移那几屏的外观。
+ * 想调视觉仍然先改设计稿。
+ *
+ * 禁用态的两条注释见 mockup.css 对应位置：主按钮不走 opacity（白字淡化会与
+ * 底色融合），退成中性灰片。
+ * ========================================================================= */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.btn:hover:not(:disabled) { background: var(--panel-3); }
+
+.btn[disabled] { opacity: .62; cursor: not-allowed; }
+
+.btn.primary {
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  box-shadow: 0 4px 12px var(--accent-soft);
+}
+
+.btn.primary:hover:not(:disabled) { background: var(--accent-fill-hover); }
+
+/* `opacity:1` 要显式写：上面那条 .62 会继承过来，叠上去把这套配色再压暗。 */
+.btn.primary[disabled] {
+  border-color: var(--border);
+  background: var(--panel-3);
+  color: var(--ink-3);
+  box-shadow: none;
+  opacity: 1;
+}
+
+.btn.small {
+  height: 29px;
+  min-height: 29px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.btn.danger {
+  border-color: var(--down-line);
+  background: transparent;
+  color: var(--down);
+  font-weight: 500;
+}
+
+.btn.danger:hover:not(:disabled) {
+  border-color: var(--down);
+  background: var(--down-soft);
 }
 
 /*

@@ -17,7 +17,7 @@
  * 一条元信息：它决定输出质量与花费。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { resolveReadiness } from '@/features/settings/readinessState';
 import { formatCost, formatTokens, useTopBarStats } from '@/hooks/useTopBarStats';
@@ -25,7 +25,7 @@ import { NavRail } from '@/layouts/NavRail';
 import type { NavDestination } from '@/layouts/navDestinations';
 import type { NovelTreeController } from '@/hooks/useNovelTree';
 import type { ReadinessReport } from '@/types/models';
-import type { VolumeWithChapters } from '@/types/novel';
+import type { ProjectSummary, VolumeWithChapters } from '@/types/novel';
 import type { OperationState, Theme } from '@/types/ui';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 
@@ -127,6 +127,106 @@ function projectPlaceholder(tree: NovelTreeController): string {
   return '请选择项目';
 }
 
+/**
+ * 下拉里每个项目显示成什么。
+ *
+ * ## 为什么不能只显示标题
+ *
+ * 实机上有四个项目都叫「选区分支真机验证」（同一批脚本造的），下拉里四行文本
+ * 逐字相同、只有 value 不同——用户没有任何依据判断该选哪一个。原生 `<option>`
+ * 不能排版，所以区分信息只能拼进这一行文本里。
+ *
+ * ## 只给撞名的加，不是所有行都加
+ *
+ * 标题唯一时补上「3 卷 · 12 万字」只是噪音，还会把长标题挤出可视宽度。
+ * 逐级加料，每级都只在上一级还分不开时才出现：
+ *
+ *   标题 → + 卷章与字数 → + 更新时间 → + id 前缀
+ *
+ * 最后一级不是偷懒：卷数、章数、字数、更新时间全都一样的两个项目，在内容上就是
+ * 不可区分的，此时唯一诚实的依据只剩身份本身。id 长度取「够用的最短」而不是写死
+ * ——真实 id 是 32 位 hex，写死 6 位等于取一个数然后祈祷不撞，而一旦撞了这两行
+ * 就退回到完全一样，恰好是这个函数要解决的问题。
+ */
+export function projectOptionLabels(
+  projects: readonly ProjectSummary[],
+): Map<string, string> {
+  const labels = new Map<string, string>();
+
+  const byTitle = new Map<string, ProjectSummary[]>();
+  for (const project of projects) {
+    const group = byTitle.get(project.title);
+    if (group) group.push(project); else byTitle.set(project.title, [project]);
+  }
+
+  for (const [title, group] of byTitle) {
+    if (group.length < 2) {
+      labels.set(group[0]!.project_id, title);
+      continue;
+    }
+
+    // 第一级：卷章与字数。多数「同名」其实内容差得很远，这一级就够分。
+    const scale = (project: ProjectSummary): string => {
+      const parts = [`${project.volume_count} 卷 ${project.chapter_count} 章`];
+      if (project.committed_word_count !== undefined) {
+        parts.push(`${formatWordCount(project.committed_word_count)}字`);
+      }
+      return parts.join(' · ');
+    };
+    const withScale = group.map(project => ({ project, extra: scale(project) }));
+    const scaleCounts = countBy(withScale.map(one => one.extra));
+
+    // 第二级：更新时间。同一批造出来的项目常落在同一分钟，所以带到分钟还可能撞。
+    const withTime = withScale.map(one => ({
+      ...one,
+      extra: scaleCounts.get(one.extra) === 1
+        ? one.extra
+        : `${one.extra} · ${formatShortTime(one.project.updated_at)}`,
+    }));
+    const timeCounts = countBy(withTime.map(one => one.extra));
+
+    // 第三级：id 前缀，只给到这里还撞的那些。
+    const collided = withTime.filter(one => (timeCounts.get(one.extra) ?? 0) > 1);
+    let idLen = 6;
+    while (idLen < 32) {
+      const cut = new Set(collided.map(one => one.project.project_id.slice(0, idLen)));
+      if (cut.size === collided.length) break;
+      idLen += 2;
+    }
+
+    for (const one of withTime) {
+      const extra = timeCounts.get(one.extra) === 1
+        ? one.extra
+        : `${one.extra} · ${one.project.project_id.slice(0, idLen)}`;
+      labels.set(one.project.project_id, `${title}（${extra}）`);
+    }
+  }
+
+  return labels;
+}
+
+function countBy(values: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+  return counts;
+}
+
+/** 「12.3 万」这种。下拉一行放不下完整数字，而这里只需要量级可比。 */
+function formatWordCount(words: number): string {
+  if (words >= 10_000) return `${(words / 10_000).toFixed(1)} 万`;
+  return String(words);
+}
+
+/** 「08-22 11:57」。同名项目常在同一天造出来，所以要带到分钟。 */
+function formatShortTime(iso: string | undefined): string {
+  if (iso === undefined) return '时间未知';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '时间未知';
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+    + `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 /** 当前章节在树里的位置，用于顶栏显示「第 N 卷 · 第 M 章 标题」。 */
 export function locateChapter(
   tree: VolumeWithChapters[],
@@ -182,6 +282,10 @@ export function TopBar({
   // 五态判定与设置面板共用一份，避免两处各写一遍再次分叉。
   const readinessState = resolveReadiness(readiness, readinessLoading, readinessError);
   const currentProject = novelTree.projects.find(item => item.project_id === projectId);
+  // 同名项目要能区分，理由见 projectOptionLabels。
+  const projectLabels = useMemo(
+    () => projectOptionLabels(novelTree.projects), [novelTree.projects],
+  );
 
   // 纸内空态点「新建项目」时，把浮层展开并直接进入输入态——
   // 让用户点一次就能开始打标题，而不是再自己找到浮层里的那个按钮。
@@ -248,6 +352,14 @@ export function TopBar({
       className="proj-btn"
       aria-expanded={pickerOpen}
       aria-label="切换项目与章节"
+      /*
+        title 带上区分信息：钮面只放得下标题，而有四个项目都叫
+        「选区分支真机验证」时，光看钮面无法确认当前在哪一个。
+        悬停能读到卷章、字数与更新时间就够了，不必把它挤进钮面。
+      */
+      title={currentProject
+        ? `当前项目：${projectLabels.get(currentProject.project_id) ?? currentProject.title}`
+        : '切换项目与章节'}
       onClick={() => { setPickerOpen(!pickerOpen); setDetailOpen(false); }}
     >
       {currentProject ? `《${currentProject.title}》` : '未选择项目'}
@@ -379,7 +491,9 @@ export function TopBar({
         >
           <option value="">{projectPlaceholder(novelTree)}</option>
           {novelTree.projects.map(project => (
-            <option key={project.project_id} value={project.project_id}>{project.title}</option>
+            <option key={project.project_id} value={project.project_id}>
+              {projectLabels.get(project.project_id) ?? project.title}
+            </option>
           ))}
         </select>
       </label>

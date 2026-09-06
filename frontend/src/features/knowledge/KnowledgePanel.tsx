@@ -40,26 +40,33 @@
  * 而这一步还没做。给一个看起来能拖、实际把界面弄没了的框，比不给更糟。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { StateBlock } from '@/components/StateBlock';
+import { LibraryNav } from '@/features/knowledge/LibraryNav';
 import { RetrievalTest } from '@/features/knowledge/RetrievalTest';
+import { SourceMenu } from '@/features/knowledge/SourceMenu';
 import {
+  createKnowledgeLibrary,
   deleteKnowledgeDocument,
+  deleteKnowledgeLibrary,
+  fetchEmbeddingOptions,
   fetchKnowledgeChunks,
   fetchKnowledgeOverview,
   importKnowledgeDocument,
+  importKnowledgeFromUrl,
   reindexKnowledgeDocument,
+  setLibraryEmbedding,
+  updateKnowledgeLibrary,
 } from '@/services/knowledgeClient';
 import type {
   KnowledgeChunk,
   KnowledgeDocument,
+  KnowledgeEmbeddingOption,
+  KnowledgeLibrary,
   KnowledgeOverview,
 } from '@/types/knowledge';
-
-/** 当前后端支持的扩展名。与 services/knowledge_chunker.py 的 SUPPORTED_FORMATS 一致。 */
-const ACCEPT = '.txt,.md';
 
 /** 单份上限，与后端 `MAX_FILE_BYTES` 一致。写在界面上省得用户试出来。 */
 const MAX_MB = 20;
@@ -150,7 +157,13 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
   /** 切片预览是否展开。详情栏里按需拉——多数时候用户只看状态。 */
   const [showChunks, setShowChunks] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
-  const fileRef = useRef<HTMLInputElement | null>(null);
+  /**
+   * 能给库绑的 embedding 模型候选（后端迁移 022）。
+   *
+   * 与概览分开拉：它读的是全局的模型配置，与项目无关，而概览会在每次导入、
+   * 改名、删库之后重拉。合在一起会让每一次库操作都顺带重查一遍模型表。
+   */
+  const [embeddingOptions, setEmbeddingOptions] = useState<KnowledgeEmbeddingOption[]>([]);
 
   const load = useCallback(async () => {
     if (!projectId) { setData(null); return; }
@@ -167,6 +180,15 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
 
   useEffect(() => { void load(); }, [load]);
 
+  useEffect(() => {
+    if (!projectId) { setEmbeddingOptions([]); return; }
+    // 拉失败就当没有候选：那会让下拉不出现，而这一页的主功能（导入、
+    // 看状态）不受影响。为一个可选功能把整页变成错误态不值。
+    void fetchEmbeddingOptions(projectId)
+      .then(setEmbeddingOptions)
+      .catch(() => setEmbeddingOptions([]));
+  }, [projectId]);
+
   async function run(key: string, action: () => Promise<string>) {
     setBusy(key);
     setError(null);
@@ -180,17 +202,91 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
     }
   }
 
-  async function handleFile(file: File) {
+  /**
+   * 导入一批文件（单选、多选、整个目录都走这里）。
+   *
+   * ## 为什么逐个发而不是一次性打包
+   *
+   * 每一份的成败要单独回报。打包成一个请求的话，第三份编码猜错会让整批的
+   * 结果变成一句笼统的失败 —— 而前两份其实已经导进去了，用户不知道该不该
+   * 重导。逐个发的代价是 N 个请求，而导入本来就是同步等待的操作。
+   *
+   * ## 为什么失败不中断整批
+   *
+   * 最常见的失败是「这一份已经导过了」（按内容判重）。用户选一个目录再导
+   * 一次、想补进新增的那几份，是完全正常的用法。撞上第一个重复就停的话，
+   * 后面那些新文件永远进不来。
+   */
+  async function handleFiles(files: File[]) {
+    if (files.length === 0) return;
+    setNotes([]);
+    if (files.length === 1) {
+      const only = files[0];
+      if (only === undefined) return;
+      await run('import', async () => {
+        const result = await importKnowledgeDocument(projectId, only, category);
+        // 解析阶段做了什么处理要说出来：猜错编码的结果是一堆乱码被安静地
+        // 建进索引，而用户看到的只是「导入成功」。
+        setNotes(result.notes);
+        return result.message;
+      });
+      return;
+    }
+
+    await run('import', async () => {
+      const collected: string[] = [];
+      let ok = 0;
+      for (const file of files) {
+        try {
+          const result = await importKnowledgeDocument(projectId, file, category);
+          ok += 1;
+          // 每条 note 都带上文件名：一批几十份时「按 GB18030 解码」这句话
+          // 不说是哪一份，用户没法去核对。
+          collected.push(...result.notes.map(note => `${file.name}：${note}`));
+        } catch (caught) {
+          collected.push(
+            `${file.name}：${caught instanceof Error ? caught.message : '导入失败。'}`,
+          );
+        }
+      }
+      setNotes(collected);
+      const failed = files.length - ok;
+      return failed === 0
+        ? `${ok} 份资料全部导入完成。`
+        : `${ok} 份导入成功、${failed} 份没有导入。逐份原因在下面列出来了。`;
+    });
+  }
+
+  /**
+   * 把一段粘进来的文字存成一份资料。
+   *
+   * 用 `File` 走同一个上传端点，而不是新加一个「传文本」的端点：那样判重
+   * （按内容 hash）、落盘、切分、索引全都自动一致。新端点意味着这四件事
+   * 各自再实现一遍，迟早分叉。
+   */
+  async function handleNote(title: string, text: string) {
+    setNotes([]);
+    // 标题留空时用时间：文件名里出现一串随机 id 的话，用户在列表里认不出
+    // 这是哪一条笔记。
+    const name = title !== '' ? title : `笔记 ${new Date().toLocaleString('zh-CN')}`;
+    // 后缀必须是受支持的两种之一（后端按扩展名判格式）。粘进来的文字保留了
+    // 换行，按 .md 存最贴近它的实际形态。
+    const file = new File([text], `${name.replace(/[<>:"/\\|?*]/g, '_')}.md`, {
+      type: 'text/markdown',
+    });
+    await handleFiles([file]);
+  }
+
+  /** 从一个网址取回正文并导入。取页与地址校验都在后端。 */
+  async function handleUrl(url: string) {
     setNotes([]);
     await run('import', async () => {
-      const result = await importKnowledgeDocument(projectId, file, category);
-      // 解析阶段做了什么处理要说出来：猜错编码的结果是一堆乱码被安静地
-      // 建进索引，而用户看到的只是「导入成功」。
+      const result = await importKnowledgeFromUrl(projectId, url, category);
+      // 这里的 notes 比文件导入更要紧：「跟随跳转到 X」意味着导进来的不是
+      // 用户以为的那一页。
       setNotes(result.notes);
       return result.message;
     });
-    // 清掉 input 的值，否则同一个文件第二次选不触发 change。
-    if (fileRef.current) fileRef.current.value = '';
   }
 
   /** 选中一份资料 → 右栏详情。切片按需拉，不在选中时就拉。 */
@@ -256,39 +352,78 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
         formatCounts={formatCounts}
         filterCategory={filterCategory}
         filterFormat={filterFormat}
+        busy={busy}
         onFilterCategory={next => { setFilterCategory(next); setFilterFormat(null); }}
         onFilterFormat={next => setFilterFormat(next)}
         onOpenModelSettings={onOpenModelSettings}
+        onCreateLibrary={name => void run('create-library', async () => {
+          const created = await createKnowledgeLibrary(projectId, name);
+          // 建好之后直接把导入分类切到它：用户新建一个库，下一步基本就是
+          // 往里放东西。不切的话他得再点一次那个下拉。
+          setCategory(created.library_id);
+          setFilterCategory(created.library_id);
+          return `已新建知识库「${created.name}」。现在导入的资料会归到它下面。`;
+        })}
+        onToggleRetrieval={library => void run(
+          `toggle-${library.library_id}`,
+          async () => {
+            const next = await updateKnowledgeLibrary(projectId, library.library_id, {
+              retrieval_enabled: !library.retrieval_enabled,
+            });
+            return next.retrieval_enabled
+              ? `「${next.name}」重新参与检索了。`
+              : `「${next.name}」不再参与检索。它的 ${next.document_count} 份资料与索引都还在，`
+                + '打开就恢复，不用重建。';
+          },
+        )}
+        onRenameLibrary={(library, name) => void run(
+          `rename-${library.library_id}`,
+          async () => {
+            const next = await updateKnowledgeLibrary(projectId, library.library_id, { name });
+            return `已改名为「${next.name}」。它下面的资料没有变动。`;
+          },
+        )}
+        onDeleteLibrary={library => void run(
+          `delete-${library.library_id}`,
+          async () => {
+            const result = await deleteKnowledgeLibrary(projectId, library.library_id);
+            // 被删的库可能正是当前筛选项或导入分类，不复位的话中栏会空着、
+            // 而导入会打到一个已经不存在的 category 上。
+            if (filterCategory === library.library_id) setFilterCategory(null);
+            if (category === library.library_id) setCategory('external');
+            return result.message;
+          },
+        )}
+        embeddingOptions={embeddingOptions}
+        onSetEmbedding={(library, modelConfigId) => void run(
+          `embedding-${library.library_id}`,
+          async () => {
+            const result = await setLibraryEmbedding(
+              projectId, library.library_id, modelConfigId,
+            );
+            // 后端的文案已经写清了「换成了哪个模型、多少块要重建、清了多少
+            // 旧向量」。这里再拼一遍只会与它不一致，而不一致的两句话里
+            // 用户不知道该信哪一句。
+            return result.message;
+          },
+        )}
       />
 
       <div className="ov-main">
-        <div style={{ display: 'flex', gap: 8, marginBottom: 14, alignItems: 'center' }}>
-          {/*
-            导入是个 label 包着隐藏 input——设计稿画的是按钮，而文件选择
-            只能由 input 触发。label 让它看起来与用起来都是按钮。
-          */}
-          {/*
-            忙态不另加类名：设计稿用 `.btn[disabled]` 表达（opacity .45），
-            而 label 不接受 disabled。文字本身已经说明在忙，
-            里面的 input 也真的 disabled 了，所以点它不会二次触发。
-          */}
-          <label className="btn primary">
-            <Icon name="upload" small />
-            {busy === 'import' ? '正在解析并切分…' : '导入资料'}
-            <input
-              ref={fileRef}
-              type="file"
-              accept={ACCEPT}
-              aria-label="选择要导入的文件"
-              disabled={busy === 'import'}
-              style={{ display: 'none' }}
-              onChange={event => {
-                const file = event.target.files?.[0];
-                if (file) void handleFile(file);
-              }}
-            />
-          </label>
+        {/*
+          四种数据源（文件 / 目录 / 笔记 / 链接）。分类下拉留在这一行：
+          它管的是「这一批归到哪个库」，对四种来源都成立，所以不进
+          SourceMenu 里各写一份。
+        */}
+        <SourceMenu
+          busy={busy}
+          disabled={data === null}
+          onFiles={files => void handleFiles(files)}
+          onNote={(title, text) => void handleNote(title, text)}
+          onUrl={url => void handleUrl(url)}
+        />
 
+        <div style={{ display: 'flex', gap: 8, marginBottom: 14, alignItems: 'center' }}>
           <label className="field" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span className="hint">分类</span>
             {/*
@@ -296,13 +431,19 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
               后者，两个控件同名时读屏读出来一模一样，用户分不出哪个是筛选、
               哪个是「这次导入归到哪一类」。这两件事本来也不是一回事。
             */}
+            {/*
+              选项来自 `libraries` 而不是 `categories`：新建的库要能立刻被选中。
+              `categories` 只包含五个内置 key 加「已经有资料的」自定义值，
+              一个刚建好、还没有资料的库不在里面——那正是用户新建之后
+              第一件想做的事（往里导东西）。
+            */}
             <select
               value={category}
               aria-label="导入分类"
               onChange={event => setCategory(event.target.value)}
             >
-              {(data?.categories ?? []).map(item => (
-                <option key={item.category} value={item.category}>{item.label}</option>
+              {(data?.libraries ?? []).map(item => (
+                <option key={item.library_id} value={item.library_id}>{item.name}</option>
               ))}
             </select>
           </label>
@@ -370,6 +511,7 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
           projectId={projectId}
           semanticEnabled={data.semantic_search_enabled}
           degradedReason={data.degraded_reason}
+          libraries={data.libraries}
           onOpenModelSettings={onOpenModelSettings}
         />}
 
@@ -450,8 +592,10 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
  * 于是连导入都不做了。
  */
 function KnowledgeNav({
-  data, loading, error, formatCounts, filterCategory, filterFormat,
+  data, loading, error, formatCounts, filterCategory, filterFormat, busy,
   onFilterCategory, onFilterFormat, onOpenModelSettings,
+  onCreateLibrary, onToggleRetrieval, onRenameLibrary, onDeleteLibrary,
+  embeddingOptions, onSetEmbedding,
 }: {
   data: KnowledgeOverview | null;
   loading: boolean;
@@ -459,34 +603,38 @@ function KnowledgeNav({
   formatCounts: [string, number][];
   filterCategory: string | null;
   filterFormat: string | null;
+  busy: string;
   onFilterCategory: (next: string | null) => void;
   onFilterFormat: (next: string | null) => void;
   onOpenModelSettings?: (() => void) | undefined;
+  onCreateLibrary: (name: string) => void;
+  onToggleRetrieval: (library: KnowledgeLibrary) => void;
+  onRenameLibrary: (library: KnowledgeLibrary, name: string) => void;
+  onDeleteLibrary: (library: KnowledgeLibrary) => void;
+  embeddingOptions: KnowledgeEmbeddingOption[];
+  onSetEmbedding: (library: KnowledgeLibrary, modelConfigId: string | null) => void;
 }) {
   const unknown = data === null;
 
   return <nav className="ov-nav" aria-label="资料分类">
-    <button
-      type="button"
-      className={`ov-nav-item${filterCategory === null && filterFormat === null ? ' on' : ''}`}
-      aria-current={filterCategory === null && filterFormat === null ? 'true' : undefined}
-      onClick={() => { onFilterCategory(null); onFilterFormat(null); }}
-    >
-      全部资料
-      <span className="count">{data?.documents.length ?? 0}</span>
-    </button>
-
-    <h4>数据类型</h4>
-    {(data?.categories ?? []).map(item => <button
-      key={item.category}
-      type="button"
-      className={`ov-nav-item${filterCategory === item.category ? ' on' : ''}`}
-      aria-current={filterCategory === item.category ? 'true' : undefined}
-      onClick={() => onFilterCategory(item.category)}
-    >
-      {item.label}
-      <span className="count">{item.document_count}</span>
-    </button>)}
+    {/*
+      库清单替代了原来的「数据类型」组。两者读的是同一列（文档上的
+      `category` 存的就是 `library_id`），但库有身份：名字可改、可带说明、
+      可单独关掉检索。留着旧的那一组会让同一批资料在左栏里出现两遍。
+    */}
+    <LibraryNav
+      libraries={data?.libraries ?? []}
+      documentCount={data?.documents.length ?? 0}
+      activeLibraryId={filterCategory}
+      busy={busy}
+      onPick={next => { onFilterCategory(next); onFilterFormat(null); }}
+      onCreate={onCreateLibrary}
+      onToggleRetrieval={onToggleRetrieval}
+      onRename={onRenameLibrary}
+      onDelete={onDeleteLibrary}
+      embeddingOptions={embeddingOptions}
+      onSetEmbedding={onSetEmbedding}
+    />
 
     {/* 格式组只在真有资料时出现：零份资料时列一排「MD 0 / TXT 0」是噪音。 */}
     {formatCounts.length > 0 && <>
@@ -676,28 +824,48 @@ function KnowledgeList({
     </p>;
   }
 
-  return <div>
+  /*
+   * 真 `<table>` 而不是一排按钮。
+   *
+   * 四列（名称 / 类型 / 状态 / 更新时间）是表格数据，读屏需要 `<th scope>` 的
+   * 列头关联才念得出「状态：3 块失败」这种搭配 —— 一排按钮里那些数字是
+   * 一串没有归属的文本。同一个理由与做法见 `AgentCenter` 的列表视图。
+   *
+   * 可点的是名字那个按钮，不是整行 `<tr>`：给 `<tr>` 挂 onClick 的话键盘走不到
+   * （tr 不可聚焦），而补 tabIndex 又会让读屏把整行念成一个控件。
+   */
+  return <table className="kb-table" aria-label="已导入的资料">
+    <thead>
+      <tr className="kb-th">
+        <th scope="col">名称</th>
+        <th scope="col">类型</th>
+        <th scope="col">状态</th>
+        <th scope="col">更新时间</th>
+      </tr>
+    </thead>
+    <tbody>
     {visible.map(document => {
       const state = indexStateOf(document);
       const picked = selected === document.document_id;
-      return <button
+      return <tr
         key={document.document_id}
-        type="button"
-        className={`kb-file${picked ? ' on' : ''}`}
-        aria-current={picked ? 'true' : undefined}
-        onClick={() => onPick(document)}
+        className={`kb-tr${picked ? ' on' : ''}`}
       >
-        <span className={`kb-ico ${document.source_format === 'md' ? 'md' : 'txt'}`}>
-          {document.source_format.toUpperCase()}
-        </span>
-        <span>
-          <span className="kb-top">
-            <span className="kb-nm">{document.title}</span>
-            <span className={INDEX_TAG[state]}>{INDEX_LABEL[state]}</span>
+        <th scope="row" className="kb-nm-cell">
+          <span className={`kb-ico ${document.source_format === 'md' ? 'md' : 'txt'}`}>
+            {document.source_format.toUpperCase()}
           </span>
+          <button
+            type="button"
+            className="kb-nm"
+            aria-pressed={picked}
+            onClick={() => onPick(document)}
+          >{document.title}</button>
+        </th>
+        <td className="kb-cat-cell">{document.category}</td>
+        <td>
+          <span className={INDEX_TAG[state]}>{INDEX_LABEL[state]}</span>
           <span className="kb-meta">
-            <span>{document.category}</span>
-            <span>·</span>
             <span className="mono">{formatBytes(document.byte_size)}</span>
             <span>·</span>
             {/*
@@ -725,11 +893,12 @@ function KnowledgeList({
               </span>
             </>}
           </span>
-        </span>
-        <span className="kb-time">{relativeTime(document.updated_at)}</span>
-      </button>;
+        </td>
+        <td className="kb-time">{relativeTime(document.updated_at)}</td>
+      </tr>;
     })}
-  </div>;
+    </tbody>
+  </table>;
 }
 
 /**

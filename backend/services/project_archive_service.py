@@ -14,6 +14,7 @@ import os
 import re
 import tempfile
 import zipfile
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,12 @@ TABLE_ORDER: tuple[str, ...] = (
     "fact_conflicts",
     "chapter_metrics",
     "jobs",
+    # 「用户已经把这条从待办里划掉了」（迁移 023）。必须紧跟 jobs 之后：
+    # 它有指向 jobs 的外键，导入按这个顺序逐表插入。
+    #
+    # 为什么要导出而不是排除：它记的是这段历史的一部分。导出终态 job 却丢掉这个
+    # 标记，换台机器导入后那些早就看过的失败会重新爬回首页待办，用户得再划一遍。
+    "job_dismissals",
     "findings",
     "memory_patches",
     "revision_patches",
@@ -77,6 +84,15 @@ TABLE_ORDER: tuple[str, ...] = (
     # 知识库文档（迁移 016）。自带 extracted_text，所以是自洽的可移植数据：
     # 换台机器之后原始文件不在了，检索仍然能用。
     "knowledge_documents",
+    # 命名知识库（迁移 021）。必须导出：用户自建库的名字与说明只存在这里，
+    # 而 `knowledge_documents.category` 指向的是它的 library_id。不导的话
+    # 导入端只能懒补出五个内置库，用户那些自建库下的资料会全部变成
+    # 「名字就是一串随机 id」的孤儿分组。
+    #
+    # `library_id` 刻意**不在** `relation_columns` 里，所以导入时不重写它——
+    # 重写了就与文档上那一列对不上了。而 `project_id` 在里面，
+    # 所以库行会跟着落到新项目下。
+    "knowledge_libraries",
 )
 
 EXCLUDED_ENTITIES: dict[str, str] = {
@@ -107,6 +123,39 @@ EXCLUDED_ENTITIES: dict[str, str] = {
     # index_status 描述的是本机 Chroma 的状态——带到别的机器上那里一个向量
     # 都还没有，却显示 indexed，比不带更糟。导入后重新切分即可。
     "knowledge_chunks": "知识库切块与索引状态是派生数据，导入后按文档重新切分",
+    # 迁移 020：批量导入设定的过程记录。**产物不受影响**——抽出的设定在
+    # `bible_assets`，出处那句话在 `bible_asset_history`，两张表都在导出清单里。
+    #
+    # 决定性的理由是 `created_asset_ids`：它是 TEXT 列里的一个 JSON 数组，
+    # 而导入端的 ID 重写只认 `relation_columns` 里的**列名**，够不到 JSON
+    # 内部。导过去那一列会指向一批在目标实例里不存在的 asset_id，比不导更糟。
+    #
+    # 另一层理由是 `source_text`：一份最长 40 万字符的文档原文，每导出一次
+    # 项目就重复带一份，而用户本机就有那个文件。
+    "setting_import_sessions": (
+        "设定导入的过程记录，含源文档原文；抽出的设定与出处已随 "
+        "bible_assets、bible_asset_history 导出"
+    ),
+    "setting_import_chunks": (
+        "切块状态是过程记录，且 created_asset_ids 是 JSON 内的 ID，"
+        "导入端的 ID 重写够不到，带过去会指向不存在的资产"
+    ),
+    # 迁移 022：每个库绑哪个 embedding 模型。
+    #
+    # 决定性的理由是外键：`model_config_id` 指向 `model_configs`，而那张表
+    # 就在这份清单里（全局模型配置不属于项目数据）。连接上 `PRAGMA
+    # foreign_keys=ON` 是开着的，所以把绑定导过去、目标实例又没有那份配置时，
+    # 导入会直接以外键失败告终——为一个可选功能让整次导入失败。
+    #
+    # 代价说清楚：同机备份还原之后，各库会回到「跟随全局」，用户得重新选一次。
+    # 这是可接受的，因为向量本来也不随归档走（`knowledge_chunks` 同样排除），
+    # 导入端无论如何都要重建一次索引；而且状态是**如实显示**的——左栏那个
+    # 下拉会显示「跟随全局」，不会假装还绑着。反过来（带上一个目标实例查不到
+    # 的 config id）才是真的坏：那种库的文档一条都进不了索引，界面上却看不出。
+    "knowledge_library_embeddings": (
+        "每个库的 embedding 绑定指向全局 model_configs，而后者不随项目归档；"
+        "带过去会外键失败，导入后各库回到跟随全局并重建索引"
+    ),
     "chapters_fts": "FTS 是可重建派生索引",
     "chat_action_status": "全局静态字典，由迁移 006 提供，不属于项目归档闭包",
     "chat_action_operation": "全局静态字典，由迁移 006 提供，不属于项目归档闭包",
@@ -246,10 +295,24 @@ class ProjectArchiveService:
         return ProjectImportResult(**result)
 
     def _read_project_tables(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
-        # 单连接 + lock 保证这批 read 不会和本应用 writer 交错，从而获得一致逻辑快照。
+        # 用 `read_snapshot()`（独立只读连接 + BEGIN DEFERRED）而不是 `db.lock`。
+        #
+        # 一致性要求没变：这几十条 SELECT 之间不能夹着别人的提交，否则会导出
+        # 「章节是新的、事实是旧的」这种自相矛盾的归档。变的是实现代价——
+        # 原先持 `db.lock` 会把整个应用停住（那把锁同时管着所有读写与检查点
+        # 写入），导出期间前端轮询、自动保存、生成任务的检查点一起排队，
+        # 用户看到的是「点了导出界面就全死了」且不报错。WAL 下换一条连接读，
+        # 快照一样牢固，但读不阻塞写。理由详见 `Database.read_snapshot`。
+        #
         # 运行态 jobs 只携带终态历史；pending/running/paused/awaiting_user 不会进入归档。
-        with self._db.lock:
-            query = self._db.query_all
+        with self._db.read_snapshot() as snapshot:
+            def query(sql: str, params: Sequence[Any] = ()) -> list[Any]:
+                cur = snapshot.execute(sql, params)
+                try:
+                    return cur.fetchall()
+                finally:
+                    cur.close()
+
             table_rows: dict[str, list[dict[str, Any]]] = {}
             chapter_ids = "SELECT chapter_id FROM chapters WHERE project_id = ?"
             asset_ids = "SELECT asset_id FROM bible_assets WHERE project_id = ?"
@@ -285,6 +348,9 @@ class ProjectArchiveService:
             table_rows["fact_conflicts"] = self._rows(query("SELECT * FROM fact_conflicts WHERE project_id = ?", (project_id,)))
             table_rows["chapter_metrics"] = self._rows(query(f"SELECT * FROM chapter_metrics WHERE chapter_id IN ({chapter_ids})", (project_id,)))
             table_rows["jobs"] = self._rows(query(f"SELECT * FROM jobs WHERE job_id IN ({job_ids})", (project_id,)))
+            # 用同一个 job_ids：只导出那批终态 job 的划掉标记。范围放宽会带出
+            # 指向未导出 job 的行，导入时外键直接失败。
+            table_rows["job_dismissals"] = self._rows(query(f"SELECT * FROM job_dismissals WHERE job_id IN ({job_ids})", (project_id,)))
             table_rows["findings"] = self._rows(query(f"SELECT * FROM findings WHERE job_id IN ({job_ids})", (project_id,)))
             table_rows["memory_patches"] = self._rows(query(f"SELECT * FROM memory_patches WHERE chapter_id IN ({chapter_ids}) AND (job_id IS NULL OR job_id IN ({job_ids}))", (project_id, project_id)))
             table_rows["revision_patches"] = self._rows(query(f"SELECT * FROM revision_patches WHERE chapter_id IN ({chapter_ids}) AND (job_id IS NULL OR job_id IN ({job_ids}))", (project_id, project_id)))
@@ -296,6 +362,10 @@ class ProjectArchiveService:
             # 知识库文档（迁移 016）。按 seq 无关，按创建时间排以让归档内容稳定
             # ——同一个项目导出两次应该得到逐字节相同的成员文件。
             table_rows["knowledge_documents"] = self._rows(query("SELECT * FROM knowledge_documents WHERE project_id = ? ORDER BY created_at, document_id", (project_id,)))
+            # 命名知识库（迁移 021）。按 library_id 排：sort_order 会重复
+            # （用户自建库都是 100），只按它排两次导出的顺序可能不同，
+            # 那就破坏了「同一项目导出两次逐字节相同」。
+            table_rows["knowledge_libraries"] = self._rows(query("SELECT * FROM knowledge_libraries WHERE project_id = ? ORDER BY library_id", (project_id,)))
             return table_rows
 
     @staticmethod

@@ -324,10 +324,25 @@ def _recursive_model_field_names(model: type[BaseModel]) -> set[str]:
     return found
 
 
+# 规格 29.3：「prompt 中把目标字数作为软约束给出」。写手必须知道用户设的
+# 单章目标，否则会被按一个它没见过的数字判成「没写完」（见
+# test_prose_writer_knows_target_words.py）。这是**输入约束**，不是决策字段：
+# Agent 不能改这个数，也不能把它写进输出 Schema。扫描因此排除这两个名字，
+# 输出侧仍由下面那条 `test_agent_output_schemas_exclude_all_creation_param_fields`
+# 钉死。
+_INPUT_CONSTRAINT_FIELDS = frozenset({
+    "chapter_target_words",
+    "chapter_word_tolerance",
+})
+
+
 def test_agents_do_not_reference_creation_params_as_decision_fields() -> None:
-    """agents/ 实现不得声明或返回任何 29.2 配置字段。"""
+    """agents/ 实现不得把 29.2 配置项当成自己的决策结果。
+
+    输入侧允许写手读目标字数（规格 29.3）；输出侧任何字段都不许出现十参数。
+    """
     violations: list[str] = []
-    forbidden = set(CREATION_PARAM_FIELDS) | {"scenes_per_chapter"}
+    forbidden = (set(CREATION_PARAM_FIELDS) | {"scenes_per_chapter"}) - _INPUT_CONSTRAINT_FIELDS
     for path in _agent_python_files():
         hits = forbidden & _exact_identifiers_and_strings(path)
         if hits:

@@ -325,8 +325,11 @@ class TestFailureHandling:
 
         assert envelope.status is AgentRunStatus.MODEL_ERROR
         assert envelope.error_type == "provider_timeout"
-        assert envelope.retry_count == 2
-        assert len(provider.calls) == 3
+        # 超时不在本层重试：内层 `RetryingProvider` 已经带退避试过了
+        # （规格 17.5），本层再试只是把等待乘三，而且追加的 schema 提醒
+        # 让 prompt 变长——超时本就可能是长度引起的。
+        assert envelope.retry_count == 0
+        assert len(provider.calls) == 1
         assert "模型调用超时" in envelope.error_detail
 
     def test_rate_limited_is_model_error(self) -> None:
@@ -338,7 +341,8 @@ class TestFailureHandling:
         assert envelope.error_type == "provider_rate_limited"
         assert "限流" in envelope.error_detail
         assert "429" in envelope.error_detail
-        assert len(provider.calls) == 3
+        # 同上一条：限流归内层退避管，本层一次就返回。
+        assert len(provider.calls) == 1
 
     def test_not_found_is_model_error_with_request_url(self) -> None:
         """404 必须带实际请求地址（规格 25.1.1 第 5 条）。"""
@@ -415,7 +419,12 @@ class TestFailureHandling:
         assert len(provider.calls) == 2
 
     def test_never_exceeds_three_attempts(self) -> None:
-        agent, provider = agent_with(FakeBehavior.TIMEOUT)
+        """上限仍是三次——用一个**会重试**的失败来验，不能用超时。
+
+        超时在本层根本不重试（见 `test_timeout_is_model_error`），拿它来测
+        「不超过三次」会永远通过，测不到上限那件事。
+        """
+        agent, provider = agent_with(FakeBehavior.INVALID_JSON)
 
         agent.run(near_term_task())
 

@@ -79,6 +79,7 @@ function providerStub(overrides: Partial<ProviderView> = {}): ProviderView {
   return {
     provider_id: 'p1', display_name: '测试 Provider', provider_type: 'openai_compatible',
     base_url: 'https://example.test', has_api_key: true, api_key_last4: '7890',
+    requires_api_key: true,
     enabled: true, model_count: 1, last_test_success: null, last_tested_at: null,
     ...overrides,
   };
@@ -110,6 +111,8 @@ function agentStub(overrides: Partial<AgentModelStatus> = {}): AgentModelStatus 
     agent_id: 'prose_writer', agent_name: '正文写手', agent_group: 'writing',
     capability_slot: 'creative_longform',
     requires_structured_output: false, requires_streaming: true,
+    // 出厂值：无成本上限、三次尝试（迁移 001 的列默认值）。
+    max_cost: null, max_retries: 3,
     resolution: null, error: null,
     ...overrides,
   };
@@ -1425,6 +1428,29 @@ describe('配置检查卡的 readiness 五态', () => {
       expect(screen.getAllByText(/这是后端连接问题，不是模型配置问题/).length).toBe(1);
     });
 
+    it('绑定问题按错误呈现，与 Provider 问题分开', async () => {
+      /*
+        「绑定问题」表示界面显示已配置但实际不会生效（例如 embedding 槽位绑着
+        一条没勾「支持 embedding」的模型），比「还没配」更需要立刻处理，
+        所以用 error-note 而不是 warning。
+
+        与 provider_issues 分开呈现是因为两者要去的页面不同：一个改 Provider
+        卡片，一个改槽位下拉。合成一句用户只知道「有问题」。
+      */
+      baseline();
+      renderPanel(false, {
+        readiness: {
+          ready: true, unbound_required_slots: [], unbound_optional_slots: [],
+          blocked_features: [], degraded_features: [], provider_issues: [],
+          binding_issues: ['槽位「embedding」绑的模型「some-chat-model」没有勾选「支持 embedding」，向量检索不会生效。'],
+        },
+      });
+
+      const note = await screen.findByText(/没有勾选「支持 embedding」/);
+      expect(note.textContent).toContain('绑定问题');
+      expect(note.className).toContain('error-note');
+    });
+
     it('未绑定槽位报中文标签加技术名，不只报数量', async () => {
       baseline({ models: [modelStub()] });
       renderPanel();
@@ -1473,6 +1499,54 @@ describe('配置检查卡的 readiness 五态', () => {
     baseline();
     renderPanel();
     expect(await screen.findByText('还没有添加任何 Provider')).toBeTruthy();
+  });
+
+  /*
+   * 本机无鉴权端点（Ollama / llama.cpp / LM Studio 之类）不需要 API Key。
+   * 把它算成待办会让这份清单永远清不空 —— 而清不空的清单等于没有清单，
+   * 用户会连真的问题一起忽略。
+   *
+   * 判据读后端下发的 requires_api_key，前端刻意不照 base_url 自己判：
+   * 同一条规则两份实现，分叉那天的表现是「后端放行、前端置灰」。
+   */
+  it('本机无鉴权 Provider 不算缺 Key', async () => {
+    baseline({
+      providers: [providerStub({
+        base_url: 'http://127.0.0.1:11434',
+        has_api_key: false,
+        requires_api_key: false,
+        last_test_success: true,
+      })],
+    });
+    renderPanel();
+
+    expect(await screen.findByText(/1 个，均已就绪/)).toBeTruthy();
+    expect(screen.queryByText(/都没有配置 API Key/)).toBeNull();
+  });
+
+  it('需要 Key 却没填的仍然点出来，并指名是哪个', async () => {
+    baseline({
+      providers: [
+        providerStub({
+          provider_id: 'p-local', display_name: '本机嵌入',
+          base_url: 'http://127.0.0.1:11434',
+          has_api_key: false, requires_api_key: false, last_test_success: true,
+        }),
+        providerStub({
+          provider_id: 'p-remote', display_name: '远端站点',
+          has_api_key: false, requires_api_key: true,
+        }),
+      ],
+    });
+    renderPanel();
+
+    /*
+     * 指名是哪个 Provider，而不是只报个数：这一页可以有好几个 Provider，
+     * 「1 个还缺 Key」不告诉用户该去点哪一行。
+     */
+    const row = await screen.findByText(/还缺 API Key/);
+    expect(row.textContent).toContain('远端站点');
+    expect(row.textContent).not.toContain('本机嵌入');
   });
 });
 

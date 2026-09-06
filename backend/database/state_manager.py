@@ -232,12 +232,19 @@ class StateManager:
             "narrative_line_links", "outlines", "outline_narrative_line_links",
             "outline_patch_proposals", "outline_asset_projections", "truth_events",
             "truth_event_causes", "fact_assertions", "fact_assertion_sources",
-            "fact_conflicts", "chapter_metrics", "jobs", "findings", "memory_patches",
+            "fact_conflicts", "chapter_metrics", "jobs",
+            # 待办里划掉的标记（迁移 023）。必须导入：不导的话导入端那些早就看过
+            # 的失败会重新爬回首页待办，用户得把同一批任务再划一遍。
+            "job_dismissals",
+            "findings", "memory_patches",
             "revision_patches", "canon_change_decisions", "chat_sessions", "chat_messages",
             "chat_action_cards", "chat_action_requests",
             # 知识库文档（迁移 016）。切块刻意不在这里：它是派生数据，
             # 导入后按文档重新切分（见 project_archive_service 的排除说明）。
             "knowledge_documents",
+            # 命名知识库（迁移 021）。必须导入：不导的话导入端只能懒补出五个
+            # 内置库，用户自建库下的资料会变成「名字就是一串随机 id」的孤儿分组。
+            "knowledge_libraries",
         }
         if set(tables) != required or len(tables["projects"]) != 1:
             raise CanonWriteError("导入数据不完整，拒绝写入数据库。")
@@ -303,11 +310,23 @@ class StateManager:
             "lorebook_tags", "narrative_lines", "narrative_line_links", "outlines",
             "outline_narrative_line_links", "truth_events", "truth_event_causes",
             "fact_assertions", "fact_assertion_sources", "fact_conflicts", "chapter_metrics",
-            "jobs", "findings", "memory_patches", "revision_patches", "canon_change_decisions",
+            "jobs",
+            # 待办划掉标记（迁移 023）。**不进 primary_keys**：主键就是外键
+            # （job_id），没有自己的新 id 要生成——job_id 由 relation_columns
+            # 那一套重映射。与 chapter_lifecycle 同一形态。
+            # 排在 jobs 之后：外键指向它。
+            "job_dismissals",
+            "findings", "memory_patches", "revision_patches", "canon_change_decisions",
             "chat_sessions", "chat_messages", "chat_action_cards", "chat_action_requests",
             "outline_patch_proposals", "outline_asset_projections",
             # 知识库文档只外键到 projects，所以插在哪都行，放最后。
             "knowledge_documents",
+            # 命名知识库（迁移 021）。**不进 primary_keys**：主键是
+            # (project_id, library_id) 复合，而 library_id 不能重写——
+            # 文档上的 `category` 列存的就是它，重写一边不重写另一边会让
+            # 那些资料全部失去归属。project_id 走 relation_columns，
+            # 所以库行会跟着落到新项目下。与 chapter_lifecycle 同一形态。
+            "knowledge_libraries",
         )
         counts: dict[str, int] = {}
         with self._db.transaction():
@@ -795,6 +814,17 @@ class StateManager:
                 chapter_id=None,
                 now=now,
             )
+
+            # 直接以 canon 建的资产（用户手工录入表单、导入旧文）也要进索引。
+            #
+            # 这里刻意**只在 canon 时排队**，与 `update_asset` /
+            # `change_asset_status` 不同：那两处即使目标不是 canon 也要排
+            # delete，因为资产可能已经在索引里；而新建的 asset_id 从未进过
+            # 索引，给每条 candidate 提案都排一次 delete 只会让 outbox 里堆满
+            # 对不存在 id 的删除。candidate 想进索引必须先经
+            # `change_asset_status()`，那条路上已经有入队。
+            if status == "canon":
+                self._enqueue_asset_vector_op(project_id, asset_id, status, now)
 
         return asset_id
 
@@ -1869,7 +1899,7 @@ class StateManager:
         now = utcnow_iso()
         with self._db.transaction():
             row = self._db.query_one(
-                "SELECT volume_id FROM chapters WHERE chapter_id = ?", (chapter_id,)
+                "SELECT volume_id, project_id FROM chapters WHERE chapter_id = ?", (chapter_id,)
             )
             if row is None:
                 raise CanonWriteError(f"章节 {chapter_id} 不存在，无法写入摘要。")
@@ -1882,6 +1912,28 @@ class StateManager:
                     "UPDATE volumes SET summary = ?, updated_at = ? WHERE volume_id = ?",
                     (volume_summary, now, row["volume_id"]),
                 )
+
+            # 摘要进向量索引队列。
+            #
+            # `vector_outbox.source_type` 的 CHECK 从迁移 002 起就有 `summary`
+            # 这一档，`PostcommitService._vector_source_text()` 也一直认得它，
+            # 但**在此之前没有任何地方生产这种行**——那一档是死代码。
+            #
+            # 为什么它值得接上：`ChromaVectorIndex.upsert()` 一个来源存一条
+            # 文档，不切块。所以一章三千字被压成**一个**向量，语义被摊平；
+            # 而且整章原文发给 embedding 端点时截不截、截在哪由上游决定，
+            # 我们这边没有任何截断处理。两百字的摘要不吃这两个问题，
+            # 它是章节这一层真正可检索的粒度。
+            #
+            # 与正文那条不冲突：两者 source_type 不同，doc id 也就不同，
+            # 各自独立存在。检索时正文命中给原话、摘要命中给「那一章讲了什么」。
+            PostcommitStore(self._db).enqueue_vector_op(
+                project_id=str(row["project_id"]),
+                source_type="summary",
+                source_id=chapter_id,
+                operation="upsert",
+                now=now,
+            )
 
     # ========================================================================
     # 原子提交（规格 8.1 第 16 步、第 16 章）
@@ -2952,6 +3004,50 @@ class StateManager:
             )
         logger.info("新建对话会话 %s（项目 %s，模式 %s）", session_id, project_id, mode)
         return session_id
+
+    #: 会话标题的字符上限。够看清是哪一段对话，又不至于把侧栏撑开。
+    _SESSION_TITLE_MAX = 24
+
+    def name_session_from_first_message(self, session_id: str, first_message: str) -> str | None:
+        """用第一句话给会话起名，返回最终标题（没改动则返回 None）。
+
+        ## 为什么需要它
+
+        `chat_sessions.title` 这一列从迁移 006 就在，但没有任何地方写过它，
+        前端那一行也写死了「会话」两个字——于是会话列表里每一行长得一模一样，
+        只有时间戳不同。用户有三段对话时已经分不清哪段在说什么。
+
+        ## 只在标题还空着时写
+
+        写之前先判空：以后用户若能自己改名，这里不该把他起的名字冲掉。
+        同理，这个方法**只在一个会话的第一条用户消息**上调用有意义；
+        重复调用是安全的（第二次会看到标题已有而跳过）。
+
+        取整句的前若干字，不做摘要：摘要要多花一次模型调用与一次等待，
+        而「第一句话的前一截」在对话列表这个场景里已经足够辨认。
+        用户想要更准的名字，改名比等摘要快。
+        """
+        cleaned = " ".join(first_message.split()).strip()
+        if not cleaned:
+            return None
+        title = cleaned[: self._SESSION_TITLE_MAX]
+        if len(cleaned) > self._SESSION_TITLE_MAX:
+            title += "…"
+        now = utcnow_iso()
+        with self._db.transaction():
+            current = self._db.query_one(
+                "SELECT title FROM chat_sessions WHERE session_id = ?", (session_id,)
+            )
+            if current is None:
+                return None
+            existing = (current["title"] or "").strip()
+            if existing:
+                return None
+            self._db.execute(
+                "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE session_id = ?",
+                (title, now, session_id),
+            )
+        return title
 
     def append_chat_message(
         self,

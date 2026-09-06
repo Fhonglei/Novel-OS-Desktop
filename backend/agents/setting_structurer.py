@@ -18,7 +18,7 @@ from providers.base import (
     ProviderError,
     ProviderErrorType,
 )
-from schemas.bible import ASSET_TYPE_LABELS
+from schemas.bible import ASSET_TYPE_LABELS, describe_payload_fields
 from schemas.chat import SettingProposal
 from utils.async_bridge import ensure_single_thread_executor, run_coroutine_sync
 
@@ -39,6 +39,9 @@ class SettingStructurerAgent(BaseAgent[SettingProposal]):
         model_config_id: str | None = None,
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
+        max_cost: float | None = None,
+        model_max_output_tokens: int | None = None,
+        max_attempts: int = 3,
         prompt_version: str = "v1",
     ) -> None:
         """接收 composition root 已解析、已构造的 Provider。"""
@@ -50,6 +53,9 @@ class SettingStructurerAgent(BaseAgent[SettingProposal]):
             model_config_id=model_config_id,
             price_input_per_1m=price_input_per_1m,
             price_output_per_1m=price_output_per_1m,
+            max_cost=max_cost,
+            model_max_output_tokens=model_max_output_tokens,
+            max_attempts=max_attempts,
             prompt_version=prompt_version,
         )
         self._provider = provider
@@ -68,6 +74,7 @@ class SettingStructurerAgent(BaseAgent[SettingProposal]):
             "target_asset_type": target_asset_type,
             "context_packet": context_packet,
             "asset_type_catalog": self._generate_asset_type_catalog(),
+            "asset_payload_fields": self._generate_payload_field_catalog(),
             "output_schema": json.dumps(
                 SettingProposal.model_json_schema(),
                 ensure_ascii=False,
@@ -83,6 +90,14 @@ class SettingStructurerAgent(BaseAgent[SettingProposal]):
             for asset_type, label in ASSET_TYPE_LABELS.items()
         )
 
+    def _generate_payload_field_catalog(self) -> str:
+        """从 payload 契约反射生成字段清单。
+
+        单独一个方法而不是内联，是为了与上面那个清单同形——两份清单都是
+        「从 Schema 生成、不在 prompt 里手抄」，放在一起才看得出这条约定。
+        """
+        return describe_payload_fields()
+
     def _execute(
         self, prompt: str, retry_count: int
     ) -> AgentExecutionResult[SettingProposal]:
@@ -91,11 +106,13 @@ class SettingStructurerAgent(BaseAgent[SettingProposal]):
             model_name=self.model_id.split("/", 1)[-1],
             system_prompt=None,
             messages=[{"role": "user", "content": prompt}],
-            max_output_tokens=_DEFAULT_MAX_OUTPUT_TOKENS,
+            max_output_tokens=self._output_tokens(_DEFAULT_MAX_OUTPUT_TOKENS),
             temperature=self._temperature(),
             response_schema=SettingProposal.model_json_schema(),
         )
         response = run_coroutine_sync(self._provider.complete(request), _bridge_executor)
+        # 成本闸门要算上失败的那几次：解析失败也已经花了钱（规格 3.3）。
+        self._charge(response.usage)
         return AgentExecutionResult(
             output=SettingProposal(**self._parse_json_object(response.text)),
             usage=response.usage,

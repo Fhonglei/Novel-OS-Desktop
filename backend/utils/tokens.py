@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 #: 估算器版本。写进 ContextPacket 的 builder_version，
@@ -250,6 +252,85 @@ def describe_char_mix(text: str) -> dict[str, int]:
         [k for k in ("cjk", "latin", "other") if counts[k] > 0]
     )
     return counts
+
+
+@dataclass(frozen=True)
+class EstimatorCalibration:
+    """把估算值与上游返回的真实 token 数比一比的结果。
+
+    ## 为什么是「校准报告」而不是「自动调系数」
+
+    本模块的系数是刻意的保守上界（见模块文档）。让程序按实测均值自动往下调，
+    等于把这个安全方向拆掉：均值合适的系数会在半数样本上低估，而低估的后果
+    是请求直接被上游拒掉。所以这里只**报告**偏差，调不调、调多少由人决定。
+
+    ## 为什么值得报告
+
+    偏高是设计意图，偏高得太多则是实际损失：预算被虚高的估算占满，
+    上下文被多裁掉几段，模型少看到几条设定。而「多裁了几段」这件事
+    在成品里看不出来——只会表现为偶尔的设定不一致。
+
+    比值口径统一为 `估算 / 真实`：大于 1 是高估（安全方向），
+    小于 1 是低估（危险方向）。
+    """
+
+    #: 参与统计的样本数。
+    sample_count: int
+    #: 估算总量与真实总量。给出绝对值，因为比值相同时量级不同、结论不同：
+    #: 8k 上高估 20% 无所谓，200k 上高估 20% 就是 40k 白占的预算。
+    estimated_total: int
+    actual_total: int
+    #: 逐样本比值的中位数。用中位数而不是均值：单个异常样本
+    #: （比如一次上游 usage 明显失真）不该带偏整体结论。
+    median_ratio: float
+    #: 低估的样本数与其中最严重的一例比值。这两个数才是要盯的——
+    #: 一次低估比一百次高估更值得处理。
+    underestimated_count: int
+    worst_underestimate_ratio: float | None
+
+    @property
+    def is_conservative(self) -> bool:
+        """是否仍然维持「宁高不低」：一个低估样本都没有。"""
+        return self.underestimated_count == 0
+
+
+def calibrate_estimator(
+    samples: Sequence[tuple[int, int]],
+) -> EstimatorCalibration:
+    """按 (估算 token, 真实 token) 样本对算出校准报告。
+
+    真实值 <= 0 的样本被丢掉，不当成低估：那是「没记到 usage」
+    （流式路径、上游不返回 usage、失败的调用），不是估算错了。
+    把它算进去会让报告显示出根本不存在的低估。
+
+    纯函数，不碰数据库——取数在 `ContextBuilder.calibration_report()`。
+    """
+    pairs = [(est, act) for est, act in samples if act > 0]
+    if not pairs:
+        return EstimatorCalibration(
+            sample_count=0,
+            estimated_total=0,
+            actual_total=0,
+            median_ratio=0.0,
+            underestimated_count=0,
+            worst_underestimate_ratio=None,
+        )
+
+    ratios = sorted(est / act for est, act in pairs)
+    mid = len(ratios) // 2
+    median = (
+        ratios[mid] if len(ratios) % 2 else (ratios[mid - 1] + ratios[mid]) / 2
+    )
+    under = [ratio for ratio in ratios if ratio < 1.0]
+    return EstimatorCalibration(
+        sample_count=len(pairs),
+        estimated_total=sum(est for est, _ in pairs),
+        actual_total=sum(act for _, act in pairs),
+        median_ratio=median,
+        underestimated_count=len(under),
+        # 最严重的低估就是最小的比值（比值越小，低估越多）。
+        worst_underestimate_ratio=min(under) if under else None,
+    )
 
 
 def normalize_for_hash(text: str) -> str:

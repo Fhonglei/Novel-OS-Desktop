@@ -15,6 +15,7 @@ from database.job_store import (
 )
 from database.repositories import ContextPacketRepository, JobRepository
 from schemas.jobs import (
+    BlueprintResponse,
     CandidateListResponse,
     CandidateSelectionRequest,
     ChapterSummaryResponse,
@@ -167,6 +168,18 @@ def build_jobs_router() -> APIRouter:
         except Exception as exc:
             raise _map_error(exc) from exc
 
+    @router.post("/{job_id}/dismiss", response_model=JobControlResponse)
+    def dismiss(job_id: str, request: Request) -> JobControlResponse:
+        """把一条已结束的任务从首页待办里划掉。
+
+        没有请求体：这个动作没有参数，也不需要理由——用户说「不用管了」就够了。
+        取消要 reason 是因为那会中断正在进行的工作，需要留痕给后来的人看。
+        """
+        try:
+            return _control_response(_service(request).dismiss(job_id), "已从待办里划掉")
+        except Exception as exc:
+            raise _map_error(exc) from exc
+
     @router.post("/{job_id}/rerun-node", response_model=JobControlResponse)
     def rerun_node(job_id: str, body: RerunNodeRequest, request: Request) -> JobControlResponse:
         try:
@@ -213,6 +226,14 @@ def build_jobs_router() -> APIRouter:
     ) -> FindingListResponse:
         try:
             return FindingListResponse(items=_service(request).findings(job_id, severity))
+        except Exception as exc:
+            raise _map_error(exc) from exc
+
+    @router.get("/{job_id}/blueprint", response_model=BlueprintResponse)
+    def blueprint(job_id: str, request: Request) -> BlueprintResponse:
+        try:
+            found, message = _service(request).blueprint(job_id)
+            return BlueprintResponse(blueprint=found, message=message)
         except Exception as exc:
             raise _map_error(exc) from exc
 

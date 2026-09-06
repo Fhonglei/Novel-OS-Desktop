@@ -33,6 +33,14 @@ export interface ProviderView {
   has_api_key: boolean;
   api_key_last4: string | null;
   enabled: boolean;
+  /**
+   * 这个 Provider 需不需要 API Key。本机无鉴权端点（Ollama / llama.cpp /
+   * LM Studio 之类）不需要，UI 不该把它标成「缺凭据」。
+   *
+   * 由后端算好再下发。前端刻意**不**照着 base_url 自己判一遍：同一条判据
+   * 在两种语言里各写一遍迟早分叉，而分叉那天的表现是「后端放行、前端置灰」。
+   */
+  requires_api_key: boolean;
   model_count: number;
   last_test_success: boolean | null;
   last_tested_at: string | null;
@@ -97,6 +105,19 @@ export interface ModelResolution {
   resolved_model: ResolvedModel;
   resolved_by: ResolvedBy;
   warnings: CompatibilityWarning[];
+  /**
+   * 该 Agent 的单次成本上限（规格 3.3）。null 表示不限。
+   *
+   * 超限的实际后果是「不再重试」，不是「任务失败」——已经拿到的合格产出
+   * 不会因为超限被作废（详见 backend/agents/base.py 的成本闸门）。
+   */
+  max_cost: number | null;
+  /**
+   * 本次运行允许的**总尝试次数**（`agents.max_retries`，规格 3.3）。
+   *
+   * 是总次数，不是「首次之外再试几次」：3 意味着最多调三次上游。
+   */
+  max_attempts: number;
 }
 
 export interface AgentModelStatus {
@@ -106,6 +127,13 @@ export interface AgentModelStatus {
   capability_slot: CapabilitySlot;
   requires_structured_output: boolean;
   requires_streaming: boolean;
+  /**
+   * 运行限制的当前值。与 `resolution` 里那两个同源，但这里**独立给**：
+   * 未绑定模型时 `resolution` 是 null，而运行限制与绑定无关——用户要能
+   * 看到、能改，哪怕这个 Agent 还没绑模型。
+   */
+  max_cost: number | null;
+  max_retries: number;
   resolution: ModelResolution | null;
   error: string | null;
 }
@@ -117,6 +145,15 @@ export interface ReadinessReport {
   blocked_features: string[];
   degraded_features: string[];
   provider_issues: string[];
+  /**
+   * 既有槽位绑定本身的问题：绑到停用的配置、能力位与槽位不符。
+   *
+   * 可选而不是必填 —— 与 `requires_api_key` 那个刻意做成必填的字段不同：
+   * 那个是承重的（界面按它置灰），漏填是会静默出错的 bug，值得让 tsc 拦住。
+   * 这个只是展示用的列表，「空」与「没有」是同一个意思，做成必填只会逼着
+   * 六个跟它无关的测试 fixture 各加一行噪音。
+   */
+  binding_issues?: string[];
 }
 
 export interface ConnectionTestResult {
@@ -222,6 +259,25 @@ export interface CapabilityBindingRequest {
 
 export interface AgentBindingRequest {
   model_config_id: string | null;
+}
+
+/**
+ * 改 Agent 的运行限制（`PATCH /api/agents/{agent_id}/limits`，规格 3.3）。
+ *
+ * 字段省略＝这一项不改。所以取消成本上限要用 `clear_max_cost`，
+ * 不能传 null——否则「不改」与「取消」在线上无从区分。
+ */
+export interface AgentLimitsRequest {
+  max_cost?: number;
+  max_retries?: number;
+  clear_max_cost?: boolean;
+}
+
+export interface AgentLimitsView {
+  agent_id: string;
+  max_cost: number | null;
+  max_retries: number;
+  message: string;
 }
 
 export interface CapabilityBinding {

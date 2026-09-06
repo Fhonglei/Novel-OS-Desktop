@@ -60,6 +60,8 @@ interface Props {
   onClose: () => void;
   projectId: string;
   bibleSection: string;
+  /** 打开设定库时定位到哪一条设定。null 表示只定位到分类。 */
+  bibleAssetId: string | null;
   operation: OperationController;
   readiness: ReadinessController;
   cloudTransmission: CloudTransmissionConsentController;
@@ -220,6 +222,7 @@ export function OverlayRouter(props: Props) {
     {view === 'bible' && <BibleOverlay
       projectId={projectId}
       initialSectionId={props.bibleSection}
+      initialAssetId={props.bibleAssetId ?? undefined}
       onOpenKnowledge={() => props.onOpenView('knowledge')}
       onOpenCanon={() => props.onOpenView('canon')}
     />}
@@ -253,6 +256,12 @@ export function OverlayRouter(props: Props) {
 
     {view === 'canon' && <CanonConfirmPanel
       chapterId={chapterId}
+      /* 项目 id 让这一屏能多列一节「历史遗留的记忆更新」——那些补丁
+         不属于任何一个当前章，只有项目这一层看得全。 */
+      projectId={projectId}
+      /* 跳过去处理别的章的补丁：切章后关掉覆盖层，用户落在那一章的手稿上，
+         再打开 Canon 屏就是那一章的清单。不自动重开，避免连跳两层。 */
+      onOpenChapter={id => { void chapter.open(id).then(onClose); }}
       /* 「修改本章正文」= 关掉覆盖层回手稿。手稿一直在底下，没被卸载。 */
       onEditDraft={onClose}
       disabled={props.operation.busy}

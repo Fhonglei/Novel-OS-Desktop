@@ -38,6 +38,22 @@ class JobTerminalError(JobStoreError):
         self.status = status
 
 
+class JobNotTerminalError(JobStoreError):
+    """与 ``JobTerminalError`` 相反：这次要求任务**已经**结束。
+
+    用于 ``dismiss``。文案要说清替代动作：用户想让一条在跑的任务从待办里消失，
+    真实意图通常是「别再跑了」，那要走暂停或取消，而不是划掉一条还在花钱的任务。
+    """
+
+    def __init__(self, status: str) -> None:
+        super().__init__(
+            f"任务还在「{status}」，不能从待办里划掉。"
+            "只有已完成、已失败、已取消的任务才能划掉；"
+            "想让它停下请用暂停或取消。"
+        )
+        self.status = status
+
+
 LEGAL_JOB_TRANSITIONS: Mapping[JobStatus, frozenset[JobStatus]] = {
     JobStatus.PENDING: frozenset({JobStatus.RUNNING, JobStatus.CANCELLED}),
     JobStatus.RUNNING: frozenset(
@@ -117,7 +133,18 @@ class JobStore:
         return self.get_required(job_id)
 
     def get(self, job_id: str) -> dict[str, Any] | None:
-        row = self._db.query_one("SELECT * FROM jobs WHERE job_id = ?", (job_id,))
+        # LEFT JOIN 带出 dismissed_at（迁移 023）：它存在另一张表里，
+        # 不 JOIN 的话 JobView 那个字段永远是 None，前端划掉之后按钮
+        # 不会变样，用户不知道刚点的那下生效了没有。
+        row = self._db.query_one(
+            """
+            SELECT jobs.*, d.dismissed_at
+              FROM jobs
+              LEFT JOIN job_dismissals AS d ON d.job_id = jobs.job_id
+             WHERE jobs.job_id = ?
+            """,
+            (job_id,),
+        )
         return dict(row) if row else None
 
     def get_required(self, job_id: str) -> dict[str, Any]:
@@ -301,6 +328,39 @@ class JobStore:
         if status == JobStatus.RUNNING:
             return current
         raise JobTerminalError(status.value)
+
+    def dismiss(self, job_id: str) -> dict[str, Any]:
+        """把一条已结束的任务从首页待办里划掉（迁移 023 的 ``dismissed_at``）。
+
+        ## 这不是取消，也不是删除
+
+        只写一个「用户已经知道了」的时间戳。状态一个字都不改，记录完整留着：
+        运行日志要能翻到它，``agent_runs`` 的记账挂在 job 上，项目归档也导出
+        终态 jobs。变的只有首页那份待办列表还要不要列它。
+
+        ## 为什么只允许终态
+
+        待办区列 pending/running/paused/awaiting_user 是因为它们**真的**还没完，
+        划掉一条在跑的任务只会让用户以为它停了——而它还在花钱。这几种状态要的是
+        暂停或取消，那是另外两个入口。
+
+        失败任务不会自己走掉，这才是它需要这个入口的原因：MAX_TASKS 只有 8 个
+        格子，一次调试留下的失败会一直占着，把后来真正要处理的事挤出列表。
+        """
+        current = self.get_required(job_id)
+        status = _as_status(current["status"])
+        if not status.terminal:
+            raise JobNotTerminalError(status.value)
+        with self._db.transaction():
+            # OR IGNORE：重复点两次「不用管了」不该报错，也不该刷新时间戳
+            # ——那个时间戳记的是「什么时候知道的」，第一次才有意义。
+            self._db.execute(
+                "INSERT OR IGNORE INTO job_dismissals (job_id, dismissed_at) VALUES (?, ?)",
+                (job_id, _now()),
+            )
+        # 不发事件：这不是任务状态变化，只是某个用户看过了。发出去会让
+        # 正在看运行日志的界面以为任务本身有了新进展。
+        return self.get_required(job_id)
 
     def cancel(self, job_id: str, *, reason: str | None = None) -> dict[str, Any]:
         current = self.get_required(job_id)

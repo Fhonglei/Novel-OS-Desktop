@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import asdict
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -320,6 +321,42 @@ def build_context_router() -> APIRouter:
         except ContextBuildError as exc:
             raise _not_found(str(exc)) from exc
         return plan.model_dump(mode="json")
+
+    @router.get("/context-estimator-calibration")
+    def get_calibration(
+        request: Request, project_id: str | None = None, limit: int = 200
+    ) -> dict:
+        """估算器与上游真实 token 数的偏差（诊断用）。
+
+        只读、纯统计，不改任何系数——系数是刻意的保守上界，
+        往下调是人的决定（理由见 utils/tokens.py 的 `EstimatorCalibration`）。
+
+        样本不足时也照实返回 0 样本，不编一个「看起来正常」的比值：
+        新项目还没跑过任务，那时「没有数据」本身就是答案。
+        """
+        report = _builder(request).calibration_report(
+            project_id=project_id, limit=limit
+        )
+        if report.sample_count == 0:
+            message = (
+                "还没有可对比的样本。需要至少跑过一次带上下文的生成任务，"
+                "且上游返回了 token 用量。"
+            )
+        elif report.is_conservative:
+            message = (
+                f"{report.sample_count} 个样本，估算是真实值的 "
+                f"{report.median_ratio:.2f} 倍（中位数），没有低估的样本。"
+                "方向正确：宁可高估多裁一点，也不要溢出模型窗口。"
+            )
+        else:
+            message = (
+                f"{report.sample_count} 个样本里有 {report.underestimated_count} 个"
+                f"低估，最严重的一例只估到真实值的 "
+                f"{report.worst_underestimate_ratio:.2f} 倍。"
+                "低估会让上下文溢出模型窗口、请求直接失败，"
+                "建议调高 utils/tokens.py 的系数。"
+            )
+        return {**asdict(report), "message": message}
 
     return router
 

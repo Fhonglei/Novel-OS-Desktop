@@ -861,6 +861,87 @@ class ModelConfigStore:
             f"设为 {model_config_id}" if model_config_id else "清除",
         )
 
+    def update_agent_limits(
+        self,
+        agent_id: str,
+        *,
+        max_cost: float | None = None,
+        max_retries: int | None = None,
+        clear_max_cost: bool = False,
+    ) -> dict[str, float | int | None]:
+        """改单个 Agent 的运行限制（`agents.max_cost` / `max_retries`，规格 3.3）。
+
+        ## 为什么需要这条写入路径
+
+        这两列从迁移 001 起就存在，但 `003_seed_agents.sql` 不写它们，也没有
+        任何接口能改。于是 `max_cost` 对全部 31 个 Agent 恒为 NULL，
+        `BaseAgent` 里那道成本闸门**永远不可能触发**——代码是真的，只是
+        用户没有任何办法把值填进去。这类「存了但没接线」的缺陷不会报错，
+        只会让用户以为自己设了防线。
+
+        ## 为什么清空要用单独的开关
+
+        `max_cost=None` 有两种意思：「这次不改」与「取消上限」。用同一个值
+        表达两件事，取消上限就没法通过接口做到——而「以为取消了实际还在」
+        比「没有上限」更糟。`max_retries` 不需要这个开关：它 NOT NULL，
+        没有「取消」这个状态。
+
+        Returns:
+            改完之后的两个值，供接口回显。不回显请求里的值：真正生效的是
+            库里的，两者不一致时（比如夹过边界）用户该看到后者。
+        """
+        row = self._db.query_one(
+            "SELECT agent_id FROM agents WHERE agent_id = ?", (agent_id,)
+        )
+        if row is None:
+            raise ModelConfigError(
+                f"Agent {agent_id} 不存在。合法的 agent_id 见规格第 27 章命名表。"
+            )
+
+        if max_cost is not None and clear_max_cost:
+            raise ModelConfigError(
+                "不能同时给出成本上限又要求清空。请二选一。"
+            )
+        if max_cost is not None and max_cost <= 0:
+            raise ModelConfigError(
+                "成本上限必须大于 0。要取消上限请改用清空，而不是填 0——"
+                "填 0 意味着「一分钱都不许花」，那不是上限而是禁用。"
+            )
+        if max_retries is not None and max_retries < 1:
+            raise ModelConfigError(
+                "总尝试次数至少为 1：0 意味着一次都不许调用，那不是重试策略"
+                "而是禁用，本表没有表达禁用的意图。"
+            )
+
+        assignments: list[str] = []
+        params: list[object] = []
+        if clear_max_cost:
+            assignments.append("max_cost = NULL")
+        elif max_cost is not None:
+            assignments.append("max_cost = ?")
+            params.append(float(max_cost))
+        if max_retries is not None:
+            assignments.append("max_retries = ?")
+            params.append(int(max_retries))
+
+        if assignments:
+            params.append(agent_id)
+            with self._db.transaction():
+                self._db.execute(
+                    f"UPDATE agents SET {', '.join(assignments)} WHERE agent_id = ?",
+                    tuple(params),
+                )
+            logger.info("Agent %s 的运行限制已更新：%s", agent_id, ", ".join(assignments))
+
+        current = self._db.query_one(
+            "SELECT max_cost, max_retries FROM agents WHERE agent_id = ?", (agent_id,)
+        )
+        assert current is not None  # 上面已确认存在，且本方法不删行
+        return {
+            "max_cost": None if current["max_cost"] is None else float(current["max_cost"]),
+            "max_retries": int(current["max_retries"]),
+        }
+
     def set_run_override(
         self, *, job_id: str, agent_id: str, model_config_id: str
     ) -> str:

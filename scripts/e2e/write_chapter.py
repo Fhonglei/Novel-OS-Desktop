@@ -1,0 +1,776 @@
+"""端到端实测：从建项目到生成一章，全走真实 HTTP 接口。
+
+用法：
+    python scripts/e2e/write_chapter.py
+
+跑完退出码 0 表示这条链走到了 `completed`；2 表示跑完了但没到终态成功；
+1 表示后端没起来。全程只碰临时数据目录。
+
+## 这个脚本验什么
+
+「章节生成」这条链能不能真的从头跑到尾：模型配置 → 九个槽位绑定 →
+建项目 / 卷 / 章 → 触发生成 → LangGraph 编排 31 个 Agent → 落库 →
+读回正文与审稿结论。上游是本地桩（`stub_upstream.py`），所以验的是
+**管线**，不是文笔。
+
+## 为什么需要它：单测看不见这一类缺陷
+
+不是「单测写得还不够好」，是结构性看不见：
+
+- `httpx.MockTransport` 只能注进连接测试端点（`models_router` 的
+  `_http_transport`），生产调用路径 `build_provider()` 走真 socket。
+  litellm 的请求构造、Base URL 拼接、重试层、超时归类全在 MockTransport
+  之外，而它们恰恰最容易出问题。
+- 节点单测断言的是节点返回的 state 更新，而 state 更新一般是对的。
+  「state 之外的世界有没有变」没人问——生成完成却没有任何地方存住正文
+  这个缺陷，就是在 3731 条绿测试下活下来的。
+
+## 走的是浏览器模式的真实入口
+
+被测应用优先由 `web_main.build_web_app()` 组装，也就是浏览器模式用户实际
+打开的那个 app，而不是它内层的 `main.create_app()`。因此外层 Starlette
+分派也一起被验到了：路由顺序、lifespan 转发、以及「静态资源免令牌但
+/api/* 仍需令牌」这条边界（见 `check_web_layer`）。
+
+`frontend/dist` 没构建时会退回 `create_app()`，并在启动行里明确打印退回原因——
+纯后端工作照样能用，但不会让人误以为外层分派已经被验过。
+`NOVEL_OS_E2E_WEB=0` 可强制退回。
+
+## 为什么不用 TestClient 而起真 uvicorn
+
+TestClient 在同一个线程里跑 ASGI，而章节生成是丢进线程池的后台任务
+（`executor.start_operation`）。用 TestClient 会把「提交任务」与「任务真的
+在跑」这两件事混在一起，看不出后台链路的问题。
+
+## 数据目录
+
+用 `NOVEL_OS_DATA_DIR` 指到 `.tmp/e2e-run`——**绝不碰
+D:\\Novel-OS-Desktop-Data**，那里是用户的真实数据，而且它的 schema 可能
+比当前代码旧，被当前后端打开会触发迁移改写。
+
+## 过期风险
+
+这个脚本硬编了十几条 API 路径。路由改名之后它拿到 404、非零退出，读起来
+像「管线坏了」而不是「脚本旧了」——最坏的情况是有人照着一份过期脚本去改
+生产代码。所以 `backend/tests/test_e2e_driver_not_stale.py` 在常规 pytest
+里静态断言这些路径仍在 FastAPI 路由表里：那条测试红了就是这个文件该更新。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+#: 仓库根从本文件位置推出来（scripts/e2e/ 往上两级）。
+#:
+#: 不写死 `D:/Novel-OS-Desktop`：规格 25.2 那条 D 盘规矩管的是**数据落哪**，
+#: 不是脚本怎么找到自己。写死只会让仓库换个位置就跑不了，换不来任何好处。
+REPO = Path(__file__).resolve().parents[2]
+BACKEND = REPO / "backend"
+WORK = REPO / ".tmp" / "e2e-run"
+#: 后端端口。0 = 让内核挑空闲口，理由同 `stub_upstream.serve`。
+API_PORT = 0
+#: 本次进程内的启动令牌。不是密钥：它只对这个临时实例有效，
+#: 进程一退就没有任何东西认它。每次随机生成，避免被当成可复用的常量抄走。
+TOKEN = f"e2e-throwaway-{os.urandom(8).hex()}"
+
+#: 真实上游模式。默认关闭——**这个开关会花用户的钱**。
+#:
+#: 桩模式验管线：设定有没有进 prompt、正文有没有落库、状态机有没有走到终态。
+#: 那些桩答得了。桩答不了的是「写出来的东西能不能看」：桩每次返回同一段占位
+#: 文本，所以文笔、长程一致性、审校意见的质量它一概不体现。
+#:
+#: 开这个模式要三个环境变量（都不写死在仓库里，规格最高原则 15、16）：
+#:   NOVEL_OS_E2E_LIVE=1
+#:   NOVEL_OS_E2E_BASE_URL   例如 https://example-relay.invalid
+#:   NOVEL_OS_E2E_API_KEY    该站点的 key
+#:   NOVEL_OS_E2E_MODEL      wire model ID，必须是该站点 /v1/models 里真有的那个
+#:                           （不是显示名——见 CLAUDE.md「wire ID 与显示名必须分开」）
+#:   NOVEL_OS_E2E_PROTOCOL   anthropic | openai_compatible，默认 anthropic
+#:
+#: 嵌入槽位始终留给桩：中转站一般不转发嵌入接口，而嵌入是可选槽位，
+#: 为它去找第二个真上游会把这个脚本的前置条件变复杂，收益却与写作质量无关。
+LIVE = os.environ.get("NOVEL_OS_E2E_LIVE") == "1"
+
+sys.path.insert(0, str(BACKEND))
+# 桩是同目录的兄弟模块。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def fresh_data_dir() -> Path:
+    """清空并重建临时数据目录。
+
+    删除前先确认目标真的在 `.tmp` 下面。这一步不是防手滑，是防改错：
+    这个函数递归删目录，而 `D:\\Novel-OS-Desktop-Data` 是用户全部小说数据
+    的所在。将来若有人把 `WORK` 改成别的路径，宁可在这里停下。
+    """
+    scratch = (REPO / ".tmp").resolve()
+    target = WORK.resolve()
+    if scratch not in target.parents:
+        raise SystemExit(
+            f"拒绝删除 {target}：端到端实测的数据目录必须在 {scratch} 之内。"
+            "请检查 WORK 的取值。"
+        )
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def build_app_under_test(paths, port: int) -> tuple[object, str]:  # noqa: ANN001 - RuntimePaths
+    """搭起被测的 ASGI 应用，优先走浏览器模式的真实入口。
+
+    ## 为什么不直接用 create_app()
+
+    浏览器模式的入口是 `web_main.build_web_app()`，它在 `create_app()` 外面
+    还套了一层 Starlette 分派：`Mount("/assets")` → `Route("/")` →
+    兜底 `Mount("/")`，并且要靠 `lifespan=` 把内层 FastAPI 的 lifespan 接过来。
+
+    直接用 `create_app()` 就把这一整层跳过了，于是这条链上最容易出错、
+    也最难从单测里看见的几件事一个都没被验到：
+
+    - 路由顺序。`Mount("/")` 是包含一切的兜底，放错位置会把 `/assets` 一起
+      吃掉——现象是「页面能开但所有 js 请求都 401」。
+    - lifespan 转发。漏了 `lifespan=` 这一行，所有接口都会因为 `app.state`
+      是空的而 500，而每个单独的路由测试都照旧通过。
+    - 令牌边界。静态资源靠「压根不进 FastAPI」拿到免令牌访问，而不是靠放松
+      `PUBLIC_PATHS`。跳过外层就等于没验这个边界。
+
+    这些恰恰是 `docs/web-mode-handoff.md` 列为硬约束的部分。
+
+    ## 为什么还留 create_app() 这条退路
+
+    `build_web_app()` 会先检查 `frontend/dist`，没构建就抛错。而这个脚本的
+    主要用途是查后端管线，要求先跑一次前端构建会让它在纯后端工作时用不了。
+    所以：dist 在就走真入口，不在就退回 `create_app()` 并**明确打印**退回了，
+    避免有人以为自己验过了外层分派。
+
+    `NOVEL_OS_E2E_WEB=0` 可以强制退回，用于把外层排除出可疑范围。
+    """
+    from main import create_app
+
+    if os.environ.get("NOVEL_OS_E2E_WEB") == "0":
+        return create_app(launch_token=TOKEN, paths=paths), "main.create_app（环境变量强制）"
+
+    try:
+        import web_main
+    except Exception as exc:  # noqa: BLE001 - 退回原因要原样告诉用户
+        return (
+            create_app(launch_token=TOKEN, paths=paths),
+            f"main.create_app（web_main 导入失败：{exc!r}）",
+        )
+
+    try:
+        # port 只用于把访问地址渲进 index.html，不参与实际监听——
+        # 监听 socket 由调用方先 bind 好，这里收到的就是它的真实端口。
+        app = web_main.build_web_app(launch_token=TOKEN, paths=paths, port=port)
+    except web_main.WebModeError as exc:
+        return (
+            create_app(launch_token=TOKEN, paths=paths),
+            f"main.create_app（未走浏览器模式外层，因为：{exc}）",
+        )
+    return app, "web_main.build_web_app（浏览器模式真实入口）"
+
+
+def check_web_layer(client, entry: str, port: int = 0) -> list[str]:  # noqa: ANN001 - httpx.Client
+    """验证浏览器模式外层分派的硬约束。
+
+    只在真的走了 `build_web_app` 时有意义；退回 `create_app` 时跳过。
+    返回问题描述列表，空列表表示都对。
+
+    这些对应 `docs/web-mode-handoff.md` 的验收项，且都是「单测全绿也可能
+    坏掉」的那类——它们的正确性取决于外层路由的**顺序**与 lifespan 转发，
+    而不是任何单个路由的实现。
+    """
+    if not entry.startswith("web_main"):
+        return []
+
+    problems: list[str] = []
+
+    # 1. 首页免令牌，且必须注入了令牌、必须禁缓存。
+    #    禁缓存不是洁癖：页面里带着本次启动的令牌，被缓存后下次启动会拿旧
+    #    令牌吃 403，且刷新也不管用。
+    bare = client.get("/", headers={"X-Novel-OS-Token": ""})
+    if bare.status_code != 200:
+        problems.append(f"GET / 应免令牌返回 200，实际 {bare.status_code}")
+    else:
+        if TOKEN not in bare.text:
+            problems.append("首页 HTML 里没有注入启动令牌，前端会连不上后端")
+        if "no-store" not in bare.headers.get("cache-control", ""):
+            problems.append(
+                "首页缺 Cache-Control: no-store，令牌会被浏览器缓存到下次启动"
+            )
+        # 端口也一起验：注入的端口错了，页面能打开但前端连不上后端，
+        # 现象是「白屏 + 控制台一堆连接失败」，看起来像后端没起。
+        if port and f'"port": {port}' not in bare.text and f'"port":{port}' not in bare.text:
+            problems.append(
+                f"首页注入的端口不是实际监听的 {port}，前端会连到错误的地址"
+            )
+
+    # 2. 静态资源免令牌（靠不进 FastAPI 实现，不是靠放松 PUBLIC_PATHS）。
+    assets = client.get("/assets/", headers={"X-Novel-OS-Token": ""})
+    if assets.status_code == 401:
+        problems.append(
+            "/assets/ 吃了 401，说明外层路由顺序错了（Mount(\"/\") 必须放最后）"
+        )
+
+    # 3. /api/* 仍然要令牌。这一条最重要：外层分派不得放松鉴权边界。
+    unauth = client.get("/api/projects", headers={"X-Novel-OS-Token": ""})
+    if unauth.status_code not in (401, 403):
+        problems.append(
+            f"无令牌访问 /api/projects 得到 {unauth.status_code}，"
+            "应为 401/403——鉴权边界被外层分派放松了"
+        )
+
+    # 4. 未注册路径必须先过令牌校验，不能被 SPA 兜底改成 200 HTML。
+    #
+    #    为什么连「无令牌时应是 401 而非 404」都要锁：先暴露 404 就等于
+    #    在无凭据的情况下告诉对方哪些路径存在。`test_cors_preflight.py`
+    #    已经锁了这条边界，这里在真 HTTP 上再确认一次外层分派没绕过它。
+    unknown = client.get("/definitely-not-a-route", headers={"X-Novel-OS-Token": ""})
+    if unknown.status_code == 200:
+        problems.append(
+            "未注册路径返回了 200，说明加了 SPA 兜底——"
+            "那会让拼错的接口路径返回 HTML，前端报「Unexpected token '<'」"
+        )
+    elif unknown.status_code not in (401, 403):
+        problems.append(
+            f"无令牌访问未注册路径得到 {unknown.status_code}，应为 401/403："
+            "未注册路径必须先过令牌校验，不能先暴露「这个路径不存在」"
+        )
+
+    return problems
+
+
+def main() -> int:
+    import stub_upstream as stub
+
+    data_dir = fresh_data_dir()
+    os.environ["NOVEL_OS_DATA_DIR"] = str(data_dir)
+    os.environ["CREWAI_STORAGE_DIR"] = str(data_dir / "crewai")
+    # 把每次上游请求的完整 messages 落盘。看「上下文组装到底喂了什么」
+    # 只能靠全文——正文质量首先取决于设定/近纲/前文有没有真进 prompt。
+    os.environ[stub.DUMP_DIR_ENV] = str(data_dir / "prompts")
+    if LIVE:
+        # 真实模式下写作请求根本不经过桩，落盘目录只会收到嵌入请求；
+        # 保留也没用，去掉可以少一处存放正文的地方。
+        os.environ.pop(stub.DUMP_DIR_ENV, None)
+
+    stub_server = stub.serve()
+    stub_port = stub_server.server_address[1]
+    print(f"[1/9] 桩上游已起：http://127.0.0.1:{stub_port}")
+
+    import threading
+
+    import httpx
+    import uvicorn
+
+    from main import RuntimePaths
+
+    paths = RuntimePaths.resolve(str(data_dir))
+
+    # 自己 bind 再把 socket 交给 uvicorn，而不是让它按 port=0 自己挑：
+    # 这样端口在启动**之前**就已知，不必等服务起来再回读，也没有
+    # 「先探一个空闲口、关掉、再让 uvicorn 去 bind」那个竞态窗口。
+    #
+    # 这一步必须在建 app 之前：浏览器模式会把端口号注入首页 HTML，
+    # 传 0 进去会让页面里的连接信息指向 0 端口。桩式脚本自己不读那个值，
+    # 但注入内容错了就等于没在验真实入口。
+    import socket
+
+    listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listen.bind(("127.0.0.1", API_PORT))
+    api_port = listen.getsockname()[1]
+
+    app, entry = build_app_under_test(paths, api_port)
+    config = uvicorn.Config(app, host="127.0.0.1", port=API_PORT, log_level="info")
+    server = uvicorn.Server(config)
+    # 信号处理只能装在主线程；uvicorn 在别的线程里跑 run() 会因此抛错。
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    def _serve() -> None:
+        try:
+            server.run(sockets=[listen])
+        except BaseException as exc:  # noqa: BLE001 - 这是诊断脚本，要看到全部原因
+            import traceback
+
+            print("后端启动失败：", repr(exc))
+            traceback.print_exc()
+
+    threading.Thread(target=_serve, daemon=True).start()
+
+    # 头名是 `X-Novel-OS-Token`（`utils/auth.py`），不是 Authorization。
+    client = httpx.Client(
+        base_url=f"http://127.0.0.1:{api_port}",
+        headers={"X-Novel-OS-Token": TOKEN},
+        timeout=120.0,
+    )
+    for _ in range(80):
+        try:
+            # 规格 26.1 的健康检查在根路径，不在 /api 下。
+            if client.get("/health").status_code == 200:
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.25)
+    else:
+        print("后端没起来")
+        return 1
+    print(
+        f"[2/9] 后端已起：http://127.0.0.1:{api_port}"
+        f"（入口 {entry}，数据目录 {data_dir}）"
+    )
+
+    # 外层分派的问题只报警不中止：它跟下面的章节生成管线是两件独立的事，
+    # 因为外层坏了就不去验管线，会白丢一次十几分钟的真实生成。
+    web_problems = check_web_layer(client, entry, api_port)
+    if web_problems:
+        print("      浏览器模式外层有问题：")
+        for problem in web_problems:
+            print(f"      - {problem}")
+    elif entry.startswith("web_main"):
+        print("      浏览器模式外层分派检查通过（首页免令牌 / 令牌已注入 / "
+              "禁缓存 / 静态资源免令牌 / /api 仍需令牌 / 未知路径不兜底）")
+
+    def post(path: str, payload: dict) -> dict:
+        response = client.post(path, json=payload)
+        if response.status_code >= 400:
+            raise SystemExit(f"POST {path} -> {response.status_code}\n{response.text}")
+        return response.json()
+
+    # ---------- Provider 与模型 ----------
+    stub_provider = post("/api/providers", {
+        "display_name": "本地桩",
+        "provider_type": "openai_compatible",
+        "base_url": f"http://127.0.0.1:{stub_port}",
+        # 桩不校验鉴权头，这里只是为了让 Provider 创建通过必填校验。
+        # 名字写成一眼看得出是假的：仓库里躺一个形似真 key 的字符串会养坏
+        # 习惯，也可能触发密钥扫描告警。
+        "api_key": "not-a-real-key-local-stub-only",
+    })
+    provider = stub_provider
+    if LIVE:
+        # 真上游只在这里出现一次，且 key 从环境读、立刻被后端 DPAPI 加密落盘，
+        # 之后全链只用 api_key_ref（规格 19.1）。脚本自己不留副本、不打印。
+        missing = [k for k in ("NOVEL_OS_E2E_BASE_URL", "NOVEL_OS_E2E_API_KEY",
+                               "NOVEL_OS_E2E_MODEL") if not os.environ.get(k)]
+        if missing:
+            raise SystemExit(f"NOVEL_OS_E2E_LIVE=1 但缺少：{'、'.join(missing)}")
+        provider = post("/api/providers", {
+            "display_name": "真实上游",
+            "provider_type": os.environ.get("NOVEL_OS_E2E_PROTOCOL", "anthropic"),
+            "base_url": os.environ["NOVEL_OS_E2E_BASE_URL"],
+            "api_key": os.environ["NOVEL_OS_E2E_API_KEY"],
+        })
+    print(f"[3/9] Provider 已建：{provider['display_name']}"
+          f"（key 只回显尾四位 {provider.get('api_key_last4')}）")
+
+    chat_model = post("/api/models", {
+        "provider_id": provider["provider_id"],
+        # wire model ID 原样进上游请求体，所以真实模式必须用站点真有的那个 ID。
+        "wire_model_id": os.environ["NOVEL_OS_E2E_MODEL"] if LIVE else "stub-writer",
+        "display_name": "实测写手" if LIVE else "桩写手",
+        "context_window": 200000,
+        # 真实模式给到 16384：正文写手自己想要 8192，而这一档是模型天花板，
+        # 夹取逻辑取两者的 min（agents/base.py `_output_tokens`）。填 4096 会
+        # 把一章正文截断，那验出来的是「上限设小了」而不是模型的写作能力。
+        "max_output_tokens": 16384 if LIVE else 4096,
+        "supports_structured": True,
+        "supports_streaming": True,
+        "price_input_per_1m": 3.0,
+        "price_output_per_1m": 15.0,
+    })
+    embed_model = post("/api/models", {
+        # 嵌入始终走桩：真实模式下 `provider` 指向中转站，而中转站一般不转发
+        # 嵌入接口，指过去只会让向量索引整条链报错，与写作质量无关。
+        "provider_id": stub_provider["provider_id"],
+        "wire_model_id": "stub-embed",
+        "display_name": "桩嵌入",
+        "context_window": 8192,
+        "supports_embedding": True,
+        "embedding_dimensions": 8,
+    })
+    print("[4/9] 两个模型配置已建（对话 + 嵌入）")
+
+    bindings = client.get("/api/capability-bindings").json()
+    for binding in bindings:
+        slot = binding["capability_slot"]
+        target = embed_model if slot == "embedding" else chat_model
+        response = client.put(
+            f"/api/capability-bindings/{slot}",
+            json={"model_config_id": target["model_config_id"]},
+        )
+        if response.status_code >= 400:
+            raise SystemExit(f"绑定 {slot} 失败：{response.text}")
+    readiness = client.get("/api/readiness").json()
+    print(f"[5/9] 九个槽位已绑定，readiness.ready={readiness['ready']}")
+    if not readiness["ready"]:
+        print("     未就绪：", readiness["unbound_required_slots"], readiness["provider_issues"])
+
+    # ---------- 项目 / 卷 / 章 ----------
+    project = post("/api/projects", {
+        "title": "雾河渡口",
+        "genre": "悬疑",
+        "chapter_target_words": 3000,
+    })
+    project_id = project["project_id"]
+    volume = post(f"/api/projects/{project_id}/volumes", {
+        "volume_number": 1, "title": "第一卷 铜印",
+    })
+    chapter = post(f"/api/volumes/{volume['volume_id']}/chapters", {
+        "chapter_number": 1, "title": "第一章 雾里的人",
+    })
+    chapter_id = chapter["chapter_id"]
+    print(f"[6/9] 项目 / 卷 / 章已建：{project['title']} → {chapter['title']}")
+
+    # ---------- 设定库 ----------
+    # 为什么要录设定：不录的话 ContextPacket 里角色、红线、世界规则全是空的，
+    # 于是「上下文组装有没有把设定喂进 prompt」这个问题**问不出来**——
+    # prompt 里查不到任何设定痕迹，既可能是组装漏了，也可能是本来就没东西可组。
+    # 两种情况在输出上一模一样，所以必须先让库里有料。
+    seeded = 0
+
+    def seed(asset_type: str, payload: dict) -> str | None:
+        """录一条 Canon，返回 asset_id。
+
+        `status=canon`：手动表单录入即用户确认（规格 5.1），这样它才是 Canon
+        而不是待确认候选，才会进写作上下文。
+        """
+        nonlocal seeded
+        response = client.post(
+            f"/api/projects/{project_id}/bible/{asset_type}",
+            json={**payload, "status": "canon", "canon_since_chapter": 1},
+        )
+        if response.status_code >= 400:
+            print(f"      录入 {asset_type} 失败 {response.status_code}："
+                  f"{response.text[:300]}")
+            return None
+        seeded += 1
+        return response.json().get("asset_id")
+
+    protagonist_id = seed("character", {
+        "name": "沈砚",
+        "summary": "七年前把铜印埋进祠堂砖缝的人，如今被迫交出它。",
+        "payload": {
+            "role_type": "protagonist",
+            "identity": "雾河渡口的摆渡人，真实身份是青岚宗前任少主",
+            "appearance": "左手虎口有一道旧疤，握桨时会发白",
+            "motivation": "查清七年前那桩交接为什么会死人",
+            "abilities": ["水性极好", "会一点青岚宗的听风术"],
+            "power_level": "筑基三层，多年未进",
+        },
+    })
+
+    # 红线没有 severity 字段：红线就是不可违反，「可以违反的红线」概念上
+    # 不成立（见 `RedlinePayload` 类文档）。`scope=character` 必须带
+    # `scope_ref_id`——不然无法判断这条红线约束的是谁，校验会直接拒。
+    seed("redline", {
+        "name": "沈砚不得使用青岚宗禁术",
+        "summary": "他为此被放逐，用了就等于自认罪名。",
+        "payload": {
+            "statement": "沈砚不得动用青岚宗禁术「焚魂」",
+            "scope": "character" if protagonist_id else "global",
+            **({"scope_ref_id": protagonist_id} if protagonist_id else {}),
+            "rationale": "他被放逐的罪名就是私习禁术，用了等于自证。",
+        },
+    })
+
+    seed("world_rule", {
+        "name": "听风术只在水面上生效",
+        "summary": "离水三丈即失效，这是雾河一带的常识。",
+        "payload": {
+            "description": "听风术需以流水为介质，离水面三丈即完全失效。",
+            "constraints": ["离水面三丈以上时听风术完全失效"],
+            "exceptions": ["大雾天水汽弥漫，有效范围可略微延长"],
+            "applies_to": "雾河流域",
+        },
+    })
+    print(f"[6.5/9] 设定库已录入 {seeded}/3 条 Canon（角色 / 红线 / 世界规则）")
+
+    # ---------- 对话 → 向导这条链 ----------
+    #
+    # ## 为什么要在这里验
+    #
+    # 「生成第 5 章」里的章号要穿过四层才能到向导：意图 Agent 的结构化输出 →
+    # `IntentResult.chapter_number` → 服务层按章号查章 → 卡片 payload 的
+    # `chapter_id`。单测把 provider 换掉了，验的是各层自己；这一步是唯一一次
+    # 让它跑在真 HTTP、真服务、真库上。
+    #
+    # ## 它证明什么、不证明什么
+    #
+    # 证明：**管线**接得住章号，而且解析不到目标时不会发一张点不开的卡。
+    # 不证明：真模型在这段 prompt 下会不会给出 `chapter_number`——桩是靠正则
+    # 取数的（见 `stub_upstream._plausible` 的说明）。那件事只有真上游能答，
+    # 所以下面的措辞一律是「管线」。
+    chat_ok = True
+
+    def chat_says(message: str) -> tuple[dict, str]:
+        """开一个会话、发一句话，返回 (响应体, session_id)。
+
+        要 session_id 是为了随后再拉一次历史：卡片有三条出口（非流式响应、
+        流式 done 帧、历史读取），而形状不一致的表现是「刚发的卡能点、刷新
+        一下变死钮」。只验发送响应查不出这一类。
+        """
+        session = post("/api/chat/sessions", {"project_id": project_id, "mode": "chat"})
+        body = post(
+            f"/api/chat/sessions/{session['session_id']}/messages",
+            {"content": message, "tags": [], "chapter_id": chapter_id},
+        )
+        return body, session["session_id"]
+
+    def wizard_card_of(cards: list) -> dict | None:
+        for card in cards or []:
+            if card.get("card_type") == "open_chapter_wizard":
+                return card
+        return None
+
+    # 第 1 章是上面刚建的那一章，所以这句话有一个真实存在的目标。
+    said, said_session = chat_says("生成第 1 章")
+    wizard_cards = [
+        card for card in said.get("cards", [])
+        if card.get("card_type") == "open_chapter_wizard"
+    ]
+    if said.get("intent") != "start_chapter_creation":
+        # 记号一律用 ASCII：Windows 控制台默认 GBK，`✓`/`✗`（U+2713/2717）
+        # 会让 print 抛 UnicodeEncodeError，把脚本在这里整条打断——
+        # 于是「断言不成立」表现成「脚本崩了」，方向完全错。
+        print(f"      [x] 意图判成了 {said.get('intent')}，期望 start_chapter_creation")
+        chat_ok = False
+    elif not wizard_cards:
+        print("      [x] 判成创作意图却没有下发向导卡")
+        chat_ok = False
+    elif wizard_cards[0].get("chapter_id") != chapter_id:
+        # 这正是本轮修的那个洞：卡片 payload 原先是空的，用户到向导里还得
+        # 把同一句话再说一遍。
+        print(f"      [x] 向导卡没带上目标章：{wizard_cards[0].get('chapter_id')!r}"
+              f" ≠ {chapter_id!r}")
+        chat_ok = False
+    else:
+        print(f"      [ok] 「生成第 1 章」-> 向导卡带着 chapter_id={chapter_id[:8]}")
+
+    # 历史读取那条出口。
+    #
+    # 卡片参数存在 `payload` TEXT 列里，而契约里它们是顶层字段，所以三条出口
+    # （非流式响应、流式 done 帧、历史读取）各自都要展开。不一致的表现是
+    # 「刚发出来的卡能点，刷新一下变死钮」——复现要求先刷新，只验发送响应
+    # 永远看不到。这条洞真的发生过（见 test_seam_guards.py::TestCardShapeSeam）。
+    history = client.get(f"/api/chat/sessions/{said_session}/messages")
+    if history.status_code >= 400:
+        print(f"      [x] 拉历史失败 {history.status_code}")
+        chat_ok = False
+    else:
+        replayed = None
+        for msg in history.json():
+            found = wizard_card_of(msg.get("cards", []))
+            if found:
+                replayed = found
+                break
+        if replayed is None:
+            print("      [x] 历史里读不回那张向导卡")
+            chat_ok = False
+        elif replayed.get("chapter_id") != chapter_id:
+            print(f"      [x] 历史里的向导卡形状不同："
+                  f"chapter_id={replayed.get('chapter_id')!r}")
+            chat_ok = False
+        elif "payload" in replayed:
+            # `payload` 是存储列，契约里没有这个字段。外露它就说明这条出口
+            # 没走展开，前端读顶层会拿到 undefined。
+            print("      [x] 历史里的卡外露了 payload，说明没走展开")
+            chat_ok = False
+        else:
+            print("      [ok] 历史读回的卡与发送响应同形（刷新后仍可点）")
+
+    # 不存在的章：**不该发卡**。发一张点不开的卡比不发更糟——向导自己不能建章，
+    # 而第 1 步的确认文案不会提醒用户章号是回落猜的。
+    missing, _ = chat_says("生成第 998 章")
+    if wizard_card_of(missing.get("cards", [])) is not None:
+        print("      [x] 第 998 章不存在，却仍下发了向导卡")
+        chat_ok = False
+    else:
+        print("      [ok] 不存在的章不发卡，改在正文里说明")
+
+    print(f"[6.8/9] 对话 → 向导管线：{'通' if chat_ok else '有缺口'}")
+
+    # ---------- 生成 ----------
+    started = time.time()
+    accepted = post(f"/api/chapters/{chapter_id}/generate", {
+        "project_id": project_id,
+        "instruction": "开篇。沈砚夜里在渡口等人，交出七年前埋下的铜印。留一个钩子。",
+    })
+    job_id = accepted["job"]["job_id"]
+    print(f"[7/9] 已提交生成任务 {job_id}，等待完成……")
+
+    # `JobStatus.terminal` 只含前三个。awaiting_user 不是终态：人审网关
+    # （规格最高原则 13：草稿不是事实）在这里停下等用户表态，脚本代替用户
+    # 回一个 approved 让流程继续——这正是要实测的那一段。
+    terminal = {"completed", "failed", "cancelled"}
+    last_node = None
+    answered = 0
+    job: dict = {}
+    # 等待上限。桩模式整章 25 秒，真实模型一次调用就可能 20 秒以上，
+    # 23 次调用加六个 Crew 成员轮转，十分钟根本不够。
+    #
+    # 这个数字曾经写死 600，代价是：循环到点退出、脚本继续走收尾、后端被关，
+    # 而 LangGraph 还在 `plan_chapter` 里，于是抛
+    # `RuntimeError: cannot schedule new futures after shutdown`。
+    # 那个报错看起来像 CrewAI 或 LangGraph 的并发缺陷，实际是驱动脚本
+    # 提前拔了电源——**诊断工具谎报病因**比它不工作更糟，所以留这段注释。
+    budget_seconds = 3600 if LIVE else 600
+    while time.time() - started < budget_seconds:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job.get("current_node") != last_node:
+            last_node = job.get("current_node")
+            print(f"      节点：{last_node}（{job['status']}，"
+                  f"{time.time() - started:.0f}s）")
+        if job["status"] in terminal:
+            break
+        if job["status"] == "awaiting_user":
+            if answered >= 3:
+                print("      人审网关反复要人表态，停止应答")
+                break
+            answered += 1
+            response = client.post(
+                f"/api/jobs/{job_id}/resolve-interrupt",
+                json={"decision": "approved"},
+            )
+            print(f"      人审网关：回 approved（第 {answered} 次）"
+                  f" -> {response.status_code}")
+            if response.status_code >= 400:
+                print("      ", response.text[:500])
+                break
+        time.sleep(1.0)
+
+    elapsed = time.time() - started
+    if job.get("status") not in terminal:
+        # 说出「是我不等了」，而不是让读者以为任务失败。这两件事的处置不同：
+        # 前者该调 budget_seconds，后者该查 error_detail。
+        print(f"[8/9] 等待超时：已等 {elapsed:.0f}s（上限 {budget_seconds}s），"
+              f"任务仍是 {job.get('status')}，停在节点 {job.get('current_node')}。"
+              "后端即将关闭，工作流会在中途被打断——这不是工作流的缺陷。")
+    print(f"[8/9] 任务结束：status={job['status']} 用时 {elapsed:.0f}s")
+    if job.get("error_type"):
+        print(f"      error_type={job['error_type']}")
+        print(f"      detail={str(job.get('error_detail'))[:2000]}")
+
+    # ---------- 读回结果 ----------
+    print("[9/9] 读回结果：")
+    events = client.get(f"/api/jobs/{job_id}/node-events?limit=500").json()
+    entries = events.get("entries", [])
+    print(f"      调用记录 {len(entries)} 条（总 {events.get('total_count')}）")
+    for entry in entries:
+        flag = "ok" if entry.get("succeeded") else "FAIL"
+        print(f"        {flag:4} {entry.get('agent_id'):24} "
+              f"{entry.get('latency_ms')}ms "
+              f"in={entry.get('input_tokens')} out={entry.get('output_tokens')} "
+              f"cost={entry.get('cost')}")
+        if not entry.get("succeeded"):
+            print(f"             {str(entry.get('error_detail'))[:400]}")
+
+    detail = client.get(f"/api/chapters/{chapter_id}")
+    if detail.status_code == 200:
+        body = detail.json()
+        text = body.get("draft_content") or body.get("content") or ""
+        print(f"      章节状态={body.get('status')} 草稿 {len(text)} 字")
+        if text:
+            print("      开头：", text[:160].replace("\n", " "))
+            Path(WORK / "chapter.txt").write_text(text, encoding="utf-8")
+
+    for name, path in (
+        ("候选", f"/api/jobs/{job_id}/candidates"),
+        ("审稿意见", f"/api/jobs/{job_id}/findings"),
+    ):
+        response = client.get(path)
+        if response.status_code == 200:
+            items = response.json().get("items", [])
+            print(f"      {name} {len(items)} 条")
+        else:
+            print(f"      {name} 读取失败 {response.status_code} {response.text[:200]}")
+
+    packet = client.get(f"/api/jobs/{job_id}/context-packet")
+    if packet.status_code == 200 and packet.json().get("packet"):
+        blob = json.dumps(packet.json()["packet"], ensure_ascii=False)
+        print(f"      上下文包 {len(blob)} 字符")
+
+    # 「生成完成」不等于「这一章能提交」——真去问一次前置检查。
+    prepared = client.post(f"/api/chapters/{chapter_id}/prepare-commit")
+    if prepared.status_code == 200:
+        body = prepared.json()
+        print(f"      可提交={body.get('awaiting_explicit_commit')} "
+              f"提案 {len(body.get('proposals') or [])} 条 "
+              f"冲突 {body.get('blocker_count')} 条")
+        if body.get("message"):
+            print(f"      提交前置提示：{body['message']}")
+    else:
+        print(f"      提交前置检查失败 {prepared.status_code} {prepared.text[:300]}")
+
+    # ---------- 上下文组装：录进去的设定有没有真到 prompt 里 ----------
+    #
+    # 这是正文质量的**上限**所在。桩不产出好文笔，所以这条链能不能写好小说，
+    # 在桩跑法下唯一可查的就是「模型拿到的信息够不够」：设定漏了，再强的
+    # 上游也只能编。所以逐项在全量 prompt 里找关键词。
+    dump_dir = data_dir / "prompts"
+    if dump_dir.is_dir():
+        corpus: dict[str, str] = {}
+        for path in sorted(dump_dir.glob("*.json")):
+            try:
+                body = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                continue
+            corpus[path.name] = " ".join(
+                str(m.get("content", "")) for m in body.get("messages", [])
+            )
+        print(f"      落盘 prompt {len(corpus)} 份（{dump_dir}）")
+        probes = (
+            ("角色名", "沈砚"),
+            ("角色外貌细节", "虎口"),
+            ("角色能力", "听风术"),
+            ("红线条目", "焚魂"),
+            ("世界规则细节", "三丈"),
+            ("本次指令", "铜印"),
+        )
+        for label, needle in probes:
+            hits = [name for name, text in corpus.items() if needle in text]
+            mark = "命中" if hits else "缺失"
+            where = f"（{len(hits)}/{len(corpus)} 份）" if hits else ""
+            print(f"        {mark} {label:8}「{needle}」{where}")
+
+    # 桩侧统计：真正发出去多少次请求、每次带了多大的 prompt
+    print(f"      桩上游收到 {len(stub.CALLS)} 次请求")
+    for call in stub.CALLS[:40]:
+        print(f"        {call['model']:14} max_tokens={call['max_tokens']} "
+              f"temp={call['temperature']} schema={call['has_schema']} "
+              f"prompt={call['prompt_chars']}字")
+
+    Path(WORK / "calls.json").write_text(
+        json.dumps(stub.CALLS, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if LIVE:
+        # 真实模式的产出要看得见：这个脚本此前只回答「链路通不通」，
+        # 而「写出来的东西能不能看」必须把正文摊到眼前才判得了。
+        # 落一份文件而不是只打印：终端会截断，而正文要逐段读。
+        detail = client.get(f"/api/chapters/{chapter_id}").json()
+        draft = detail.get("draft_content") or ""
+        out = WORK / "draft.md"
+        out.write_text(draft, encoding="utf-8")
+        print(f"\n[9/9] 正文已写出：{out}（{len(draft)} 字符）")
+        report = detail.get("word_count_report") or {}
+        if report:
+            print(f"      字数判定：{report.get('verdict')} —— {report.get('message')}")
+        print("      —— 正文开头 ——")
+        for line in draft.splitlines()[:12]:
+            print("      " + line)
+
+    # 退出码要分得开：生成链和对话链是两条独立的链，一个笼统的「失败」
+    # 会让人从错误的那头开始查。
+    if job.get("status") != "completed":
+        return 2
+    return 0 if chat_ok else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -55,6 +55,20 @@ class DashboardProjectCard(BaseModel):
     pending_foreshadow_count: int = 0
     #: 等用户确认的 Canon 提案数。
     pending_proposal_count: int = 0
+    #: 未应用的 MemoryPatch 数（`memory_patches.applied = 0`）。
+    #:
+    #: ## 为什么单列一个计数
+    #:
+    #: MemoryPatch 由提交后闭环提取，写库止于候选，必须用户显式确认才落 Canon
+    #: （最高原则 12、13）。这条纪律不能放宽。
+    #:
+    #: 但确认入口只有一个：**提交某一章时**的确认面板，而它只列该章的提案。
+    #: 提交第 5 章时没勾的更新，此后再没有任何界面会提到它——补丁在库里静静累积，
+    #: 而角色的修为、存活状态就停在旧值，正文继续往前写。
+    #:
+    #: 所以这个计数的作用是把「悄悄累积」变成「首屏可见」。它不替用户做决定，
+    #: 只保证他知道有多少笔没决定。
+    unapplied_memory_patch_count: int = 0
     #: 未解决的审校意见，按严重度。含为 0 的档位，UI 不必自己聚合。
     unresolved_findings: dict[str, int] = Field(default_factory=dict)
     #: 最近一次有内容变动的时间（章节或版本）。从未写过时为 None。

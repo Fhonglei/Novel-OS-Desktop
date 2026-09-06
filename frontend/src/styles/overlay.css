@@ -426,11 +426,17 @@
 /*
  * 不可达的步骤。
  *
- * 只压透明度不隐藏：用户要能看到「后面还有几步」。原因由 title 属性给出
+ * 弱化但不隐藏：用户要能看到「后面还有几步」。原因由 title 属性给出
  * （「前一步还没完成」），置灰而不说原因是这类界面最不该有的东西。
+ *
+ * 而既然要用户读到步骤名，就不能用 opacity 弱化——它会把字与底的差同比压缩，
+ * 实测掉到 2.30:1，「能看到后面还有几步」这个目的本身就落空了。
+ * 与 `button:disabled` 同一套表达，理由见 controls.css。
  */
 .step-chip:disabled {
-  opacity: .45;
+  border-color: var(--border);
+  background: var(--panel-2);
+  color: var(--ink-disabled);
   cursor: not-allowed;
 }
 
@@ -473,6 +479,123 @@
 
 .step-panel textarea {
   resize: vertical;
+}
+
+/*
+ * 引用已有 Plan（features/wizard/PlanPicker.tsx）。
+ *
+ * 收起态就是一个次级按钮，走 `.actions` 那行；展开后才有下面这些。
+ * 限高的理由和 .job-output 一样：Plan 条数不受控，几十条会把
+ * 「确认目标，下一步」顶出屏幕。
+ */
+.plan-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  max-height: 220px;
+  padding: var(--s2);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--input);
+}
+
+.plan-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.plan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  padding: var(--s1) 0;
+  border-top: 1px solid var(--border);
+}
+
+.plan-row-main {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 摘要可能很长，单行截断——它只是辨认用的线索，不是正文。 */
+.plan-row-summary {
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * 章节蓝图的可读呈现（features/wizard/BlueprintView.tsx）。
+ *
+ * 第 3 步原先只有一坨 JSON，而且那坨 JSON 里根本没有蓝图——
+ * 显示的是 JobView，产物字段一个没有。理由详见该组件文件头。
+ */
+.blueprint-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.bp-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
+
+.bp-block h4 {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.bp-goal {
+  margin: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/*
+ * 第 4 步的生成参数（名 / 值两列）。
+ *
+ * 用 dl 而不是 table：这是名值对，不是二维数据。读屏会把 dt/dd 念成
+ * 「候选稿数，3」，比表格少一层导航。
+ */
+.param-grid {
+  display: grid;
+  margin: 0;
+  gap: var(--s1) var(--s3);
+  grid-template-columns: max-content 1fr;
+  font-size: 11.5px;
+}
+
+.param-grid dt {
+  color: var(--ink-3);
+}
+
+.param-grid dd {
+  margin: 0;
+  color: var(--ink-1);
+}
+
+/* 节拍与场景都是有序列表：编号本身是信息（第几拍、第几场）。 */
+.bp-beats,
+.bp-scenes {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.7;
 }
 
 /*

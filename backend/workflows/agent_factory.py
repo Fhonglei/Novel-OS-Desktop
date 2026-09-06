@@ -124,4 +124,11 @@ class WorkflowAgentFactory:
             model_config_id=model.model_config_id,
             price_input_per_1m=model.price_input_per_1m,
             price_output_per_1m=model.price_output_per_1m,
+            # 成本上限取自 `agents.max_cost`，由解析器一并查出来（规格 3.3）。
+            # 不能让 Agent 自己查——架构守卫禁止 `backend/agents/` 碰数据库。
+            max_cost=resolution.max_cost,
+            # 模型声明的输出上限（用户填的 `model_configs.max_output_tokens`）。
+            # 传进去让 Agent 把自己那个偏好值夹住，见 `BaseAgent._output_tokens`。
+            model_max_output_tokens=model.max_output_tokens,
+            max_attempts=resolution.max_attempts,
         )

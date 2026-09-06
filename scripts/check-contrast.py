@@ -102,6 +102,25 @@ def parse_tokens() -> dict[str, dict[str, str]]:
     }
 
 
+def _resolve(values: dict[str, str], name: str, depth: int = 0) -> str | None:
+    """取一个令牌的最终色值，跟着 `var(--other)` 一层层解开。
+
+    需要这个是因为有些令牌是别名——`--ink-disabled: var(--ink-3)` 声明的是
+    「禁用态就用这一档灰」这个意图，而不是又抄一遍色值。抄一遍的话，
+    改 `--ink-3` 就会让两处悄悄分叉，而分叉的那一处不会有人再去实算。
+
+    解不开时返回 None（令牌不存在，或 var 链绕回自己），由调用处决定
+    是当失败还是跳过——这里不 raise，因为「令牌没定义」本身可能就是要报的那条。
+    """
+    if depth > 8 or name not in values:
+        return None
+    value = values[name].strip()
+    match = re.fullmatch(r"var\(\s*(--[\w-]+)\s*\)", value)
+    if match is not None:
+        return _resolve(values, match.group(1), depth + 1)
+    return value if value.startswith("#") else None
+
+
 def alpha_of(rgba: str) -> float:
     """从 `rgba(r, g, b, .16)` 里取出 alpha。"""
     match = re.search(r"rgba\([^)]*?,\s*([\d.]+)\s*\)", rgba)
@@ -115,6 +134,29 @@ def rgba_rgb(rgba: str) -> tuple[int, int, int]:
     if match is None:
         raise SystemExit(f"取不出 rgb：{rgba}")
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+#: `.btn[disabled]` 所在的文件。禁用态的 opacity 写在稿样式里，不在 tokens.css。
+MOCKUP = TOKENS.parent / "mockup.css"
+
+
+def _disabled_button_opacity() -> float | None:
+    """从 CSS 里读 `.btn[disabled]` 的 opacity，读不到就返回 None。
+
+    从文件读而不是写死一个数：写死的话改了 CSS 而忘了改这里，脚本会拿着
+    旧值算出「达标」——那正是这段检查要防的那类脱节。
+
+    读不到时返回 None 而不是报错：这条规则以后可能改成显式禁用色（不再用
+    opacity），那时这段检查自然失效，不该让整个脚本因此失败。但也不静默——
+    调用处会跳过检查，而这个函数的存在本身就是给下一个人的提示。
+    """
+    if not MOCKUP.is_file():
+        return None
+    match = re.search(
+        r"\.btn\[disabled\]\s*\{[^}]*opacity:\s*([\d.]+)",
+        MOCKUP.read_text(encoding="utf-8"),
+    )
+    return float(match.group(1)) if match else None
 
 
 def main() -> int:
@@ -370,6 +412,94 @@ def main() -> int:
                 failures.append(
                     f"纸面 {ink_key} on {own_soft}/{row_soft}/--sheet："
                     f"{got:.2f}:1，需 {NORMAL_TEXT}"
+                )
+
+    # ------------------------------------------------------------------
+    # 禁用态：`opacity` 是这个脚本原先的盲区
+    #
+    # 上面所有检查算的都是 tokens.css 里声明的色对，而 `.btn[disabled]` 的
+    # `opacity` 作用在整个元素上——前景与背景各自向底色靠拢，实际对比度远低于
+    # 声明值。于是脚本报「全部达标」的同时，界面上可以有一个 1.73:1 的按钮
+    # （2026-09-02 实测到的「发送」就是这样，当时 opacity 是 .45）。
+    #
+    # 禁用控件按 WCAG 1.4.3 豁免正文 4.5:1，但要求「看得出这里有个控件」，
+    # 所以按图形档 3:1 判。
+    disabled_alpha = _disabled_button_opacity()
+    if disabled_alpha is not None:
+        for theme in ("dark", "light"):
+            values = tokens[theme]
+            theme_label = "深色" if theme == "dark" else "浅色"
+            # 只查走 opacity 那条路的按钮。
+            #
+            # 主按钮（`.btn.primary[disabled]`）刻意不走 opacity：白字淡化在
+            # 浅色主题下会与背景融合，实算 2.78:1，而且无解——调到看得清就与
+            # 启用态分不出来。它改用显式的中性灰配色，在下面单独查。
+            for label, fg, fill in (
+                ("次按钮文字", _rgb(values["--ink-1"]), _rgb(values["--bg"])),
+            ):
+                # 按钮可能坐在这三层上：普通面板、次级面板、输入区。
+                for base_name in ("--bg", "--panel-2", "--input"):
+                    base = _rgb(values[base_name])
+                    faded_fg = composite(fg, disabled_alpha, base)
+                    faded_bg = composite(fill, disabled_alpha, base)
+                    checked += 1
+                    got = ratio(faded_fg, faded_bg)
+                    if got < LARGE_OR_GRAPHIC:
+                        failures.append(
+                            f"{theme_label}禁用态 {label} on {base_name}"
+                            f"（opacity {disabled_alpha}）：{got:.2f}:1，"
+                            f"需 {LARGE_OR_GRAPHIC}"
+                            "（禁用控件豁免 4.5，但要看得出它存在）"
+                        )
+
+    # 禁用主按钮的显式配色（`.btn.primary[disabled]`：--panel-3 底 + --ink-3 字）。
+    # 这一对不经 opacity，所以按声明值直算。
+    for theme in ("dark", "light"):
+        values = tokens[theme]
+        theme_label = "深色" if theme == "dark" else "浅色"
+        checked += 1
+        got = ratio(_rgb(values["--ink-3"]), _rgb(values["--panel-3"]))
+        if got < LARGE_OR_GRAPHIC:
+            failures.append(
+                f"{theme_label}禁用主按钮 --ink-3 on --panel-3："
+                f"{got:.2f}:1，需 {LARGE_OR_GRAPHIC}"
+            )
+
+    # ------------------------------------------------------------------
+    # 全局 `button:disabled` 的显式配色。
+    #
+    # ## 为什么这一组按 4.5 算，不用禁用控件那个 3.0 的豁免
+    #
+    # WCAG 1.4.3 确实豁免禁用控件，而这套界面里禁用钮上写的恰恰是用户最需要
+    # 读到的东西：右坞四个建议钮（「开始写这一章」）在未配好模型时全禁用，
+    # 旁边那句「请先在设置中同意云端传输告知」才是出路。读不出钮上写什么，
+    # 用户就不知道配好之后能做什么，也判断不出该不该去配。
+    #
+    # 所以这里自愿守更严的一档。实测教训：原先是 `opacity: .45`，那条路上
+    # 前景与背景一起混向父层底色、差被同比压缩，实算只剩 2.30:1——连豁免后的
+    # 3.0 都不到。
+    for theme in ("dark", "light"):
+        values = tokens[theme]
+        theme_label = "深色" if theme == "dark" else "浅色"
+        disabled_fg = _resolve(values, "--ink-disabled")
+        if disabled_fg is None:
+            failures.append(
+                f"{theme_label}没有定义 --ink-disabled。"
+                "禁用态若回退到 opacity，前景与背景会一起混向父层底色、"
+                "差被同比压缩（实测 2.30:1）。见 controls.css 的 button:disabled。"
+            )
+            continue
+        # 禁用钮坐在哪几层上：普通面板、次级面板、右坞与浮层。
+        for base_name in ("--bg", "--panel", "--panel-2", "--panel-3"):
+            if base_name not in values:
+                continue
+            checked += 1
+            got = ratio(_rgb(disabled_fg), _rgb(values[base_name]))
+            if got < NORMAL_TEXT:
+                failures.append(
+                    f"{theme_label}禁用态 --ink-disabled on {base_name}："
+                    f"{got:.2f}:1，需 {NORMAL_TEXT}"
+                    "（禁用钮上写着用户需要读的功能名，所以不取 3.0 豁免）"
                 )
 
     print(f"检查了 {checked} 个色对。")

@@ -284,6 +284,35 @@ describe('撤销重做', () => {
     await userEvent.click(screen.getByRole('button', { name: '重做' }));
     await waitFor(() => expect(proseValue()).toBe('新原文'));
   });
+
+  /*
+    数据丢失回归锁。
+
+    原先「外部载入正文」是一次普通事务，于是它进了撤销栈。挂载时文档是空的
+    （外层 state 初值是空串，正文要等请求回来），所以连按撤销能越过那一步回到
+    空文档——而撤销出来的空内容会被当成用户编辑上报，自动保存随即把空串写进
+    draft_content，整章正文就此被遮住。
+
+    这里按次数远超实际编辑步数地撤销（用户慌了就会这么按），断言最坏情况也只
+    退到「载入进来的那份正文」，绝不退到空。
+  */
+  it('撤销不会越过外部载入的正文（整章清空回归锁）', async () => {
+    render(<Bench initial="" />);
+    // 换文档身份 = 载入一份正文，与换章那条路径同形。
+    await userEvent.click(screen.getByRole('button', { name: '外部改值' }));
+    await waitFor(() => expect(proseValue()).toBe('外部灌进来的内容'));
+
+    await userEvent.click(proseBox());
+    await userEvent.type(proseBox(), '新');
+    await waitFor(() => expect(proseValue()).toBe('新外部灌进来的内容'));
+
+    for (let i = 0; i < 12; i += 1) {
+      await userEvent.click(screen.getByRole('button', { name: '撤销' }));
+    }
+
+    expect(proseValue()).toBe('外部灌进来的内容');
+    expect(proseValue()).not.toBe('');
+  });
 });
 
 describe('位置快照与恢复', () => {

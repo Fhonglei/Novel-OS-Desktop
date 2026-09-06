@@ -21,7 +21,7 @@
  * 上一版两个折叠区的初值都是 `false`，于是泳道图、图例、视图切换器全
  * 藏在收起的 body 里——屏幕上只剩两行折叠头，稿的主体内容一个也看不到。
  *
- * ## 只读，且不加库表
+ * ## 以只读为主，可写的只有「有库表」的那两项
  *
  * 展示：Agent / 所属组 / 能力槽位 / 当前模型 / 解析来源 / 输入输出要求。
  *
@@ -29,6 +29,11 @@
  * 权限规则（规格 7.5）没有对应库表，做成可编辑就要先加表，而那属于
  * 「先定 Agent 权限模型」这件更大的事。加一个存不进去的编辑界面，
  * 比不做更糟——用户改完以为生效了。
+ *
+ * 可写的是 Prompt（另一个页面）与运行限制（`AgentLimits`，本文件下方）。
+ * 判据就是上一段那条：有库表、写进去真能生效的才做成可编辑。
+ * `max_cost` / `max_retries` 从迁移 001 起就有列，此前只是没接口——
+ * 而没有写入路径的成本闸门等于不存在。
  *
  * ## 数量与分类只能来自真实 API
  *
@@ -52,6 +57,7 @@ import {
   WorkflowTimeline, workflowTitle, type WorkflowState,
 } from '@/features/agents/WorkflowTimeline';
 import { isOptionalSlot, SLOT_LABELS } from '@/features/settings/slots';
+import { updateAgentLimits } from '@/services/modelsClient';
 import { listPrompts } from '@/services/promptsClient';
 import type { AgentModelStatus } from '@/types/models';
 
@@ -661,6 +667,7 @@ export function AgentCenter({
             onTogglePermissions={() => setShowPermissions(value => !value)}
             onOpenPrompts={onOpenPrompts}
             onOpenSettings={onOpenSettings}
+            onLimitsSaved={onRetry}
           />}
     </aside>
 
@@ -704,7 +711,7 @@ export function AgentCenter({
  */
 function AgentDetail({
   agent, state, promptVersion, aiStyleSlotBound,
-  showPermissions, onTogglePermissions, onOpenPrompts, onOpenSettings,
+  showPermissions, onTogglePermissions, onOpenPrompts, onOpenSettings, onLimitsSaved,
 }: {
   agent: AgentModelStatus;
   state: AgentState;
@@ -714,6 +721,8 @@ function AgentDetail({
   onTogglePermissions: () => void;
   onOpenPrompts?: (() => void) | undefined;
   onOpenSettings?: (() => void) | undefined;
+  /** 改完运行限制后重新拉清单，让界面上的值来自库而不是本地状态。 */
+  onLimitsSaved: () => void;
 }) {
   const blocked = agent.resolution === null;
   const optional = isOptionalSlot(agent.capability_slot);
@@ -836,6 +845,15 @@ function AgentDetail({
       </div>
     </div>
 
+    {/*
+      运行限制。**这一页唯一另一处可写的东西**（另一处是 Prompt）。
+
+      为什么它在只读页里可写：右下角那句「这一页只读」讲的是建 / 删 Agent 与
+      权限编辑——那些没有库表。而 `max_cost` / `max_retries` 从迁移 001 起
+      就有列，之前只是没人读也没接口写，于是成本闸门永远不可能触发。
+    */}
+    <AgentLimits agent={agent} onSaved={onLimitsSaved} />
+
     {/* Prompt。版本号来自 `GET /api/prompts`，读不到显示「—」。 */}
     <div className="dgrp">
       <div className="dgrp-h">Prompt</div>
@@ -875,8 +893,9 @@ function AgentDetail({
         <div className="kv"><span>可读</span><strong>外部组装的 ContextPacket</strong></div>
         <div className="kv"><span>可写</span><strong>无 · 只输出提案</strong></div>
         <p className="hint" style={{ marginTop: 6 }}>
-          <b>这一页只读。</b>建 / 删 Agent 与权限编辑不在这里——权限规则（规格 7.5）
+          <b>权限只读。</b>建 / 删 Agent 与权限编辑不在这里——权限规则（规格 7.5）
           还没有对应的库表，做成可编辑会出现「改完存不进去」。
+          这一页能改的是 Prompt 与上面那组运行限制，它们都有库表。
         </p>
       </div>
     </div>
@@ -903,6 +922,150 @@ function AgentDetail({
       单独运行某个 Agent 暂不可用：后端没有对应端点，做成按钮点了只会失败。
     </p>
   </>;
+}
+
+/**
+ * 运行限制：单次成本上限与总尝试次数（`agents.max_cost` / `max_retries`，
+ * 规格 3.3）。
+ *
+ * ## 为什么必须把「上限不会生效」明说出来
+ *
+ * 成本闸门按**真实 usage 乘单价**累计。模型配置里没填输入或输出单价时，
+ * 每次调用算出来都是 0，于是上限永远不会被触发。
+ *
+ * 这种情况下静默接受一个数字是最坏的做法：用户以为自己设了防线，而防线
+ * 根本不存在。所以缺单价时这里给一条黄色提示，并指出去哪补。
+ *
+ * ## 为什么「取消上限」是单独一个按钮
+ *
+ * 输入框清空之后是「不改」还是「取消上限」，看不出来。做成两个动作，
+ * 用户点的那一个就是他要的那一个。
+ */
+function AgentLimits({
+  agent, onSaved,
+}: { agent: AgentModelStatus; onSaved: () => void }) {
+  /*
+   * 输入框存字符串而不是 number：受控数字输入框在「清空」这一刻拿到的是
+   * 空串，转成 number 会变 NaN 或 0，于是用户删不掉里面的字。
+   */
+  const [cost, setCost] = useState('');
+  const [attempts, setAttempts] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  /*
+   * 切换 Agent 时把输入框拉回那个 Agent 的当前值。
+   *
+   * 依赖里带上两个值本身，不只是 agent_id：保存成功后外壳会重拉清单，
+   * 新值到达时输入框要跟着更新，否则界面上显示的是用户刚才输入的字符串
+   * 而不是库里真正生效的值——两者不一致时（比如被夹过）用户该看到后者。
+   */
+  useEffect(() => {
+    setCost(agent.max_cost === null ? '' : String(agent.max_cost));
+    setAttempts(String(agent.max_retries));
+    setFeedback(null);
+  }, [agent.agent_id, agent.max_cost, agent.max_retries]);
+
+  /*
+   * 单价缺失＝闸门形同虚设。未绑定模型时不判这一条：那时更要紧的问题是
+   * 「没绑模型」，右栏顶部已经在说了，这里再叠一条黄字只是噪音。
+   */
+  const model = agent.resolution?.resolved_model ?? null;
+  const pricesMissing = model !== null
+    && (model.price_input_per_1m === null || model.price_output_per_1m === null);
+
+  async function submit(payload: Parameters<typeof updateAgentLimits>[1]) {
+    setSaving(true);
+    try {
+      const view = await updateAgentLimits(agent.agent_id, payload);
+      setFeedback({ ok: true, text: view.message });
+      onSaved();
+    } catch (caught) {
+      setFeedback({
+        ok: false,
+        text: caught instanceof Error ? caught.message : '保存运行限制失败。',
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const costText = cost.trim();
+  const attemptsText = attempts.trim();
+
+  return <div className="dgrp">
+    <div className="dgrp-h">运行限制</div>
+    <div className="dgrp-b">
+      <label className="kv" htmlFor={`limit-cost-${agent.agent_id}`}>
+        <span>单次成本上限</span>
+        <input
+          id={`limit-cost-${agent.agent_id}`}
+          className="mono"
+          type="number"
+          min="0"
+          step="0.01"
+          value={cost}
+          onChange={event => setCost(event.target.value)}
+          placeholder="不限"
+          style={{ width: 88, textAlign: 'right' }}
+        />
+      </label>
+      <label className="kv" htmlFor={`limit-attempts-${agent.agent_id}`}>
+        <span>总尝试次数</span>
+        <input
+          id={`limit-attempts-${agent.agent_id}`}
+          className="mono"
+          type="number"
+          min="1"
+          max="10"
+          step="1"
+          value={attempts}
+          onChange={event => setAttempts(event.target.value)}
+          style={{ width: 88, textAlign: 'right' }}
+        />
+      </label>
+      <p className="hint" style={{ marginTop: 6 }}>
+        成本上限拦的是<b>失败后的重试</b>：这一次的钱已经花掉了，拦不住，
+        能拦的是下一次。已经拿到的合格产出不会因为超限被作废。
+        尝试次数是<b>总次数</b>，不是「再试几次」。
+      </p>
+      {pricesMissing && <p className="note warn" style={{ marginTop: 7 }}>
+        <Icon name="warn" small />
+        当前模型没有填输入 / 输出单价，每次调用算出来的花费都是 0，
+        <b>成本上限不会生效</b>。要让它起作用，先去模型配置里补上单价。
+      </p>}
+      <div style={{ display: 'flex', gap: 6, marginTop: 9 }}>
+        <button
+          type="button"
+          className="btn small primary"
+          disabled={saving || (costText === '' && attemptsText === '')}
+          onClick={() => {
+            /*
+             * 只提交填了的那一项。空的成本框不当成「取消」——取消走下面那个
+             * 按钮，见本组件的文件头说明。
+             */
+            const payload: Parameters<typeof updateAgentLimits>[1] = {};
+            if (costText !== '') payload.max_cost = Number(costText);
+            if (attemptsText !== '') payload.max_retries = Number(attemptsText);
+            void submit(payload);
+          }}
+        >{saving ? '保存中……' : '保存'}</button>
+        <button
+          type="button"
+          className="btn small"
+          disabled={saving || agent.max_cost === null}
+          title={agent.max_cost === null
+            ? '当前没有成本上限，无需取消。'
+            : '清除成本上限，改回不限。尝试次数不受影响。'}
+          onClick={() => void submit({ clear_max_cost: true })}
+        >取消上限</button>
+      </div>
+      {feedback !== null && <p
+        className={feedback.ok ? 'note' : 'note red'}
+        style={{ marginTop: 7 }}
+      >{feedback.text}</p>}
+    </div>
+  </div>;
 }
 
 /**

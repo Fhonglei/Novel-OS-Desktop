@@ -20,8 +20,13 @@ from typing import Any
 
 import httpx
 
-from providers.base import ModelProvider
+from providers.base import (
+    LOCAL_PLACEHOLDER_KEY,
+    ModelProvider,
+    is_loopback_base_url,
+)
 from providers.litellm_provider import LiteLLMProvider
+from providers.retrying import RetryingProvider
 from schemas.model_config import (
     IMPLEMENTED_PROVIDER_TYPES,
     ProviderType,
@@ -55,6 +60,22 @@ class MissingApiKeyError(RuntimeError):
         super().__init__(
             f"Provider {provider_id} 尚未配置 API Key，无法发起模型调用。"
             "请到「设置 → 模型设置」中填写该 Provider 的 API Key。"
+            "本机地址（127.0.0.1 / localhost）的无鉴权服务可以留空。"
+        )
+
+
+class UnsupportedProbeError(RuntimeError):
+    """这个 Provider 实现不支持所要求的探测方式。
+
+    只会在 Fake Provider 上出现（它没有 embedding 能力）。真实适配器两种
+    探针都有。刻意抛错而不是回退到聊天探针：一个「通过」如果没测到真正要用
+    的接口，比失败更有害。
+    """
+
+    def __init__(self, probe: str) -> None:
+        self.probe = probe
+        super().__init__(
+            f"当前 Provider 实现不支持 {probe} 类型的连接测试。"
         )
 
 
@@ -75,7 +96,7 @@ def build_provider(
 
     Raises:
         UnsupportedProviderTypeError: 类型尚未实现。
-        MissingApiKeyError: 没配 Key。
+        MissingApiKeyError: 没配 Key，且地址不是本机回环。
         SecretStoreError: 密文解不开（换了 Windows 用户或机器）。
     """
     provider_type = resolved.provider_type
@@ -83,11 +104,17 @@ def build_provider(
     if provider_type not in IMPLEMENTED_PROVIDER_TYPES:
         raise UnsupportedProviderTypeError(provider_type)
 
-    if not resolved.api_key_ref:
+    if resolved.api_key_ref:
+        # 唯一的解密点。明文只在本函数栈内存在，构造完 Provider 即出作用域。
+        api_key = secret_store.load_key(resolved.api_key_ref)
+    elif is_loopback_base_url(resolved.base_url):
+        # 本机端点（Ollama / llama.cpp / LM Studio 之类）不需要凭据。
+        # 判据是**地址**而不是「用户填没填」：远端少了 Key 依旧要拦住，
+        # 否则错误会变成上游 401，而 401 在用户眼里跟「模型名写错了」
+        # 长得一样。详见 `is_loopback_base_url` 的注释。
+        api_key = LOCAL_PLACEHOLDER_KEY
+    else:
         raise MissingApiKeyError(resolved.provider_id)
-
-    # 唯一的解密点。明文只在本函数栈内存在，构造完 Provider 即出作用域。
-    api_key = secret_store.load_key(resolved.api_key_ref)
 
     # 日志只记 Provider 与配置 id，绝不记 Key（规格 19.3）。
     logger.debug(
@@ -95,13 +122,19 @@ def build_provider(
         provider_type.value, resolved.model_config_id,
     )
 
-    return _instantiate(
+    inner = _instantiate(
         provider_type=provider_type,
         base_url=resolved.base_url,
         api_key=api_key,
         timeout_seconds=timeout_seconds,
         transport=transport,
     )
+    # 瞬时错误重试（规格 17.5）。包在这里而不是 `_instantiate` 里：
+    # `build_provider_for_test()` 走的是同一个 `_instantiate`，而连接测试
+    # 不该重试——它要报告的是「现在通不通」，重试会把限流中的配置显示成正常。
+    #
+    # 只有生产调用路径经过本函数，所以这一层的作用域恰好正确。
+    return RetryingProvider(inner)
 
 
 def build_provider_for_test(
@@ -162,16 +195,30 @@ def _instantiate(
 
 
 async def run_connection_test(
-    provider: ModelProvider, model_name: str
+    provider: ModelProvider, model_name: str, *, probe: str = "chat"
 ) -> dict[str, Any]:
     """跑一次连接测试。
 
     规格 25.1.1 第 4 条：必须真发一次业务请求并断言返回体里有内容，
     不能只探测主机可达。
 
+    Args:
+        probe: 发哪种请求。`"chat"` 发一次最小 completion；`"embed"` 发一次
+            embeddings 并断言向量非空。**这个参数不是可选的润色** —— 拿聊天
+            请求去测 embedding 模型，上游回的 404 与「模型名写错」无法区分，
+            用户会照着错的方向排查。
+
     两个真实适配器都提供 `test_connection_with_model()`；
     Fake Provider 只有无参的 `test_connection()`。这里统一处理。
     """
+    if probe == "embed":
+        embed_tester = getattr(provider, "test_embedding_with_model", None)
+        if embed_tester is not None:
+            return await embed_tester(model_name)
+        # 拿不到 embedding 探针时**不降级去发聊天请求**：那会给出一个
+        # 与实际用途无关的「通过」，比失败更糟（规格 3.2：不静默降级）。
+        raise UnsupportedProbeError(probe)
+
     tester = getattr(provider, "test_connection_with_model", None)
     if tester is not None:
         return await tester(model_name)

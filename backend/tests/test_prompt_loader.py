@@ -135,6 +135,7 @@ class TestLoadPrompt:
                 "target_asset_type": "character",
                 "context_packet": "",
                 "asset_type_catalog": "- character: 角色",
+                "asset_payload_fields": "### character — 角色\n- 必填：无",
                 "output_schema": "{}",
             },
             version="v1",
@@ -144,6 +145,9 @@ class TestLoadPrompt:
         assert "设定整理员" in result
         assert "设定：角色A" in result
         assert "- character: 角色" in result
+        # 字段清单必须真的进 prompt：缺了它模型只能凭空造字段名，
+        # 落库时 extra="forbid" 逐字拒收（实测一份文档的世界规则全灭）。
+        assert "### character — 角色" in result
 
 
 class TestLoadPromptMetadata:

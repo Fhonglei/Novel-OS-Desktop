@@ -39,7 +39,12 @@ from providers.fake import FakeBehavior, FakeProvider, FakeProviderConfig
 from schemas.chat import IntentType
 from services.chat_agent_factory import ResponderBuild
 from services.chat_service import ChatService
-from tests.conftest_db import make_project, make_test_db
+from tests.conftest_db import (
+    make_chapter,
+    make_project,
+    make_test_db,
+    make_volume,
+)
 
 
 @pytest.fixture
@@ -69,6 +74,17 @@ def session(service: ChatService, project: str) -> str:
     return service.create_session(project_id=project, mode="chat")
 
 
+@pytest.fixture
+def chapter(db: Database, project: str) -> str:
+    """一章真实存在的章节。
+
+    写操作那几条用例需要它：造卡要 `chapter_id`，而服务层现在拿不到目标章节
+    时**刻意不发卡**（`_open_wizard_card` 的说明：向导不能建章，
+    发一张没有目标的卡等于让用户点进去停在别处）。
+    """
+    return make_chapter(db, project, make_volume(db, project))
+
+
 class _Intent:
     """意图判定结果的替身。
 
@@ -82,11 +98,17 @@ class _Intent:
         *,
         needs_clarification: bool = False,
         clarifying_question: str | None = None,
+        chapter_number: int | None = None,
     ) -> None:
         self.intent = intent
         self.confidence = 0.9
         self.needs_clarification = needs_clarification
         self.clarifying_question = clarifying_question
+        #: 与 `IntentResult.chapter_number` 对齐。手写替身不会随契约自动长出
+        #: 新字段，漏了会报 `AttributeError`——一个指向服务层的错误，而根因
+        #: 是这个桩没跟上。加字段到 IntentResult 时记得同时改这里与
+        #: `test_chat_service._mock_intent`。
+        self.chapter_number = chapter_number
 
 
 def _stub_intent(service: ChatService, intent: _Intent) -> None:
@@ -564,12 +586,38 @@ class TestNothingToStream:
         assert events[-1]["needs_clarification"] is True
 
     def test_write_action_streams_nothing_and_keeps_the_card(
-        self, service: ChatService, session: str, project: str, db: Database
+        self,
+        service: ChatService,
+        session: str,
+        project: str,
+        chapter: str,
+        db: Database,
     ) -> None:
         """写操作的产物是一张待批准的卡，不是一段正文（规格 4.3）。
 
         这一轮没有可流的文本，但卡片必须照旧装配并落库 —— 少了它，
         确认闸门就没有可点的东西。
+
+        要传 `chapter_id`：这张卡的目标章节由服务层解析，拿不到目标时刻意
+        不发卡。原先这条用例不传也能过，因为那时 payload 恒为 `{}`。
+        """
+        _stub_intent(service, _Intent(IntentType.START_CHAPTER_CREATION))
+        service._agent_factory = None
+
+        events = _drain(service, session, project, chapter_id=chapter)
+
+        assert events[-1]["type"] == "done"
+        assert events[-1]["cards"], "写操作没有产出操作卡"
+        rows = _messages(db, session)
+        assert [row["role"] for row in rows] == ["user", "assistant"]
+
+    def test_write_action_without_chapter_target_explains_instead(
+        self, service: ChatService, session: str, project: str
+    ) -> None:
+        """拿不到目标章节时不发卡，改在回复里说清缺什么。
+
+        与上一条成对：上一条守「有目标就发卡」，这条守「没目标就别发」。
+        少了这条，把「不发卡」改回「发空卡」不会有任何测试变红。
         """
         _stub_intent(service, _Intent(IntentType.START_CHAPTER_CREATION))
         service._agent_factory = None
@@ -577,9 +625,11 @@ class TestNothingToStream:
         events = _drain(service, session, project)
 
         assert events[-1]["type"] == "done"
-        assert events[-1]["cards"], "写操作没有产出操作卡"
-        rows = _messages(db, session)
-        assert [row["role"] for row in rows] == ["user", "assistant"]
+        assert events[-1]["cards"] == []
+        # 规格 23.1：要说清下一步怎么做。这段话走 delta 推出去（写操作没有
+        # 模型调用，但这一句仍然是要给用户看的正文），所以两处都该有它。
+        assert "哪一章" in _deltas(events)[0]
+        assert "哪一章" in events[-1]["content"]
 
 
 # ============================================================================
@@ -621,7 +671,7 @@ class TestSharedWithSyncPath:
         """界面档位在流式路径上同样是先验。
 
         档位原先只是个装饰：它被当成 tag 发出去，唯一去向是 Lorebook
-        检索，从未到达意图分发。流式路径要接住它，否则「写正文」档位在
+        检索，从未到达意图分发。流式路径要接住它，否则「派活」档位在
         流式下又变回装饰。
         """
         seen: list[dict[str, Any]] = []
@@ -639,7 +689,10 @@ class TestSharedWithSyncPath:
 
         assert len(seen) == 1
         rendered = seen[0]["requested_action"]
-        assert "写正文" in rendered
+        # 「派活」是界面上那个档位的名字。断言它是为了确认渲染出来的确实是
+        # prose 那一档的文案——档位名改了这里要跟着改，否则这条断言会变成
+        # 「渲染了某个字符串」，不再钉住是哪一档。
+        assert "派活" in rendered
         #: 是先验不是结论：仍然要按话本身判断，仍然可能反问。
         assert "仍然按话本身判断" in rendered
         assert "unknown" in rendered

@@ -40,6 +40,14 @@ logger = logging.getLogger("novel_os.dashboard")
 
 #: 待办列表最多给多少条。首屏放不下更多，也不该让用户在首页翻页。
 MAX_TASKS = 8
+"""首屏待办列表的上限行数。超过此数时只取最新的若干条，避免把整屏撑满。"""
+
+DETAIL_TRUNCATE_LEN = 60
+"""
+错误详情与进度提示在首屏卡片里的截断长度。完整内容在运行日志里，首屏只给一句。
+真实的失败原因常在 60 字上被切在词中间（「missing 1 required positional arg」），
+所以截断时必须留省略号，否则用户会把半句话当成后端给出的完整信息。
+"""
 
 #: 需要用户动手的 job 状态。与 `/api/jobs/unfinished` 的口径一致。
 _NEEDS_USER_STATUSES = ("awaiting_user", "paused", "failed")
@@ -180,6 +188,7 @@ class DashboardService:
         today = self._today_words_by_project(day_start, day_end)
         foreshadows = self._foreshadow_counts()
         proposals = self._pending_proposal_counts()
+        unapplied_patches = self._unapplied_memory_patch_counts()
         findings = self._unresolved_finding_counts()
 
         cards: list[DashboardProjectCard] = []
@@ -212,6 +221,7 @@ class DashboardService:
                     overdue_foreshadow_count=overdue,
                     pending_foreshadow_count=pending,
                     pending_proposal_count=proposals.get(project_id, 0),
+                    unapplied_memory_patch_count=unapplied_patches.get(project_id, 0),
                     unresolved_findings=findings.get(project_id, {}),
                     last_activity_at=last_chapter_at,
                     updated_at=row["updated_at"],
@@ -312,6 +322,27 @@ class DashboardService:
         )
         return {row["project_id"]: int(row["n"] or 0) for row in rows}
 
+    def _unapplied_memory_patch_counts(self) -> dict[str, int]:
+        """未应用的 MemoryPatch 数，按项目。
+
+        `memory_patches` 没有 project_id 列，要经 chapters 关联——补丁挂在章上。
+
+        只数 `applied = 0`：已应用的补丁是历史记录，不需要用户再做什么。
+        不过滤 `requires_user_confirm`：闭环写入时那一列恒为 1
+        （`postcommit_service` 里写死），按它过滤等于没过滤，但会让这句 SQL
+        在将来那个默认值变了之后悄悄少数一批。
+        """
+        rows = self._db.query_all(
+            """
+            SELECT c.project_id AS project_id, COUNT(*) AS n
+              FROM memory_patches p
+              JOIN chapters c ON c.chapter_id = p.chapter_id
+             WHERE p.applied = 0
+             GROUP BY c.project_id
+            """
+        )
+        return {row["project_id"]: int(row["n"] or 0) for row in rows}
+
     def _unresolved_finding_counts(self) -> dict[str, dict[str, int]]:
         """未解决审校意见，按项目再按严重度。
 
@@ -348,6 +379,13 @@ class DashboardService:
                    progress_note, error_detail, updated_at
               FROM jobs
              WHERE status IN ('pending','running','paused','awaiting_user','failed')
+               -- 用户划掉过的任务不再占待办格子（迁移 023 的 job_dismissals）。
+               -- failed 是终态，不会自己走掉：没有这一条，一次调试留下的失败会
+               -- 永久占着 MAX_TASKS 的名额，把后来真正要处理的事挤出列表。
+               -- 记录本身留着（运行日志、记账、项目归档都还要用），只是不再催人。
+               AND NOT EXISTS (
+                     SELECT 1 FROM job_dismissals AS d WHERE d.job_id = jobs.job_id
+                   )
              ORDER BY updated_at DESC
              LIMIT ?
             """,
@@ -356,11 +394,24 @@ class DashboardService:
         for row in job_rows:
             type_label = _JOB_TYPE_LABELS.get(row["job_type"], row["job_type"])
             status_label = _JOB_STATUS_LABELS.get(row["status"], row["status"])
-            detail = row["progress_note"] or row["error_detail"]
+            # 失败时必须优先取 error_detail：终态迁移只写 error_detail，
+            # progress_note 是 COALESCE 保留下来的**旧值**（`database/job_store.py`
+            # 的 transition），通常还停在启动时那句「任务已开始执行」。
+            # 反过来取的话，最需要看失败原因的这一行会显示一句过期的进度提示，
+            # 而且看起来自相矛盾：「已失败 · 任务已开始执行」。
+            if row["status"] == "failed":
+                detail = row["error_detail"] or row["progress_note"]
+            else:
+                detail = row["progress_note"] or row["error_detail"]
             label = f"{type_label} · {status_label}"
             if detail:
                 # 错误详情可能很长，首屏只给一句。完整内容在运行日志里。
-                label = f"{label} · {str(detail)[:60]}"
+                # 截断长度由 DETAIL_TRUNCATE_LEN 控制，便于后续调整。
+                text = str(detail)
+                if len(text) > DETAIL_TRUNCATE_LEN:
+                    label = f"{label} · {text[:DETAIL_TRUNCATE_LEN]}…"
+                else:
+                    label = f"{label} · {text}"
             tasks.append(
                 DashboardTask(
                     kind="job",
@@ -404,9 +455,27 @@ class DashboardService:
                 )
             )
 
-        # 需要用户处理的排前面，其余按时间。首屏的作用是「告诉我该干什么」。
-        tasks.sort(key=lambda item: (not item.needs_user, item.updated_at or ""), reverse=False)
-        tasks.sort(key=lambda item: not item.needs_user)
+        # 需要用户处理的排前面，同组内按时间倒序。首屏的作用是「告诉我该干什么」。
+        #
+        # 原先也是两趟，但方向错了：第一趟按 `updated_at` **升序**，第二趟只按
+        # needs_user 重排，稳定排序把升序保了下来，于是同组内成了「由旧到新」——
+        # 上面两个 SQL 刚 `ORDER BY updated_at DESC` 取回最新的若干条，这里又翻
+        # 回去，两处自相矛盾。配上 MAX_TASKS 的截断，一批很久以前的失败任务会把
+        # 今天刚写完、正等确认的章节挤出首屏。
+        #
+        # awaiting_confirm 单独抬一级：正文已经写完审完，只差点一下确认，卡在
+        # 这里最容易被忘掉（与 `_CHAPTER_NEEDS_USER` 的说明同一个理由）。只按
+        # 时间排的话，它会被几条更晚的失败任务压下去。
+        #
+        # 必须先排时间、后排分组：字符串没法取负，倒序只能靠 reverse=True 单独
+        # 一趟，而稳定排序保证后一趟不会打乱同组内已排好的时间序。顺序不能颠倒。
+        tasks.sort(key=lambda item: item.updated_at or "", reverse=True)
+        tasks.sort(
+            key=lambda item: (
+                not item.needs_user,
+                item.status != "awaiting_confirm",
+            ),
+        )
         return tasks[:MAX_TASKS]
 
     # ------------------------------------------------------------------

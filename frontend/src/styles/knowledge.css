@@ -164,6 +164,290 @@
 }
 
 /* ============================================================================
+ * 命名知识库（后端迁移 021）
+ *
+ * 每个库一行，行上带「参与检索」开关。开关画在行上而不是收进设置面板：
+ * 「哪一个库现在不检索」是扫一眼就该有答案的问题——检索结果不对劲时，
+ * 用户的第一反应通常是「资料没导进去」或「模型坏了」，两个错误方向。
+ * ========================================================================= */
+
+.kb-lib-row {
+  display: flex;
+  flex-direction: column;
+}
+
+/*
+ * 关掉检索的库压暗。
+ *
+ * **只压暗是不够的**，所以行上还有一个「不检索」文字标记：灰度与色盲下
+ * 透明度差异分不出来（product-ui.md §9 的双编码要求）。这里的压暗只是
+ * 加速定位。
+ */
+.ov-nav-item.is-muted { opacity: 0.62; }
+
+/* 操作行：开关 + 改名 + 删除。只在悬停或聚焦时显形，避免左栏一排按钮抢注意力。 */
+.kb-lib-ops {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  padding: 0 var(--s2) var(--s1) 22px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+/*
+ * `:focus-within` 与 `:hover` 都要写。
+ *
+ * 只写 hover 的话，键盘 Tab 到那些按钮上时它们是 opacity 0——焦点在一个
+ * 看不见的控件上，用户不知道自己在哪。
+ */
+.kb-lib-row:hover .kb-lib-ops,
+.kb-lib-row:focus-within .kb-lib-ops { opacity: 1; }
+
+.kb-lib-toggle {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+}
+
+.kb-lib-toggle input { margin: 0; }
+
+.kb-lib-op {
+  padding: 1px var(--s1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.kb-lib-op:hover { border-color: var(--accent); color: var(--accent); }
+
+/*
+ * 每个库用哪个 embedding 模型（后端迁移 022）。
+ *
+ * ## 为什么它不跟着 .kb-lib-ops 一起 hover 才显示
+ *
+ * 改名与删除是**动作**，藏起来能让左栏安静；而「这个库用哪个模型」是**状态**，
+ * 藏起来就等于没有。用户排查「这个库的检索结果不对」时，第一件要看的就是它 ——
+ * 如果要先把鼠标移到某一行上才看得见，那这个信息在扫视阶段等于不存在。
+ *
+ * 代价是左栏多一行。用压小字号与暗色让它不抢视线，而不是靠隐藏。
+ */
+.kb-lib-embed {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 var(--s2) var(--s1) 22px;
+}
+
+.kb-lib-embed label { flex: 0 0 auto; }
+
+.kb-lib-embed-select {
+  flex: 1 1 auto;
+  /* 0 才能让长模型名在窄栏里被压缩而不是把行撑开。
+     不写的话 select 的固有宽度会顶着 flex 容器，左栏出现横向滚动。 */
+  min-width: 0;
+  height: 20px;
+  padding: 0 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.kb-lib-embed-select:hover:not(:disabled),
+.kb-lib-embed-select:focus-visible {
+  border-color: var(--accent);
+  color: var(--ink-1);
+}
+
+.kb-lib-embed-select:disabled { cursor: default; opacity: 0.6; }
+
+.kb-lib-op.is-danger { border-color: var(--down); color: var(--down); }
+
+/* =========================================================================
+ * 资料表格（名称 / 类型 / 状态 / 更新时间）
+ *
+ * 稿里中栏是一排 `.kb-file` 网格行。这里换成真 `<table>`：四列是表格数据，
+ * 读屏要靠 `<th scope>` 才念得出「状态：3 块失败」这种搭配。
+ *
+ * 代价与 `.ag-list` 一样——要把 table 的三层 display 打平，否则 `<tbody>`
+ * 会给每个 `<tr>` 建匿名表格行盒，行上的 grid 列宽落不到实际单元格上。
+ * `display` 不改变 `<table>` / `<th scope>` 的 AOM 角色，语义不受影响。
+ * ========================================================================= */
+
+.kb-table {
+  display: block;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.kb-table thead,
+.kb-table tbody { display: block; }
+
+/* 四列的列宽在表头与行上都要一致，所以两处共用同一套 grid。 */
+.kb-th,
+.kb-tr {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px minmax(0, 1.1fr) 74px;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.kb-th {
+  padding: 0 var(--s2) var(--s1);
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-3);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+/* `<th>` 默认居中加粗，两者都与这张表的观感不符。 */
+.kb-table th {
+  font-weight: inherit;
+  text-align: left;
+}
+
+.kb-tr {
+  padding: var(--s1) var(--s2);
+  border-radius: var(--r-sm);
+}
+
+.kb-tr:hover { background: var(--ac-hover); }
+
+/* 选中态除了底色还有一条左边线：底色在深色主题下差异很小。 */
+.kb-tr.on {
+  background: var(--ac-sel);
+  box-shadow: inset 2px 0 var(--purple);
+}
+
+/* 名称格：格式标记 + 可点的名字。`min-width: 0` 是省略号生效的前提。 */
+.kb-nm-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+}
+
+/*
+ * 行内那个可点的名字。
+ *
+ * 必须带 `.mk` 前缀才压得住 mockup.css 的 `button{font:inherit;color:inherit}`
+ * ——那条编译出来是 `.mk button`（0,1,1），赢过裸类（0,1,0）。同类说明见
+ * `components/MkScope.tsx` 与 `.ag-list th button`。
+ */
+.mk .kb-table .kb-nm {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mk .kb-tr:hover .kb-nm,
+.mk .kb-tr.on .kb-nm { color: var(--ink-1); }
+
+/* 类型格（库名）。长库名截断，不换行——换行会把整行的高度撑开。 */
+.kb-cat-cell {
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/*
+ * 状态格里的补充说明。
+ *
+ * 稿的 `.kb-meta` 是横排；这里改竖排：状态格宽度有限，而里面那句
+ * 「3 / 8 块可检索，5 块失败。」本来就该独占一行才读得完。
+ */
+.kb-table .kb-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 9.5px;
+}
+
+.kb-table .kb-time {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+/* =========================================================================
+ * 添加数据源（文件 / 目录 / 笔记 / 链接）
+ * ========================================================================= */
+
+.kb-src { margin-bottom: var(--s3); }
+
+.kb-src-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+/*
+ * label 当按钮用时的忙态。
+ *
+ * `<label>` 不接受 `disabled`，所以拿不到 `button:disabled` 那条规则。
+ * 里面的 `<input disabled>` 已经让点击不生效，这里补的只是「看起来也不能点」
+ * ——两者不一致时用户会反复点一个没反应的按钮。
+ *
+ * 与 `button:disabled` 用同一套表达（换色不降透明度），理由见 controls.css
+ * 那条规则的注释：opacity 会把前景与背景的差同比压缩，实测掉到 2.30:1。
+ */
+.btn.is-locked {
+  border-color: var(--border);
+  background: var(--panel-2);
+  color: var(--ink-disabled);
+  cursor: default;
+}
+
+/* 展开的笔记 / 链接面板。 */
+.kb-src-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin-top: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--panel-2);
+}
+
+.kb-src-panel textarea {
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+  line-height: 1.7;
+}
+
+.kb-src-ops {
+  display: flex;
+  gap: var(--s2);
+}
+
+/* ============================================================================
  * 检索测试与三者关系（交接文档阶段 6，mockup #ovKbTest）
  * ========================================================================= */
 

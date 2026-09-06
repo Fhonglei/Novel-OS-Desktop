@@ -253,8 +253,14 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
       /*
        * 上游错误原文不折叠不截断：「配置错了」与「上游临时故障」在界面上
        * 表现相同，而这段文字往往是唯一能区分两者的线索。
+       *
+       * error_detail 优先于 progress_note：失败时后端只写 error_detail，
+       * progress_note 是被 COALESCE 保留的旧值（多为「任务已开始执行」）。
+       * 先读 progress_note 就等于用一句过期的进度提示盖住真正的失败原因。
        */
-      error: next.progress_note ?? '任务失败，后端没有给出原因。可到控制台查看运行日志。',
+      error: next.error_detail
+        ?? next.progress_note
+        ?? '任务失败，后端没有给出原因。可到控制台查看运行日志。',
     });
   }, [onCompleted]);
 

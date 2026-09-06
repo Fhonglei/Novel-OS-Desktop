@@ -139,6 +139,22 @@ class IntentResult(BaseModel):
     clarifying_question: str | None = None
     #: 判定理由，给调试接口（规格 26.4 `POST /api/chat/intent`）用。
     reasoning: str | None = None
+    #: 用户话里点明的章号，仅 `start_chapter_creation` 用得上。
+    #:
+    #: ## 为什么它是可选的，而且只能来自明说
+    #:
+    #: 「生成第 5 章」里的 5 原先在分类那一步就丢了：卡片 payload 是空的，
+    #: 用户到向导里还得把同一句话再说一遍。这个字段只为把它带过去。
+    #:
+    #: 但它**不构成**「知道要写哪一章」的依据——prompt 第 8 条已经写明这一点。
+    #: 用户没点明章号时必须留空，由服务层回落到当前打开的那一章；两者都没有
+    #: 就照第 2 条返回 `unknown` 反问，**不允许在这里猜一个**。猜错的代价是
+    #: 用户在错误的章上跑完整条工作流，而向导第 1 步的确认文案不会提醒他
+    #: 章号是猜的。
+    #:
+    #: 下界取 1 而不是 0：章号从 1 开始，`ge=0` 会让「第 0 章」这种模型幻觉
+    #: 静默通过，再传到向导变成一次查不到章节的失败。
+    chapter_number: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def check_unknown_carries_question(self) -> IntentResult:
@@ -153,6 +169,26 @@ class IntentResult(BaseModel):
                 f"意图 {self.intent.value} 不得携带反问文案。"
                 "带反问文案必须等价于「需要用户澄清」，否则 UI 无法只看这一个"
                 "字段决定要不要显示反问。"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_chapter_number_only_for_creation(self) -> IntentResult:
+        """章号只能跟着创作意图出现。
+
+        与上面那两条同一个用意：让「带章号」等价于「用户点明了要写第几章」。
+        允许任意意图捎带一个章号的话，服务层每次用它之前都得先判一次意图，
+        而漏判的那处会拿着「问第 3 章讲了什么」里的 3 去启动第 3 章的生成。
+        """
+        if (
+            self.chapter_number is not None
+            and self.intent is not IntentType.START_CHAPTER_CREATION
+        ):
+            raise ValueError(
+                f"意图 {self.intent.value} 不得携带章号。"
+                "章号只服务于「开始创作某一章」，其他意图里的数字含义不同"
+                "（问第 3 章讲了什么、把第 3 条设定改一下），"
+                "混用会让服务层拿错数字去启动生成。"
             )
         return self
 
@@ -443,7 +479,15 @@ class ChapterWizardCard(_CardBase):
     """
 
     card_type: Literal[CardType.OPEN_CHAPTER_WIZARD]
-    #: 目标章节。为空表示「下一章」，由服务层解析成具体章号。
+    #: 目标章节，前端据此把向导直接开在这一章上。
+    #:
+    #: 原先的注释写「为空表示『下一章』，由服务层解析成具体章号」——
+    #: 服务层从未解析过，这个字段一直是空的（payload 整个是 `{}`），
+    #: 于是用户在对话里说过的章号到了向导还得再说一遍。
+    #:
+    #: 现在由 `ChatService._open_wizard_card()` 填：用户明说章号就按号反查，
+    #: 没明说就用当前打开的那一章。**两者都拿不到时不发这张卡**——
+    #: 向导不能创建章节，发一张没有目标的卡等于让用户点进去停在别处。
     chapter_id: str | None = None
 
 
@@ -586,7 +630,29 @@ class SettingProposal(BaseModel):
 
     #: 抽取自哪段原文。存下来是为了让用户核对「AI 是不是理解错了」。
     source_text: str = Field(min_length=1)
-    items: list[SettingProposalItem] = Field(min_length=1)
+    #: 抽出的提案。**允许为空**，但空的时候必须在 `open_questions` 里说明原因
+    #: （由 `check_empty_is_explained` 强制）。
+    #:
+    #: ## 为什么从 `min_length=1` 放宽
+    #:
+    #: 原先这里是 `min_length=1`，而 prompt 的 OUTPUT 段同时写着「items 至少
+    #: 一项」和「抽不出任何一条时不要返回空的 items」。这两条不可能同时满足：
+    #: 一段确实没有设定的文本（一张索引表、一段编辑说明），模型只能在
+    #: 「违反 schema」和「编一条设定」之间选一个 —— 而 RULES 第 2 条明令
+    #: 不许编。
+    #:
+    #: 代价在批量导入那条路上被放大成可量的浪费：`BaseAgent.run()` 对
+    #: ValidationError **重试三次**才返回失败信封，所以每个「本来就没有设定」
+    #: 的块要白花 3 次模型调用，然后永远显示成失败。用户四份真实设定文档
+    #: 切出 75 块，其中索引表、卷首说明这类块有近十个。
+    #:
+    #: 放宽之后「读完了，这里没有可结构化的设定」成为一个**合法且带解释**的
+    #: 结论，而不是一次失败。
+    #:
+    #: 放宽的风险是让模型偷懒（schema 会注入 prompt，「可以为空」等于给了
+    #: 退路）。所以两道约束一起加：schema 这边要求空必须有解释，
+    #: prompt 那边保留「正常情况下至少抽出一条」的措辞。
+    items: list[SettingProposalItem] = Field(default_factory=list)
     #: 抽取时的疑问，例如「没说清这条红线到第几章解除」。
     #: 有疑问要问，不要替用户填默认值（规格 4.5 的同一条原则）。
     open_questions: list[str] = Field(default_factory=list)
@@ -605,5 +671,26 @@ class SettingProposal(BaseModel):
                 f"提案项 {'、'.join(leaked)} 声称目标层为 canon。"
                 "设定提案只能落 candidate 或 plan，Canon 必须由用户确认后"
                 "经 State Manager 写入（规格 10.1、最高原则 12）。"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_empty_is_explained(self) -> SettingProposal:
+        """一条都没抽出来时，必须说明为什么。
+
+        这是 `items` 从 `min_length=1` 放宽之后接上的约束。放宽是为了让
+        「这段文本里确实没有设定」成为合法结论（见 `items` 的字段说明），
+        但**不带解释的空结果与模型偷懒长得一模一样**——两者都是
+        `items: []`，而它们的下一步完全不同：前者不用管，后者要重跑。
+
+        所以空结果必须自带原因。这也与 prompt RULES 第 3 条一致：
+        拿不准的地方写进 `open_questions` 去问，而不是静默留空。
+        """
+        if not self.items and not [q for q in self.open_questions if q.strip()]:
+            raise ValueError(
+                "没有抽出任何设定提案，但也没有说明原因。"
+                "确实抽不出东西时（例如这段文本是索引表或编辑说明），"
+                "要在 open_questions 里写一句为什么，"
+                "否则无法与「漏抽了」区分开。"
             )
         return self

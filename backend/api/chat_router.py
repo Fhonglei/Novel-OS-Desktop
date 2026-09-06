@@ -11,6 +11,7 @@
     GET    /api/chat/sessions/{id}/messages     取消息历史
     POST   /api/chat/sessions/{id}/messages     发送消息（同步返回完整回复）
     POST   /api/chat/sessions/{id}/stream       发送消息并 SSE 流式接收回复
+    POST   /api/chat/messages/{id}/structure    把某条 AI 回复整理成设定提案卡
     POST   /api/chat/intent                     调试：只跑意图分类
     POST   /api/chat/actions/{action_type}      执行 Action Card
     GET    /api/chat/coldstart/{project_id}     冷启动 8 步检测与引导（规格 29.1）
@@ -67,7 +68,11 @@ from models.resolver import ModelResolutionError
 from schemas.chat import IntentResult
 from services.chat_agent_factory import ChatAgentFactory
 from services.chat_action_service import ChatActionService
-from services.chat_service import AgentNotConfiguredError, ChatService
+from services.chat_service import (
+    AgentNotConfiguredError,
+    ChatService,
+    ChatServiceError,
+)
 from services.coldstart_service import (
     ColdstartProjectNotFoundError,
     ColdstartService,
@@ -150,6 +155,22 @@ class MessageSendResponse(BaseModel):
     cards: list[dict[str, Any]]
     needs_clarification: bool
     clarifying_question: str | None
+
+
+class MessageStructureResponse(BaseModel):
+    """「把这条回复整理成设定」的产物。
+
+    刻意**不复用** `MessageSendResponse`：这条路径没有意图分发，`intent` 与
+    `confidence` 填什么都是假的（填 `input_setting` 会让审计记录显示用户说过
+    一句他没说的话）。字段少三个，但每个都成立。
+
+    `cards` 与另外两条出口同形——参数在顶层，不带 `payload`
+    （见 `ChatService._contract_shaped_cards`）。
+    """
+
+    message_id: str
+    content: str
+    cards: list[dict[str, Any]]
 
 
 class IntentDebugRequest(BaseModel):
@@ -470,6 +491,45 @@ def build_chat_router() -> APIRouter:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @router.post(
+        "/messages/{message_id}/structure",
+        response_model=MessageStructureResponse,
+    )
+    def structure_message(message_id: str, request: Request) -> MessageStructureResponse:
+        """把某条 AI 回复整理成设定提案卡。
+
+        ## 为什么需要这条路径
+
+        所有设定类卡片的 payload 装的都是 `user_input`——用户自己那句话。于是
+        「和 AI 讨论出一个人物，把它存进设定库」做不到：用户得把 AI 的回复
+        手动复制、粘回输入框、再说一遍「把这个存成设定」。
+
+        ## 路径为什么不挂在 session 下面
+
+        整理的对象是**一条消息**，`message_id` 全局唯一，再要求调用方同时给出
+        它属于哪个会话就多了一个可以填错的参数——填错时两者不一致，服务端还得
+        决定信哪个。session_id 由服务端从消息行反查。
+
+        ## 它不会让任何东西成为 Canon
+
+        产出的是待确认卡。用户点确认才落成 candidate 提案，candidate 还要在
+        设定库里再批一次（最高原则 17：对话产出不能自动污染小说记忆）。
+        """
+        service = _chat_service(request)
+        try:
+            result = service.structure_message(message_id)
+        except ChatServiceError as exc:
+            # 400 而不是 404：「消息不存在」「这条是你自己说的」「正文是空的」
+            # 三者都是调用方拿着一个不能整理的 id 来的，区别只在文案。
+            # 文案本身已经写明该怎么做（规格 23.1），原样透出。
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (ModelResolutionError, AgentNotConfiguredError) as exc:
+            # 与 POST messages 同样映射 503：这是「本机还没配好设定整理槽位」，
+            # 用户该去模型配置页，不是改这次请求。
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return MessageStructureResponse(**result)
 
     # ========================================================================
     # 调试接口

@@ -25,7 +25,21 @@ vi.mock('@/services/promptsClient', () => ({
   ]),
 }));
 
+/*
+ * 运行限制那一组会 PATCH `/api/agents/{id}/limits`。同上，不 mock 就走真
+ * fetch。这里默认成功，需要看失败面的用例自己 mockRejectedValue。
+ */
+vi.mock('@/services/modelsClient', () => ({
+  updateAgentLimits: vi.fn(async (agentId: string) => ({
+    agent_id: agentId,
+    max_cost: 1.5,
+    max_retries: 3,
+    message: '已更新：单次成本上限 1.5，总尝试次数 3。',
+  })),
+}));
+
 import { listPrompts } from '@/services/promptsClient';
+import { updateAgentLimits } from '@/services/modelsClient';
 
 import { AgentCenter } from '@/features/agents/AgentCenter';
 import { EMPTY_WORKFLOW, type WorkflowState } from '@/features/agents/WorkflowTimeline';
@@ -34,7 +48,15 @@ import type { AgentModelStatus, CapabilitySlot, ResolvedBy } from '@/types/model
 function agentStub(
   agentId: string,
   group: string,
-  options: { resolvedBy?: ResolvedBy | null; slot?: CapabilitySlot; error?: string } = {},
+  options: {
+    resolvedBy?: ResolvedBy | null;
+    slot?: CapabilitySlot;
+    error?: string;
+    maxCost?: number | null;
+    maxRetries?: number;
+    /** 给模型填上单价：不填时「上限不会生效」那条黄字会出现。 */
+    priced?: boolean;
+  } = {},
 ): AgentModelStatus {
   const resolvedBy = options.resolvedBy === undefined ? 'capability_slot' : options.resolvedBy;
   return {
@@ -44,6 +66,8 @@ function agentStub(
     capability_slot: options.slot ?? 'creative_longform',
     requires_structured_output: true,
     requires_streaming: false,
+    max_cost: options.maxCost ?? null,
+    max_retries: options.maxRetries ?? 3,
     resolution: resolvedBy === null ? null : {
       agent_id: agentId,
       capability_slot: options.slot ?? 'creative_longform',
@@ -61,11 +85,13 @@ function agentStub(
         supports_streaming: true,
         supports_embedding: false,
         embedding_dimensions: null,
-        price_input_per_1m: null,
-        price_output_per_1m: null,
+        price_input_per_1m: options.priced === true ? 1 : null,
+        price_output_per_1m: options.priced === true ? 2 : null,
       },
       resolved_by: resolvedBy,
       warnings: [],
+      max_cost: options.maxCost ?? null,
+      max_attempts: options.maxRetries ?? 3,
     },
     error: options.error ?? null,
   };
@@ -239,14 +265,18 @@ describe('两个折叠区独立', () => {
 
 describe('只读边界与无效按钮', () => {
   /*
-   * 「这一页只读」在右栏详情的「权限（只读）」分组里（设计稿如此）。
+   * 「权限只读」在右栏详情的「权限（只读）」分组里（设计稿如此）。
    * 之前它是右栏顶部一个常驻方框，占掉右栏第一屏——而右栏顶部该给
    * 「这个 Agent 用哪个模型」。这里连带守住那个分组默认收起时内容
    * 仍在 DOM（同 `.dgrp.shut` 的 CSS 收起）。
+   *
+   * 措辞从「这一页只读」改成「权限只读」是有意的：运行限制那一组现在真能
+   * 改（有库表）。留着「这一页只读」会与屏幕上的输入框直接矛盾，而用户会
+   * 相信那句话、以为自己改的东西存不进去。
    */
-  it('权限分组里写明这一页只读，且权限编辑不在这里', () => {
+  it('权限分组里写明权限只读，且权限编辑不在这里', () => {
     renderCenter();
-    expect(screen.getByText(/这一页只读/)).toBeTruthy();
+    expect(screen.getByText(/权限只读/)).toBeTruthy();
     expect(screen.getByText(/改完存不进去/)).toBeTruthy();
     expect(document.querySelector('.dgrp.shut')).not.toBeNull();
   });
@@ -622,5 +652,179 @@ describe('协作区双视图', () => {
     await user.click(screen.getByRole('button', { name: '关系图' }));
     await user.click(screen.getByRole('button', { name: '列表' }));
     expect(listPrompts).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * 运行限制（`agents.max_cost` / `max_retries`，规格 3.3）。
+ *
+ * 这一组盯的是「防线真的能被设上」：这两列此前有列无接口，`max_cost` 恒为
+ * NULL，后端那道成本闸门永远不可能触发。做成可编辑之后最要紧的一条不是
+ * 「能填」，而是**缺单价时必须说出上限不会生效**——静默接受一个无效的上限，
+ * 用户会以为自己设了防线。
+ */
+describe('运行限制可编辑', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listPrompts).mockResolvedValue([{ agent_id: 'planner', current_version: 'v3' }]);
+    vi.mocked(updateAgentLimits).mockResolvedValue({
+      agent_id: 'prose_writer',
+      max_cost: 1.5,
+      max_retries: 3,
+      message: '已更新。',
+    });
+  });
+
+  /** 右栏详情。选中项开屏就有（自动选第一个）。 */
+  function side(): HTMLElement {
+    return document.querySelector('.ov-side') as HTMLElement;
+  }
+
+  it('开屏就显示库里的当前值，不是空框', () => {
+    renderCenter({ agents: [agentStub('prose_writer', 'writing', { maxCost: 2.5, maxRetries: 4 })] });
+
+    expect((within(side()).getByLabelText('单次成本上限') as HTMLInputElement).value).toBe('2.5');
+    expect((within(side()).getByLabelText('总尝试次数') as HTMLInputElement).value).toBe('4');
+  });
+
+  it('没设上限时成本框是空的，placeholder 说明这意味着不限', () => {
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+
+    const input = within(side()).getByLabelText('单次成本上限') as HTMLInputElement;
+    expect(input.value).toBe('');
+    expect(input.placeholder).toBe('不限');
+  });
+
+  it('保存把两个值都发出去，并触发重拉清单', async () => {
+    const user = userEvent.setup();
+    const { onRetry } = renderCenter({
+      agents: [agentStub('prose_writer', 'writing', { priced: true })],
+    });
+
+    const cost = within(side()).getByLabelText('单次成本上限');
+    await user.clear(cost);
+    await user.type(cost, '0.75');
+    await user.click(within(side()).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(updateAgentLimits).toHaveBeenCalledWith(
+        'prose_writer', { max_cost: 0.75, max_retries: 3 });
+    });
+    /*
+     * 重拉而不是只改本地状态：真正生效的是库里的值，两者不一致时
+     * （比如被夹过边界）用户该看到后者。
+     */
+    expect(onRetry).toHaveBeenCalled();
+  });
+
+  it('缺单价时明说上限不会生效，并指出去哪补', () => {
+    /*
+     * 这是这一组最要紧的一条。闸门按「真实 usage 乘单价」累计，没单价时
+     * 每次算出来都是 0，上限永远不触发。静默接受＝用户以为自己设了防线。
+     */
+    renderCenter({ agents: [agentStub('prose_writer', 'writing', { priced: false })] });
+
+    const warning = within(side()).getByText(/成本上限不会生效/);
+    expect(warning).toBeTruthy();
+    expect(warning.closest('.note')?.className).toContain('warn');
+    expect(within(side()).getByText(/单价/)).toBeTruthy();
+  });
+
+  it('单价齐备时不出那条黄字', () => {
+    renderCenter({ agents: [agentStub('prose_writer', 'writing', { priced: true })] });
+
+    expect(within(side()).queryByText(/成本上限不会生效/)).toBeNull();
+  });
+
+  it('未绑定模型时也能改，且不叠加「单价缺失」那条', () => {
+    /*
+     * 运行限制与绑定无关。只在解析成功时才让改，会让「先配限额再绑模型」
+     * 这条顺序走不通；而未绑定时更要紧的问题是「没绑模型」，右栏顶部已经
+     * 在说了，这里再叠一条黄字只是噪音。
+     */
+    renderCenter({ agents: [agentStub('prose_writer', 'writing', { resolvedBy: null })] });
+
+    expect(within(side()).getByLabelText('总尝试次数')).toBeTruthy();
+    expect(within(side()).queryByText(/成本上限不会生效/)).toBeNull();
+  });
+
+  it('「取消上限」发的是显式清空开关，不是空值', async () => {
+    /*
+     * 传 null 表示「这一项不改」。若取消也走 null，取消上限就做不到——
+     * 而「以为取消了实际还在」比「没有上限」更糟。
+     */
+    const user = userEvent.setup();
+    renderCenter({ agents: [agentStub('prose_writer', 'writing', { maxCost: 3 })] });
+
+    await user.click(within(side()).getByRole('button', { name: '取消上限' }));
+
+    await waitFor(() => {
+      expect(updateAgentLimits).toHaveBeenCalledWith('prose_writer', { clear_max_cost: true });
+    });
+  });
+
+  it('本来没有上限时「取消上限」置灰并说明原因', () => {
+    renderCenter({ agents: [agentStub('prose_writer', 'writing', { maxCost: null })] });
+
+    const button = within(side()).getByRole('button', { name: '取消上限' });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(button.getAttribute('title')).toContain('无需取消');
+  });
+
+  it('保存失败时报出原因，不假装成功', async () => {
+    const user = userEvent.setup();
+    vi.mocked(updateAgentLimits).mockRejectedValue(new Error('成本上限必须大于 0。'));
+    const { onRetry } = renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+
+    const cost = within(side()).getByLabelText('单次成本上限');
+    await user.type(cost, '5');
+    await user.click(within(side()).getByRole('button', { name: '保存' }));
+
+    expect(await within(side()).findByText(/必须大于 0/)).toBeTruthy();
+    // 没成功就别去重拉：那会把用户填的字冲掉，看起来像「保存了但没变」。
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('两个框都空时保存置灰，不发空请求', async () => {
+    const user = userEvent.setup();
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+
+    await user.clear(within(side()).getByLabelText('总尝试次数'));
+    expect((within(side()).getByRole('button', { name: '保存' }) as HTMLButtonElement)
+      .disabled).toBe(true);
+  });
+
+  it('切到另一个 Agent 时输入框跟着换，不留上一个的值', async () => {
+    /*
+     * 限额是**每个 Agent 各自**的。输入框不跟着切，用户会对着 A 的数字
+     * 按下保存却写到 B 上。
+     */
+    const user = userEvent.setup();
+    renderCenter({
+      agents: [
+        agentStub('prose_writer', 'writing', { maxCost: 1 }),
+        agentStub('summarizer', 'memory', { maxCost: 9 }),
+      ],
+    });
+
+    expect((within(side()).getByLabelText('单次成本上限') as HTMLInputElement).value).toBe('1');
+    /*
+     * 限定在左栏树里点：同一个 Agent 在树、泳道图两处都有按钮，
+     * 不限定作用域会报「找到多个」，而那个报错看起来像组件渲染了重复节点。
+     */
+    const tree = screen.getByRole('navigation', { name: 'Agent 分组' });
+    await user.click(within(tree).getByRole('button', { name: /代号 summarizer/ }));
+    expect((within(side()).getByLabelText('单次成本上限') as HTMLInputElement).value).toBe('9');
+  });
+
+  it('说清上限拦的是重试，不是让任务失败', () => {
+    /*
+     * 后端的行为是「超限后不再重试」，已经拿到的合格产出不作废。文案说成
+     * 「超支就失败」会让用户把上限设得过高来「保证任务能完成」。
+     */
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+
+    expect(within(side()).getByText(/失败后的重试/)).toBeTruthy();
+    expect(within(side()).getByText(/总次数/)).toBeTruthy();
   });
 });

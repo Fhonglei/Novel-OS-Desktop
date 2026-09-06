@@ -40,6 +40,8 @@ from providers.base import (
     ModelProvider,
     ProviderError,
 )
+# 超时默认值只有一个来源，避免两处各写一个数字后悄悄分叉。
+from providers.litellm_provider import DEFAULT_TIMEOUT_SECONDS
 from schemas.model_config import ModelResolution
 from utils.async_bridge import ensure_single_thread_executor, run_coroutine_sync
 
@@ -259,7 +261,11 @@ def build_crew_llm(
     resolver: Any,
     secret_store: Any,
     job_id: str | None = None,
-    timeout_seconds: float = 120.0,
+    # 不在这里另写一个数字：Crew 成员的调用与普通 Agent 走同一个上游、
+    # 同一档输出长度，超时理由完全相同（见 DEFAULT_TIMEOUT_SECONDS 的注释）。
+    # 此处曾写死 120，导致 Planning Crew 的第一个成员反复超时——而
+    # `litellm.Timeout` 看起来像网络问题，实际是本地掐断了正常的长文生成。
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     transport: Any = None,
 ) -> NovelOSCrewLLM:
     """按 agent_id 解析模型并构造 Crew 用的 LLM。

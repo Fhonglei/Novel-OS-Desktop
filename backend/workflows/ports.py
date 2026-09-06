@@ -265,6 +265,38 @@ class SummarizerPort(Protocol):
         ...
 
 
+class DraftWriterPort(Protocol):
+    """把人审批准的整章草稿写进 `chapters.draft_content` 的端口。
+
+    ## 为什么必须有这一步
+
+    整章生成链跑完之前，那份正文只存在于 LangGraph 检查点的 `prose_draft`
+    字段里。检查点是编排状态，不是章节数据：
+      - 中栏手稿区读 `draft_content ?? content`，两个都空 → 纸面全白，
+        用户看不到刚生成的一章；
+      - `CommitService._current_text()` 同样读 `draft_content or content`，
+        于是提交被「本章还没有草稿正文，无法提交。」挡住；
+      - 检查点里的候选只在任务处于 running/paused/awaiting_user 时可达
+        （`list_unfinished` 的口径），任务一旦 completed，那份正文在 UI 上
+        再也找不回来。
+
+    也就是说「生成成功」反而让结果不可见、不可提交。所以批准之后必须把稿子
+    落到章节行上。
+
+    ## 落 draft_content 不违反原则 13
+
+    「草稿不是事实」说的是不能进 Canon。`draft_content` 恰恰是草稿列：
+    `save_chapter_draft()` 不动 `content`、不写 `chapter_versions`、不碰 FTS，
+    状态也只推到 `awaiting_confirm`（用户可设置的状态之一），正式提交仍然只由
+    Phase 9 的显式确认服务调 `commit_chapter()`。
+    """
+
+    def save_approved_draft(
+        self, *, chapter_id: str, draft_content: str
+    ) -> None:
+        ...
+
+
 class SelectionPatchWriterPort(Protocol):
     """把选区改写结果落成待确认补丁的端口。
 

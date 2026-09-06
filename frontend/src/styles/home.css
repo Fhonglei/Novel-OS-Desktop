@@ -354,6 +354,79 @@
  * 类名保留——它是「这行等用户动手」的语义标记，测试与读屏靠它。
  */
 
+/*
+ * 带「不用管了」的任务行。
+ *
+ * 为什么要多一层容器：整行原本就是一个 <button>，而按钮不能嵌套按钮
+ * （HTML 不允许，React 也会警告，读屏更是读不出里面那个）。所以外层退化成
+ * 普通 div 负责视觉，里面放两个真正的按钮——主区进工作区、尾部划掉。
+ *
+ * 视觉要与 .home-task-row 完全一致：这两种行会在同一列里相邻出现，
+ * 边框或内距差一像素就看得出来。
+ */
+.home-task-line {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+.home-task-line:hover {
+  border-color: var(--border);
+}
+
+/* 主区继承行样式但去掉自己的底与描边——它们由外层容器提供，
+   不然 hover 时会出现双层描边。 */
+.home-task-line > .home-task-row {
+  border-color: transparent;
+  background: transparent;
+}
+
+.home-task-line > .home-task-row:hover {
+  border-color: transparent;
+  background: transparent;
+}
+
+/*
+ * 划掉钮。
+ *
+ * 刻意做得比「处理」弱：它是收拾残局，不是这一行的主要动作。用户扫这一列时
+ * 该先看到「处理」。只在 hover / 聚焦时才显出可点的样子。
+ */
+.home-task-dismiss {
+  flex: none;
+  align-self: stretch;
+  padding: 0 10px;
+  border: none;
+  border-left: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.home-task-line:hover .home-task-dismiss {
+  border-left-color: var(--border);
+  color: var(--ink-2);
+}
+
+.home-task-dismiss:hover {
+  color: var(--ink-1);
+}
+
+.home-task-dismiss:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.home-task-dismiss:disabled {
+  color: var(--ink-3);
+  cursor: default;
+}
+
 /* ---------------- 首次启动的槽位表 ---------------- */
 
 .home-slot-table {
@@ -470,5 +543,19 @@
   font-size: 11.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 同名项目的区分标记。刻意 flex: 0 0 auto 且不写截断：它是这一行唯一能分辨
+ * 「点下去进哪个项目」的信息，必须优先于类型与字数保留。上面的
+ * .home-project-meta 会先被压缩、先出省略号，这正是想要的顺序。
+ *
+ * 不用 --accent：强调色留给「等你处理」。这里只是与 meta 同级的一段补充信息。
+ */
+.home-project-mark {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
 }

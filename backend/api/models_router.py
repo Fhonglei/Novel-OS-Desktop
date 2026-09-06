@@ -26,16 +26,23 @@ from fastapi import APIRouter, HTTPException, Request
 from database.connection import Database
 from database.model_config_store import ModelConfigError, ModelConfigStore
 from models.resolver import ModelResolutionError, ModelResolver
-from providers.base import ProviderError
+from providers.base import (
+    LOCAL_PLACEHOLDER_KEY,
+    ProviderError,
+    is_loopback_base_url,
+)
 from providers.model_discovery import fetch_model_list
 from providers.registry import (
     MissingApiKeyError,
+    UnsupportedProbeError,
     UnsupportedProviderTypeError,
     build_provider_for_test,
     run_connection_test,
 )
 from schemas.model_config import (
     AgentBindingRequest,
+    AgentLimitsRequest,
+    AgentLimitsView,
     AgentModelStatus,
     CapabilityBindingRequest,
     CapabilitySlot,
@@ -115,10 +122,64 @@ def _safe_request_path(request_url: str | None) -> str | None:
     return urlsplit(request_url).path or None
 
 
-def _provider_protocol(provider_type: str) -> str:
+def _provider_protocol(provider_type: str, probe: str = "chat") -> str:
+    """这次测试实际走的协议。
+
+    `probe` 要参与判断，否则 embedding 探针会报出
+    `protocol="chat/completions"` 而 `request_url="/v1/embeddings"` ——
+    同一个响应里两个字段互相打脸。排错时这种自相矛盾比缺字段更费时间：
+    它会让人以为探针发错了，转头去查一个并不存在的问题。
+    """
+    if probe == "embed":
+        return "embeddings"
     if provider_type == "anthropic":
         return "messages"
     return "chat/completions"
+
+
+def _infer_probe(model: ModelConfig | None) -> str:
+    """按模型配置推断该发哪种探测请求。
+
+    判据是用户自己勾的 `supports_embedding`。
+
+    ## 为什么用这个 flag 而不是能力绑定
+
+    两者都能表达「这是个 embedding 模型」，但 flag **更早可得**：绑到
+    embedding 槽位本身就要求 `supports_embedding = True`（见
+    `ModelConfigStore.bind_capability_slot`），所以 flag 涵盖了已绑定的情况，
+    还多覆盖一段空窗 —— 用户新加一条 embedding 模型配置、还没绑槽位就点
+    「测试」。那一刻按绑定推断只能得出 `chat`，然后报一个与真实原因无关的错。
+
+    ## 为什么要推断而不是让前端传
+
+    前端可以传（`ConnectionTestRequest.probe`），但不能**只**靠它：
+    「测试」按钮在模型设置页有好几个入口，任何一个忘了带这个参数，
+    embedding 模型就会被拿聊天请求去测。默认值放服务端，前端只在要覆盖时传。
+
+    没有已保存配置可查时（`wire_model_id` 那条路径）回落到 `chat`：
+    那时确实无从判断，而绝大多数模型是对话模型。这不是静默降级 ——
+    用户可以显式传 `probe`。
+    """
+    if model is None:
+        return "chat"
+    return "embed" if model.supports_embedding else "chat"
+
+
+def _success_message(result: dict) -> str:
+    """连接测试成功的文案。
+
+    embedding 结果里带 `dimensions`，要摆出来：换 embedding 模型时维度变了
+    必须重建索引，用户在这里当场看到维度，就知道这次换模型要不要重建，
+    而不是等到检索命不中才发现。
+    """
+    latency = result.get("latency_ms")
+    dimensions = result.get("dimensions")
+    if dimensions:
+        return (
+            f"连接成功，延迟 {latency} 毫秒，返回 {dimensions} 维向量。"
+            "更换 embedding 模型后需要重建向量索引。"
+        )
+    return f"连接成功，延迟 {latency} 毫秒。"
 
 
 def _bad_request(message: str, error: str = "invalid_request") -> HTTPException:
@@ -312,6 +373,7 @@ def build_models_router() -> APIRouter:
         effective_config_id = body_model_config_id or model_config_id
         wire_model_id = body_wire_model_id
         api_key = body_api_key or api_key
+        probe = payload.probe if payload else None
 
         # 必须明确测哪个模型。
         #
@@ -334,6 +396,7 @@ def build_models_router() -> APIRouter:
                 "model_config_id_required",
             )
 
+        model: ModelConfig | None = None
         if effective_config_id is not None:
             model = store.get_model_config(effective_config_id)
             if model is None:
@@ -351,17 +414,30 @@ def build_models_router() -> APIRouter:
 
         model_config_id = effective_config_id
 
+        if probe is None:
+            probe = _infer_probe(model)
+
         # 取 Key：临时 Key 优先，其次解密已存的。
         effective_key = api_key
         if not effective_key:
-            if not config.api_key_ref:
+            if config.api_key_ref:
+                try:
+                    effective_key = secrets.load_key(config.api_key_ref)
+                except SecretStoreError as exc:
+                    raise _bad_request(str(exc), "secret_store_error") from exc
+            elif is_loopback_base_url(config.base_url):
+                # 本机无鉴权端点（Ollama / llama.cpp / LM Studio 之类）。
+                # 与 `build_provider()` 同一条判据：看**地址需不需要凭据**，
+                # 而不是看用户填没填。原先这里无条件拦，用户只能编一个假 Key
+                # 才能过 —— 那既是个得靠谣传才知道的偏方，也会在 UI 上留下一个
+                # 看起来像真凭据的 `has_api_key: true`。
+                effective_key = LOCAL_PLACEHOLDER_KEY
+            else:
                 raise _bad_request(
-                    "该 Provider 尚未配置 API Key，无法做连接测试。", "missing_api_key"
+                    "该 Provider 尚未配置 API Key，无法做连接测试。"
+                    "本机地址（127.0.0.1 / localhost）的无鉴权服务可以留空。",
+                    "missing_api_key",
                 )
-            try:
-                effective_key = secrets.load_key(config.api_key_ref)
-            except SecretStoreError as exc:
-                raise _bad_request(str(exc), "secret_store_error") from exc
 
         request_url: str | None = None
         try:
@@ -371,7 +447,7 @@ def build_models_router() -> APIRouter:
                 api_key=effective_key,
                 transport=_http_transport(request),
             )
-            result = await run_connection_test(provider, wire_model_id)
+            result = await run_connection_test(provider, wire_model_id, probe=probe)
             request_url = result.get("request_url")
             request_path = _safe_request_path(request_url)
 
@@ -388,12 +464,17 @@ def build_models_router() -> APIRouter:
                 model_config_id=model_config_id,
                 latency_ms=result.get("latency_ms"),
                 request_url=request_path,
-                protocol=_provider_protocol(config.provider_type.value),
-                message=f"连接成功，延迟 {result.get('latency_ms')} 毫秒。",
+                protocol=_provider_protocol(config.provider_type.value, probe),
+                message=_success_message(result),
                 tested_at=datetime.now(timezone.utc),
             )
 
-        except (ProviderError, UnsupportedProviderTypeError, MissingApiKeyError) as exc:
+        except (
+            ProviderError,
+            UnsupportedProviderTypeError,
+            MissingApiKeyError,
+            UnsupportedProbeError,
+        ) as exc:
             # 测试失败不抛 HTTP 错误：前端要展示失败原因，
             # 而不是拿到一个 500。
             error_type = getattr(exc, "error_type", None)
@@ -418,7 +499,7 @@ def build_models_router() -> APIRouter:
                 request_url=request_path,
                 http_status=http_status,
                 error_type=error_type.value if error_type is not None else type(exc).__name__,
-                protocol=_provider_protocol(config.provider_type.value),
+                protocol=_provider_protocol(config.provider_type.value, probe),
                 message=message,
                 tested_at=datetime.now(timezone.utc),
             )
@@ -468,16 +549,23 @@ def build_models_router() -> APIRouter:
         # 本地配置缺失仍返回 400（规格 23.1：给出具体的中文原因）。
         effective_key = api_key
         if not effective_key:
-            if not config.api_key_ref:
+            if config.api_key_ref:
+                try:
+                    effective_key = secrets.load_key(config.api_key_ref)
+                except SecretStoreError as exc:
+                    raise _bad_request(str(exc), "secret_store_error") from exc
+            elif is_loopback_base_url(config.base_url):
+                # 与连接测试同一条判据。这里也必须放宽，否则本机端点只剩
+                # 手输 wire ID 一条路 —— 而手输是本项目 503 故障的直接原因，
+                # 恰恰是「获取模型列表」要消掉的那个风险。
+                effective_key = LOCAL_PLACEHOLDER_KEY
+            else:
                 raise _bad_request(
                     "该 Provider 尚未配置 API Key，无法拉取模型列表。"
-                    "请先填写 API Key，或手动输入模型 ID。",
+                    "请先填写 API Key，或手动输入模型 ID。"
+                    "本机地址（127.0.0.1 / localhost）的无鉴权服务可以留空。",
                     "missing_api_key",
                 )
-            try:
-                effective_key = secrets.load_key(config.api_key_ref)
-            except SecretStoreError as exc:
-                raise _bad_request(str(exc), "secret_store_error") from exc
 
         protocol = _provider_protocol(config.provider_type.value)
         try:
@@ -790,6 +878,42 @@ def build_models_router() -> APIRouter:
             "bound": payload.model_config_id is not None,
             "message": message,
         }
+
+    @router.patch("/agents/{agent_id}/limits", response_model=AgentLimitsView)
+    def update_agent_limits(
+        request: Request, agent_id: str, payload: AgentLimitsRequest
+    ) -> AgentLimitsView:
+        """改单个 Agent 的成本上限与总尝试次数（规格 3.3）。
+
+        这两列此前有列无接口：`max_cost` 对全部 Agent 恒为 NULL，成本闸门
+        永远不可能触发。加这条路径不是为了多一个开关，是为了让那道闸门
+        真的能被用上。
+        """
+        try:
+            current = _store(request).update_agent_limits(
+                agent_id,
+                max_cost=payload.max_cost,
+                max_retries=payload.max_retries,
+                clear_max_cost=payload.clear_max_cost,
+            )
+        except ModelConfigError as exc:
+            raise _bad_request(str(exc)) from exc
+
+        cost = current["max_cost"]
+        if cost is None:
+            cost_text = "未设成本上限"
+        else:
+            cost_text = f"单次成本上限 {cost}"
+        return AgentLimitsView(
+            agent_id=agent_id,
+            max_cost=cost,  # type: ignore[arg-type]
+            max_retries=int(current["max_retries"] or 3),
+            message=(
+                f"Agent {agent_id} 已更新：{cost_text}，"
+                f"总尝试次数 {current['max_retries']}。"
+                "成本上限需要模型配置里填了输入与输出单价才会生效。"
+            ),
+        )
 
     @router.get("/agents/{agent_id}/resolution", response_model=ModelResolution)
     def resolve_agent(request: Request, agent_id: str, job_id: str | None = None) -> ModelResolution:

@@ -17,20 +17,38 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { KnowledgePanel } from '@/features/knowledge/KnowledgePanel';
 import {
+  createKnowledgeLibrary,
   deleteKnowledgeDocument,
+  deleteKnowledgeLibrary,
   fetchKnowledgeChunks,
   fetchKnowledgeOverview,
   importKnowledgeDocument,
+  importKnowledgeFromUrl,
   reindexKnowledgeDocument,
+  updateKnowledgeLibrary,
 } from '@/services/knowledgeClient';
-import type { KnowledgeDocument, KnowledgeOverview } from '@/types/knowledge';
+import type {
+  KnowledgeDocument,
+  KnowledgeLibrary,
+  KnowledgeOverview,
+} from '@/types/knowledge';
 
+// 库与 embedding 相关的六个也要 mock：`vi.mock` 用工厂时整个模块被替换，
+// 漏一个的话面板里那次调用拿到 undefined，报的是「不是函数」——
+// 与真实原因（忘了在这里列出来）毫无关系。
 vi.mock('@/services/knowledgeClient', () => ({
   fetchKnowledgeOverview: vi.fn(),
   importKnowledgeDocument: vi.fn(),
+  importKnowledgeFromUrl: vi.fn(),
   fetchKnowledgeChunks: vi.fn(async () => []),
   reindexKnowledgeDocument: vi.fn(),
   deleteKnowledgeDocument: vi.fn(),
+  fetchKnowledgeLibraries: vi.fn(async () => []),
+  createKnowledgeLibrary: vi.fn(),
+  updateKnowledgeLibrary: vi.fn(),
+  deleteKnowledgeLibrary: vi.fn(),
+  fetchEmbeddingOptions: vi.fn(async () => []),
+  setLibraryEmbedding: vi.fn(),
 }));
 
 const mocked = {
@@ -39,6 +57,10 @@ const mocked = {
   chunks: vi.mocked(fetchKnowledgeChunks),
   reindex: vi.mocked(reindexKnowledgeDocument),
   remove: vi.mocked(deleteKnowledgeDocument),
+  createLibrary: vi.mocked(createKnowledgeLibrary),
+  updateLibrary: vi.mocked(updateKnowledgeLibrary),
+  deleteLibrary: vi.mocked(deleteKnowledgeLibrary),
+  fromUrl: vi.mocked(importKnowledgeFromUrl),
 };
 
 function documentStub(overrides: Partial<KnowledgeDocument> = {}): KnowledgeDocument {
@@ -61,6 +83,29 @@ function documentStub(overrides: Partial<KnowledgeDocument> = {}): KnowledgeDocu
   };
 }
 
+/** 一个命名知识库。默认是内置库、开着检索、里面没有资料。 */
+function libraryStub(overrides: Partial<KnowledgeLibrary> = {}): KnowledgeLibrary {
+  return {
+    library_id: 'external',
+    project_id: 'p1',
+    name: '外部资料',
+    description: '',
+    retrieval_enabled: true,
+    document_count: 0,
+    chunk_count: 0,
+    indexed_chunk_count: 0,
+    sort_order: 40,
+    is_builtin: true,
+    embedding_model_config_id: null,
+    embedding_wire_model_id: null,
+    embedding_display_name: null,
+    embedding_stale: false,
+    created_at: '2026-08-21T10:00:00',
+    updated_at: '2026-08-21T10:00:00',
+    ...overrides,
+  };
+}
+
 function overviewStub(overrides: Partial<KnowledgeOverview> = {}): KnowledgeOverview {
   return {
     project_id: 'p1',
@@ -69,6 +114,11 @@ function overviewStub(overrides: Partial<KnowledgeOverview> = {}): KnowledgeOver
       { category: 'novel', label: '小说资料', document_count: 1 },
       { category: 'character', label: '人物资料', document_count: 0 },
       { category: 'external', label: '外部资料', document_count: 0 },
+    ],
+    libraries: [
+      libraryStub({ library_id: 'novel', name: '小说资料', document_count: 1 }),
+      libraryStub({ library_id: 'character', name: '人物资料' }),
+      libraryStub({ library_id: 'external', name: '外部资料' }),
     ],
     embedding_wire_model_id: 'some-embedding-wire-id',
     semantic_search_enabled: true,
@@ -225,6 +275,14 @@ describe('导入', () => {
  * 迁移前这一栏是一列**不可点**的静态计数：用户看得到「人物资料 1」却点不动。
  * 那比不显示更糟——它长得就像个筛选器，点了没反应会被当成坏了。
  */
+/*
+ * 左栏的库行按钮要用 `/^名字/` 锚定着找。
+ *
+ * 迁移 021 之后同一行上有两个按钮的可访问名里都带库名：库行本身（名字 + 计数），
+ * 以及「重命名「人物资料」」——后者必须带库名，否则读屏读出来的是一串
+ * 分不清对象的「改名」。所以不锚定就是 Found multiple elements，
+ * 而报错信息看起来像「界面上多了个莫名其妙的按钮」。
+ */
 describe('分类筛选', () => {
   function twoCategories() {
     mocked.overview.mockResolvedValue(overviewStub({
@@ -235,6 +293,12 @@ describe('分类筛选', () => {
       categories: [
         { category: 'novel', label: '小说资料', document_count: 1 },
         { category: 'character', label: '人物资料', document_count: 1 },
+      ],
+      // 库行上的计数要与 documents 对得上。差一位不会让断言变红，但会让
+      // 后来的人对着「人物资料 0」下面那一份资料怀疑筛选逻辑。
+      libraries: [
+        libraryStub({ library_id: 'novel', name: '小说资料', document_count: 1 }),
+        libraryStub({ library_id: 'character', name: '人物资料', document_count: 1 }),
       ],
     }));
   }
@@ -252,12 +316,12 @@ describe('分类筛选', () => {
     render(<KnowledgePanel projectId="p1" />);
     await screen.findByText('参考小说.txt');
 
-    await user.click(screen.getByRole('button', { name: /人物资料/ }));
+    await user.click(screen.getByRole('button', { name: /^人物资料/ }));
 
     expect(screen.getByText('人物小传.md')).toBeTruthy();
     expect(screen.queryByText('参考小说.txt')).toBeNull();
     // 选中态不能只靠颜色（读屏软件读不出颜色）。
-    expect(screen.getByRole('button', { name: /人物资料/ })
+    expect(screen.getByRole('button', { name: /^人物资料/ })
       .getAttribute('aria-current')).toBe('true');
   });
 
@@ -270,11 +334,15 @@ describe('分类筛选', () => {
         // 计数为 0 的类别照样列出：用户要能看到「这一类是空的」。
         { category: 'character', label: '人物资料', document_count: 0 },
       ],
+      libraries: [
+        libraryStub({ library_id: 'novel', name: '小说资料', document_count: 1 }),
+        libraryStub({ library_id: 'character', name: '人物资料' }),
+      ],
     }));
     render(<KnowledgePanel projectId="p1" />);
     await screen.findByText('参考小说.txt');
 
-    await user.click(screen.getByRole('button', { name: /人物资料/ }));
+    await user.click(screen.getByRole('button', { name: /^人物资料/ }));
 
     // 空白会被当成「还在加载」，必须说清是筛出来的空。
     expect(screen.getByText(/这一类下还没有资料/)).toBeTruthy();
@@ -286,8 +354,8 @@ describe('分类筛选', () => {
     render(<KnowledgePanel projectId="p1" />);
     await screen.findByText('参考小说.txt');
 
-    await user.click(screen.getByRole('button', { name: /人物资料/ }));
-    await user.click(screen.getByRole('button', { name: /全部资料/ }));
+    await user.click(screen.getByRole('button', { name: /^人物资料/ }));
+    await user.click(screen.getByRole('button', { name: /^全部资料/ }));
 
     expect(screen.getByText('参考小说.txt')).toBeTruthy();
     expect(screen.getByText('人物小传.md')).toBeTruthy();
@@ -457,5 +525,311 @@ describe('索引动作', () => {
     await user.click(await screen.findByRole('button', { name: '建立索引' }));
     await waitFor(() => expect(mocked.reindex).toHaveBeenCalledWith('doc-1'));
     expect(await screen.findByText(/已索引 4 块/)).toBeTruthy();
+  });
+});
+
+/**
+ * 命名知识库在面板这一层的接线（迁移 021）。
+ *
+ * `LibraryNav.test.tsx` 管那个组件自己的交互；这一组管的是它看不到的状态复位：
+ * 新建之后导入分类要跟着切，删掉之后筛选与导入分类不能还指着一个没了的库。
+ * 这两件事错了都不会报错——表现是「中栏空白」或者「导入打到不存在的分类上」。
+ */
+describe('库操作在面板里的接线', () => {
+  it('新建之后导入分类切到新库，且它立刻可选', async () => {
+    const user = userEvent.setup();
+    mocked.createLibrary.mockResolvedValue(
+      libraryStub({ library_id: 'lib-x', name: '别人的小说', is_builtin: false }),
+    );
+    // 第二次 overview 才带上新库：真实时序就是这样（先建、再重新拉一次）。
+    mocked.overview
+      .mockResolvedValueOnce(overviewStub())
+      .mockResolvedValue(overviewStub({
+        libraries: [
+          libraryStub({ library_id: 'novel', name: '小说资料', document_count: 1 }),
+          libraryStub({ library_id: 'lib-x', name: '别人的小说', is_builtin: false }),
+        ],
+      }));
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.click(screen.getByRole('button', { name: '新建' }));
+    await user.type(screen.getByLabelText('新知识库的名字'), '别人的小说{Enter}');
+
+    await waitFor(() => expect(mocked.createLibrary).toHaveBeenCalledWith('p1', '别人的小说'));
+    /*
+     * 下拉的选项来自 libraries 而不是 categories：一个刚建好、还没有资料的库
+     * 不在 categories 里，而「往里导东西」正是用户新建之后第一件想做的事。
+     */
+    await waitFor(() => expect(
+      (screen.getByLabelText('导入分类') as HTMLSelectElement).value,
+    ).toBe('lib-x'));
+  });
+
+  it('关掉检索走 PATCH，只改开关不动名字', async () => {
+    const user = userEvent.setup();
+    mocked.updateLibrary.mockResolvedValue(
+      libraryStub({ library_id: 'novel', name: '小说资料', retrieval_enabled: false, document_count: 1 }),
+    );
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.click(screen.getByRole('checkbox', { name: '「小说资料」参与检索' }));
+
+    // 只发 retrieval_enabled。带上 name 的话一个「翻开关」的动作会顺手覆盖
+    // 用户在别处刚改的名字（后端把 None 当作「不改」，正是为了这个）。
+    await waitFor(() => expect(mocked.updateLibrary)
+      .toHaveBeenCalledWith('p1', 'novel', { retrieval_enabled: false }));
+    // 提示里要说清资料没丢，否则用户会以为关开关等于删索引。
+    expect(await screen.findByText(/索引都还在/)).toBeTruthy();
+  });
+
+  it('删掉当前筛选的库之后回到「全部资料」，导入分类退回外部资料', async () => {
+    const user = userEvent.setup();
+    // 资料的标题刻意与库名不同：中栏表格里的名字现在也是一个按钮，
+    // 与库行同名时 `getByRole` 会撞上两个（而报错看起来像界面多了个按钮）。
+    const withCustom = overviewStub({
+      documents: [documentStub({ document_id: 'd1', category: 'lib-x', title: '参考章节.txt' })],
+      libraries: [
+        libraryStub({ library_id: 'external', name: '外部资料' }),
+        libraryStub({
+          library_id: 'lib-x', name: '别人的小说', is_builtin: false, document_count: 1,
+        }),
+      ],
+    });
+    mocked.overview.mockResolvedValue(withCustom);
+    mocked.deleteLibrary.mockResolvedValue({
+      library_id: 'lib-x',
+      moved_documents: 1,
+      message: '已删掉「别人的小说」。里面的 1 份资料移到了「外部资料」，没有被删。',
+    });
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考章节.txt');
+
+    // 先筛到它、把导入分类也切过去，制造出「两处都指着这个库」的状态。
+    await user.click(screen.getByRole('button', { name: /^别人的小说/ }));
+    await user.selectOptions(screen.getByLabelText('导入分类'), 'lib-x');
+
+    await user.click(screen.getByRole('button', { name: '删除「别人的小说」' }));
+    await user.click(screen.getByRole('button', { name: '确认' }));
+
+    await waitFor(() => expect(mocked.deleteLibrary).toHaveBeenCalledWith('p1', 'lib-x'));
+    // 不复位的话中栏会一直空着（筛的是一个不存在的库），
+    // 而下一次导入会打到一个已经没了的 category 上。
+    await waitFor(() => expect(
+      (screen.getByLabelText('导入分类') as HTMLSelectElement).value,
+    ).toBe('external'));
+    expect(screen.getByRole('button', { name: /^全部资料/ })
+      .getAttribute('aria-current')).toBe('true');
+  });
+
+  it('库操作失败时说出原因，不静默回到原样', async () => {
+    const user = userEvent.setup();
+    mocked.createLibrary.mockRejectedValue(new Error('已经有一个叫「小说资料」的知识库了。'));
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.click(screen.getByRole('button', { name: '新建' }));
+    await user.type(screen.getByLabelText('新知识库的名字'), '小说资料{Enter}');
+
+    // 撞名是最常见的失败。静默失败的话用户会以为建好了，然后在左栏里
+    // 找一个不存在的库。
+    expect(await screen.findByText(/已经有一个叫/)).toBeTruthy();
+  });
+});
+
+/**
+ * 中栏表格（名称 / 类型 / 状态 / 更新时间）。
+ *
+ * 换成真 `<table>` 的理由是读屏要靠 `<th scope>` 才念得出「状态：3 块失败」
+ * 这种搭配。所以这一组断言的是**表格语义还在**，不只是「看起来像表格」——
+ * 用 div 网格做出同样的外观、丢掉列头关联，是这一处最容易发生的退化。
+ */
+describe('中栏表格', () => {
+  it('四个列头都在，且是真正的列头', async () => {
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    const table = screen.getByRole('table', { name: '已导入的资料' });
+    const heads = within(table).getAllByRole('columnheader').map(cell => cell.textContent);
+    expect(heads).toEqual(['名称', '类型', '状态', '更新时间']);
+  });
+
+  it('每行的名字是行头，且它自己是可点的按钮', async () => {
+    const user = userEvent.setup();
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    // 可点的是名字按钮而不是整行 `<tr>`：给 tr 挂 onClick 键盘走不到，
+    // 补 tabIndex 又会让读屏把整行念成一个控件。
+    const row = screen.getByRole('rowheader');
+    const button = within(row).getByRole('button', { name: '参考小说.txt' });
+    await user.click(button);
+
+    // 选中态用 aria-pressed，不只靠底色。
+    expect(button.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('类型列显示所属库，状态列显示可检索的块数', async () => {
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    const rows = screen.getAllByRole('row');
+    // 第一行是表头。
+    const body = rows[1];
+    expect(body?.textContent).toContain('novel');
+    expect(body?.textContent).toContain('全部 8 块可检索');
+  });
+});
+
+/**
+ * 四种数据源在面板这一层的接线。
+ *
+ * `SourceMenu.test.tsx` 管那个组件自己的交互；这一组管的是它交回来的东西
+ * 变成了什么请求，以及批量导入时**一份失败不拖垮其余几十份**。
+ */
+describe('数据源接线', () => {
+  function file(name: string, body = '正文内容'): File {
+    return new File([body], name, { type: 'text/plain' });
+  }
+
+  it('单份文件走原来那条路，解析说明照样展示', async () => {
+    const user = userEvent.setup();
+    mocked.import.mockResolvedValue({
+      document: documentStub(),
+      chunk_count: 8,
+      notes: ['按 gb18030 解码（文件不是 UTF-8）。'],
+      message: '已导入并切成 8 块，全部建好索引。',
+    });
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.upload(screen.getByLabelText('选择要导入的文件'), file('设定.txt'));
+
+    await waitFor(() => expect(mocked.import).toHaveBeenCalledTimes(1));
+    // 猜错编码的结果是一堆乱码被安静地建进索引，所以这句必须显示出来。
+    expect(await screen.findByText(/gb18030/)).toBeTruthy();
+  });
+
+  it('多份文件逐个发，一份失败不影响其余', async () => {
+    const user = userEvent.setup();
+    mocked.import
+      .mockResolvedValueOnce({
+        document: documentStub({ document_id: 'a' }),
+        chunk_count: 3, notes: [], message: '已导入。',
+      })
+      .mockRejectedValueOnce(new Error('这份资料已经导入过了。'))
+      .mockResolvedValueOnce({
+        document: documentStub({ document_id: 'c' }),
+        chunk_count: 5, notes: [], message: '已导入。',
+      });
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.upload(screen.getByLabelText('选择要导入的文件'), [
+      file('01.txt'), file('02.txt', '重复的'), file('03.txt', '第三份'),
+    ]);
+
+    await waitFor(() => expect(mocked.import).toHaveBeenCalledTimes(3));
+    /*
+     * 撞上第一个重复就停的话，后面那些新文件永远进不来——而「选一个目录再导
+     * 一次、补进新增的几份」是完全正常的用法。
+     */
+    expect(await screen.findByText(/2 份导入成功、1 份没有导入/)).toBeTruthy();
+    // 逐份原因要带文件名：一批几十份时不说是哪一份，用户没法核对。
+    expect(await screen.findByText(/02\.txt：这份资料已经导入过了。/)).toBeTruthy();
+  });
+
+  it('笔记存成 .md，标题留空时用时间兜底', async () => {
+    const user = userEvent.setup();
+    mocked.import.mockResolvedValue({
+      document: documentStub(), chunk_count: 1, notes: [], message: '已导入。',
+    });
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.click(screen.getByRole('button', { name: '粘贴笔记' }));
+    await user.type(screen.getByLabelText('笔记正文'), '师父有三个版本。');
+    await user.click(screen.getByRole('button', { name: '存为资料' }));
+
+    await waitFor(() => expect(mocked.import).toHaveBeenCalledTimes(1));
+    const sent = mocked.import.mock.calls[0]?.[1] as File;
+    // 后缀必须是后端支持的两种之一（它按扩展名判格式）。
+    expect(sent.name.endsWith('.md')).toBe(true);
+    // 文件名里出现一串随机 id 的话，用户在列表里认不出这是哪一条笔记。
+    expect(sent.name).toContain('笔记');
+    expect(await sent.text()).toBe('师父有三个版本。');
+  });
+
+  it('笔记标题里的非法文件名字符被替换掉', async () => {
+    const user = userEvent.setup();
+    mocked.import.mockResolvedValue({
+      document: documentStub(), chunk_count: 1, notes: [], message: '已导入。',
+    });
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.click(screen.getByRole('button', { name: '粘贴笔记' }));
+    await user.type(screen.getByLabelText('笔记标题'), 'A/B:第?章');
+    await user.type(screen.getByLabelText('笔记正文'), '内容');
+    await user.click(screen.getByRole('button', { name: '存为资料' }));
+
+    await waitFor(() => expect(mocked.import).toHaveBeenCalledTimes(1));
+    const sent = mocked.import.mock.calls[0]?.[1] as File;
+    // 后端也会清洗一遍（`_store_file`），但让它带着一串非法字符走一趟
+    // 意味着列表里的标题与落盘的文件名不一致，排查时对不上。
+    expect(sent.name).toBe('A_B_第_章.md');
+  });
+
+  it('链接走 from-url 端点，跳转说明要展示出来', async () => {
+    const user = userEvent.setup();
+    mocked.fromUrl.mockResolvedValue({
+      document: documentStub({ title: '第三章 · 群星' }),
+      chunk_count: 4,
+      notes: ['跟随跳转到 https://example.com/final。', '已去掉 HTML 标签、脚本与样式，只留正文。'],
+      message: '已导入并切成 4 块，全部建好索引。',
+    });
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.click(screen.getByRole('button', { name: '添加链接' }));
+    await user.type(screen.getByLabelText('要导入的网址'), 'https://example.com/a{Enter}');
+
+    await waitFor(() => expect(mocked.fromUrl)
+      .toHaveBeenCalledWith('p1', 'https://example.com/a', 'external'));
+    // 「跟随跳转到 X」意味着导进来的不是用户以为的那一页。这条必须看得见。
+    expect(await screen.findByText(/跟随跳转到/)).toBeTruthy();
+  });
+
+  it('链接失败时说出后端给的原因，并保留在界面上', async () => {
+    const user = userEvent.setup();
+    mocked.fromUrl.mockRejectedValue(new Error(
+      '「10.0.0.5」指向内网地址，不能作为导入来源。',
+    ));
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.click(screen.getByRole('button', { name: '添加链接' }));
+    await user.type(screen.getByLabelText('要导入的网址'), 'http://10.0.0.5/x{Enter}');
+
+    // 后端的地址校验消息是可以照着改的（说了是哪一类地址）。吞掉它换成
+    // 一句「导入失败」，用户就只能猜。
+    expect(await screen.findByText(/指向内网地址/)).toBeTruthy();
+  });
+
+  it('导入按当前选的分类归库', async () => {
+    const user = userEvent.setup();
+    mocked.import.mockResolvedValue({
+      document: documentStub(), chunk_count: 2, notes: [], message: '已导入。',
+    });
+    render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+
+    await user.selectOptions(screen.getByLabelText('导入分类'), 'character');
+    await user.upload(screen.getByLabelText('选择要导入的文件'), file('小传.txt'));
+
+    // 分类下拉对四种来源都生效，所以它留在工具行上而不是进每个面板里各写一份。
+    await waitFor(() => expect(mocked.import)
+      .toHaveBeenCalledWith('p1', expect.any(File), 'character'));
   });
 });

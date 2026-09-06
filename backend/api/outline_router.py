@@ -108,6 +108,7 @@ def _director_service(request: Request):
     （规格 23.1、最高原则 16「找不到就阻止运行，不静默回退」）。
     """
     from agents.outline_director import OutlineDirectorAgent
+    from database.agent_run_audit import AgentRunAuditStore
     from services.context_builder import ContextBuilder
     from services.outline_director_service import OutlineDirectorService
 
@@ -137,6 +138,9 @@ def _director_service(request: Request):
         bible_repo=BibleRepository(db),
         chapter_repo=ChapterRepository(db),
         context_builder=ContextBuilder(db),
+        # 这个服务自己调 Agent，不经 workflows 那层适配器；不传审计入口的话
+        # 它的 token 与成本不会进 `agent_runs`，首页统计里就少了这一块。
+        audit_store=AgentRunAuditStore(db),
     )
 
 

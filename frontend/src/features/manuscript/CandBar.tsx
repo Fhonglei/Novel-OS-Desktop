@@ -14,12 +14,18 @@
  * 没有活跃任务、或任务还没产出候选时，这个组件渲染 null——
  * 不放一个永远空的壳（那正是当初暂缓它的理由）。
  *
- * ## 选候选不改中栏正文
+ * ## 选候选不改中栏正文，但跑完了要改
  *
  * 后端 `select_candidate` 改的是工作流 checkpoint 里的 `prose_draft`
- * （进入审校链的稿子），不动 `chapters.draft_content`。所以这里不重载
- * 正文，也必须在文案里说清「不直接替换正文」——否则用户点完发现纸面
- * 没变，会以为坏了。
+ * （进入审校链的稿子），不动 `chapters.draft_content`。所以**换稿时**
+ * 这里不重载正文，也必须在文案里说清「不直接替换正文」——否则用户点完
+ * 发现纸面没变，会以为坏了。
+ *
+ * 任务**跑完**是另一回事：人审批准后后端会把定稿写进
+ * `chapters.draft_content`（`prepare_canon_proposals` 节点），此时纸面
+ * 必须跟上，否则用户看到进度走完、这条候选条消失、正文一个字没有。
+ * 所以任务离开活跃状态时回调 `onJobFinished`，由中栏决定怎么重载
+ * （有未保存改动时它会改成提示而不是覆盖）。
  *
  * ## 换稿会丢审校结论，先确认
  *
@@ -33,7 +39,7 @@
  * 失败时必须说（那是他的操作丢了）。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { MkScope } from '@/components/MkScope';
 import {
@@ -62,9 +68,18 @@ interface Props {
   chapterId: string;
   /** 只读模式（看历史版本）下不显示：不该在旧版本上操作进行中的任务。 */
   readOnly: boolean;
+  /**
+   * 生成任务跑完时调一次，让中栏把刚落库的草稿读上来。
+   *
+   * 为什么需要它：批准人审之后后端会把定稿写进 `chapters.draft_content`
+   * （`prepare_canon_proposals` 那个节点）。但这个组件在任务离开活跃状态的
+   * 同一刻就整条卸掉了，中栏那边没有任何东西通知它「库里那份已经变了」——
+   * 用户看到进度条走完、候选条消失、纸面一个字没有，只能靠切走再切回来。
+   */
+  onJobFinished?: () => void;
 }
 
-export function CandBar({ projectId, chapterId, readOnly }: Props) {
+export function CandBar({ projectId, chapterId, readOnly, onJobFinished }: Props) {
   const [job, setJob] = useState<JobView | null>(null);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   /** 等确认的候选 id 与将被丢弃的结论数。null = 没在确认。 */
@@ -73,10 +88,18 @@ export function CandBar({ projectId, chapterId, readOnly }: Props) {
   /** 用户主动操作的失败。后台取数失败不进这里。 */
   const [error, setError] = useState<string | null>(null);
 
+  /*
+   * 上一轮看到的活跃任务 id。用来分辨「一直没有任务」与「刚才那个跑完了」——
+   * `listUnfinishedJobs` 只列未完成任务，任务一完成就从列表里消失，两种情况
+   * 在返回值上长得一模一样。用 ref 而不是 state：它只是判据，不该触发重渲染。
+   */
+  const activeJobRef = useRef<string | null>(null);
+
   const load = useCallback(async () => {
     if (projectId === '' || chapterId === '') {
       setJob(null);
       setCandidates([]);
+      activeJobRef.current = null;
       return;
     }
     try {
@@ -87,15 +110,21 @@ export function CandBar({ projectId, chapterId, readOnly }: Props) {
       setJob(match);
       if (match === null) {
         setCandidates([]);
+        if (activeJobRef.current !== null) {
+          // 刚才还在跑的那个已经不在未完成列表里了：定稿应该已经落库。
+          activeJobRef.current = null;
+          onJobFinished?.();
+        }
         return;
       }
+      activeJobRef.current = match.job_id;
       const response = await getCandidates(match.job_id);
       setCandidates(response.items ?? []);
     } catch (caught) {
       // 后台刷新失败不立错误块（见文件头）；下一轮轮询或重开章节会再试。
       console.warn('候选条取数失败', caught);
     }
-  }, [projectId, chapterId]);
+  }, [projectId, chapterId, onJobFinished]);
 
   useEffect(() => { void load(); }, [load]);
 

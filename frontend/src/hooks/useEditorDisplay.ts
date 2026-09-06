@@ -11,7 +11,7 @@
  * ## 为什么只有四项，而稿上那四项全在这里
  *
  * 稿画了四个复选框，四个都有真实的消费点：章节目标是 `GoalChecklist`
- * （`ManuscriptPane.tsx:691`）、行号是 `showLineNumbers`（原先是组件内 state）、
+ * （`ManuscriptPane.tsx` 标题下那一处）、行号是 `showLineNumbers`（原先是组件内 state）、
  * 字数与 AI 修改标记在手稿工具条上。**没有一项是画着好看的**——这是这一组
  * 能整组做成可点开关的前提。其余几页的行多数还没有消费点，所以照稿画出来但置灰。
  *

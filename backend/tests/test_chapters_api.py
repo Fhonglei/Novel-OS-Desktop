@@ -125,6 +125,12 @@ def test_generate_chapter_unready_is_503_without_job_or_executor_call(api, chapt
 
 
 def test_generate_chapter_accepts_opaque_id_and_preserves_input(api, chapter):
+    """用户填的字段一个不改地传下去，并补齐工作流必需的确定性约束。
+
+    不用整体相等断言：payload 里除了用户输入，还有服务层按规格 7.5 算好的
+    约束（章号、近纲窗口、项目创作参数）。整体相等会把「新增一项约束」
+    误报成「用户输入被改了」——这两件事的处置完全不同，得分开断言。
+    """
     client, _, recorder = api
     project_id, chapter_id = chapter
     response = client.post(
@@ -134,15 +140,38 @@ def test_generate_chapter_accepts_opaque_id_and_preserves_input(api, chapter):
     _assert_accepted(response, "chapter_generate")
     call = recorder.calls[-1]
     assert call["chapter_id"] == chapter_id
-    assert call["intent_request"] == {
-        "operation": "chapter_generate",
-        "payload": {
-            "project_id": project_id,
-            "outline_reference": "v1c1",
-            "instruction": None,
-            "blueprint_job_id": None,
-        },
-    }
+    assert call["intent_request"]["operation"] == "chapter_generate"
+    payload = call["intent_request"]["payload"]
+    # 用户输入原样透传，未填的保持 None，不许被约束覆盖成猜出来的值。
+    assert payload["project_id"] == project_id
+    assert payload["outline_reference"] == "v1c1"
+    assert payload["instruction"] is None
+    assert payload["blueprint_job_id"] is None
+
+
+def test_generate_chapter_payload_carries_workflow_constraints(api, chapter):
+    """节点不查库，所以 objective 与近纲窗口必须由服务层算进 payload。
+
+    这条曾经是缺陷：`OutlineDirectorTask` 要求 objective 必填、近纲任务必须
+    带覆盖范围，而这条路径原本什么都不给。少了它工作流在近纲节点直接失败。
+    """
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    response = client.post(
+        f"/api/chapters/{chapter_id}/generate",
+        json={"project_id": project_id},
+    )
+    _assert_accepted(response, "chapter_generate")
+    payload = recorder.calls[-1]["intent_request"]["payload"]
+    assert payload["chapter_number"] == 1
+    assert payload["required_level"] == "near_term"
+    # 窗口从本章开始，跨度取自冷启动那个唯一定义，不在测试里另抄一个数。
+    from services.coldstart_service import NEAR_TERM_CHAPTER_COUNT
+
+    assert payload["covers_from"] == 1
+    assert payload["covers_to"] == NEAR_TERM_CHAPTER_COUNT
+    # 章节没设目标时也得给出一句能执行的指令，不能是空串。
+    assert payload["objective"].strip()
 
 
 @pytest.mark.parametrize(
@@ -218,6 +247,39 @@ def test_continue_slices_preceding_text_and_uses_zero_width_selection(api, chapt
     assert payload["selection_start"] == payload["selection_end"] == 5
     assert payload["selected_text"] == ""
     assert payload["source_hash"]
+
+
+def test_start_failure_records_real_reason_not_a_fixed_sentence(api, chapter):
+    """调度失败要把真实原因写进 error_detail，别只留一句「初始化失败」。
+
+    这条尤其要紧，因为 `_map_error` 刻意把未预期异常收敛成一句不带内情的
+    500「章节操作失败」——响应里查不到原因，库里这条记录就是唯一的出处。
+    """
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    app.state.db.execute(
+        "UPDATE chapters SET draft_content = ? WHERE chapter_id = ?", ("前面的正文", chapter_id)
+    )
+
+    def explode(**_kwargs):
+        raise RuntimeError("线程池已关闭")
+
+    recorder.start_operation = explode
+
+    response = client.post(
+        "/api/selection/continue",
+        json={"project_id": project_id, "chapter_id": chapter_id, "cursor_offset": 3},
+    )
+    assert response.status_code == 500
+    # 响应本身不带内情，所以下面那几条断言才是这个缺陷的唯一防线。
+    assert "线程池" not in response.text
+
+    row = app.state.db.query_one(
+        "SELECT status, error_type, error_detail FROM jobs ORDER BY created_at DESC LIMIT 1"
+    )
+    assert row["status"] == "failed"
+    assert row["error_type"] == "operation_start_failed"
+    assert "线程池已关闭" in row["error_detail"]
 
 
 def test_continue_rejects_cursor_beyond_text(api, chapter):

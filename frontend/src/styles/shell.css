@@ -80,8 +80,8 @@
   overflow: visible;
 }
 
-.left-pane { border-right: 1px solid var(--border); }
-.right-pane { border-left: 1px solid var(--border); }
+.left-pane { border-right: 1px solid var(--ed-line); }
+.right-pane { border-left: 1px solid var(--ed-line); }
 
 .side-pane-body {
   display: flex;
@@ -91,6 +91,61 @@
   gap: var(--s2);
   padding: var(--s2) 0;
   overflow: hidden;
+}
+
+/*
+ * 侧栏顶上那一条「这栏是什么」。
+ *
+ * 左栏用它承载项目名 + 体量；右栏用 `.dock-head` 承载五态标签，
+ * 不共用这个类——标签栏的高度与对齐跟摘要头不是一回事。
+ * 底部分隔用 --ed-line 而不是 --border：侧栏底已经是 --ed-tree，
+ * 工作区那档 --border 在这里会显得跳。
+ */
+.pane-chrome {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: var(--s2);
+  padding: 10px 12px 9px;
+  border-bottom: 1px solid var(--ed-line);
+  background: var(--ed-head);
+}
+
+.pane-chrome-copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pane-kicker {
+  color: var(--ink-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.pane-title {
+  color: var(--ink-1);
+  font-size: 13px;
+  font-weight: 650;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.pane-meta {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 右栏标签贴顶，下面的助手自己再分层。 */
+.right-pane > .side-pane-body {
+  gap: 0;
+  padding-top: 0;
 }
 
 /* 折叠态的竖向图标带。 */
@@ -104,8 +159,8 @@
   background: var(--ed-tree);
 }
 
-.left-pane.is-collapsed { border-right: 1px solid var(--border); }
-.right-pane.is-collapsed { border-left: 1px solid var(--border); }
+.left-pane.is-collapsed { border-right: 1px solid var(--ed-line); }
+.right-pane.is-collapsed { border-left: 1px solid var(--ed-line); }
 
 /* ------------------------------------------------------------ 分隔条 */
 

@@ -195,4 +195,9 @@ def build_planning_crew(
         # 限流由 Provider 层统一处理。
         cache=False,
         verbose=False,
+        # 规格 9.8：关掉 Crew 自己那条外发通道。它与 main.py 顶部关的 OTEL
+        # 遥测是两套东西——tracing 经 `PlusAPI` 把 Task description（里面嵌着
+        # ContextPacket，即用户正文与设定）成批 POST 到 CrewAI Enterprise。
+        # 详细理由见 editorial_review_crew.py 同一处注释。
+        tracing=False,
     )

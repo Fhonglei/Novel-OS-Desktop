@@ -263,14 +263,22 @@ class TestQualityGateRevisionB2:
 
 
 class TestQualityGateRevisionB4:
-    """测试 B4：finding_kind 正交判定。"""
+    """测试 B4：finding_kind 与 severity 正交（增补文档 4.3）。
 
-    def test_flat_blocker_does_not_affect_termination(self) -> None:
-        """flat 类 blocker 不影响放弃判定（B4 正交性）。"""
+    两个维度必须分开统计。混在一起时的具体后果见
+    `test_three_flat_majors_block_quality_met`：那是本组最重要的一条。
+    """
+
+    def test_flat_blocker_blocks_quality_met_and_is_counted_separately(self) -> None:
+        """flat 类 blocker 会拦住达标，且单独计数。
+
+        原断言写成 `"quality_assessment" not in result or ...`，而前半句
+        恒为真——短路后整条永远通过，测什么都绿。改成分别钉住两件事：
+        拦住了（不返回 assessment），且计到了 flat 桶而不是 defect 桶。
+        """
         state = _make_state(
             revision_round=1,
             findings=[
-                # flat 类 blocker（如 AI 味）
                 {
                     "severity": "blocker",
                     "finding_kind": "flat",
@@ -281,10 +289,167 @@ class TestQualityGateRevisionB4:
 
         result = quality_gate_revision(state)
 
-        # flat 类 blocker 不阻止质量达标判定（但会被统计）
-        # 注意：当前实现中 AI 味 blocker 会阻止达标
-        # 这里测试的是 defect_blocker_count 的统计逻辑
-        assert "quality_assessment" not in result or result["quality_assessment"]["blocker_count"] == 1
+        # blocker_count == 0 是达标的前置条件，flat 类也算 blocker：
+        # 「该段无法完成叙事功能」不因为它不是错误就可以放过。
+        assert "quality_assessment" not in result, (
+            "flat/blocker 没有拦住达标判定。它的语义是「该段无法完成叙事"
+            "功能」，一条都不允许通过。"
+        )
+        # 未达标分支不返回 details，所以换一个能看到计数的场景验证归桶。
+        counted = quality_gate_revision(
+            _make_state(
+                revision_round=3,  # 走 MAX_ROUNDS 退出，才拿得到 details
+                findings=[
+                    {"severity": "blocker", "finding_kind": "flat"},
+                ],
+            )
+        )
+        details = counted["quality_assessment"]["details"]
+        assert details["flat_blocker_count"] == 1
+        assert details["defect_blocker_count"] == 0, (
+            "flat 被计进了 defect 桶。BLOCKER_NOT_DECREASING 用的是 "
+            "defect_blocker_count——归错桶会让「平庸没有减少」被误判成"
+            "「缺陷没有减少」而提前放弃。"
+        )
+
+    def test_three_flat_majors_block_quality_met(self) -> None:
+        """三条 flat/major 不得判达标。
+
+        这是拆分 major_count 的**唯一目的**。拆分前的条件是
+        `major_count <= 3`，而 major_count 混着两类，所以一章
+        「逻辑严密、无任何错误、但明显低于本作品既有水平」的稿子
+        会带着三条 flat/major 判 QUALITY_MET 直接交给用户。
+        增补文档 1.3 把平庸列为弃书主因，网关此前对它没有任何阈值。
+        """
+        state = _make_state(
+            revision_round=1,
+            findings=[
+                {"severity": "major", "finding_kind": "flat"},
+                {"severity": "major", "finding_kind": "flat"},
+                {"severity": "major", "finding_kind": "flat"},
+            ],
+        )
+
+        result = quality_gate_revision(state)
+
+        assert "quality_assessment" not in result, (
+            "三条 flat/major 判了达标。这正是拆分 major_count 前的缺陷："
+            "一章无错但平庸的稿子会直接通过。"
+        )
+
+    def test_three_defect_majors_still_meet_quality(self) -> None:
+        """三条 defect/major 仍然达标——缺陷类配额不许被顺手改严。
+
+        与上一条配对：只钉「flat 被拦」不钉「defect 没变」时，把两类
+        阈值一起改严也能全绿，而那会让修订循环对正常稿子跑满轮数。
+        """
+        state = _make_state(
+            revision_round=1,
+            findings=[
+                {"severity": "major", "finding_kind": "defect"},
+                {"severity": "major", "finding_kind": "defect"},
+                {"severity": "major", "finding_kind": "defect"},
+            ],
+        )
+
+        result = quality_gate_revision(state)
+
+        assessment = QualityAssessment.model_validate(result["quality_assessment"])
+        assert assessment.quality_met is True
+        assert assessment.termination_reason == "quality_met"
+
+    def test_one_flat_major_still_meets_quality(self) -> None:
+        """一条 flat/major 仍达标——阈值不设成 0 是有意的。
+
+        flat 来自 LLM 判断，本身有波动。卡到 0 会让每章都跑满修订轮数后
+        以 MAX_ROUNDS 退出，QUALITY_MET 永远达不到，「达标」这个信号
+        就失去意义。所以留 1 条余量，并在这里钉住。
+        """
+        state = _make_state(
+            revision_round=1,
+            findings=[{"severity": "major", "finding_kind": "flat"}],
+        )
+
+        result = quality_gate_revision(state)
+
+        assessment = QualityAssessment.model_validate(result["quality_assessment"])
+        assert assessment.quality_met is True
+
+    def test_missing_finding_kind_counts_as_defect(self) -> None:
+        """没写 finding_kind 的 Finding 按 defect 计（增补文档 4.3 的默认值）。
+
+        为什么要钉：老数据与部分内部检查器不带这个字段。如果默认落进 flat 桶，
+        既有项目的历史 Findings 会突然把章节判成平庸。
+        """
+        state = _make_state(
+            revision_round=3,
+            findings=[
+                {"severity": "major"},
+                {"severity": "blocker"},
+            ],
+        )
+
+        details = quality_gate_revision(state)["quality_assessment"]["details"]
+        assert details["defect_major_count"] == 1
+        assert details["defect_blocker_count"] == 1
+        assert details["flat_major_count"] == 0
+        assert details["flat_blocker_count"] == 0
+
+    def test_continue_reason_names_flat_in_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """被平庸拦住时，日志必须点名平庸。
+
+        未达标分支不返回 QualityAssessment（否则 UI 会把「还在改」显示成
+        「已终止」），所以 details 里那条 continue_reason 到此就被丢弃了——
+        日志是它唯一的出口。查「为什么这章跑满了三轮」时只能靠这行。
+
+        为什么点名很重要：Findings 里全是 flat 而提示写「仍存在可自动修订的
+        问题」，用户会以为网关坏了。两类的下一步动作也不同——缺陷改细节，
+        平庸要重写段落（规格 23.1）。
+        """
+        import logging
+
+        state = _make_state(
+            revision_round=1,
+            findings=[
+                {"severity": "major", "finding_kind": "flat"},
+                {"severity": "major", "finding_kind": "flat"},
+            ],
+        )
+
+        with caplog.at_level(logging.INFO, logger="novel_os.workflows.nodes"):
+            result = quality_gate_revision(state)
+
+        assert "quality_assessment" not in result
+        combined = "\n".join(record.getMessage() for record in caplog.records)
+        assert "存在平庸问题" in combined, (
+            f"被 flat 拦住却没在日志里点名平庸，实际日志：{combined!r}"
+        )
+
+    def test_continue_reason_stays_generic_for_defects(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """缺陷类拦住时不要谎报平庸——与上一条配对。
+
+        只钉「flat 时说平庸」时，把提示写成无条件说平庸也能通过，
+        而那会把用户引向错误的下一步动作。
+        """
+        import logging
+
+        state = _make_state(
+            revision_round=1,
+            findings=[{"severity": "blocker", "finding_kind": "defect"}],
+        )
+
+        with caplog.at_level(logging.INFO, logger="novel_os.workflows.nodes"):
+            quality_gate_revision(state)
+
+        combined = "\n".join(record.getMessage() for record in caplog.records)
+        assert "存在平庸问题" not in combined, (
+            "Findings 里只有缺陷类，却报成了平庸问题。"
+        )
+        assert "仍存在可自动修订的问题" in combined
 
 
 class TestQualityGateBlueprintPass:

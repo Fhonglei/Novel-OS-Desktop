@@ -21,11 +21,99 @@
   min-height: 0;
 }
 
+/*
+ * 坞栏头：底色 + 那条分隔线归**外层**，内边距归里面的 `.dock-tabs`。
+ *
+ * 里面那层是 MkScope 包的，命中设计稿的 `.mk .dock-tabs`（0,2,0，压过项目
+ * 裸类），它自带 `padding: 8px 10px 0` 和一条 `--ed-line` 下边线。
+ * 两处都画边线会贴成 2px 假粗线；但反过来「只留里面那条」也不行——栏头右侧
+ * 还有个 26px 折叠钮，标签行只占 flex 剩余宽度，那条线到折叠钮底下就断了
+ * （实测 355px 的栏头里标签只有 325px）。所以线画在铺满的外层，
+ * 里面那条按 CDP 实测收掉。mockup.css 是设计稿原样拷贝，不改它。
+ *
+ * 右内边距是给折叠钮留的——标签行自带左内边距，折叠钮没有。
+ * 边线画在 padding box 外沿，所以加这个不会让线变短。
+ */
 .dock-head {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--s1);
-  padding: 0 var(--s2) var(--s2);
+  padding-right: 8px;
+  border-bottom: 1px solid var(--ed-line);
+  background: var(--ed-head);
+}
+
+/*
+ * 标签行铺满剩余宽度，并交出边线。
+ *
+ * 设计稿那条是 `flex: none`——不覆盖的话标签行只有文字那么宽，右边空一片。
+ * 这条 (0,2,0) 与 `.mk .dock-tabs` 同特异度，靠 global.css 里 dock.css
+ * 排在 mockup.css 之后取胜。
+ *
+ * 同时去掉项目原来那层 --panel-2 药丸底：设计稿的激活态是紫底加一条
+ * `inset 0 -2px` 下划线，要跟栏头底边对齐才读得出「这一页是它」；
+ * 垫一层圆角底色会让标签变成栏头里的另一个盒子，下划线也就无处可对。
+ */
+.dock-head .dock-tabs {
+  flex: 1;
+  min-width: 0;
+  padding-bottom: 0;
+  border-bottom: 0;
+  border-radius: 0;
+  background: none;
+}
+
+/*
+ * 助手自己的工具行（「AI 助手」+ 新建会话 + ⋯）。
+ *
+ * 不能再用 `.dock-head`：外壳已经用那个类承载五态标签。两个 45px
+ * 栏头叠在一起，对话区会被挤没。这里做成次级栏头，高度跟标签栏对齐。
+ */
+.dock-subhead {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--s1);
+  padding: 8px 10px 6px;
+}
+
+.dock-subhead .tree-head-title {
+  flex: 1;
+  min-width: 0;
+}
+
+/*
+ * 运行中那一条。强调色只标「等你处理」——生成中是机器在跑，用 --accent
+ * 会跟待确认提案抢视线。这里用 --ed-head 底 + 状态点，停止键才是动作。
+ */
+.dock-run {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--s2);
+  margin: 0 var(--s2) 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--ed-line);
+  border-radius: var(--r);
+  background: var(--ed-card);
+}
+
+.dock-run-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.dock-run-label {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 /* 两个模式：助手（运行流与对话）· 审阅（本章 Findings / Canon / 伏笔）。 */
@@ -38,13 +126,26 @@
   background: var(--panel-2);
 }
 
+/*
+ * 五个标签等分，但**不许换行**。
+ *
+ * 原先只有 `flex: 1`：右栏收窄时「编辑部」「上下文」会被挤成两行
+ * （「编辑 / 部」「上下 / 文」），整条标签栏跟着变高，下面的内容被顶下去。
+ * 三字标签在 320px 宽的栏里就会触发，不是极端窄才有的问题。
+ *
+ * `min-width: 0` 配 `nowrap`：不置零的话 flex 子项的最小宽度是内容宽度，
+ * 五个标签的内容宽度加起来超过栏宽时会各自溢出，而不是一起收窄。
+ */
 .dock-tabs button {
   flex: 1;
   justify-content: center;
+  min-width: 0;
   min-height: 22px;
+  padding: 0 4px;
   border-color: transparent;
   background: transparent;
   font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .dock-tabs button.is-active {
@@ -69,13 +170,15 @@
 .run-stream {
   flex: 1;
   min-height: 0;
-  padding: 0 var(--s2);
+  padding: 4px var(--s2) var(--s2);
   overflow-y: auto;
 }
 
 .run-step {
   position: relative;
-  padding: var(--s2) var(--s2) var(--s2) var(--s4);
+  margin-bottom: 2px;
+  padding: 8px 10px 8px var(--s4);
+  border-radius: var(--r);
 }
 
 /* 竖轨：让运行流读起来是一个过程，不是一串通知。 */
@@ -107,6 +210,27 @@
 .run-step.is-warn .step-dot { background: var(--warn); }
 .run-step.is-user .step-dot { background: var(--ink-3); }
 
+/*
+ * 用户气泡与待确认气泡稍微抬一层，让对话扫起来是两条轨道，
+ * 不是一串同等权重的灰块。
+ */
+.run-step.is-user {
+  background: var(--ed-card);
+}
+
+.run-step.is-needs {
+  background: var(--accent-soft);
+}
+
+.run-step.is-live {
+  background: var(--ed-card);
+}
+
+.run-step.is-live .step-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
 .step-head {
   display: flex;
   align-items: baseline;
@@ -131,6 +255,11 @@
   font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* 跳转卡的按钮行。与提案卡分开：跳转没有「拒绝」这一半。 */
+.step-jump {
+  margin-top: 6px;
 }
 
 /* 消息气泡角落的章节标记：三天后回看不会搞不清在说哪一章。 */
@@ -268,8 +397,12 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-height: 148px;
-  padding: 0 var(--s2) var(--s2);
+  max-height: 120px;
+  margin: 0 var(--s2) 6px;
+  padding: 4px;
+  border: 1px solid var(--ed-line);
+  border-radius: var(--r);
+  background: var(--ed-card);
   overflow-y: auto;
 }
 
@@ -301,6 +434,52 @@
   color: var(--ink-3);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+}
+
+/*
+ * 会话名。单行截断——标题是第一句话的前一截，仍可能比侧栏宽。
+ * `min-width: 0` 不能省：flex 子项默认最小宽度是内容宽度，
+ * 不置零的话 ellipsis 不生效，长标题会把时间戳挤出去。
+ */
+.session-name {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* -------------------------------------------------- ⋯ 菜单 */
+
+/*
+ * 菜单锚。原先菜单用 `top: 68` 这个魔数对齐（`.status-popover` 本是给顶栏
+ * 写的），栏高一变就错位，而且 `position:absolute` 找的是更外层的定位祖先。
+ * 锚在按钮这里之后位置由布局决定。
+ */
+.dock-menu-anchor {
+  position: relative;
+  display: flex;
+}
+
+.dock-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  width: 200px;
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+}
+
+/* 菜单项左对齐：竖向菜单里居中的文字读起来像标题而不是可点项。 */
+.dock-menu button {
+  justify-content: flex-start;
+  text-align: left;
 }
 
 /* -------------------------------------------------- 起手示例 */
@@ -345,8 +524,9 @@
   align-items: center;
   gap: var(--s1);
   flex-wrap: wrap;
-  padding: var(--s2);
-  border-top: 1px solid var(--border);
+  padding: 6px 10px;
+  border-top: 1px solid var(--ed-line);
+  background: var(--ed-head);
   font-size: 11px;
 }
 
@@ -396,8 +576,9 @@
   display: flex;
   flex-direction: column;
   gap: var(--s1);
-  padding: var(--s2);
-  border-top: 1px solid var(--border);
+  padding: 10px;
+  border-top: 1px solid var(--ed-line);
+  background: var(--ed-head);
 }
 
 .composer textarea {

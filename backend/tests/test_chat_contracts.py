@@ -121,6 +121,40 @@ class TestIntentResult:
         with pytest.raises(ValidationError):
             IntentResult(intent=IntentType.CASUAL_CHAT, confidence=confidence)
 
+    def test_chapter_number_rides_with_creation_intent(self) -> None:
+        result = IntentResult(
+            intent=IntentType.START_CHAPTER_CREATION,
+            confidence=0.94,
+            chapter_number=5,
+        )
+        assert result.chapter_number == 5
+
+    def test_creation_intent_without_chapter_number_is_valid(self) -> None:
+        """「继续写下一章」没有确定章号，留空由服务层回落到当前章。"""
+        result = IntentResult(
+            intent=IntentType.START_CHAPTER_CREATION, confidence=0.9
+        )
+        assert result.chapter_number is None
+
+    def test_other_intents_must_not_carry_chapter_number(self) -> None:
+        """「第 3 章讲了什么」里的 3 不是创作目标。"""
+        with pytest.raises(ValidationError, match="不得携带章号"):
+            IntentResult(
+                intent=IntentType.QUERY_CHAPTER,
+                confidence=0.9,
+                chapter_number=3,
+            )
+
+    @pytest.mark.parametrize("bad", [0, -1])
+    def test_chapter_number_starts_at_one(self, bad: int) -> None:
+        """`ge=0` 会让「第 0 章」这种幻觉静默通过，再到向导变成查不到章节。"""
+        with pytest.raises(ValidationError):
+            IntentResult(
+                intent=IntentType.START_CHAPTER_CREATION,
+                confidence=0.9,
+                chapter_number=bad,
+            )
+
     def test_extra_fields_forbidden(self) -> None:
         with pytest.raises(ValidationError):
             IntentResult(

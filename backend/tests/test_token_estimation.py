@@ -21,6 +21,7 @@ from utils.tokens import (
     PER_SECTION_OVERHEAD,
     HeuristicTokenEstimator,
     TokenEstimator,
+    calibrate_estimator,
     describe_char_mix,
     estimate_tokens,
     normalize_for_hash,
@@ -226,6 +227,64 @@ class TestTruncation:
 
         assert tokens <= 2000
         assert elapsed < 2.0, f"5 万字截断耗时 {elapsed:.2f}s，疑似退化成 O(n²)"
+
+
+class TestCalibration:
+    """估算值 vs 上游真实值的校准统计。
+
+    这个报告的用途是回答「我们的保守到什么程度」——此前项目里
+    完全没有办法回答，而全部预算与裁剪决策都建立在这个估算上。
+    """
+
+    def test_empty_samples_report_nothing(self) -> None:
+        """没有样本就说没有样本，不编一个看起来正常的比值。"""
+        report = calibrate_estimator([])
+        assert report.sample_count == 0
+        assert report.median_ratio == 0.0
+        assert report.worst_underestimate_ratio is None
+
+    def test_overestimate_is_flagged_as_conservative(self) -> None:
+        report = calibrate_estimator([(120, 100), (240, 200), (60, 50)])
+        assert report.sample_count == 3
+        assert report.median_ratio == pytest.approx(1.2)
+        assert report.is_conservative
+        assert report.underestimated_count == 0
+
+    def test_underestimate_is_counted_and_worst_case_kept(self) -> None:
+        """低估必须单独拎出来：一次低估比一百次高估更值得处理。"""
+        report = calibrate_estimator([(120, 100), (80, 100), (70, 100)])
+        assert not report.is_conservative
+        assert report.underestimated_count == 2
+        assert report.worst_underestimate_ratio == pytest.approx(0.7)
+
+    def test_zero_actual_samples_are_dropped_not_counted_as_underestimate(self) -> None:
+        """真实值为 0 是「没记到 usage」，不是估算错了。
+
+        算进去会让报告显示出根本不存在的低估——那会误导人去下调系数，
+        而下调系数是往危险方向走。
+        """
+        report = calibrate_estimator([(120, 100), (500, 0), (240, 200)])
+        assert report.sample_count == 2
+        assert report.is_conservative
+        assert report.actual_total == 300
+
+    def test_median_resists_a_single_outlier(self) -> None:
+        """用中位数而不是均值：一次上游 usage 失真不该带偏整体结论。"""
+        samples = [(110, 100), (120, 100), (130, 100), (10_000, 100)]
+        report = calibrate_estimator(samples)
+        assert report.median_ratio == pytest.approx(1.25)
+
+    def test_totals_are_absolute_not_just_ratios(self) -> None:
+        """比值相同时量级不同、结论不同，所以绝对值也要给。"""
+        report = calibrate_estimator([(240_000, 200_000)])
+        assert report.estimated_total == 240_000
+        assert report.actual_total == 200_000
+
+    def test_exact_match_is_not_an_underestimate(self) -> None:
+        """比值正好 1.0 不算低估——边界上别把「刚好准」报成危险。"""
+        report = calibrate_estimator([(100, 100)])
+        assert report.is_conservative
+        assert report.median_ratio == pytest.approx(1.0)
 
 
 class TestCharMix:

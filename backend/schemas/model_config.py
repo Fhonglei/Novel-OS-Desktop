@@ -245,6 +245,15 @@ class CompatibilityWarning(BaseModel):
         "embedding_dimension_changed",
         "provider_untested",
         "provider_last_test_failed",
+        # 成本上限相关（`agents.max_cost`，规格 3.3）。
+        # `cost_limit_unenforceable` 比「可能超支」更要紧：它说的是防线根本不存在。
+        "cost_limit_unenforceable",
+        "cost_limit_likely_exceeded",
+        # 模型不接受采样参数（temperature / top_p）。
+        # 必须告知而不能静默：九个 Agent 的温度差异是刻意设计的，红线检测按
+        # 0.1 跑与按模型默认值跑，确定性不是一个量级。丢弃的实现在
+        # `providers/litellm_provider.py` 的 `drop_params`，那里有完整理由。
+        "sampling_params_unsupported",
     ]
     #: 面向用户的中文说明（规格 23.1）。
     message: str
@@ -264,6 +273,16 @@ class ModelResolution(BaseModel):
     resolved_model: ResolvedModel
     resolved_by: ResolvedBy
     warnings: list[CompatibilityWarning] = Field(default_factory=list)
+    #: 该 Agent 的单次成本上限（`agents.max_cost`，规格 3.3）。None 表示不限。
+    #:
+    #: 放在解析结果里而不是让 Agent 自己查库：架构守卫禁止 `backend/agents/`
+    #: 访问数据库，上限只能像单价那样由外部组装好后传进去。
+    max_cost: float | None = None
+    #: 本次运行允许的**总尝试次数**（`agents.max_retries`，规格 3.3）。
+    #:
+    #: 语义是总次数而非「首次之外再试几次」：迁移 001 那一列的默认值 3 对应的
+    #: 是现状的三次尝试。按字面理解成「重试 3 次」会静默变成四次上游调用。
+    max_attempts: int = Field(default=3, ge=1)
 
     @property
     def has_warnings(self) -> bool:
@@ -285,6 +304,13 @@ class AgentModelStatus(BaseModel):
     capability_slot: CapabilitySlot
     requires_structured_output: bool
     requires_streaming: bool
+    #: 运行限制的当前值（`agents.max_cost` / `max_retries`，规格 3.3）。
+    #:
+    #: 与 `resolution` 里那两个同源，但**这里必须独立给**：未绑定模型时
+    #: `resolution` 是 None，而运行限制与绑定无关——用户在配置页要能看到、
+    #: 能改，哪怕这个 Agent 还没绑模型。
+    max_cost: float | None = None
+    max_retries: int = 3
     #: 解析成功时给出结果，失败时为 None。
     resolution: ModelResolution | None = None
     #: 解析失败的中文原因。
@@ -313,6 +339,12 @@ class ReadinessReport(BaseModel):
     degraded_features: list[str] = Field(default_factory=list)
     #: Provider 层面的问题：未做连接测试、最近一次测试失败等。
     provider_issues: list[str] = Field(default_factory=list)
+    #: 既有槽位绑定本身的问题：绑到了停用的配置、或能力位与槽位不符。
+    #:
+    #: 与 `provider_issues` 分开而不是合成一个列表：两者要去的页面不同
+    #: （Provider 卡片 vs 任务分配页的槽位下拉），混在一处用户只知道
+    #: 「有问题」，不知道该点哪里。
+    binding_issues: list[str] = Field(default_factory=list)
 
 
 class ConnectionTestResult(BaseModel):
@@ -374,6 +406,12 @@ class ConnectionTestRequest(BaseModel):
     wire_model_id: str | None = None
     #: 临时明文 Key：用户填了但还没保存就想测。不落库、不进日志。
     api_key: str | None = None
+    #: 发哪种探测请求。`None` 表示由服务端按该模型的能力绑定推断。
+    #:
+    #: 需要这个字段是因为**探针类型必须与模型类型匹配**：拿聊天请求去测
+    #: embedding 模型，上游回的 404 与「模型名写错」无法区分，用户会照着
+    #: 错的方向排查半天。绑到 embedding 槽位的模型自然该发 embeddings。
+    probe: Literal["chat", "embed"] | None = None
 
 
 class ProviderCreateRequest(BaseModel):
@@ -569,6 +607,50 @@ class AgentBindingRequest(BaseModel):
     model_config_id: str | None = None
 
 
+class AgentLimitsRequest(BaseModel):
+    """改单个 Agent 的运行限制（`agents.max_cost` / `max_retries`，规格 3.3）。
+
+    两个字段都可省，省了就是「这一项不改」。所以取消成本上限不能靠传 None，
+    要用 `clear_max_cost=true`——否则「不改」与「取消」在线上无从区分。
+    """
+
+    model_config = _BASE
+
+    #: 单次运行（含全部重试）的成本上限。必须 > 0，取消请用 `clear_max_cost`。
+    max_cost: float | None = Field(default=None, gt=0)
+    #: 本次运行允许的**总尝试次数**，不是「首次之外再试几次」。
+    max_retries: int | None = Field(default=None, ge=1, le=10)
+    #: 置 true 表示取消成本上限。与 `max_cost` 互斥。
+    clear_max_cost: bool = False
+
+
+class AgentLimitsView(BaseModel):
+    """运行限制改完之后的实际值。
+
+    回显库里的值而不是请求里的值：两者不一致时用户该看到真正生效的那个。
+    """
+
+    model_config = _BASE
+
+    agent_id: str
+    max_cost: float | None
+    max_retries: int
+    message: str
+
+
+def _is_keyless_base_url(base_url: str) -> bool:
+    """这个地址是否属于「本来就不需要凭据」那一类。
+
+    函数内导入：`providers.base` 会导入本模块（要用 `ProviderType` 等），
+    模块顶层互相导入会成环。这条判据只在组装视图时用一次，放进函数里成本
+    可以忽略，比在两处各写一遍回环判定要好 —— 两份实现分叉的那天，
+    表现是「后端放行、前端置灰」，很难查。
+    """
+    from providers.base import is_loopback_base_url
+
+    return is_loopback_base_url(base_url)
+
+
 class ProviderView(BaseModel):
     """Provider 的对外视图。
 
@@ -586,6 +668,16 @@ class ProviderView(BaseModel):
     has_api_key: bool
     api_key_last4: str | None
     enabled: bool
+    #: 这个 Provider 需不需要 API Key。
+    #:
+    #: 本机无鉴权端点（Ollama / llama.cpp / LM Studio 之类）不需要，
+    #: UI 不该把它标成「缺凭据」—— 那会让配置检查清单永远清不空，
+    #: 而清不空的清单等于没有清单。
+    #:
+    #: 由后端算好再给前端，而不是让前端照着 base_url 自己判断：
+    #: 同一条判据在两种语言里各写一遍，迟早会分叉，而分叉的那天
+    #: 表现是「后端放行、前端置灰」，很难查。
+    requires_api_key: bool = True
     #: 该 Provider 下的模型数量，便于 UI 展示。
     model_count: int = 0
     #: 最近一次连接测试的结论，None 表示从未测试。
@@ -609,6 +701,7 @@ class ProviderView(BaseModel):
             has_api_key=config.has_api_key,
             api_key_last4=config.api_key_last4,
             enabled=config.enabled,
+            requires_api_key=not _is_keyless_base_url(config.base_url),
             model_count=model_count,
             last_test_success=last_test_success,
             last_tested_at=last_tested_at,

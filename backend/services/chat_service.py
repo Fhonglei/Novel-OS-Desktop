@@ -60,6 +60,19 @@ class AgentNotConfiguredError(RuntimeError):
     """对话 Agent 工厂尚未注入，不能静默回退。"""
 
 
+class ChatServiceError(RuntimeError):
+    """调用方给的参数在对话语境下不成立（消息不存在、角色不对、正文为空）。
+
+    刻意**不**继承 `AgentNotConfiguredError`，也不做它的基类：那个是「本机
+    还没配好模型」，该回 503 让用户去配置；这个是「你要整理的这条消息不能
+    整理」，该回 4xx。两者共一个基类就会在 router 里被同一个 except 吞掉，
+    然后配置问题和参数问题拿到同一个状态码。
+
+    `message` 直接面向用户（规格 23.1：说明发生了什么、可以怎么做），
+    所以文案在抛出处就写成完整中文句子，router 原样透出。
+    """
+
+
 @dataclass
 class _PreparedTurn:
     """开流之前能确定的一切。
@@ -220,6 +233,10 @@ class ChatService:
             role="user",
             content=user_input,
         )
+        # 用第一句话给会话起名。会话列表原先每行都写死「会话」两个字，
+        # 三段对话就分不清哪段在说什么（`title` 那一列从迁移 006 起没人写过）。
+        # 方法自己判空，重复调用安全。
+        self._state.name_session_from_first_message(session_id, user_input)
         logger.info(
             "用户消息 %s（会话 %s）：%s", user_msg_id, session_id, user_input[:50]
         )
@@ -304,10 +321,43 @@ class ChatService:
             "intent": intent_result.intent.value,
             "confidence": intent_result.confidence,
             "content": response["content"],
-            "cards": response.get("cards", []),
+            # 落库用的是上面第 5 步那份原形（带 `payload`），给前端的这份要展开
+            # 成契约形状。理由见 `_contract_shaped_cards`。
+            "cards": self._contract_shaped_cards(response.get("cards", [])),
             "needs_clarification": intent_result.needs_clarification,
             "clarifying_question": intent_result.clarifying_question,
         }
+
+    @staticmethod
+    def _contract_shaped_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """把卡片参数从 `payload` 提到顶层，对齐卡片契约。
+
+        ## 为什么两条路都要做这件事
+
+        契约里卡片参数是**顶层字段**（`ChapterWizardCard.chapter_id`、
+        `ViewCharacterCard.target_id`），而存储把它们塞进一个 `payload` TEXT
+        列。发送响应这条路返回内存里的 dict，历史那条路从库里读
+        （`ChatRepository._card_row_to_contract`）——两条必须给出同一个形状。
+
+        不同形的后果不是「有个字段取不到」这么轻：卡刚发出来能点，刷新一下
+        变死钮，或者反过来。这种半失效比一直失效难查得多，因为复现要求先
+        刷新。这个洞就是这么被漏掉的——两侧单测各自用手写的 fixture，
+        谁都没验真实契约，只有 `scripts/e2e` 那步跑在真 HTTP 上才照出来。
+
+        顶层同名键优先：`request_id` 之类不在 payload 里的字段不该被覆盖。
+        """
+        shaped: list[dict[str, Any]] = []
+        for card in cards or []:
+            item = dict(card)
+            # 一并去掉 `payload` 本身：契约（`_CardBase` 及其子类）里没有这个
+            # 字段，参数一律是顶层。留着它就是两条出口又不同形了——历史那条
+            # 是 pop 掉的（`_card_row_to_contract`）。
+            payload = item.pop("payload", None)
+            if isinstance(payload, dict):
+                for key, value in payload.items():
+                    item.setdefault(key, value)
+            shaped.append(item)
+        return shaped
 
     # ========================================================================
     # 流式主控
@@ -465,6 +515,8 @@ class ChatService:
         user_msg_id = self._state.append_chat_message(
             session_id=session_id, role="user", content=user_input
         )
+        # 与非流式那条同样起名——漏掉这里的话「用流式发的会话没有名字」。
+        self._state.name_session_from_first_message(session_id, user_input)
         logger.info(
             "用户消息 %s（会话 %s，流式）：%s", user_msg_id, session_id, user_input[:50]
         )
@@ -644,7 +696,9 @@ class ChatService:
             "intent": intent_result.intent.value,
             "confidence": intent_result.confidence,
             "content": content,
-            "cards": prepared.cards,
+            # 与非流式那条同形（第 668 行落库用的仍是带 payload 的原形）。
+            # 漏掉这一层的后果是「用流式发的卡点不动、用非流式发的能点」。
+            "cards": self._contract_shaped_cards(prepared.cards),
             "needs_clarification": intent_result.needs_clarification,
             "clarifying_question": intent_result.clarifying_question,
         }
@@ -772,10 +826,10 @@ class ChatService:
 
         ## 为什么是「强先验」而不是「直接指定意图」
 
-        用户选了「写正文」，说明他想要的是正文而不是一段讨论 —— 这是很强的
+        用户选了「派活」，说明他想要的是动笔而不是一段讨论 —— 这是很强的
         信号，不该被忽略。但它**不能**直接当成意图用：
 
-        - 他可能选了「写正文」却打了「第 3 章讲了什么」。档位是上一次留下的，
+        - 他可能选了「派活」却打了「第 3 章讲了什么」。档位是上一次留下的，
           输入框里的话才是这一轮的意思。直接照档位执行会答非所问。
         - 意图不明时仍然必须反问（规格 4.5）。档位不构成「知道要写哪一章」。
         - 写操作仍然要过确认闸门（规格 4.3）。档位不是确认。
@@ -785,7 +839,7 @@ class ChatService:
         """
         if requested_action == "prose":
             return (
-                "用户在界面上选了「写正文」档位：他倾向于要一段正文，而不是讨论。"
+                "用户在界面上选了「派活」档位：他倾向于要你动笔，而不是讨论。"
                 "如果这句话确实是在要正文，优先落到相应的写作意图上；"
                 "但如果这句话明显是在提问或闲聊，仍然按话本身判断 —— "
                 "档位可能是上一轮留下的。意图仍然不明时照常返回 unknown 并反问。"
@@ -1034,6 +1088,215 @@ class ChatService:
             asset_type, CardType.STRUCTURE_AS_CHARACTER
         )
 
+    def structure_message(self, message_id: str) -> dict[str, Any]:
+        """把某条 AI 回复整理成设定提案卡。
+
+        ## 补的是哪个洞
+
+        所有设定类卡片的 payload 装的都是 `user_input`——**用户自己那句话**。
+        于是「和 AI 讨论出一个人物，把它存进设定库」这件事做不到：用户只能把
+        AI 的回复手动复制、粘回输入框、再说一遍「把这个存成设定」。
+
+        ## 为什么只收 assistant 消息
+
+        用户自己的话已经有通路（说出来就会被判成 `input_setting`）。给
+        `role="user"` 的消息也开这个口只会多一条等价路径，而多一条路径就多一处
+        要维护的语义。真正缺的是「AI 说的那段」。
+
+        ## 它仍然不写任何东西
+
+        产出的是待确认卡。用户点确认才落成 candidate 提案，candidate 还要在
+        设定库里再批一次才成为 Canon（最高原则 17）。也就是说这条链上有
+        **两道**用户确认，来源是 AI 不改变这一点。
+        """
+        message = self._chat_repo.get_message(message_id)
+        if message is None:
+            raise ChatServiceError(f"消息 {message_id} 不存在，无法整理成设定。")
+        if message["role"] != "assistant":
+            raise ChatServiceError(
+                "只能整理 AI 的回复。你自己说的话直接发出来就会被识别成设定录入，"
+                "不必再走这一步。"
+            )
+        source_text = (message["content"] or "").strip()
+        if not source_text:
+            raise ChatServiceError("这条回复没有正文，没有可整理的内容。")
+
+        session = self._chat_repo.get_session(message["session_id"])
+        if session is None:
+            raise ChatServiceError("这条回复所属的会话已不存在。")
+        project_id = session["project_id"]
+
+        # 带上已确认设定做上下文：整理时要能判断「这条与现有设定冲突吗」，
+        # 而这正是 `SettingProposal.open_questions` 的用途。
+        packet = self._context_builder.build_for_chat(
+            project_id=project_id, tags=[], persist=False
+        )
+        # `packet.render()` —— 与 `handle_user_message`、`stream_user_message`
+        # 两处同一写法。原先这里写的是 `self._render_packet(packet)`，
+        # ChatService 上没有这个方法（那是 workflows/adapters.py 的），
+        # 一路到这行才 AttributeError。
+        content, cards = self._structure_setting_text(
+            source_text, packet.render()
+        )
+
+        # 结果作为一条新的 assistant 消息落库，卡片挂在它上面——与其他产出卡片
+        # 的路径同形，于是确认闸门、卡片形状展开、历史读取全部不用另写一套。
+        assistant_msg_id = self._state.append_chat_message(
+            session_id=message["session_id"],
+            role="assistant",
+            content=content,
+            cards=cards or None,
+        )
+        return {
+            "message_id": assistant_msg_id,
+            "content": content,
+            "cards": self._contract_shaped_cards(cards),
+        }
+
+    def _structure_setting_text(
+        self, source_text: str, context: str
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """把一段自然语言整理成设定提案卡。返回 `(回复文案, 卡片列表)`。
+
+        ## 为什么抽出来
+
+        原先这段只长在 `input_setting` 那条分支里，`source_text` 写死取
+        `user_input`——于是**只有用户自己说的话能变成设定**。用户和 AI 讨论
+        十轮、AI 给出一段很好的角色设定，没有任何办法把它存下来，只能手动
+        复制粘回输入框再说一遍。
+
+        抽成方法之后，「整理某条 AI 回复」（`structure_message`）与「用户直接
+        录入设定」共用同一条链：同样过设定整理 Agent、同样产出待确认卡、
+        同样要用户在设定库里批准才成为 Canon。来源不同，闸门一样。
+
+        ## 它不会写任何东西
+
+        这里只造卡。落成 candidate 提案是在用户点确认之后由
+        `chat_action_service._execute_create_candidate_proposal` 做的，
+        而 candidate 变 canon 还要用户在设定库里再批一次（最高原则 17：
+        对话产出不能自动污染小说记忆）。
+        """
+        envelope = self._structurer_agent.run(
+            source_text=source_text,
+            target_asset_type="",
+            context_packet=context,
+        )
+        proposal = envelope.output
+        if proposal is None:
+            raise ValueError("Setting Structurer 返回了空结果")
+
+        # SettingProposal.items 是一组，不是单条——一段自然语言可能
+        # 同时产出角色、外貌、红线三条（规格 5.2）。每条一张整理卡，
+        # 卡片入口按 asset_type 选，选不到入口的类型落 STRUCTURE_AS_CHARACTER
+        # （四张整理卡本就只是入口，target_asset_type 不受入口限制，
+        # 见 StructureSettingCard 的字段说明）。
+        if not proposal.items:
+            # `SettingProposal.items` 允许为空（见该字段的说明：原先的
+            # min_length=1 与 prompt 自相矛盾）。空的时候必须带解释，
+            # 由 `check_empty_is_explained` 保证，所以这里可以直接引用它。
+            #
+            # 不拼「整理出 0 条设定：」：那句话读起来像出了故障，
+            # 而实际情况是「这段话里没有设定」——用户下一步该做的是
+            # 换一段话说，不是重试。
+            reason = "；".join(q for q in proposal.open_questions if q.strip())
+            content = (
+                "这段话里没有可整理成设定的内容，所以没有生成提案。"
+                + (f"原因：{reason}" if reason else "")
+            )
+        else:
+            names = "、".join(item.name for item in proposal.items)
+            content = f"已从这段话里整理出 {len(proposal.items)} 条设定：{names}，等待确认。"
+        cards = [
+            {
+                "card_type": self._entry_card_for_asset_type(item.asset_type).value,
+                "title": f"整理为{item.asset_type.value}：{item.name}",
+                "payload": {
+                    "source_text": proposal.source_text,
+                    "target_asset_type": item.asset_type.value,
+                    "suggested_name": item.name,
+                },
+                "requires_confirmation": True,
+            }
+            for item in proposal.items
+        ]
+        return content, cards
+
+    def _open_wizard_card(
+        self,
+        project_id: str,
+        *,
+        chapter_number: int | None,
+        chapter_id: str | None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """为「开始创作」造那张跳向导的卡，并把目标章节定下来。
+
+        ## 这张卡原先是空的
+
+        payload 是 `{}`，于是用户说「生成第 5 章」之后还得自己去顶栏点「写作」、
+        在向导第 1 步把同一句话再说一遍。章号在意图分类那一步就丢了
+        （`IntentResult` 当时没有承载它的字段）。
+
+        ## 为什么解析不到就不发卡
+
+        向导收的是 `chapter_id`，而且它**不能创建章节**。章号查不到时有三种做法：
+        发一张空卡（用户点进去停在别的章上）、发卡并在向导里报错（错误信息离
+        他的操作很远）、不发卡并当场说清缺什么。取第三种，与
+        `_handle_write_action` 对四张缺 `chapter_id` 的卡的既有处理一致。
+
+        「第 5 章不存在」尤其不能静默：向导第 1 步的确认文案不会提醒他章号是
+        兜底来的，跑完一整条工作流才发现写错了章，代价是整章重来。
+        """
+        # 明说章号 → 按号反查。项目内 UNIQUE(project_id, chapter_number)，
+        # 所以命中至多一条。
+        if chapter_number is not None:
+            meta = self._chapter_repo.get_meta_by_number(project_id, chapter_number)
+            if meta is None:
+                largest = self._chapter_repo.max_chapter_number(project_id)
+                tail = (
+                    f"当前最大章号是 {largest}。"
+                    if largest
+                    else "这个项目还没有任何章节。"
+                )
+                return (
+                    f"第 {chapter_number} 章还不存在，没法开始创作。{tail}\n"
+                    "请先在左栏的卷树里新建这一章（章节要挂在某一卷下面），"
+                    "再把这句话发一次。",
+                    [],
+                )
+            return (
+                f"准备创作第 {chapter_number} 章《{meta['title']}》。",
+                [self._wizard_card(meta["chapter_id"])],
+            )
+
+        # 没点明章号 → 回落到当前打开的那一章。
+        #
+        # 不在这里替用户算「下一章是几号」：那要么撞上已存在的空壳章节，
+        # 要么得先建章——而建章是左栏卷树的职责，一句「继续写」不该顺手
+        # 在小说结构里加东西（最高原则 11：写入口只有一个）。
+        if chapter_id:
+            return ("准备进入章节生成向导。", [self._wizard_card(chapter_id)])
+
+        return (
+            "要创作哪一章？可以直接说章号（例如「生成第 5 章」），"
+            "或者先在左栏点开要写的那一章。",
+            [],
+        )
+
+    @staticmethod
+    def _wizard_card(chapter_id: str) -> dict[str, Any]:
+        """跳向导的卡。**不触发操作，所以没有 request_id。**
+
+        `CARD_TO_ACTION[OPEN_CHAPTER_WIZARD]` 是 `None`（理由见那张表的注释：
+        确认动作发生在向导里，规格 18.3 不允许一键黑盒生成后直接入库）。
+        前端因此靠 `card_type` 分派跳转，而不是靠审批钮。
+        """
+        return {
+            "card_type": CardType.OPEN_CHAPTER_WIZARD.value,
+            "title": "进入章节生成向导",
+            "payload": {"chapter_id": chapter_id},
+            "requires_confirmation": False,  # 不触发操作，纯跳转
+        }
+
     def _handle_write_action(
         self,
         project_id: str,
@@ -1062,35 +1325,7 @@ class ChatService:
 
         # 设定录入：调用 Setting Structurer
         if intent == IntentType.INPUT_SETTING:
-            structurer_envelope = self._structurer_agent.run(
-                source_text=user_input,
-                target_asset_type="",
-                context_packet=context,
-            )
-            proposal = structurer_envelope.output
-            if proposal is None:
-                raise ValueError("Setting Structurer 返回了空结果")
-
-            # SettingProposal.items 是一组，不是单条——一段自然语言可能
-            # 同时产出角色、外貌、红线三条（规格 5.2）。每条一张整理卡，
-            # 卡片入口按 asset_type 选，选不到入口的类型落 STRUCTURE_AS_CHARACTER
-            # （四张整理卡本就只是入口，target_asset_type 不受入口限制，
-            # 见 StructureSettingCard 的字段说明）。
-            names = "、".join(item.name for item in proposal.items)
-            content = f"已从这段话里整理出 {len(proposal.items)} 条设定：{names}，等待确认。"
-            cards = [
-                {
-                    "card_type": self._entry_card_for_asset_type(item.asset_type).value,
-                    "title": f"整理为{item.asset_type.value}：{item.name}",
-                    "payload": {
-                        "source_text": proposal.source_text,
-                        "target_asset_type": item.asset_type.value,
-                        "suggested_name": item.name,
-                    },
-                    "requires_confirmation": True,
-                }
-                for item in proposal.items
-            ]
+            content, cards = self._structure_setting_text(user_input, context)
 
         # 创建 Plan 提案
         elif intent == IntentType.CREATE_PLAN_PROPOSAL:
@@ -1151,15 +1386,11 @@ class ChatService:
 
         # 开始章节创作
         elif intent == IntentType.START_CHAPTER_CREATION:
-            content = "准备进入章节生成流程。"
-            cards = [
-                {
-                    "card_type": CardType.OPEN_CHAPTER_WIZARD.value,
-                    "title": "进入章节生成向导",
-                    "payload": {},
-                    "requires_confirmation": False,  # 不触发操作，纯跳转
-                }
-            ]
+            content, cards = self._open_wizard_card(
+                project_id,
+                chapter_number=intent_result.chapter_number,
+                chapter_id=chapter_id,
+            )
 
         # 审校章节
         elif intent == IntentType.REVIEW_CHAPTER:

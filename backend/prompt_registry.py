@@ -47,6 +47,18 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         "style_profile",
         "output_schema",
         "previous_findings",
+        #: E1 创作基线（用户手填的题材、核心爽点、爽点间隔、主角代价）。
+        #:
+        #: 与 `style_profile` 分成两个变量而不是合并：前者是**实测统计**
+        #: （句长、对白占比，由既有正文蒸馏），后者是**用户意图**
+        #: （这本书要给读者什么）。合并会让「档案缺失」与「基线未填」
+        #: 这两种不同的降级情形无法分别提示。
+        #:
+        #: 写手必须拿到它的理由：`core_appeal` 与 `payoff_interval_words`
+        #: 决定本章要不要在中途兑现爽点。此前这两个值只用于阈值判定
+        #: （`CraftReferenceService.pacing_threshold`），生成端看不到，
+        #: 于是「爽点间隔」只能事后被审出来，无法事前被写进去。
+        "craft_reference",
         # --- 意图分发（规格 4.5） ---
         "user_message",
         #: 对话历史。**不进 ContextPacket** —— 规格 11.2 的 10 类来源是
@@ -79,6 +91,16 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         "source_text",
         #: 16 类资产，由 `AssetType` 与 `ASSET_TYPE_LABELS` 生成。
         "asset_type_catalog",
+        #: 每类资产的 payload 字段名、类型、必填与否，由 `PAYLOAD_MODELS`
+        #: 反射生成（`schemas.bible.describe_payload_fields`）。
+        #:
+        #: 与 `asset_type_catalog` 分成两个变量而不是合成一个：前者是
+        #: 「能选哪些类型」，后者是「选定之后能填哪些字段」。合起来会让
+        #: 那份清单同时承担两件事，而只有本变量需要随 payload 契约变动。
+        #:
+        #: 缺了它的后果实测过：模型只知道类型名，字段名只能凭空造，落库时
+        #: `extra="forbid"` 逐字拒收，一份文档的世界规则 10 块全灭。
+        "asset_payload_fields",
         "target_asset_type",
         # --- 大纲导演（规格 7.1、13 章、12.3 节） ---
         #: 结构化任务：本次要产出哪一层、覆盖哪几章、卷号、目标分层。
@@ -102,6 +124,14 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         "character_constraints",
         #: 世界观约束（规格 8.1 步骤 7），由 worldbuilding_keeper 产出。
         "worldbuilding_constraints",
+        #: 本章篇幅要求，由 `projects.chapter_target_words` 与
+        #: `chapter_word_tolerance` 渲染而成（规格 29.2）。
+        #:
+        #: 必须作为独立变量注入：写手此前完全收不到目标字数，却在章节详情
+        #: 接口里按它被判「严重超短 = 写手没写完」（规格 29.3）。渲染逻辑在
+        #: `agents/prose_writer._length_requirement`，未配置时明说没有硬性
+        #: 要求而不编一个数字——编了会让未配置的项目伪装成已配置。
+        "length_requirement",
         # --- 审校链路（W24 步骤 10-12） ---
         #: 正文初稿（规格 8.1 步骤 9，write_prose 产出）。
         "prose_draft",
@@ -139,9 +169,12 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
 #: 由 **prompt 加载器**填充的 shared 片段：变量名 → `shared/` 下的文件名。
 #:
 #: 这是「**可用**片段」的登记表，不是「已被引用」的登记表。
-#: `style_reminder` 当前没有任何 prompt 引用它 —— 规格 28.1 的目录结构
-#: 明列了三个文件，写手类 Agent 落地后会用上。为了让某个检查过关而去
-#: 空引用它，比留着不引用更容易误导。
+#:
+#: `style_reminder` 曾长期无人引用（写手类 Agent 未落地时的遗留）。现已由
+#: `prose_writer` 在 RULES 第 6 节引用 —— 那是「生成端零文笔控制」的修复：
+#: 在此之前写手收到的唯一风格输入是采样温度，句子层要求（句长起伏、
+#: 少用总结句、对白区分度）一条都没进过 prompt，于是结构必然合规、
+#: 文笔完全随模型默认分布，而后者正是「AI 味」的来源。
 #:
 #: 双向一致检查（有测试）针对**磁盘 ↔ 本登记表**，不针对登记表 ↔ 引用。
 SHARED_FRAGMENTS: dict[str, str] = {

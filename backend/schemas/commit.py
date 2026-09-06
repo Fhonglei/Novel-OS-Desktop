@@ -145,6 +145,20 @@ class CommitChapterRequest(BaseModel):
     base_draft_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     selected_proposal_ids: list[str] = Field(default_factory=list, max_length=2_000)
     explicit_confirmation: bool
+    #: 提交成功后立刻在同一请求里跑本章的提交后闭环（规格第 16 章）。
+    #:
+    #: ## 为什么默认开启
+    #:
+    #: 闭环第 1 项写 `chapters.summary`，而它是 `ContextBuilder` 第 9b 档的
+    #: 唯一数据源。漏跑一次的代价不是当场报错，是那一章从此在后续章节的上下文里
+    #: 只剩一条 `no_data` —— 写到第几十章才会表现为「AI 忘了中间那些章」，
+    #: 届时极难追查。
+    #:
+    #: 原先唯一的触发点是确认面板上的一个按钮（前端 `runPending()`）。
+    #: 「用户记得点」不是记忆链该依赖的前提。
+    #:
+    #: 关掉它的正当用途：测试要断言任务停在 pending，或用户想手动逐项看结果。
+    auto_run_postcommit: bool = True
 
     @model_validator(mode="after")
     def require_confirmation(self) -> "CommitChapterRequest":
@@ -168,6 +182,55 @@ class CommitChapterResponse(BaseModel):
     postcommit_tasks_scheduled: int
     idempotent: bool = False
     message: str | None = None
+    #: 随本次提交自动执行的闭环结果。`None` 表示没跑（请求关掉了，或本次是
+    #: 幂等重复提交）。
+    #:
+    #: 内嵌完整结果而不是只给个计数：闭环里有失败项时，用户需要当场知道**哪一项**
+    #: 失败了才能决定是重试还是去配模型。只回一个「2 项失败」等于把人赶去另一个
+    #: 界面重新查一遍。
+    postcommit: "PostcommitRunResponse | None" = None
+
+
+class UnappliedMemoryUpdate(BaseModel):
+    """一笔未应用的 MemoryPatch 字段更新，带它所在的章。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    patch_id: str
+    chapter_id: str
+    #: 章号。界面要显示「第 12 章」而不是一串 id，用户也靠它决定去哪一章处理。
+    chapter_number: int
+    field: str
+    old_value: str | None = None
+    new_value: str | None = None
+    source: str | None = None
+    created_at: str
+
+
+class UnappliedEntityUpdates(BaseModel):
+    """某个实体名下全部未应用的更新。
+
+    按实体聚合而不是按章：用户关心的是「林烬的修为到底是哪个值」，
+    而那笔更新可能散在第 12、40、97 章。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    entity_id: str
+    #: 实体展示名。id 对用户没有意义（规格 18.4 的示例显示的是「林烬」）。
+    entity_label: str
+    updates: list[UnappliedMemoryUpdate]
+    #: 名下最早那一笔更新的章号。越早没处理的越该先看——它被后续章节引用得最多。
+    earliest_chapter: int
+
+
+class UnappliedMemoryUpdatesResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[UnappliedEntityUpdates]
+    #: 全部未应用更新的笔数（不是实体数）。
+    total_updates: int = Field(ge=0)
+    message: str
 
 
 class MarkConflictIntentionalRequest(BaseModel):
@@ -272,3 +335,14 @@ class PostcommitTaskAuditListResponse(BaseModel):
 
     items: list[PostcommitTaskAuditView]
     message: str | None = None
+
+
+# `CommitChapterResponse.postcommit` 前向引用了下面才定义的
+# `PostcommitRunResponse`。不 rebuild 的话，第一次校验该字段时抛
+# `PydanticUndefinedAnnotation`，而那个报错发生在**提交成功之后**的响应序列化里
+# —— Canon 已经写进库，用户看到的却是 500。所以这一行不是整洁问题。
+#
+# 为什么不把 PostcommitRunResponse 挪到前面：它与
+# PostcommitRunRequest/ResultView 是一组，拆开会让「闭环那一组 schema」在文件里
+# 断成两截。前向引用加 rebuild 是更小的代价。
+CommitChapterResponse.model_rebuild()

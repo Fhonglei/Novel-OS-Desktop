@@ -936,6 +936,7 @@
 .canon-foot .btn.primary { margin-left: auto; }
 
 .canon-conflicts,
+.canon-backlog,
 .canon-tasks {
   display: flex;
   flex-direction: column;
@@ -945,11 +946,84 @@
 }
 
 .canon-conflicts h3,
+.canon-backlog h3,
 .canon-tasks h3 {
   margin: 0;
   color: var(--ink-2);
   font-size: 11.5px;
   font-weight: 600;
+}
+
+/* --------------------------------- 历史遗留的记忆更新 */
+
+/*
+ * 用 warn 调而不是 down 调：这不是错误，是「你还没处理」。
+ * 但也不能用中性调——中性会让它读起来像一份可以忽略的清单，
+ * 而它每多留一笔，后面的章节就多写一段基于旧值的内容。
+ */
+.canon-backlog {
+  padding: var(--s3);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+}
+
+.canon-backlog-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--s2) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.canon-backlog-row:last-child { border-bottom: 0; }
+
+.canon-backlog-h {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+  font-size: 12px;
+}
+
+.canon-backlog-since {
+  color: var(--warn);
+  font-size: 11px;
+}
+
+.canon-backlog-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.canon-backlog-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  padding: 2px 0;
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.canon-backlog-ch {
+  min-width: 56px;
+  color: var(--ink-3);
+}
+
+.canon-backlog-field { font-weight: 600; }
+
+/* 值可能很长，允许它占满剩余宽度后换行，不挤掉「去这一章」。 */
+.canon-backlog-val {
+  flex: 1 1 200px;
+  word-break: break-word;
+}
+
+.canon-backlog-error {
+  margin: 0;
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1.6;
 }
 
 /* --------------------------------- 提交后闭环任务 */

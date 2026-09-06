@@ -301,7 +301,9 @@ export function ModelSection({
               >
                 <div className="mcard-top">
                   <span className="mcard-logo">M{index + 1}</span>
-                  <h3>{model.display_name ?? model.wire_model_id}</h3>
+                  <h3 title={model.display_name ?? model.wire_model_id}>
+                    {model.display_name ?? model.wire_model_id}
+                  </h3>
                   <span className={`st st-txt ${model.enabled ? 'done' : ''}`}>
                     <i className="dot" aria-hidden="true" />
                     {model.enabled ? '已启用' : '已停用'}
@@ -1007,7 +1009,9 @@ function EmbeddingGroup({
         >
           <div className="mcard-top">
             <span className="mcard-logo">E{index + 1}</span>
-            <h3>{model.display_name ?? model.wire_model_id}</h3>
+            <h3 title={model.display_name ?? model.wire_model_id}>
+              {model.display_name ?? model.wire_model_id}
+            </h3>
             <span className={`st st-txt ${model.enabled ? 'done' : ''}`}>
               <i className="dot" aria-hidden="true" />
               {model.enabled ? '已启用' : '已停用'}

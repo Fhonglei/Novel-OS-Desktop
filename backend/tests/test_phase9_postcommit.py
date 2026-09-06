@@ -696,6 +696,46 @@ class TestVectorOutbox:
         chapter = db.query_one("SELECT * FROM chapters WHERE chapter_id = ?", (chapter_id,))
         assert chapter["content"] == DRAFT
 
+    def test_rebuild_includes_chapter_summaries(self, committed) -> None:
+        """重建要把摘要一并排上。
+
+        不排的话重建会让索引**倒退**：增量通道已经把摘要送进去了，而重建
+        只排正文与资产，此后新增的摘要在下一次重建时又被漏掉——「重建一次」
+        于是变成一个让索引时新时旧的操作。与 Lorebook 当初那条同一个形状。
+        """
+        db, project_id, chapter_id = committed
+        StateManager(db).save_chapter_summary(chapter_id, "林烬在黑风谷第一次拔剑。")
+        index = InMemoryVectorIndex()
+        service = PostcommitService(db, vector_index=index)
+        service.delete_project_index(project_id)
+
+        service.rebuild_project_index(project_id)
+        for op in PostcommitStore(db).list_vector_ops(project_id=project_id, status="pending"):
+            service.consume_vector_op(op["outbox_id"])
+
+        assert index.records[(project_id, "summary", chapter_id)] == "林烬在黑风谷第一次拔剑。"
+        # 正文那条仍在：两者 source_type 不同，各自独立。
+        assert index.records[(project_id, "chapter", chapter_id)] == DRAFT
+
+    def test_rebuild_skips_chapters_without_summary(self, committed) -> None:
+        """没写摘要的章节不排 summary 那一条。
+
+        `upsert()` 遇空文本会转成 delete，所以排一条空摘要等于排一次删除：
+        白跑一趟，而且让 `queued` 这个数字对不上用户能看到的东西。
+        """
+        db, project_id, _chapter_id = committed
+        index = InMemoryVectorIndex()
+        service = PostcommitService(db, vector_index=index)
+        service.delete_project_index(project_id)
+
+        service.rebuild_project_index(project_id)
+
+        kinds = [
+            op["source_type"]
+            for op in PostcommitStore(db).list_vector_ops(project_id=project_id, status="pending")
+        ]
+        assert "summary" not in kinds
+
     def test_delete_op_removes_from_index(self, committed) -> None:
         db, project_id, chapter_id = committed
         index = InMemoryVectorIndex()

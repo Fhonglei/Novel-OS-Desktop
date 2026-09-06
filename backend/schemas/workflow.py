@@ -258,6 +258,13 @@ class ChapterWorkflowState(BaseModel):
     foreshadow_threshold_reason: str = "无 CraftReference，使用明确默认值 20。"
     #: 只读 StyleProfile 统计基线；不进入 ContextPacket。
     style_profile: dict[str, Any] | None = None
+    #: 只读 CraftReference 创作基线；同样不进入 ContextPacket。
+    #:
+    #: 与上面的阈值三项（payoff_interval_words 等）来自同一份 CraftReference，
+    #: 但用途不同：那三项是**给确定性检查用的数字**，这一份是**给写手看的
+    #: 创作意图**（核心爽点、主角代价、金手指限制）。只传阈值的话，写手
+    #: 知道「每 2400 字要有爽点」却不知道爽点是什么。
+    craft_reference: dict[str, Any] | None = None
 
     # ========================================================================
     # 步骤 9 之后（W24 审校节点）

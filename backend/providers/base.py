@@ -14,6 +14,7 @@ OpenAI 兼容）在 Phase 2 落地。
 from __future__ import annotations
 
 import abc
+import ipaddress
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -157,6 +158,87 @@ class ModelProvider(abc.ABC):
         规格 25.1.1 第 4 条：不能只探测主机可达。必须真发一次业务请求
         并断言返回体里有内容。返回值含延迟与可用模型信息。
         """
+
+    async def embed(self, texts: list[str], *, model_name: str) -> list[list[float]]:
+        """把文本批量转成向量。默认不支持，子类按需覆盖。
+
+        ## 为什么声明在这里而不是只放在实现类上
+
+        这个方法此前只存在于 `LiteLLMProvider`。`RetryingProvider` 因此没有
+        转发它，而 `build_provider()` 返回的一律是包装后的实例——生产路径上
+        谁都拿不到 `embed`，语义检索整条静默失效，症状只是日志里一行
+        `'RetryingProvider' object has no attribute 'embed'`。
+
+        声明在基类上，装饰器/包装器类写的时候就会看到这是接口的一部分。
+
+        ## 为什么不设成 abstractmethod
+
+        `FakeProvider` 不需要向量化，强制它实现只会逼出一个空壳。默认实现抛
+        明确的中文错误：调用方拿到的是「这个 Provider 不支持向量化」，而不是
+        一个需要翻源码才能看懂的 `AttributeError`。
+        """
+        raise ProviderError(
+            ProviderErrorType.INVALID_REQUEST,
+            f"当前 Provider（{type(self).__name__}）不支持向量化接口，"
+            "无法为语义检索生成向量。请在「模型与设置」里为向量检索槽位"
+            "选择一个支持 embedding 的模型与服务商。",
+        )
+
+
+#: 本机无鉴权端点用的占位 Key。
+#:
+#: 不能传空串：`AsyncOpenAI(api_key="")` 会发出 `Authorization: Bearer `
+#: 这样一个空 Bearer 头，部分服务端（以及夹在中间的反代）会当成格式错误的
+#: 鉴权直接 400，那个报错看起来像「本地服务坏了」，实际是我们发歪了。
+#: 给一个明显是占位的值，本地服务一律忽略，抓包时也一眼能看出它不是真凭据。
+LOCAL_PLACEHOLDER_KEY = "local-no-auth"
+
+
+def is_loopback_base_url(base_url: str) -> bool:
+    """判断 Base URL 是否指向本机。
+
+    ## 为什么需要这个判断
+
+    `build_provider()` 原先无条件要求 API Key，理由是充分的：没配 Key 就发
+    请求，上游会回 401，而那条错误在用户眼里是「模型不存在」或「服务商挂了」
+    —— 与真正的配置错误无法区分。提前拦住并说明「尚未配置 API Key」比
+    让它烂在上游好。
+
+    但这条规则把**本机无鉴权端点整个挡在门外**：本地跑的 embedding 服务
+    （Ollama、llama.cpp、LM Studio 之类）不需要凭据，用户为了过这道检查只能
+    编一个假 Key 填进去 —— 一个必须靠谣传才能知道的偏方，而且会在 UI 上留下
+    一个看起来像真凭据的 `has_api_key: true`。
+
+    所以判据从「有没有 Key」改成「**这个地址需不需要 Key**」。只对回环地址
+    放宽：`127.0.0.0/8`、`::1`、`localhost`。局域网地址（`192.168.*` 之类）
+    **不算** —— 那已经跨机器，凭据该照常要求。
+
+    >>> is_loopback_base_url("http://127.0.0.1:11434")
+    True
+    >>> is_loopback_base_url("http://localhost:8080/v1")
+    True
+    >>> is_loopback_base_url("https://api.example.com")
+    False
+    >>> is_loopback_base_url("http://192.168.1.9:11434")
+    False
+    """
+    try:
+        host = urlsplit(strip_base_url_marker(base_url.strip())).hostname
+    except ValueError:
+        # 地址本身畸形时不放宽：宁可照常要求 Key。
+        return False
+    if not host:
+        return False
+    host = host.lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        # 不是字面 IP，也不是 localhost —— 当作远端。刻意不做 DNS 解析：
+        # 那会让一次配置校验依赖网络，且 DNS 可以把任意域名指到 127.0.0.1，
+        # 「地址看起来是本机」才是这里要表达的意思。
+        return False
 
 
 def redact_error_detail(detail: str) -> str:
@@ -356,3 +438,29 @@ def normalize_base_url(raw: str) -> str:
     if not normalized:
         raise ValueError("Base URL 规范化后为空，请检查输入。")
     return normalized
+
+
+def model_accepts_sampling_params(wire_model_id: str) -> bool:
+    """该 wire model ID 是否接受 temperature / top_p。
+
+    ## 为什么需要这个探测
+
+    litellm 自带一张模型能力表，对标了 `supports_sampling_params: false` 的
+    模型会**在本地**抛 400，请求根本不发出去。实测 `claude-opus-5` 就是这种
+    情况：同一个 base_url 直连发 `temperature=0.6` 返回 200，经 litellm 却被
+    拒绝。请求侧已经用 `drop_params` 兜住（不再整链失败），但丢弃这件事必须
+    让用户看见——所以需要在解析阶段就问出答案，装配成兼容性告警。
+
+    ## 为什么把私有 API 包在这里
+
+    `AnthropicModelInfo._supports_sampling_params` 是 litellm 的私有函数，
+    升级可能改名或消失。集中在这一处，将来它坏掉只需要改一个地方；探测失败
+    时返回 True（假定接受），因为那只会让告警少一条，而请求侧的 `drop_params`
+    仍然保证不会整链失败——反过来（默认 False）会对绝大多数正常模型误报。
+    """
+    try:
+        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+        return bool(AnthropicModelInfo._supports_sampling_params(wire_model_id))
+    except Exception:  # noqa: BLE001 —— 探测失败不该影响解析，理由见 docstring
+        return True

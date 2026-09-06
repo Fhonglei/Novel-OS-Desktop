@@ -306,6 +306,9 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             OutlineDirectorAdapter,
             PacingControllerAdapter,
             DraftRevisorAdapter,
+            # 人审批准后把整章草稿落到 chapters.draft_content。不接线的话生成
+            # 会「成功但正文不见了」（见 workflows/ports.py DraftWriterPort）。
+            DraftWriterAdapter,
             AiStyleDetectorAdapter,
             ProseWriterAdapter,
             AgentCheckerAdapter,
@@ -323,6 +326,7 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             SelectionRevisorAdapter,
             SummarizerAdapter,
         )
+        from database.state_manager import StateManager
         from services.revision_patch_service import RevisionPatchService
         from workflows.editorial_adapter import EditorialReviewCrewAdapter
         from workflows.agent_factory import WorkflowAgentFactory
@@ -348,7 +352,34 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         # W24：模型仅在节点实际执行时由 workflow 工厂解析与构造；未绑定时
         # ModelResolver 保持抛出既有中文 ModelNotBoundError，绝不回退。
         agent_factory = WorkflowAgentFactory(database, secret_store)
-        context_builder = ContextBuilder(database)
+
+        # 向量索引句柄要在 ContextBuilder 之前建好：槽位 10（语义检索补充，
+        # 规格 11.2 第 10 项）需要它。
+        #
+        # 索引是懒建的：ChromaVectorIndex 的构造会拉起 numpy/onnxruntime，
+        # 几百毫秒。未绑定 embedding 时根本不该付这个代价，所以包一层
+        # LazyVectorIndex，第一次真要用时才建。未绑定时它会明确报错，
+        # 由调用方按各自的降级口径处理，不会静默丢数据。
+        from services.embedding_provider import ResolvedEmbedding
+        from services.vector_index import LazyVectorIndex
+
+        app.state.embedding_provider = ResolvedEmbedding(
+            database, resolver=resolver, secret_store=secret_store
+        )
+        app.state.vector_index = LazyVectorIndex(
+            indexes_dir=paths.indexes_dir,
+            embedding=app.state.embedding_provider,
+        )
+
+        # 只有这一处 ContextBuilder 拿到索引句柄。
+        #
+        # 另外四处（chat_router、outline_router、adapters、chat_service）只有
+        # db，于是槽位 10 在那些路径上保持不可用 —— 这是刻意的：对话那条路
+        # 本来就不该注入小说记忆（最高原则 17），其余几处少一类可选补充
+        # 不影响正确性（规格 11.2 末句：语义检索只是补充）。
+        context_builder = ContextBuilder(
+            database, vector_index=app.state.vector_index
+        )
         context_bridge = ContextPacketBridgeAdapter(context_builder)
 
         from database.repositories import FactRepository
@@ -368,7 +399,10 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             outline_director=OutlineDirectorAdapter(
                 agent_factory.outline_director, agent_factory.audit_store
             ),
-            planning_crew=PlanningCrewAdapter(crew_llm_factory),
+            # bridge 必须传：六个成员里「世界观」要守世界规则、「人物」要守角色
+            # 认知边界，不传就等于要它们守一份看不见的约束（只收到 packet id）。
+            # 蓝图是正文写手的执行依据，违规的蓝图会直接变成违规的正文。
+            planning_crew=PlanningCrewAdapter(crew_llm_factory, bridge=context_bridge),
             pacing_controller=PacingControllerAdapter(
                 agent_factory.pacing_controller, agent_factory.audit_store, context_bridge
             ),
@@ -382,28 +416,51 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
                 agent_factory.worldbuilding_keeper, agent_factory.audit_store, context_bridge
             ),
             cancellation=app.state.cancellation_registry,
-            prose_writer=ProseWriterAdapter(agent_factory.prose_writer, context_bridge),
-            editorial_reviewer=EditorialReviewCrewAdapter(crew_llm_factory),
+            # 这几个适配器此前不收 audit_store，于是写正文、AI 味检测、修订、
+            # 选区改写、续写、摘要六个 Agent 的运行全都不进 `agent_runs`——
+            # 实测一次整章生成上游 23 次调用只记下 9 行。首页成本统计、估算器
+            # 校准、降级建议读的都是那张表，少记就是让用户看到的花费系统性偏低。
+            prose_writer=ProseWriterAdapter(
+                agent_factory.prose_writer, context_bridge, agent_factory.audit_store
+            ),
+            # bridge 必须传：不传的话三个审校成员收到的是 `context_packet_id`
+            # 那串 id 而不是包的内容，而它们的 backstory 写着「只依据注入的正文
+            # 和 ContextPacket」——等于对模型说了假话，然后要它判 fact / redline
+            # 这些必须有 Canon 才判得了的类别。详见适配器文档。
+            editorial_reviewer=EditorialReviewCrewAdapter(
+                crew_llm_factory, bridge=context_bridge
+            ),
             continuity_checker=AgentCheckerAdapter(
                 agent_factory.continuity_checker, agent_factory.audit_store, context_bridge
             ),
             redline_checker=AgentCheckerAdapter(
                 agent_factory.redline_checker, agent_factory.audit_store, context_bridge
             ),
-            ai_style_detector=AiStyleDetectorAdapter(agent_factory.ai_style_detector),
-            draft_revisor=DraftRevisorAdapter(agent_factory.draft_revisor),
+            ai_style_detector=AiStyleDetectorAdapter(
+                agent_factory.ai_style_detector, agent_factory.audit_store
+            ),
+            draft_revisor=DraftRevisorAdapter(
+                agent_factory.draft_revisor, agent_factory.audit_store
+            ),
             fact_validation=fact_validation,
             # 选区 / 光标分支（规格 6）。
             #
             # selection_revisor 与 draft_revisor 都调 reviser Agent，但喂给它的
             # context 形状不同（整章按 findings 修，选区按用户要求改一段），
             # 所以是两个字段而不是共用一个。
-            selection_revisor=SelectionRevisorAdapter(agent_factory.draft_revisor),
-            prose_continuer=ProseContinuerAdapter(agent_factory.prose_continuer),
-            summarizer=SummarizerAdapter(agent_factory.summarizer),
+            selection_revisor=SelectionRevisorAdapter(
+                agent_factory.draft_revisor, agent_factory.audit_store
+            ),
+            prose_continuer=ProseContinuerAdapter(
+                agent_factory.prose_continuer, agent_factory.audit_store
+            ),
+            summarizer=SummarizerAdapter(
+                agent_factory.summarizer, agent_factory.audit_store
+            ),
             selection_patch_writer=SelectionPatchWriterAdapter(
                 RevisionPatchService(database)
             ),
+            draft_writer=DraftWriterAdapter(StateManager(database)),
         )
         app.state.job_executor = ChapterWorkflowExecutor(
             db=database,
@@ -443,24 +500,28 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
 
         # 派生向量索引（规格 11.2、最高原则 14）。
         #
-        # 这里注入的是**落盘的** ChromaVectorIndex 与**用户绑定的** embedding
-        # 模型。在此之前 PostcommitService 用默认的 InMemoryVectorIndex，
-        # 于是两件事同时成立：重启即失忆，而且用户在 UI 里绑定 embedding 之后
-        # 什么都不会发生（界面显示已绑定，后端一个向量都不产生）。
+        # `app.state.embedding_provider` 与 `app.state.vector_index` 建在上面
+        # `context_builder` 之前 —— 槽位 10（语义检索补充）要那个句柄。
+        # 提前构造不付代价：LazyVectorIndex 第一次真要用时才拉起 Chroma。
         #
-        # 索引是懒建的：ChromaVectorIndex 的构造会拉起 numpy/onnxruntime，
-        # 几百毫秒。未绑定 embedding 时根本不该付这个代价，所以包一层
-        # LazyVectorIndex，第一次真要写向量时才建。未绑定时它会明确报错，
-        # 由 consume_vector_op 记进 outbox 的失败原因，不会静默丢数据。
-        from services.embedding_provider import ResolvedEmbedding
-        from services.vector_index import LazyVectorIndex
+        # 下面把同一个句柄交给 PostcommitService。在此之前它用默认的
+        # InMemoryVectorIndex，于是两件事同时成立：重启即失忆，而且用户在 UI 里
+        # 绑定 embedding 之后什么都不会发生（界面显示已绑定，后端一个向量都不产生）。
 
-        app.state.embedding_provider = ResolvedEmbedding(
-            database, resolver=resolver, secret_store=secret_store
-        )
-        app.state.vector_index = LazyVectorIndex(
-            indexes_dir=paths.indexes_dir,
-            embedding=app.state.embedding_provider,
+        # 按知识库绑定 embedding 模型（迁移 022）。
+        #
+        # 与上面那个 LazyVectorIndex 并存而不是替换它：章节、设定资产、Lorebook
+        # 的向量不属于任何知识库，仍然走全局槽位那一条路（PostcommitService 的
+        # VectorIndexAdapter 端口签名里没有库这一维）。router 只服务知识库。
+        #
+        # 它自己也是懒的：不绑任何库时一个 Chroma 句柄都不建。
+        from services.library_embedding import LibraryEmbeddingRouter
+
+        app.state.library_embedding_router = LibraryEmbeddingRouter(
+            database,
+            chroma_dir=app.state.vector_index.chroma_dir,
+            global_embedding=app.state.embedding_provider,
+            secret_store=secret_store,
         )
 
         # 三个 Agent 接进提交后闭环的第 1、2 项（下面的第 9 项同理）。
@@ -487,9 +548,15 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             store=app.state.postcommit_store,
             audit_store=app.state.postcommit_audit_store,
             vector_index=app.state.vector_index,
-            summarizer=ChapterSummarizerAdapter(agent_factory.summarizer),
+            # `postcommit_audit_store` 记的是「第 N 项闭环任务跑没跑」，
+            # `agent_factory.audit_store` 记的是「这次调模型花了多少」。
+            # 两者不能互相替代：提交后闭环这两项各自都真调一次模型。
+            summarizer=ChapterSummarizerAdapter(
+                agent_factory.summarizer, agent_factory.audit_store
+            ),
             memory_patch_extractor=MemoryPatchExtractorAdapter(
-                agent_factory.memory_extractor, BibleRepository(database)
+                agent_factory.memory_extractor, BibleRepository(database),
+                agent_factory.audit_store,
             ),
             near_term_outline_updater=NearTermOutlineUpdaterAdapter(
                 agent_factory.outline_director, database
@@ -519,6 +586,12 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             index = getattr(app.state, "vector_index", None)
             if index is not None:
                 index.close()
+            # 按库绑定的那些 collection 句柄也要关（迁移 022）。
+            # 漏掉它们的表现与漏掉上面那个一样：索引目录删不掉，
+            # 而报错出现在「重建索引」而不是这里。
+            router = getattr(app.state, "library_embedding_router", None)
+            if router is not None:
+                router.close()
             # 停掉 embedding 的后台事件循环线程。
             embedding = getattr(app.state, "embedding_provider", None)
             if embedding is not None:
@@ -696,6 +769,16 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
     from api.knowledge_router import build_knowledge_router
 
     app.include_router(build_knowledge_router())
+
+    # 批量导入设定文档：一份 markdown → 切块 → 逐块抽取 → 待确认提案。
+    #
+    # 与知识库（上面那条）分开注册也分开路径：知识库存的是**外部资料**，
+    # 永远不成为 Canon；这条链路的产物是**本作设定的待确认提案**，
+    # 走设定库的确认通路（最高原则 12、13、17）。两者混在一处会让
+    # 「导进来的参考小说自动成了自己的设定」在路由层就有了可能。
+    from api.setting_import_router import build_setting_import_router
+
+    app.include_router(build_setting_import_router())
 
     # AI 编辑部面板：31 个 Agent 的实时状态（规格第 7 章、18.1）。
     from api.editorial_router import build_editorial_router

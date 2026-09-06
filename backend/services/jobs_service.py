@@ -100,6 +100,15 @@ class JobsService:
             raise WorkflowExecutorUnavailableError()
         return self.executor
 
+    def dismiss(self, job_id: str) -> JobView:
+        """把一条已结束的任务从首页待办里划掉。
+
+        不碰 executor 也不碰 cancellation：任务已经结束了，没有什么要停的。
+        与 ``cancel`` 的分工见 ``JobStore.dismiss``。
+        """
+        self.get(job_id)
+        return self.view(self.job_store.dismiss(job_id))
+
     def rerun_node(self, job_id: str, node_name: str | None) -> JobView:
         self.get(job_id)
         self.require_executor().request_rerun_node(job_id, node_name)
@@ -227,6 +236,31 @@ class JobsService:
         if tuple_ is None:
             return {}
         return dict(tuple_.checkpoint.get("channel_values", {}))
+
+    def blueprint(self, job_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        """取检查点里的章节蓝图，返回 `(蓝图, 没有蓝图时的说明)`。
+
+        ## 为什么需要它
+
+        `JobView` 只有状态与计量字段（status / current_node / tokens_used…），
+        产物一个都没有。而向导第 3 步标题写着「查看任务产物」、说明写着
+        「原样显示后端返回的任务对象」，实际显示的是任务**状态**——用户在那步
+        核对不了任何产物，却必须点完它才能开始生成（`canGenerate` 要求前四步
+        全完成）。缺的就是这个读口。
+
+        说明文案在这里给而不是留给前端：为什么没有取决于检查点内容，
+        前端拿到的只是一个 null，分不出「任务刚建还没检查点」和
+        「跑到一半还没进规划节点」。
+        """
+        row = self.get(job_id)
+        values = self._checkpoint_values(row)
+        if not values:
+            return None, "任务还没有检查点，等 Blueprint 生成任务跑起来再回来看。"
+        blueprint = values.get("chapter_blueprint")
+        if not isinstance(blueprint, dict) or not blueprint:
+            node = row.get("current_node") or "未知节点"
+            return None, f"检查点里还没有章节蓝图（当前节点：{node}）。"
+        return blueprint, None
 
     def findings(self, job_id: str, severity: str | None = None) -> list[dict[str, Any]]:
         self.get(job_id)

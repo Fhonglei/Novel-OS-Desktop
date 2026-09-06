@@ -90,6 +90,8 @@ function result(overrides: Partial<KnowledgeSearchResult> = {}): KnowledgeSearch
     available: true,
     unavailable_reason: null,
     hits: [],
+    searched_library_ids: ['external'],
+    excluded_library_names: [],
     message: '',
     ...overrides,
   };

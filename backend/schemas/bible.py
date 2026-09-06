@@ -44,7 +44,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any, Literal
+from types import UnionType
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -929,6 +930,98 @@ PAYLOAD_MODELS: dict[AssetType, type[AssetPayload]] = {
 #: 让「Canon 是已确认的小说事实」这条定义变模糊，也会把参考素材
 #: 注入到正文生成的上下文里（规格 11.2 的注入清单里没有这一类）。
 CANON_FORBIDDEN_TYPES: frozenset[AssetType] = frozenset({AssetType.REFERENCE})
+
+
+def describe_payload_fields() -> str:
+    """把每类资产的 payload 字段清单渲染成 prompt 可读文本。
+
+    ## 为什么必须有这一份
+
+    设定整理 Agent 此前只收到「类型 id + 中文名」（`ASSET_TYPE_LABELS`），
+    从来没收到过**字段名**。整份 prompt 里出现过的字段名只有示例里顺带
+    带出的 `identity`、`appearance`、`statement`、`description` 四个。
+
+    于是模型只能凭语义造字段名，而 `extra="forbid"` 逐字拒收。实测一份
+    真实设定文档的世界规则 10 块全灭：模型造出 `phenomenon`、`symptoms`、
+    `mitigation`、`functions`、`design_intent` 等三十多个野字段，同时把
+    描述写进了自造的键里，于是必填的 `description` 又算「缺失」。
+
+    这类失败在提案阶段看不出来——`SettingProposalItem.payload` 是自由
+    dict，刻意不校验（见那里的注释）。它在落库那一刻整条死掉，用户连
+    「改两个字段再确认」的机会都没有。
+
+    ## 为什么从模型反射而不是手写一份
+
+    与 `_generate_asset_type_catalog()` 同一个理由：手抄一份会与
+    `PAYLOAD_MODELS` 漂移，而漂移的表现恰恰是「prompt 说的字段名落库时
+    不认」——与本来要修的缺陷一模一样。
+
+    ## 为什么不把不认识的字段自动塞进 custom_fields
+
+    那会绕过本模块开头写明的取舍：严格契约的价值就在于「拼错字段名会
+    立刻报错，不会静默落进一个错名字的键」。告诉模型正确字段名是修因，
+    自动收编野字段是把因掩盖掉。
+    """
+    lines: list[str] = []
+    for asset_type, model in PAYLOAD_MODELS.items():
+        label = ASSET_TYPE_LABELS[asset_type]
+        required: list[str] = []
+        optional: list[str] = []
+        for name, field in model.model_fields.items():
+            # 基类的两个字段对所有类型相同，在 prompt 里单独说一次即可。
+            if name in {"custom_fields", "notes"}:
+                continue
+            entry = f"{name}（{_describe_field_type(field.annotation)}）"
+            (required if field.is_required() else optional).append(entry)
+
+        lines.append(f"### {asset_type.value} — {label}")
+        if required:
+            lines.append(f"- 必填：{'、'.join(required)}")
+        else:
+            lines.append("- 必填：无")
+        lines.append(f"- 可选：{'、'.join(optional) if optional else '无'}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _describe_field_type(annotation: Any) -> str:
+    """把字段类型注解渲染成一句中文，枚举要把取值全列出来。
+
+    枚举取值必须全列：模型不知道 `scope` 只收四个英文值时，会往里写中文
+    （实测写进「全书永久有效」），报错是 `enum：取值不在允许范围内`，
+    而用户看不出该填什么。
+    """
+    args = [arg for arg in get_args(annotation) if arg is not type(None)]
+    origin = get_origin(annotation)
+
+    if origin in {Union, UnionType}:
+        # `X | None` 只剩一个实际类型，直接描述它；真联合极少见，逐个拼。
+        return "或".join(_describe_field_type(arg) for arg in args)
+    if origin in {list, set, frozenset, tuple}:
+        inner = _describe_field_type(args[0]) if args else "字符串"
+        return f"{inner}数组"
+    if origin is dict:
+        return "字符串字典"
+    if isinstance(annotation, type):
+        if issubclass(annotation, Enum):
+            values = "|".join(str(member.value) for member in annotation)
+            return f"只能取 {values}"
+        if issubclass(annotation, bool):
+            return "布尔"
+        if issubclass(annotation, int):
+            return "整数"
+        if issubclass(annotation, float):
+            return "数字"
+        if issubclass(annotation, str):
+            return "字符串"
+        if issubclass(annotation, datetime):
+            return "时间"
+        if issubclass(annotation, BaseModel):
+            return "嵌套对象"
+    if args:
+        # Annotated[int, Field(ge=1)] 这类，实际类型在第一个参数上。
+        return _describe_field_type(args[0])
+    return "字符串"
 
 
 class AssetPayloadError(ValueError):

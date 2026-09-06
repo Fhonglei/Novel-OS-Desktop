@@ -109,6 +109,17 @@ describe('八项菜单', () => {
     expect(onPageChange).toHaveBeenCalledWith('verify');
   });
 
+  it('备用策略已经落地，菜单上不再标未做', () => {
+    /*
+     * 文件头曾经把备用策略和验真并列成「还没做」，清单里却没有 pending。
+     * 这一条锁住：未做标记只属于真正 pending 的页，现在就是验真。
+     */
+    expect(pageMetaOf('fallback').pending).toBeUndefined();
+    expect(pageMetaOf('verify').pending).toBeDefined();
+    renderRail();
+    expect(screen.getByRole('button', { name: /^备用策略/ }).textContent).not.toContain('未做');
+  });
+
   it('每一项带一个图标，不是八行纯文字', () => {
     /*
      * 八项都是名词短语，扫一眼分不出「模型管理」「模型路由」「模型验真」。
