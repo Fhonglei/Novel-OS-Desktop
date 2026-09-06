@@ -1995,7 +1995,33 @@ class ContextPacketRepository:
         return [dict(row) for row in rows]
 
     def get_by_job(self, job_id: str) -> dict[str, Any] | None:
-        """规格 26.5 `GET /api/jobs/{job_id}/context-packet`。"""
+        """规格 26.5 `GET /api/jobs/{job_id}/context-packet`，含 `sections`。
+
+        ## 为什么必须带 sections
+
+        原先只 SELECT `context_packets` 一行，响应里没有 `sections` 键——
+        于是这个接口只能回答「组装过一个包、多少 token」，回答不了
+        「哪些设定被注入了」。而后者正是它唯一不可替代的用途：一段正文写得
+        不好时，要先分清是**设定压根没进 prompt** 还是**进了但模型不行**。
+        拿不到分档就分不清，只能对着烂正文猜。规格 26.5 声称这个接口给出
+        上下文包，不带分档是名不副实。
+
+        实测过一次这个缺口的代价：`scripts/e2e/write_chapter.py` 据此断言
+        「第 2 章的包里没有前面章节的内容、记忆链断了」，而库里那一档在
+        （`source_type=rolling_summary`、`source_id=chapter:1`）——
+        接口的缺口让诊断工具谎报了病因，比它不工作更糟。
+
+        ## 两条查询，不是 JOIN
+
+        JOIN 会把 packet 的每一列在每个 section 上重复一遍，然后还要在 Python
+        里去重还原成「一个包 + 一组分档」。这里只取**一个**包，所以复用
+        `list_sections()` 各查一次更省也更直白，且不存在 N+1——
+        循环里查库才是 N+1，而这里没有循环。
+
+        `/api/context-packets/{packet_id}` 早就带 sections（走
+        `ContextBuilder.load()`），所以这次改动是把两个接口拉回一致，
+        不是新增一种形状。
+        """
         row = self._db.query_one(
             """
             SELECT * FROM context_packets WHERE job_id = ?
@@ -2003,7 +2029,11 @@ class ContextPacketRepository:
             """,
             (job_id,),
         )
-        return dict(row) if row else None
+        if row is None:
+            return None
+        packet = dict(row)
+        packet["sections"] = self.list_sections(packet["packet_id"])
+        return packet
 
     def find_by_content_hash(self, content_hash: str) -> list[dict[str, Any]]:
         """按 content_hash 找 packet（规格 11.3：用于缓存与复现）。

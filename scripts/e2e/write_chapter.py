@@ -437,16 +437,18 @@ def commit_and_write_second_chapter(  # noqa: ANN001
             ok = False
             print(f"        缺失 {label}——第 2 章的 prompt 里没有第 1 章的痕迹")
 
-    # 结构断言 + 自带反向对照。
+    # 结构断言（查包的分档）+ 落盘 prompt 断言 + 反向对照，三者都要。
     #
-    # 光有标题命中还不够：标题也可能是从卷内章节清单里带过来的，与提交无关。
-    # 所以改看 `rolling_summary` 分档的渲染标记——那一档读 `chapters.summary`，
+    # 光有标题命中不够：标题也可能是从卷内章节清单里带过来的，与提交无关。
+    # 所以还要看 `rolling_summary` 这一档——它读 `chapters.summary`，
     # 而那一列只由提交后闭环写（见 `CommitChapterRequest` 的文档）。
     #
-    # 不走 `/api/jobs/{job_id}/context-packet`：那个接口的
-    # `ContextPacketRepository.get_by_job()` 只 SELECT `context_packets` 一行，
-    # 不 JOIN `context_packet_sections`，响应里根本没有 sections 键。
-    # 第一版断言据此判「记忆链断了」，实际是断言查错了地方——库里那一档在。
+    # 两条断言查的是同一件事的两端，缺一不可：
+    #   - 分档在不在（`/api/jobs/{job_id}/context-packet` 的 sections）
+    #     —— 证明 ContextBuilder 组装出来了；
+    #   - 标记有没有进 prompt（桩落盘的 messages）
+    #     —— 证明它真到了模型眼前。组装对了而 prompt 里没有，是渲染或预算
+    #     裁剪的问题，只查前者照不出来。
     #
     # 反向对照是这段的关键：同一个标记在第 1 章的 prompt 里必须是 0 次。
     # 第 1 章生成时还没有任何已提交章节，所以它出现即说明标记不专属于
@@ -477,6 +479,39 @@ def commit_and_write_second_chapter(  # noqa: ANN001
             ok = False
             print(f"        rolling_summary 在场但不含第 1 章内容"
                   f"（找不到「{distinctive}」），可能是空壳")
+
+    # 分档侧：直接问接口要 sections。这条比数 prompt 里的字符串更直接——
+    # 它给出 `source_type` / `source_id`，能说出「是哪一章」，而不是
+    # 「某处出现了某个词」。
+    packet = client.get(f"/api/jobs/{job_id}/context-packet")
+    sections = []
+    if packet.status_code == 200:
+        sections = ((packet.json().get("packet") or {}).get("sections")) or []
+    if not sections:
+        ok = False
+        print(f"        接口没给出 sections（HTTP {packet.status_code}）——"
+              "拿不到分档就分不清「设定没注入」与「注入了但模型不行」")
+    else:
+        kinds = sorted({s.get("source_type") for s in sections})
+        rolling_ids = [
+            s.get("source_id") for s in sections
+            if s.get("source_type") == "rolling_summary"
+        ]
+        print(f"        包内分档 {len(sections)} 段，类型 {kinds}")
+        if "chapter:1" not in rolling_ids:
+            ok = False
+            print(f"        rolling_summary 里没有 chapter:1（实际 {rolling_ids}）——"
+                  "第 1 章虽已提交，却没进第 2 章的上下文")
+        else:
+            body = next(
+                s.get("content") or "" for s in sections
+                if s.get("source_type") == "rolling_summary"
+                and s.get("source_id") == "chapter:1"
+            )
+            print(f"        chapter:1 分档 {len(body)} 字符")
+            if first_title and first_title.split()[-1] not in body:
+                ok = False
+                print("        chapter:1 那一段里没有第 1 章的内容，可能是空壳")
 
     print(f"[2章] 上一章 Canon 是否传到下一章：{'通' if ok else '有缺口'}")
     return ok
