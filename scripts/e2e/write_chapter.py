@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -244,6 +245,241 @@ def check_web_layer(client, entry: str, port: int = 0) -> list[str]:  # noqa: AN
         )
 
     return problems
+
+
+def _await_job(client, job_id: str, *, label: str, budget: int) -> dict:  # noqa: ANN001
+    """等一个任务跑到终态，途中代替用户回 approved。
+
+    与主流程里那段等待逻辑同形。抽出来是因为第 2 章要再等一次，而复制一遍
+    会让两处的人审应答上限、超时口径慢慢分叉——那种分叉的表现是「第 2 章
+    偶发超时」，查起来会怀疑工作流而不是驱动脚本。
+    """
+    terminal = {"completed", "failed", "cancelled"}
+    started = time.time()
+    last_node = None
+    answered = 0
+    job: dict = {}
+    while time.time() - started < budget:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job.get("current_node") != last_node:
+            last_node = job.get("current_node")
+            print(f"      {label} 节点：{last_node}（{job['status']}，"
+                  f"{time.time() - started:.0f}s）")
+        if job["status"] in terminal:
+            break
+        if job["status"] == "awaiting_user":
+            if answered >= 3:
+                print(f"      {label} 人审网关反复要人表态，停止应答")
+                break
+            answered += 1
+            client.post(
+                f"/api/jobs/{job_id}/resolve-interrupt",
+                json={"decision": "approved"},
+            )
+        time.sleep(1.0)
+    return job
+
+
+def _prompt_corpus(dump_dir: Path, *, exclude: set[str]) -> dict[str, str]:
+    """读落盘 prompt，跳过 `exclude` 里已存在的文件名。
+
+    `exclude` 是这个函数存在的全部理由。第 1 章的 prompt 也在同一个目录里，
+    不排除的话「第 2 章看见了第 1 章的设定」会被第 1 章自己的 prompt 假阳性
+    满足——那样断言永远通过，而记忆链断了也照样绿。
+    """
+    corpus: dict[str, str] = {}
+    if not dump_dir.is_dir():
+        return corpus
+    for path in sorted(dump_dir.glob("*.json")):
+        if path.name in exclude:
+            continue
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        corpus[path.name] = " ".join(
+            str(m.get("content", "")) for m in body.get("messages", [])
+        )
+    return corpus
+
+
+def commit_and_write_second_chapter(  # noqa: ANN001
+    *, client, post, project_id: str, volume_id: str, chapter_id: str,
+    data_dir: Path, stub,
+) -> bool:
+    """提交第 1 章 → 建第 2 章 → 生成 → 断言第 2 章看得见第 1 章的 Canon。
+
+    验收点只有一个：**第 2 章的 prompt 里确实含有第 1 章的 Canon 内容**。
+    其余步骤都是为了把这个断言变得可问。
+
+    ## 为什么从落盘 prompt 断言，而不是查库
+
+    查库只能证明「Canon 写进去了」，证明不了「它到了模型眼前」。这两者之间
+    隔着 ContextBuilder 的分档、截断与预算裁剪，而缺陷恰恰爱藏在那里：
+    库里有、包里没有，任何数据库断言都照不出来。桩上游把每次请求的完整
+    messages 落盘（`stub_upstream.DUMP_DIR_ENV`），那是模型真正收到的东西。
+
+    ## needle 为什么从 Canon 回读，而不是写死
+
+    写死桩产出的字符串会让这条断言变成「桩有没有改过输出」的测试。这里改成
+    提交后回读 Canon（章节摘要、被提升的资产名），从真实内容里取 needle——
+    桩换了输出，断言跟着变，验的始终是「第 2 章看不看得见第 1 章」。
+    """
+    dump_dir = data_dir / "prompts"
+    print("\n[2章] ---------- 第 1 章入 Canon，再写第 2 章 ----------")
+
+    prepared = client.post(f"/api/chapters/{chapter_id}/prepare-commit")
+    if prepared.status_code != 200:
+        print(f"[2章] 提交前置检查失败 {prepared.status_code}"
+              f" {prepared.text[:300]}，无法继续")
+        return False
+    pre = prepared.json()
+    proposal_ids = [p["proposal_id"] for p in (pre.get("proposals") or [])]
+    if pre.get("blocker_count"):
+        print(f"[2章] 存在 {pre['blocker_count']} 条冲突，先不提交")
+        return False
+
+    committed = client.post(
+        f"/api/chapters/{chapter_id}/commit",
+        json={
+            "base_draft_hash": pre["draft_hash"],
+            "selected_proposal_ids": proposal_ids,
+            "explicit_confirmation": True,
+        },
+    )
+    if committed.status_code != 200:
+        print(f"[2章] 提交失败 {committed.status_code} {committed.text[:400]}")
+        return False
+    print(f"[2章] 第 1 章已提交：接受提案 {len(proposal_ids)} 条")
+
+    # 回读 Canon，取 needle。这一步顺带验了「提交真的改了库」——
+    # 状态没变成 committed 说明提交只是返回了 200。
+    first = client.get(f"/api/chapters/{chapter_id}").json()
+    if first.get("status") != "committed":
+        print(f"[2章] 提交后章节状态仍是 {first.get('status')}，Canon 没落库")
+        return False
+    summary = (first.get("summary") or "").strip()
+    print(f"[2章] 第 1 章 Canon：状态={first.get('status')} 摘要 {len(summary)} 字")
+
+    # needle 里**不要**用摘要正文。
+    #
+    # 第一版用的是「摘要里最长的一段连续中文」，跑出来 23/24 命中、看着很好，
+    # 其实是假绿：桩产出的摘要是「桩内容：这是本地桩上游生成的占位文本……」，
+    # 而桩给每个 Agent 的回答都是同一句。于是第 2 章任何一份 prompt 只要夹了
+    # 任何桩产物就会命中，与第 1 章的 Canon 有没有传过来毫无关系。
+    #
+    # 章节标题才是干净的 needle：它只存在于第 1 章的记录里，第 2 章的指令
+    # 刻意没提它，桩也不会自己造出这五个字。
+    needles: list[tuple[str, str]] = []
+    first_title = (first.get("title") or "").strip()
+    if first_title:
+        # 去掉「第一章 」这类前缀，只留真正独特的那部分。
+        distinctive = first_title.split()[-1]
+        needles.append((f"第1章标题「{distinctive}」", distinctive))
+    # 按 asset_type 查：`/bible/{asset_type}` 是真实路由，没有「列出全部资产」
+    # 那一条（`test_e2e_driver_not_stale` 拦下过我写错的 `/bible/assets`）。
+    #
+    # 类型走变量而不是字面量：那条守卫把 f-string 的占位符归一成 `{}` 再比对
+    # 注册路由，字面量 `character` 会被当成一段真实路径而匹配不上 `{asset_type}`。
+    asset_type = "character"
+    canon_assets = client.get(
+        f"/api/projects/{project_id}/bible/{asset_type}?status=canon"
+    )
+    if canon_assets.status_code == 200:
+        items = canon_assets.json()
+        print(f"[2章] Canon 角色 {len(items)} 条")
+        for item in items[:2]:
+            if item.get("name"):
+                needles.append((f"Canon资产「{item['name']}」", item["name"]))
+    else:
+        print(f"[2章] 读 Canon 角色失败 {canon_assets.status_code}")
+
+    if not needles:
+        print("[2章] 提交后没有任何可用于断言的 Canon 内容"
+              "（摘要为空且无 canon 资产）——这本身就是缺口")
+        return False
+
+    # 快照已有的 prompt 文件名。第 2 章的断言只看这之后新增的那些。
+    before = {p.name for p in dump_dir.glob("*.json")} if dump_dir.is_dir() else set()
+    print(f"[2章] 第 1 章留下 {len(before)} 份 prompt，后续只看新增的")
+
+    second = post(f"/api/volumes/{volume_id}/chapters", {
+        "chapter_number": 2, "title": "第二章 印上的字",
+    })
+    second_id = second["chapter_id"]
+    accepted = post(f"/api/chapters/{second_id}/generate", {
+        "project_id": project_id,
+        # 刻意不在指令里重复第 1 章的任何内容：模型若知道第 1 章发生过什么，
+        # 只能来自 Canon。指令里带一遍就把这条断言变成同义反复了。
+        "instruction": "接着写。沈砚离开渡口之后的第一件事。",
+    })
+    job_id = accepted["job"]["job_id"]
+    print(f"[2章] 第 2 章生成任务 {job_id}")
+    job = _await_job(client, job_id, label="[2章]",
+                     budget=3600 if LIVE else 600)
+    print(f"[2章] 第 2 章任务结束：status={job.get('status')}")
+    if job.get("error_type"):
+        print(f"      error_type={job['error_type']}")
+        print(f"      detail={str(job.get('error_detail'))[:1000]}")
+
+    corpus = _prompt_corpus(dump_dir, exclude=before)
+    print(f"[2章] 第 2 章新增 prompt {len(corpus)} 份")
+    if not corpus:
+        print("[2章] 第 2 章没有落下任何 prompt，无法断言（任务可能没跑到写手）")
+        return False
+
+    ok = True
+    for label, needle in needles:
+        hits = [name for name, text in corpus.items() if needle in text]
+        if hits:
+            print(f"        命中 {label}（{len(hits)}/{len(corpus)} 份 prompt）")
+        else:
+            ok = False
+            print(f"        缺失 {label}——第 2 章的 prompt 里没有第 1 章的痕迹")
+
+    # 结构断言 + 自带反向对照。
+    #
+    # 光有标题命中还不够：标题也可能是从卷内章节清单里带过来的，与提交无关。
+    # 所以改看 `rolling_summary` 分档的渲染标记——那一档读 `chapters.summary`，
+    # 而那一列只由提交后闭环写（见 `CommitChapterRequest` 的文档）。
+    #
+    # 不走 `/api/jobs/{job_id}/context-packet`：那个接口的
+    # `ContextPacketRepository.get_by_job()` 只 SELECT `context_packets` 一行，
+    # 不 JOIN `context_packet_sections`，响应里根本没有 sections 键。
+    # 第一版断言据此判「记忆链断了」，实际是断言查错了地方——库里那一档在。
+    #
+    # 反向对照是这段的关键：同一个标记在第 1 章的 prompt 里必须是 0 次。
+    # 第 1 章生成时还没有任何已提交章节，所以它出现即说明标记不专属于
+    # 「上一章的 Canon」，那这条断言就不成立。有了这个 0，命中才有意义。
+    marker = "本章摘要"
+    before_corpus = _prompt_corpus(dump_dir, exclude=set()) if before else {}
+    baseline = [
+        name for name, text in before_corpus.items()
+        if name in before and marker in text
+    ]
+    hits = [name for name, text in corpus.items() if marker in text]
+    print(f"        rolling_summary 标记「{marker}」："
+          f"第 1 章 {len(baseline)}/{len(before)} 份，"
+          f"第 2 章 {len(hits)}/{len(corpus)} 份")
+    if baseline:
+        ok = False
+        print("        反向对照失效：第 1 章的 prompt 里就有这个标记，"
+              "它不专属于「上一章的 Canon」，本断言不成立")
+    if not hits:
+        ok = False
+        print("        缺失 rolling_summary——第 2 章的 prompt 里没有"
+              "「前面章节讲了什么」，记忆链在 ContextBuilder 这一层断了")
+    elif first_title:
+        # 那一档不能是空壳：必须真带着第 1 章的内容。
+        distinctive = first_title.split()[-1]
+        carried = [name for name in hits if distinctive in corpus[name]]
+        if not carried:
+            ok = False
+            print(f"        rolling_summary 在场但不含第 1 章内容"
+                  f"（找不到「{distinctive}」），可能是空壳")
+
+    print(f"[2章] 上一章 Canon 是否传到下一章：{'通' if ok else '有缺口'}")
+    return ok
 
 
 def main() -> int:
@@ -739,6 +975,24 @@ def main() -> int:
             where = f"（{len(hits)}/{len(corpus)} 份）" if hits else ""
             print(f"        {mark} {label:8}「{needle}」{where}")
 
+    # ---------- 第 1 章真入 Canon，再写第 2 章 ----------
+    #
+    # 这一段是整个脚本存在的理由里最关键的一条，也是它此前**没有**验的：
+    # 上一章提交后的 Canon 有没有真的传给下一章。
+    #
+    # 停在 prepare-commit 时，这个问题问不出来——那一步只算提案，什么都没写。
+    # 而「记忆链断了」不会报错：第 2 章照样生成、照样通过审校，只是模型没看见
+    # 第 1 章发生过什么。要到几十章后表现为「设定莫名其妙变了」，届时无从追查。
+    chapter2_ok = commit_and_write_second_chapter(
+        client=client,
+        post=post,
+        project_id=project_id,
+        volume_id=volume["volume_id"],
+        chapter_id=chapter_id,
+        data_dir=data_dir,
+        stub=stub,
+    )
+
     # 桩侧统计：真正发出去多少次请求、每次带了多大的 prompt
     print(f"      桩上游收到 {len(stub.CALLS)} 次请求")
     for call in stub.CALLS[:40]:
@@ -769,7 +1023,11 @@ def main() -> int:
     # 会让人从错误的那头开始查。
     if job.get("status") != "completed":
         return 2
-    return 0 if chat_ok else 3
+    if not chat_ok:
+        return 3
+    # 记忆链断了必须让脚本失败，否则这段验证等于只是打印。退出码单独一个：
+    # 「第 1 章的 Canon 没传给第 2 章」与「生成链跑不通」的处置完全不同。
+    return 0 if chapter2_ok else 4
 
 
 if __name__ == "__main__":
