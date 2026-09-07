@@ -1034,3 +1034,44 @@
   color: var(--down);
   font-family: var(--mono);
 }
+
+/*
+  待回答的选择题。
+
+  ## 为什么是 fieldset
+
+  这是一道单选题：`fieldset` + `legend` 让读屏软件把问题与选项关联起来。
+  一排孤立的 button 读出来是四个没有上文的短语。
+
+  代价是要覆掉浏览器默认的 fieldset 边距与边框，所以下面几条看着琐碎。
+
+  ## 为什么不用 opacity 做弱化
+
+  这套底色下前景与底一起塌到 2.3:1（已经踩过一次）。要弱化就换 `--ink-2`，
+  它是为此存在的。
+*/
+.ask-choices {
+  margin: 0 var(--s2) var(--s2);
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+}
+
+.ask-choices > legend {
+  padding: 0 var(--s1);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* 选项横排，装不下就换行——问题长短不可控，固定列数会挤出横向滚动。 */
+.ask-choices-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+
+.ask-choices-open {
+  margin: var(--s1) 0 0;
+}

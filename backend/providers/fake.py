@@ -27,6 +27,7 @@ from providers.base import (
     ProviderError,
     ProviderErrorType,
     TokenUsage,
+    ToolCall,
 )
 
 
@@ -59,6 +60,18 @@ class FakeProviderConfig:
     responses: list[str] = field(default_factory=lambda: ["这是 Fake Provider 的固定回复。"])
     #: 结构化输出时返回的对象。设了它就忽略 responses。
     structured_response: dict[str, Any] | None = None
+    #: 按轮预设的工具调用。第 N 次 `complete()` 取第 N 项。
+    #:
+    #: ## 与 responses 的耗尽行为刻意不同
+    #:
+    #: `responses` 耗尽后重复最后一条，好让测试不必数准调用次数。工具调用
+    #: **绝不能**这样：重复最后一轮意味着模型永远在要求调工具，工具循环就
+    #: 永远不会结束——测试要么撞上轮数上限（把一个本该几行的断言变成一次
+    #: 满轮跑），要么真的挂住。所以耗尽后一律返回空列表，语义是「模型给出了
+    #: 最终答复」，循环正常收敛。
+    #:
+    #: 空列表项表示那一轮不调工具，用 `responses` 的文本作答。
+    scripted_tool_calls: list[list[ToolCall]] = field(default_factory=list)
     #: 流式调用时每块之间的延迟秒数，用于测试流式 UI。默认 0 不等待。
     stream_chunk_delay: float = 0.0
     #: 流式切块大小（字符数）。
@@ -78,6 +91,7 @@ class FakeProvider(ModelProvider):
     def __init__(self, config: FakeProviderConfig | None = None) -> None:
         self.config = config or FakeProviderConfig()
         self._queue: deque[str] = deque(self.config.responses)
+        self._tool_queue: deque[list[ToolCall]] = deque(self.config.scripted_tool_calls)
         #: 记录每次调用的请求，供测试断言（例如断言 prompt 里含红线内容）。
         self.calls: list[CompletionRequest] = []
 
@@ -95,6 +109,15 @@ class FakeProvider(ModelProvider):
         if len(self._queue) == 1:
             return self._queue[0]
         return self._queue.popleft()
+
+    def _next_tool_calls(self) -> list[ToolCall]:
+        """取出这一轮的预设工具调用。耗尽后返回空列表。
+
+        耗尽不重复最后一项，理由见 `FakeProviderConfig.scripted_tool_calls`。
+        """
+        if not self._tool_queue:
+            return []
+        return self._tool_queue.popleft()
 
     def _raise_for_behavior(self) -> None:
         """按预设行为抛出对应错误。NORMAL 时什么也不做。"""
@@ -129,16 +152,26 @@ class FakeProvider(ModelProvider):
 
         behavior = self.config.behavior
 
+        # 工具调用先取：这一轮要是调工具，正文通常为空，不该消耗 responses
+        # 队列里的那一条——否则「第 2 轮的答复」会被第 1 轮的工具调用吃掉，
+        # 测试看到的是错位一格的文本，而错位不会报错。
+        tool_calls = self._next_tool_calls()
+
         if behavior is FakeBehavior.EMPTY:
             text = ""
         elif behavior is FakeBehavior.INVALID_JSON:
             # 故意缺右括号，且键名用单引号，确保 json.loads 一定失败。
             text = "{'chapter_title': '缺了右括号的非法 JSON'"
+        elif tool_calls:
+            # 只发工具调用、不带正文，与真实上游同形（见
+            # `CompletionResponse.tool_calls` 的说明）。
+            text = ""
         else:
             text = self._next_text(request)
 
         return CompletionResponse(
             text=text,
+            tool_calls=tool_calls,
             model_name=request.model_name,
             usage=TokenUsage(
                 input_tokens=self.config.input_tokens,

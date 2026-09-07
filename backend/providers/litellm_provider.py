@@ -73,6 +73,7 @@ from providers.base import (
     ProviderError,
     ProviderErrorType,
     TokenUsage,
+    ToolCall,
     base_url_mode,
     redact_error_detail,
     strip_base_url_marker,
@@ -696,6 +697,17 @@ class LiteLLMProvider(ModelProvider):
                     "strict": True,
                 },
             }
+        # 工具清单原样透传：litellm 负责把 OpenAI function-calling 格式翻译成
+        # 目标协议（Anthropic 的 `tools` 顶层字段与 `input_schema`）。
+        #
+        # 这里**不能**依赖 `drop_params` 兜底：那个开关丢的是采样参数，而
+        # `tools` 被丢掉的后果是模型收不到工具、只能用自然语言描述它想干什么，
+        # 而调用方仍然在等一个 tool_calls —— 表现为「AI 光说不做」，
+        # 且没有任何报错。所以要么上游支持，要么必须显式失败。
+        if request.tools:
+            kwargs["tools"] = request.tools
+            if request.tool_choice is not None:
+                kwargs["tool_choice"] = request.tool_choice
 
         client_kwargs, recorder = self._make_client()
         kwargs.update(client_kwargs)
@@ -743,8 +755,15 @@ class LiteLLMProvider(ModelProvider):
 
         message = getattr(choices[0], "message", None)
         text = getattr(message, "content", None) if message is not None else None
+        tool_calls = _tool_calls_from(message)
 
-        if not text:
+        # 判据是「正文与工具调用都为空」。
+        #
+        # 原先只判 `not text`：模型只发工具调用、不带正文是完全正常的一轮
+        # （实测 Claude 与 GPT 都这样），那会让工具循环第一轮就被自己的
+        # 适配器判成「上游返回了空内容」。而错误文案指向内容过滤与输出上限，
+        # 两个都不是真因——排查会从一开始就走错方向。
+        if not text and not tool_calls:
             raise ProviderError(
                 ProviderErrorType.EMPTY_RESPONSE,
                 "上游返回了空内容。可能是触发了内容过滤，或输出上限设得过小。",
@@ -754,7 +773,10 @@ class LiteLLMProvider(ModelProvider):
         usage = _usage_from(getattr(response, "usage", None))
 
         return CompletionResponse(
-            text=text,
+            # 只有工具调用时 text 为空串而不是 None：下游多数是字符串拼接，
+            # None 会在离这里很远的地方炸成 TypeError。
+            text=text or "",
+            tool_calls=tool_calls,
             # 上游回报的 model 可能带 litellm 的前缀，剥掉后再暴露给上层，
             # 否则会把 "openai/xxx" 这种内部表示泄漏到 agent_runs 记录里。
             model_name=_strip_provider_prefix(
@@ -949,6 +971,61 @@ def _usage_from(usage_obj: Any) -> TokenUsage:
         output_tokens=int(getattr(usage_obj, "completion_tokens", 0) or 0),
         cached_tokens=int(cached or 0),
     )
+
+
+def _tool_calls_from(message: Any) -> list[ToolCall]:
+    """从响应消息里取出工具调用。
+
+    ## 为什么逐个字段兜空而不是直接索引
+
+    litellm 把各家协议归一到 OpenAI 形状，但归一得不彻底：不同上游、不同
+    版本下 `function` 可能是对象也可能是 dict，`id` 偶尔缺失。这一层的职责是
+    「把能用的取出来」，不是替上游校验协议。
+
+    缺 `id` 或缺 `name` 的条目**丢弃而不是补默认值**：补一个假 call_id 会让
+    结果回传时对不上号，而那种错位不报错，只让模型读到错误的数据。丢弃至少
+    会让循环层看到「模型要调工具但一个都没取到」，那是可诊断的。
+    """
+    raw_calls = getattr(message, "tool_calls", None) if message is not None else None
+    if not raw_calls:
+        return []
+
+    calls: list[ToolCall] = []
+    for raw in raw_calls:
+        function = getattr(raw, "function", None)
+        if function is None and isinstance(raw, dict):
+            function = raw.get("function")
+        if function is None:
+            continue
+
+        if isinstance(function, dict):
+            name = function.get("name")
+            arguments = function.get("arguments")
+        else:
+            name = getattr(function, "name", None)
+            arguments = getattr(function, "arguments", None)
+
+        call_id = getattr(raw, "id", None)
+        if call_id is None and isinstance(raw, dict):
+            call_id = raw.get("id")
+
+        if not call_id or not name:
+            logger.warning(
+                "上游返回的工具调用缺少 id 或名称，已丢弃该条（name=%r）。", name,
+            )
+            continue
+
+        # arguments 缺失按空对象处理：无参工具（例如「列出所有角色」）本来
+        # 就没有参数，上游给 None 或省略都见过。这与「丢弃缺 id 的条目」
+        # 不同——空参数不会造成错位，只是这次调用没带参数。
+        calls.append(
+            ToolCall(
+                call_id=str(call_id),
+                tool_name=str(name),
+                arguments=str(arguments) if arguments else "{}",
+            )
+        )
+    return calls
 
 
 def _chunk_text(chunk: Any) -> str | None:

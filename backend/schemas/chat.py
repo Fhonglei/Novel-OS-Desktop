@@ -115,6 +115,53 @@ INTENT_LABELS: dict[IntentType, str] = {
 }
 
 
+class ClarifyingOption(BaseModel):
+    """反问时给用户的一个候选答案（规格 4.5 的反问要「指向具体缺什么」）。
+
+    ## 为什么选项要自带回填话术
+
+    只给按钮文字（`label`）不够。把「改设定」这三个字当成用户的下一句话发
+    回去，意图分发器照样判不出来是改哪一条 —— 用户点一次选项，转一圈回到
+    同一个反问。所以每个选项必须带一句**完整的、能被重新分类的话**
+    （`fills`），点选等于替用户把话说清楚。
+
+    ## 为什么选项不携带意图标签
+
+    让选项直接带上 `intent`（形如「这个选项对应 rewrite_selection」）等于
+    让模型给自己的猜测预先授权：用户点一下按钮，那个没有依据的猜测就成了
+    结论，而规格 4.5 要求 unknown 时不得猜测执行。
+
+    选项的职责只到「帮用户把话说清楚」为止。`fills` 回填后走的仍是完整的
+    意图分发 —— 判不出来就再反问一次，判出来是模型看着一句更明确的话作出的
+    判断，不是它替用户认领了自己的猜测。
+    """
+
+    model_config = _DTO
+
+    #: 按钮上的短文字。控制在一行内，长了会把选项列表挤成一段散文。
+    label: str = Field(
+        min_length=1,
+        max_length=40,
+        description="按钮上的短文字，一行以内。",
+    )
+    #: 点这个选项后填进输入框的完整话术，会作为用户的下一条消息重新走分发。
+    #:
+    #: 下界取 4 而不是 1：一两个字的回填话术必然还是判不出来，那种选项点了
+    #: 等于没点。这个下界拦不住所有无效话术，但拦得住最典型的那种
+    #: —— 模型把 `label` 直接复制过来。
+    fills: str = Field(
+        min_length=4,
+        description=(
+            "点选后代替作者说出的完整一句话。必须能独立读懂，"
+            "不要只是复制按钮文字。"
+        ),
+    )
+    #: 一行说明，讲清这个选项意味着什么。可空：多数选项的 `label` 已经自明。
+    description: str | None = Field(
+        default=None, description="一行补充说明，讲清选这个意味着什么。"
+    )
+
+
 class IntentResult(BaseModel):
     """意图分发 Agent 的输出（规格 7.4「Intent + 置信度」）。
 
@@ -127,6 +174,9 @@ class IntentResult(BaseModel):
     只有第 1 条时，任何意图都可以顺手塞一句反问，UI 就得靠 `intent` 值
     二次判断该不该显示反问框 —— 而消除这种二次判断正是把约束放进类型层的
     目的。
+
+    `clarifying_options` 跟着反问走，受同一组对称约束（见该字段与
+    `check_options_ride_with_question`）。
     """
 
     model_config = _DTO
@@ -137,6 +187,25 @@ class IntentResult(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     #: `unknown` 时对用户的反问。规格 4.5：必须反问，不得猜测执行。
     clarifying_question: str | None = None
+    #: 反问的候选答案，让用户点选而不是重新打一段字。
+    #:
+    #: ## 为什么是可选的
+    #:
+    #: 有些 unknown 列不出候选项 —— 用户只说了「帮我弄一下」，缺的信息太多，
+    #: 硬凑四个选项等于替他编需求。此时留空，让他自己描述。
+    #:
+    #: 空列表与 `None` 不做区分：两者都表示「没有候选项」，而给同一件事留
+    #: 两种表示会让下游每处都要判两次。
+    #:
+    #: ## 为什么不允许恰好 1 个
+    #:
+    #: 一个选项不是选择题，是建议 —— 而「只有一条路可走」正是规格 4.5 禁止的
+    #: 猜测执行换了个外观：用户点下去，模型的独家猜测就成了他的原话。
+    #: 判不出来时要么给出真正的分支，要么老实说缺什么。
+    #:
+    #: 上界 4 是界面容量：反问加四个带说明的选项已经占满对话区一屏，
+    #: 再多用户就得滚动着做选择。
+    clarifying_options: list[ClarifyingOption] = Field(default_factory=list)
     #: 判定理由，给调试接口（规格 26.4 `POST /api/chat/intent`）用。
     reasoning: str | None = None
     #: 用户话里点明的章号，仅 `start_chapter_creation` 用得上。
@@ -169,6 +238,48 @@ class IntentResult(BaseModel):
                 f"意图 {self.intent.value} 不得携带反问文案。"
                 "带反问文案必须等价于「需要用户澄清」，否则 UI 无法只看这一个"
                 "字段决定要不要显示反问。"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_options_ride_with_question(self) -> IntentResult:
+        """选项只能跟着反问出现，且必须是真正的选择题。
+
+        三条，都为了让 UI 只看 `needs_clarification` 一个信号就能决定渲染
+        什么，不必再去判空、判数量：
+
+        1. **非 `unknown` 不得带选项。** 与 `clarifying_question` 同一条纪律。
+           允许任何意图捎带一组选项，等于允许「已经判出意图了，但还是让用户
+           从我给的几个里挑一个」——那是把猜测包装成选择题。
+        2. **恰好 1 个不允许。** 理由见 `clarifying_options` 字段说明。
+        3. **`label` 不得重复。** 两个字样相同的按钮，用户没有依据选哪个；
+           而它通常意味着模型其实只想到了一个分支。
+        """
+        if self.intent is not IntentType.UNKNOWN:
+            if self.clarifying_options:
+                raise ValueError(
+                    f"意图 {self.intent.value} 不得携带反问选项。"
+                    "选项必须跟着反问出现，否则等于让用户从模型的猜测里挑一个。"
+                )
+            return self
+
+        count = len(self.clarifying_options)
+        if count == 1:
+            raise ValueError(
+                "反问选项不能只给 1 个：一个选项不是选择题而是建议，"
+                "用户点下去等于认领了模型的独家猜测（规格 4.5 禁止猜测执行）。"
+                "要么给出 2 到 4 个真正的分支，要么不给选项、只留反问文案。"
+            )
+        if count > 4:
+            raise ValueError(
+                f"反问选项最多 4 个，收到 {count} 个。"
+                "反问加四个带说明的选项已占满对话区一屏，再多用户得滚动着做选择。"
+            )
+        labels = [option.label for option in self.clarifying_options]
+        if len(set(labels)) != len(labels):
+            raise ValueError(
+                "反问选项的按钮文字重复了：字样相同的两个按钮，用户没有依据"
+                "选哪一个。请给出真正不同的分支。"
             )
         return self
 

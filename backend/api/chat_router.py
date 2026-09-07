@@ -173,6 +173,51 @@ class MessageStructureResponse(BaseModel):
     cards: list[dict[str, Any]]
 
 
+class AgenticMessageRequest(BaseModel):
+    """工具对话的入参。
+
+    刻意**不收** `tags` / `requested_action` / `chapter_id` / `span`：
+
+    - `tags` 是 Lorebook 检索标签，那条路由靠它预先取设定。工具对话里模型
+      自己决定读什么，标签没有作用点。
+    - `requested_action`（「回答」/「写正文」档位）是给意图分发当先验的，
+      而这条路不走意图分发。
+    - `chapter_id` / `span` 是造审校卡与选区卡要的参数，那几张卡不在这条路
+      的工具集里（当前只有 `propose_settings` 一个写入工具）。
+
+    收下但用不上比不收更坏：调用方会以为自己传的东西起了作用。等这条路
+    真的需要它们时再加，那时字段的语义是明确的。
+    """
+
+    content: str = Field(min_length=1)
+
+
+class AgenticMessageResponse(BaseModel):
+    """工具对话的产物。
+
+    `stop_reason` 决定前端读哪些字段（取值见 `ToolLoopStop`）：
+
+    | stop_reason | 前端要读 |
+    | --- | --- |
+    | `answered` | `content` |
+    | `awaiting_confirmation` | `cards` |
+    | `awaiting_answer` | `pending_question` + `pending_options` |
+    | `max_rounds` | `content`，并提示答复可能不完整 |
+    """
+
+    message_id: str
+    content: str
+    cards: list[dict[str, Any]]
+    stop_reason: str
+    pending_question: str | None = None
+    pending_options: list[dict[str, Any]] = Field(default_factory=list)
+    #: 这次跑了几轮模型调用。给用户看「它查了几步」，也给排查成本用。
+    rounds: int
+    #: 用了哪些工具，按顺序。让「AI 到底看了什么」可见 —— 否则用户只能
+    #: 凭回复内容猜它有没有真的查过设定。
+    tools_used: list[str] = Field(default_factory=list)
+
+
 class IntentDebugRequest(BaseModel):
     project_id: str = Field(min_length=1)
     user_input: str = Field(min_length=1)
@@ -436,6 +481,53 @@ def build_chat_router() -> APIRouter:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         return MessageSendResponse(**result)
+
+    @router.post(
+        "/sessions/{session_id}/agentic",
+        response_model=AgenticMessageResponse,
+    )
+    def send_message_agentic(
+        session_id: str, body: AgenticMessageRequest, request: Request
+    ) -> AgenticMessageResponse:
+        """发送消息，让模型自己用工具查、问、提交（规格 4.2、4.3）。
+
+        与 `POST .../messages` 的区别不在协议，在谁做决定：那条路由先分类
+        再由服务层挑一条分支，这条让模型自己决定读什么、什么时候问作者。
+
+        ## 为什么是独立路由而不是加个开关
+
+        两条路的响应形状不同（这条没有 `intent` 与 `confidence`，多了
+        `stop_reason` 与待回答的选项）。塞进同一个响应模型意味着一半字段
+        永远是空的，而前端得先判是哪条路才知道该读哪些字段 —— 那种「按某个
+        字段的值决定其余字段含义」的形状，是本仓库已经修过一次的坑
+        （见 `MessageStructureResponse` 的说明）。
+
+        ## 为什么同步而不是 job
+
+        与 `send_message` 同一判断：这里是几轮秒级调用。真正耗时的是章节
+        生成，那条走 job。工具循环最多 6 轮，撞上限时也会给出答复。
+        """
+        service = _chat_service(request)
+        repo = _chat_repo(request)
+
+        session = repo.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="会话不存在")
+
+        try:
+            result = service.handle_user_message_with_tools(
+                session_id=session_id,
+                project_id=session["project_id"],
+                user_input=body.content,
+            )
+        except (ModelResolutionError, AgentNotConfiguredError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ChatServiceError as exc:
+            # 循环失败（上游不通、反复报错）。502 而不是 500：问题在上游，
+            # 而错误文案已经是中文且说明了下一步（规格 23.1）。
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return AgenticMessageResponse(**result)
 
     @router.post("/sessions/{session_id}/stream")
     async def stream_response(

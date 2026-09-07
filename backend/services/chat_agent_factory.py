@@ -9,6 +9,7 @@ from agents.conversation_responder import ConversationResponderAgent
 from agents.envelope import AgentEnvelope
 from agents.intent_dispatcher import IntentDispatcherAgent
 from agents.setting_structurer import SettingStructurerAgent
+from agents.tool_conversation import ToolConversationAgent
 from database.agent_run_audit import AgentRunAuditStore
 from database.connection import Database
 from models.resolver import ModelResolver
@@ -100,6 +101,43 @@ class ChatAgentFactory:
                 max_attempts=resolution.max_attempts,
             ),
             supports_streaming=model.supports_streaming,
+        )
+
+    def build_tool_conversation(self) -> ToolConversationAgent:
+        """造一个工具对话 Agent 交给循环层驱动。
+
+        与 `build_responder` 同一形状（只解析与构造，跑由调用方驱动），
+        理由也相同：工具循环要自己控制多轮往返，`run_*` 那种「一次做完」
+        的封装装不下它。
+
+        ## max_cost 在这条路上更要紧，不是更不要紧
+
+        我最初判断「轮数上限够了，不必传 max_cost」，那是错的。轮数管的是
+        次数，而同样六轮在便宜模型与贵模型上差几十倍；而且工具循环每轮的
+        输入都比上一轮长（工具结果不断累加）。用户在界面上填了金额上限，
+        循环无视它，就是「静默失效的防线」——用户以为自己设了闸门。
+
+        闸门由 `ChatToolLoop` 在每轮之前判（见那里的 `_answer_within_budget`），
+        与 `BaseAgent` 的位置逻辑一致：这一轮的钱已成事实，能拦的是下一轮。
+
+        ## 为什么固定 v2
+
+        v1 是「服务层查好数据、Agent 把它说成人话」那条路的 prompt，
+        它的 OUTPUT 段要求结构化 JSON。工具循环用 v1 会让模型试图输出
+        `ConversationReply`，而调用方在等工具调用。
+        """
+        resolution = self._resolver.resolve("conversation_responder")
+        model = resolution.resolved_model
+        return ToolConversationAgent(
+            build_provider(model, self._secret_store),
+            model_id=f"{model.provider_type.value}/{model.model_name}",
+            model_config_id=model.model_config_id,
+            price_input_per_1m=model.price_input_per_1m,
+            price_output_per_1m=model.price_output_per_1m,
+            max_cost=resolution.max_cost,
+            model_max_output_tokens=model.max_output_tokens,
+            max_attempts=resolution.max_attempts,
+            prompt_version="v2",
         )
 
     def record(self, envelope: AgentEnvelope) -> None:

@@ -818,3 +818,320 @@ class TestOfflineCapability:
         assert all(url.startswith(FAKE_BASE) for url in seen)
         # 绝不能出现 tiktoken 的 BPE 下载地址。
         assert not any("openaipublic" in url for url in seen)
+
+
+# ============================================================================
+# 八、工具调用（对话模式的 Agentic 循环）
+# ============================================================================
+
+
+def openai_tool_call(
+    calls: list[dict], *, content: str | None = None, sink: dict | None = None
+) -> httpx.MockTransport:
+    """返回一个带 tool_calls 的 OpenAI 形状响应。
+
+    默认 `content` 为 None —— 那正是真实上游只发工具调用时的形状，也是
+    这组测试要守的那个坑。
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if sink is not None:
+            import json as _json
+
+            sink["body"] = _json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={
+            "id": "chatcmpl_tools", "object": "chat.completion", "model": FAKE_MODEL,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant", "content": content, "tool_calls": calls,
+                },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+        })
+
+    return httpx.MockTransport(handler)
+
+
+READ_SETTINGS_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_settings",
+        "description": "读取本项目已确认的设定条目。",
+        "parameters": {
+            "type": "object",
+            "properties": {"asset_type": {"type": "string"}},
+            "required": [],
+        },
+    },
+}
+
+
+class TestToolCallsAreNotEmptyResponses:
+    """只发工具调用、不带正文，是正常的一轮。
+
+    ## 为什么单独一组
+
+    `_parse_response` 原先判 `if not text: raise EMPTY_RESPONSE`。而实测
+    Claude 与 GPT 在决定调工具时 `content` 就是 null —— 也就是说工具循环的
+    第一轮会被本项目自己的适配器判成「上游返回了空内容」。
+
+    更坏的是那句错误文案指向「内容过滤」与「输出上限设得过小」，两个都不是
+    真因：排查会从一开始就走错方向，而真正的原因在本地这一行判断里。
+    """
+
+    @pytest.mark.asyncio
+    async def test_tool_call_without_content_is_not_empty_response(self) -> None:
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_tool_call([{
+                "id": "call_abc",
+                "type": "function",
+                "function": {"name": "read_settings", "arguments": '{"asset_type":"character"}'},
+            }]),
+        )
+        response = await provider.complete(make_request(tools=[READ_SETTINGS_TOOL]))
+
+        assert response.wants_tools, "带 tool_calls 的响应必须被识别为「还要调工具」"
+        assert len(response.tool_calls) == 1
+        call = response.tool_calls[0]
+        assert (call.call_id, call.tool_name) == ("call_abc", "read_settings")
+        assert call.arguments == '{"asset_type":"character"}'
+        # 正文为空串而不是 None：下游多数是字符串拼接。
+        assert response.text == ""
+
+    @pytest.mark.asyncio
+    async def test_still_raises_when_both_text_and_tools_are_empty(self) -> None:
+        """真正的空响应仍然要报错。
+
+        放宽判据不等于取消判据：`content` 与 `tool_calls` 都空时，
+        上游确实什么都没给，那时的 EMPTY_RESPONSE 文案是对的。
+        """
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_tool_call([], content=None),
+        )
+        with pytest.raises(ProviderError) as exc:
+            await provider.complete(make_request(tools=[READ_SETTINGS_TOOL]))
+        assert exc.value.error_type is ProviderErrorType.EMPTY_RESPONSE
+
+    @pytest.mark.asyncio
+    async def test_content_and_tool_calls_can_coexist(self) -> None:
+        """模型可以一边说话一边调工具，两者都要保留。
+
+        丢掉其中任何一个都会造成静默的信息损失：丢正文，用户看不到 AI 的
+        说明；丢工具调用，循环直接结束在半途。
+        """
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_tool_call(
+                [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "read_settings", "arguments": "{}"},
+                }],
+                content="我先看一下现有设定。",
+            ),
+        )
+        response = await provider.complete(make_request(tools=[READ_SETTINGS_TOOL]))
+
+        assert response.text == "我先看一下现有设定。"
+        assert len(response.tool_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_multiple_tool_calls_keep_their_own_ids(self) -> None:
+        """一轮多个调用，call_id 必须各自保留。
+
+        结果回传时靠 call_id 对号。错位不会报错，只会让模型读到属于另一个
+        调用的数据，然后照着错的数据往下写。
+        """
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_tool_call([
+                {"id": "call_a", "type": "function",
+                 "function": {"name": "read_settings", "arguments": '{"asset_type":"character"}'}},
+                {"id": "call_b", "type": "function",
+                 "function": {"name": "read_settings", "arguments": '{"asset_type":"world_rule"}'}},
+            ]),
+        )
+        response = await provider.complete(make_request(tools=[READ_SETTINGS_TOOL]))
+
+        assert [c.call_id for c in response.tool_calls] == ["call_a", "call_b"]
+        assert [c.arguments for c in response.tool_calls] == [
+            '{"asset_type":"character"}', '{"asset_type":"world_rule"}',
+        ]
+
+    def test_call_missing_id_is_dropped_not_faked(self) -> None:
+        """缺 id 的条目丢弃，不补假 id。
+
+        补一个假 call_id 会让结果回传时对不上号，而那种错位是静默的。
+        丢弃至少让循环层看到「模型要调工具但一个都没取到」——可诊断。
+
+        ## 为什么直接测 `_tool_calls_from` 而不走 wire
+
+        实测：走 MockTransport 时 **litellm 会给缺 id 的条目补一个 UUID**，
+        于是这条防御在那条路上永远到不了 —— 从 wire 测等于在测 litellm 的
+        归一化行为，不是本项目的代码。
+
+        这个防御仍然要留：`_tool_calls_from` 也处理 dict 形状的输入
+        （不同上游、不同版本下 `function` 可能是 dict），那条路没有 litellm
+        的归一化兜底。所以在它自己的层面钉住它自己的契约。
+        """
+        from types import SimpleNamespace
+
+        from providers.litellm_provider import _tool_calls_from
+
+        message = SimpleNamespace(tool_calls=[
+            {"function": {"name": "read_settings", "arguments": "{}"}},
+            {"id": "call_ok", "function": {"name": "read_settings", "arguments": "{}"}},
+        ])
+        calls = _tool_calls_from(message)
+
+        assert [c.call_id for c in calls] == ["call_ok"]
+
+    def test_call_missing_name_is_dropped(self) -> None:
+        """缺 name 的条目同样丢弃——没有名字无法分派到任何工具。"""
+        from types import SimpleNamespace
+
+        from providers.litellm_provider import _tool_calls_from
+
+        message = SimpleNamespace(tool_calls=[
+            {"id": "call_x", "function": {"arguments": "{}"}},
+        ])
+        assert _tool_calls_from(message) == []
+
+    @pytest.mark.asyncio
+    async def test_missing_arguments_becomes_empty_object(self) -> None:
+        """缺 arguments 按空对象处理。
+
+        与「丢弃缺 id」不同：无参工具本来就没有参数，上游给 null 或省略都
+        见过，而空参数不会造成错位。
+        """
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_tool_call([
+                {"id": "call_noargs", "type": "function",
+                 "function": {"name": "read_settings"}},
+            ]),
+        )
+        response = await provider.complete(make_request(tools=[READ_SETTINGS_TOOL]))
+
+        assert response.tool_calls[0].arguments == "{}"
+
+
+class TestToolsReachTheWire:
+    """`tools` 必须真的进请求体。
+
+    ## 为什么用捕获请求体来验，而不是断言 kwargs
+
+    `drop_params=True` 会静默丢掉上游不接受的参数。它丢的本该只是采样参数，
+    但如果 `tools` 也被丢掉，症状是「模型收不到工具、只能用自然语言描述它想
+    干什么」，而调用方仍在等一个 tool_calls —— 表现为 AI 光说不做，且没有
+    任何报错。这类失败只有看真实请求体才抓得到。
+    """
+
+    @pytest.mark.asyncio
+    async def test_tools_appear_in_request_body(self) -> None:
+        sink: dict = {}
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_tool_call([
+                {"id": "c1", "type": "function",
+                 "function": {"name": "read_settings", "arguments": "{}"}},
+            ], sink=sink),
+        )
+        await provider.complete(make_request(tools=[READ_SETTINGS_TOOL]))
+
+        body = sink["body"]
+        assert "tools" in body, (
+            "请求体里没有 tools。模型收不到工具就只会用自然语言描述意图，"
+            "而调用方在等 tool_calls —— 表现为「AI 光说不做」且无报错。"
+        )
+        names = [t["function"]["name"] for t in body["tools"]]
+        assert names == ["read_settings"]
+
+    @pytest.mark.asyncio
+    async def test_no_tools_key_when_none_given(self) -> None:
+        """不传工具时请求体里不该出现 tools。
+
+        空 `tools: []` 在部分上游会被当成「有工具但一个都不可用」而报错，
+        与「这次调用不用工具」不是一回事。
+        """
+        sink: dict = {}
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_ok(),
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            import json as _json
+
+            sink["body"] = _json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={
+                "id": "chatcmpl_fake", "object": "chat.completion", "model": FAKE_MODEL,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            })
+
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=httpx.MockTransport(handler),
+        )
+        await provider.complete(make_request())
+
+        assert "tools" not in sink["body"]
+
+    @pytest.mark.asyncio
+    async def test_tool_choice_is_forwarded_when_given(self) -> None:
+        sink: dict = {}
+        provider = LiteLLMProvider(
+            provider_type="openai_compatible", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=openai_tool_call([
+                {"id": "c1", "type": "function",
+                 "function": {"name": "read_settings", "arguments": "{}"}},
+            ], sink=sink),
+        )
+        await provider.complete(
+            make_request(tools=[READ_SETTINGS_TOOL], tool_choice="required")
+        )
+
+        assert sink["body"].get("tool_choice") == "required"
+
+    @pytest.mark.asyncio
+    async def test_anthropic_protocol_also_carries_tools(self) -> None:
+        """Anthropic 协议下工具同样要到位。
+
+        两条协议的工具格式不同（Anthropic 用 `input_schema`），由 litellm
+        翻译。这条钉的是「翻译确实发生了」，而不是我们自己拼的格式。
+        """
+        sink: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            import json as _json
+
+            sink["body"] = _json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={
+                "id": "msg_tools", "type": "message", "role": "assistant",
+                "model": FAKE_MODEL, "stop_reason": "tool_use", "stop_sequence": None,
+                "content": [{
+                    "type": "tool_use", "id": "toolu_1",
+                    "name": "read_settings", "input": {"asset_type": "character"},
+                }],
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+            })
+
+        provider = LiteLLMProvider(
+            provider_type="anthropic", base_url=FAKE_BASE, api_key=FAKE_KEY,
+            transport=httpx.MockTransport(handler),
+        )
+        response = await provider.complete(make_request(tools=[READ_SETTINGS_TOOL]))
+
+        assert "tools" in sink["body"], "Anthropic 请求体里没有 tools"
+        assert sink["body"]["tools"][0]["name"] == "read_settings"
+        # 回包方向：tool_use 块要能被读成 ToolCall。
+        assert response.wants_tools
+        assert response.tool_calls[0].tool_name == "read_settings"

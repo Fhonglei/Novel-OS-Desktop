@@ -35,10 +35,11 @@ import { AiDock } from '@/features/dock/AiDock';
 import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
 import {
   confirmAction, createSession, deleteSession, executeAction,
-  listMessages, listSessions, rejectAction, streamMessage, structureMessage,
+  listMessages, listSessions, rejectAction, sendMessageAgentic, streamMessage,
+  structureMessage,
 } from '@/services/chatClient';
 import { chapterContextStub } from '@/test/chapterContextFixture';
-import type { ChatMessage, MessageSendResponse } from '@/types/chat';
+import type { AgenticMessageResponse, ChatMessage, MessageSendResponse } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 
 vi.mock('@/services/chatClient', () => ({
@@ -52,6 +53,7 @@ vi.mock('@/services/chatClient', () => ({
   ]),
   rejectAction: vi.fn(async () => ({ ok: true })),
   sendMessage: vi.fn(),
+  sendMessageAgentic: vi.fn(),
   streamMessage: vi.fn(),
   structureMessage: vi.fn(async () => ({
     message_id: 'm-structured', content: '已整理为待确认的设定提案。', cards: [],
@@ -74,6 +76,37 @@ const SENT: MessageSendResponse = {
   message_id: 'm1', intent: 'casual_chat', confidence: 1, content: '',
   cards: [], needs_clarification: false, clarifying_question: null,
 };
+
+/**
+ * 助手模式的默认响应：正常收敛、没查任何东西。
+ *
+ * 标类型的理由与 `SENT` 相同：字段改了这里会红，而不是让测试用一份过期的
+ * 形状继续通过。
+ */
+const AGENTIC_SENT: AgenticMessageResponse = {
+  message_id: 'm1', content: '', cards: [], stop_reason: 'answered',
+  pending_question: null, pending_options: [], rounds: 1, tools_used: [],
+};
+
+/**
+ * 关掉助手模式，让这个用例走流式那条路。
+ *
+ * ## 为什么需要这个开关而不是把助手模式默认关掉
+ *
+ * 助手模式是默认路径（AI 自己查设定，那是这个功能存在的理由）。默认关掉
+ * 会让绝大多数测试覆盖的是用户实际走不到的那条路 —— 而那正是本仓库
+ * 「假绿灯」那类问题的形状（见本文件开头关于 StudioWorkspace 的说明）。
+ *
+ * 所以默认测助手模式，只有真正在测流式行为的用例显式切回去。
+ */
+async function disableAgenticMode(
+  user: ReturnType<typeof userEvent.setup>,
+): Promise<void> {
+  await user.click(screen.getByRole('button', { name: '更多操作' }));
+  await user.click(
+    await screen.findByRole('button', { name: /关闭助手模式/ }),
+  );
+}
 
 /** 一条带待确认操作卡的 assistant 消息。 */
 const WITH_CARD: ChatMessage[] = [
@@ -161,6 +194,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(listMessages).mockResolvedValue([]);
   mockStream();
+  /*
+   * 助手模式是默认路径，所以它的桩必须在这里给。
+   *
+   * 不给的话每个不显式关掉助手模式的用例都会拿到 undefined 然后在
+   * `result.tools_used.length` 那一行崩 —— 报错指向 AiDock 内部，
+   * 而真正的原因在 mock 清单上。与上面 createSession 那段同一理由。
+   */
+  vi.mocked(sendMessageAgentic).mockResolvedValue(AGENTIC_SENT as never);
   /*
    * createSession 也给一个完整对象，即使这几条用例都不该走到它。
    *
@@ -487,7 +528,9 @@ describe('未经确认不得执行操作（原则 12、17）', () => {
 describe('失败路径不吞信息', () => {
   it('发送失败后输入内容留在框里，并显示中文原因', async () => {
     const user = userEvent.setup();
-    vi.mocked(streamMessage).mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    vi.mocked(sendMessageAgentic).mockRejectedValue(
+      new Error('调用后端接口失败：HTTP 503'),
+    );
     renderDock();
     await openSession(user);
 
@@ -497,6 +540,27 @@ describe('失败路径不吞信息', () => {
     // 断言落在输入框的值上，不是「有没有报错」——报错时把字弄丢了也会通过。
     expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).value)
       .toBe('这句话不能丢');
+  });
+
+  it('助手模式关掉后，流式路径的失败同样不吞输入', async () => {
+    /*
+      两条路各测一次，而不是只测默认那条。
+
+      判据是「这两条路都在生产里可达」：助手模式有开关，关掉之后走的是
+      流式。只测一条会让另一条的失败处理无人验证 —— 而它们的实现是分开的
+      （`submitAgentic` 与 `submit` 各有自己的 catch）。
+    */
+    const user = userEvent.setup();
+    vi.mocked(streamMessage).mockRejectedValue(new Error('流式也炸了'));
+    renderDock();
+    await openSession(user);
+    await disableAgenticMode(user);
+
+    await send(user, '这句话也不能丢');
+
+    expect(await screen.findByText('流式也炸了')).toBeTruthy();
+    expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).value)
+      .toBe('这句话也不能丢');
   });
 
   it('发送成功后才清空输入框', async () => {
@@ -509,7 +573,7 @@ describe('失败路径不吞信息', () => {
     await waitFor(() => expect(
       (screen.getByLabelText('输入消息') as HTMLTextAreaElement).value,
     ).toBe(''));
-    expect(streamMessage).toHaveBeenCalled();
+    expect(sendMessageAgentic).toHaveBeenCalled();
   });
 
   it('后端反问时仍清空输入框：那条消息已经送达', async () => {
@@ -519,6 +583,9 @@ describe('失败路径不吞信息', () => {
     });
     renderDock();
     await openSession(user);
+    // 反问是意图分发那条路的行为（`needs_clarification`），助手模式下
+    // 对应的是 `ask_user` 工具，形状不同。所以这一条要显式走流式。
+    await disableAgenticMode(user);
 
     await send(user, '改一下那段');
 
@@ -691,6 +758,8 @@ describe('回复不重复渲染（审计 P0-1 回归守卫）', () => {
     );
     renderDock();
     await openSession(user);
+    // 这条测的是流式临时气泡的清理，必须走流式那条路。
+    await disableAgenticMode(user);
 
     await send(user, '接着写');
 
@@ -844,7 +913,9 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
      */
     await send(user, '本地模型应当能发');
 
-    await waitFor(() => expect(streamMessage).toHaveBeenCalled());
+    // 断言默认路径（助手模式）真的发出去了。门禁是两条路共用的一层，
+    // 所以验哪条都成立；选默认那条是因为它是用户实际会走的。
+    await waitFor(() => expect(sendMessageAgentic).toHaveBeenCalled());
     expect(screen.queryByText('请先在设置中同意云端传输告知。')).toBeNull();
   });
 });
@@ -931,5 +1002,258 @@ describe('⋯ 菜单不挡住会话列表', () => {
     await user.click(screen.getByText(/^模型：/));
 
     expect(screen.getByRole('button', { name: '导出这个会话' })).toBeTruthy();
+  });
+});
+
+/**
+ * 助手模式（AI 自己查设定、提问、提交提案）。
+ *
+ * ## 这一组守什么
+ *
+ * 后端把五种停止原因分开了，界面必须按它们分派。漏一种的表现不是报错，
+ * 而是「界面停在思考中」，或者更糟——把基于不完整信息的答复当成完整答案
+ * 显示出来，用户没有任何线索知道这件事。
+ */
+describe('助手模式', () => {
+  /** 造一份助手模式响应。只写要覆盖的字段，其余取默认。 */
+  function agentic(over: Partial<AgenticMessageResponse> = {}): AgenticMessageResponse {
+    return { ...AGENTIC_SENT, ...over };
+  }
+
+  it('AI 反问时把选项渲染成可点的按钮', async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'awaiting_answer',
+      content: '这本书还没有任何设定。',
+      pending_question: '题材定哪个？',
+      pending_options: [
+        { label: '东方玄幻', fills: '我想写东方玄幻，宗门与灵气那一套。', description: '宗门、灵气' },
+        { label: '都市悬疑', fills: '我想写都市悬疑，现代背景加暗线阴谋。', description: null },
+      ],
+      tools_used: ['read_settings'],
+      rounds: 2,
+    }) as never);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '帮我开一本新书');
+
+    expect(await screen.findByRole('button', { name: '东方玄幻' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '都市悬疑' })).toBeTruthy();
+    // 问题本身也要显示：一组没有问题的按钮，用户不知道自己在回答什么。
+    expect(screen.getByText('题材定哪个？')).toBeTruthy();
+  });
+
+  it('点选项发出去的是回填话术，不是按钮文字', async () => {
+    /*
+      这一条是整条链的关键。发按钮文字（「东方玄幻」四个字）回去，
+      意图分发照样判不出来，用户点一次转一圈回到同一个问题——
+      一个看起来能推进对话的按钮其实推进不了任何事。
+    */
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'awaiting_answer',
+      pending_question: '题材定哪个？',
+      pending_options: [
+        { label: '东方玄幻', fills: '我想写东方玄幻，宗门与灵气那一套。' },
+        { label: '都市悬疑', fills: '我想写都市悬疑，现代背景加暗线阴谋。' },
+      ],
+    }) as never);
+    renderDock();
+    await openSession(user);
+    await send(user, '帮我开一本新书');
+
+    vi.mocked(sendMessageAgentic).mockClear();
+    await user.click(await screen.findByRole('button', { name: '东方玄幻' }));
+
+    await waitFor(() => expect(sendMessageAgentic).toHaveBeenCalled());
+    // 取 [1] 而不是解构：`mock.calls[0]` 的类型含 undefined，
+    // 解构会在 tsc 下报「没有 Symbol.iterator」。
+    const sent = vi.mocked(sendMessageAgentic).mock.calls[0]?.[1];
+    expect(sent).toBe('我想写东方玄幻，宗门与灵气那一套。');
+    expect(sent).not.toBe('东方玄幻');
+  });
+
+  it('点过选项之后那组按钮就消失', async () => {
+    /*
+      不消失的后果：用户没点选项、自己打字回答了，而按钮还留着。他之后再点
+      一下，就会把一句已经过时的回填话术发出去——而界面上没有任何迹象表明
+      那组按钮属于上一轮。
+    */
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'awaiting_answer',
+      pending_question: '题材定哪个？',
+      pending_options: [
+        { label: '东方玄幻', fills: '我想写东方玄幻，宗门那一套。' },
+        { label: '都市悬疑', fills: '我想写都市悬疑，现代背景。' },
+      ],
+    }) as never);
+    renderDock();
+    await openSession(user);
+    await send(user, '帮我开一本新书');
+    await screen.findByRole('button', { name: '东方玄幻' });
+
+    // 第二次回答改成正常收敛，好让按钮有理由消失。
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      content: '好，我按这个方向来。',
+    }) as never);
+    await user.click(screen.getByRole('button', { name: '东方玄幻' }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '东方玄幻' })).toBeNull(),
+    );
+  });
+
+  it('开放问题（没有选项）也要显示问题并提示自己输入', async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'awaiting_answer',
+      pending_question: '这本书你想写多长？',
+      pending_options: [],
+    }) as never);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '开本新书');
+
+    expect(await screen.findByText('这本书你想写多长？')).toBeTruthy();
+    // 没有按钮时不该看起来像「按钮没加载出来」。
+    expect(screen.getByText('直接在下面输入你的想法。')).toBeTruthy();
+  });
+
+  it('提交设定时不显示「等你回答」的按钮区', async () => {
+    /*
+      两种暂停的界面反应不同：等确认要显示卡片，等回答要显示选项。
+      混了的表现是「AI 提了建议，但用户找不到批准它的地方」。
+    */
+    const user = userEvent.setup();
+    const batchCard = {
+      card_type: 'save_as_candidate' as const, title: '确认导入 2 条设定',
+      note: '林越、觉醒纪元', request_id: 'req-batch',
+    };
+    vi.mocked(listMessages).mockResolvedValue([
+      { message_id: 'u1', role: 'user', content: '把设定定下来', cards: [] },
+      {
+        message_id: 'm1', role: 'assistant', content: '我整理了 2 条设定。',
+        cards: [batchCard],
+      },
+    ] as never);
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'awaiting_confirmation',
+      content: '我整理了 2 条设定。',
+      cards: [batchCard],
+      tools_used: ['read_settings', 'propose_settings'],
+    }) as never);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '把设定定下来');
+
+    // 卡片与审批钮在。
+    expect(await screen.findByText('确认导入 2 条设定')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '批准并继续' })).toBeTruthy();
+    // 不该有选项区。
+    expect(screen.queryByText('直接在下面输入你的想法。')).toBeNull();
+  });
+
+  it('撞轮数上限时明示答复可能不完整', async () => {
+    /*
+      这一条不能省。正文本身读起来是完整的，用户没有别的线索知道这个答复
+      基于不完整的信息——而他可能据此做决定。
+    */
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'max_rounds',
+      content: '按我查到的部分，主角还没定。',
+      rounds: 7,
+      tools_used: ['read_settings', 'read_outline'],
+    }) as never);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '讲讲这本书');
+
+    const warning = await screen.findByRole('alert');
+    expect(warning.textContent).toMatch(/可能不完整/);
+  });
+
+  it('撞成本上限时提示去改配置，与撞轮数区分开', async () => {
+    /*
+      两者用户要做的事不同：撞轮数是拆开问，撞成本是去改配置。
+      给同一句提示会让他在错误的方向上试。
+    */
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'cost_limit',
+      content: '按我查到的部分说一下。',
+    }) as never);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '讲讲这本书');
+
+    const warning = await screen.findByRole('alert');
+    expect(warning.textContent).toMatch(/成本上限/);
+    expect(warning.textContent).toMatch(/模型设置/);
+  });
+
+  it('用了哪些工具要说成人话，不是内部标识', async () => {
+    /*
+      这行提示的用处是让作者判断「AI 有没有真的去查」。显示 `read_settings`
+      等于把内部标识摆给他看，那个用处就没了。
+    */
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      content: '主角还没定。',
+      tools_used: ['read_settings', 'read_settings', 'read_outline'],
+      rounds: 3,
+    }) as never);
+    renderDock();
+    await openSession(user);
+
+    await send(user, '主角是谁');
+
+    const status = await screen.findByRole('status');
+    expect(status.textContent).toMatch(/查了现有设定/);
+    expect(status.textContent).toMatch(/看了大纲/);
+    expect(status.textContent).not.toMatch(/read_settings/);
+    // 重复的工具只说一次：「查了现有设定、查了现有设定」读起来像出了 bug。
+    expect(status.textContent?.match(/查了现有设定/g)).toHaveLength(1);
+  });
+
+  it('关掉助手模式后走流式，不再调 agentic', async () => {
+    const user = userEvent.setup();
+    renderDock();
+    await openSession(user);
+    await disableAgenticMode(user);
+
+    await send(user, '这句走流式');
+
+    await waitFor(() => expect(streamMessage).toHaveBeenCalled());
+    expect(sendMessageAgentic).not.toHaveBeenCalled();
+  });
+
+  it('切换助手模式会清掉待回答的问题', async () => {
+    /*
+      不清的话，那组按钮在切换之后还留着，而它们的回填话术会走另一条路发出去。
+    */
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue(agentic({
+      stop_reason: 'awaiting_answer',
+      pending_question: '题材定哪个？',
+      pending_options: [
+        { label: '东方玄幻', fills: '我想写东方玄幻，宗门那一套。' },
+        { label: '都市悬疑', fills: '我想写都市悬疑，现代背景。' },
+      ],
+    }) as never);
+    renderDock();
+    await openSession(user);
+    await send(user, '开本新书');
+    await screen.findByRole('button', { name: '东方玄幻' });
+
+    await disableAgenticMode(user);
+
+    expect(screen.queryByRole('button', { name: '东方玄幻' })).toBeNull();
   });
 });

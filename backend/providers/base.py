@@ -81,6 +81,28 @@ class ProviderError(Exception):
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """模型请求调用一个工具。
+
+    ## 为什么带 call_id
+
+    工具结果回传时必须说明「这是哪次调用的结果」。一轮里模型可以同时要求
+    读设定和读章节摘要，两个结果回去时如果分不清对应关系，模型看到的就是
+    错位的数据——而它不会报错，只会照着错的数据往下写。
+
+    ## arguments 是原始 JSON 文本，不是 dict
+
+    上游给的就是字符串，且**模型有可能给出不合法的 JSON**。在这一层解析等于
+    让协议层替业务层决定「解析失败怎么办」，而那个决定需要业务上下文
+    （某些工具可以要求模型重说一次，某些应当直接失败）。所以原样上交。
+    """
+
+    call_id: str
+    tool_name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
 class CompletionRequest:
     """一次模型调用的请求。
 
@@ -90,13 +112,33 @@ class CompletionRequest:
 
     model_name: str
     system_prompt: str | None
-    messages: list[dict[str, str]]
+    #: 对话消息。元素是 OpenAI 形状的 dict。
+    #:
+    #: 类型是 `Any` 而不是 `str`：工具循环的消息含嵌套结构
+    #: （`tool_calls` 数组、`tool_call_id`），值不都是字符串。原先写成
+    #: `dict[str, str]` 在运行时拦不住（dataclass 不校验），但会让类型检查
+    #: 把合法的工具消息当成错误 —— 然后有人「修」成把 `tool_calls` 序列化成
+    #: 字符串塞进 content，上游收到的就不是工具结果了。
+    messages: list[dict[str, Any]]
     max_output_tokens: int
     temperature: float | None = None
     top_p: float | None = None
     # 需要结构化输出时传入 JSON Schema（规格 3.4、17 章）。
     response_schema: dict[str, Any] | None = None
     stream: bool = False
+    #: 可供模型调用的工具清单，OpenAI function-calling 格式。
+    #:
+    #: ## 为什么与 response_schema 互斥（由调用方保证，本层不拦）
+    #:
+    #: 两者都在争夺同一个出口：`response_schema` 要求模型必须输出符合某个
+    #: schema 的 JSON，`tools` 要求它可以输出工具调用。同时给会让上游要么
+    #: 报错、要么忽略其中一个——而被忽略的那个不会有任何提示。
+    #:
+    #: 不在这一层断言互斥：这是 dataclass，抛异常的位置离成因太远。真正的
+    #: 判据在业务层（工具循环那条路径不需要结构化输出，它要的是工具调用）。
+    tools: list[dict[str, Any]] | None = None
+    #: 工具选择策略，原样透传给上游。`None` 表示由模型自行决定要不要调用。
+    tool_choice: str | dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +159,19 @@ class CompletionResponse:
     usage: TokenUsage = field(default_factory=TokenUsage)
     # 供应商原始响应的裁剪版，仅用于排错。不含完整正文。
     raw_meta: dict[str, Any] = field(default_factory=dict)
+    #: 模型这一轮要求调用的工具。空列表表示它给了最终答复。
+    #:
+    #: ## 为什么 text 可以为空
+    #:
+    #: 只发工具调用、不带任何正文是**正常**的一轮（实测 Claude 与 GPT 都会
+    #: 这样）。所以适配器层不能再把「content 为空」一律当成 EMPTY_RESPONSE：
+    #: 判据变成「正文与工具调用都为空」才是真的空响应。
+    tool_calls: list[ToolCall] = field(default_factory=list)
+
+    @property
+    def wants_tools(self) -> bool:
+        """这一轮模型要求调用工具，循环还没结束。"""
+        return bool(self.tool_calls)
 
 
 class ModelProvider(abc.ABC):

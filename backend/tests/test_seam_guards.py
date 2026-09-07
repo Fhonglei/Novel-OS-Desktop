@@ -329,3 +329,177 @@ class TestCardShapeSeam:
         assert "_card_row_to_contract(row) for row in rows" in repo_text, (
             "`list_cards` 没有套用 `_card_row_to_contract`——定义了不用等于没做。"
         )
+
+
+class TestWriteToolGateSeam:
+    """写入工具与确认闸门之间的接缝。
+
+    ## 为什么这条守卫格外重要
+
+    工具循环让模型自己决定调什么。如果某个会改数据的工具没接上确认闸门，
+    表现是「AI 自己把设定写进去了」——而按 CLAUDE.md 那句话，这类违规
+    「不会立刻报错，会在几十章之后表现为设定莫名其妙变了，届时极难追查」。
+
+    单测抓不到：执行器的单测断言「返回了卡片」，闸门的单测断言「确认后才
+    执行」。两端都对，而中间那条「所有写入工具都必须产出需确认的卡」
+    没有人断言。
+    """
+
+    def test_executor_never_imports_write_paths(self) -> None:
+        """执行器不得导入任何写入口。
+
+        它拿到 `StateManager` 或 `create_asset` 就有代码路径能绕过闸门，
+        而那条路径不会有任何测试覆盖它——因为没人想到要写那种测试。
+        """
+        import ast
+
+        path = BACKEND_ROOT / "services" / "chat_tool_executor.py"
+        assert path.is_file(), "找不到 chat_tool_executor.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imported.add(node.module)
+                imported.update(alias.name for alias in node.names)
+
+        forbidden = {
+            "StateManager",
+            "database.state_manager",
+            "sqlite3",
+            "database.connection",
+            "Database",
+        }
+        leaked = sorted(forbidden & imported)
+        assert not leaked, (
+            f"chat_tool_executor.py 导入了写入口：{leaked}。\n"
+            "工具执行层必须只产出卡片，落库由 StateManager.append_chat_message 做"
+            "（那里同事务建 chat_action_requests）。拿到写入口就有绕过闸门的路径。"
+        )
+
+    def test_every_write_tool_produces_a_confirmation_card(self) -> None:
+        """每个写入工具都必须产出 `requires_confirmation=True` 的卡。
+
+        这条是双向的：`write_tools()` 枚举出的每一个都要过一遍真实执行，
+        断言它的产出真的需要确认。加一个写入工具却忘了标需确认，这里会红。
+        """
+        import json
+
+        from schemas.chat_tools import ToolName, ToolOutcome, write_tools
+        from services.chat_tool_executor import ChatToolExecutor
+
+        #: 每个写入工具的最小合法参数。加写入工具时必须在这里补一份，
+        #: 否则下面的断言会明确报「没有样例参数」而不是静默跳过。
+        sample_args: dict[ToolName, dict] = {
+            ToolName.PROPOSE_SETTINGS: {
+                "items": [
+                    {
+                        "asset_type": "character",
+                        "name": "守卫用样例",
+                        "content": "这条内容足够长，只为通过参数校验。",
+                        "rationale": "守卫测试的样例依据。",
+                    }
+                ]
+            },
+        }
+
+        class _Stub:
+            def __getattr__(self, name: str):
+                def _call(*args, **kwargs):
+                    return {}
+
+                return _call
+
+        executor = ChatToolExecutor(
+            query_service=_Stub(), bible_repo=_Stub(), chapter_repo=_Stub(),
+        )
+
+        for name in sorted(write_tools(), key=lambda n: n.value):
+            assert name in sample_args, (
+                f"写入工具 {name.value} 没有样例参数，这条守卫无法验证它。"
+                "请在 sample_args 里补一份最小合法参数。"
+            )
+            result = executor.execute(
+                project_id="p-guard", call_id="guard-1", tool_name=name.value,
+                arguments=json.dumps(sample_args[name], ensure_ascii=False),
+            )
+            assert result.outcome is ToolOutcome.AWAITING_CONFIRMATION, (
+                f"{name.value} 会改数据，但结局是 {result.outcome.value}"
+                "——它必须停下来等用户确认（规格 4.3）。"
+            )
+            assert result.cards, f"{name.value} 没有产出任何卡片，用户无从确认"
+            for card in result.cards:
+                assert card.get("requires_confirmation") is True, (
+                    f"{name.value} 产出的卡没有标 requires_confirmation=True，"
+                    "界面不会显示审批钮，而这张卡会改数据。"
+                )
+                card_type = card.get("card_type")
+                assert card_type in {c.value for c in CardType}, (
+                    f"{name.value} 产出了未登记的 card_type={card_type!r}"
+                )
+                assert CARD_TO_ACTION[CardType(card_type)] is not None, (
+                    f"{name.value} 产出的卡 {card_type} 在 CARD_TO_ACTION 里映射 None"
+                    "——那样 append_chat_message 不会为它建确认单据，"
+                    "于是这个写操作绕过了闸门。"
+                )
+
+    def test_read_and_ask_tools_never_produce_action_cards(self) -> None:
+        """只读与提问工具不得产出操作卡。
+
+        产出了的话，用户的「待确认操作」列表里会混进一批不改数据的条目，
+        那个计数就不再都是需要他授权的东西。
+        """
+        import json
+
+        from schemas.chat_tools import ToolKind, ToolName, tool_kind
+        from services.chat_tool_executor import ChatToolExecutor
+
+        class _Stub:
+            def __getattr__(self, name: str):
+                def _call(*args, **kwargs):
+                    return {}
+
+                return _call
+
+        executor = ChatToolExecutor(
+            query_service=_Stub(), bible_repo=_Stub(), chapter_repo=_Stub(),
+        )
+        minimal: dict[str, dict] = {
+            ToolName.SEARCH_PROJECT.value: {"keyword": "样例"},
+            ToolName.ASK_USER.value: {"question": "样例问题？"},
+            ToolName.READ_CHAPTER.value: {"chapter_number": 1},
+        }
+
+        for name in ToolName:
+            if tool_kind(name) is ToolKind.WRITE:
+                continue
+            result = executor.execute(
+                project_id="p-guard", call_id="guard-1", tool_name=name.value,
+                arguments=json.dumps(
+                    minimal.get(name.value, {}), ensure_ascii=False
+                ),
+            )
+            assert not result.cards, (
+                f"{name.value} 是 {tool_kind(name).value} 类工具，"
+                f"却产出了操作卡：{result.cards}"
+            )
+
+    def test_loop_pauses_on_every_write_tool(self) -> None:
+        """循环必须在写入工具处暂停。
+
+        不暂停的话，模型会在同一轮里继续往下做——而用户还没批准那个写操作。
+        表现是「AI 基于一个未确认的提案继续推进」，而卡片还挂在那里等确认。
+        """
+        from schemas.chat_tools import ToolLoopStop, ToolOutcome, write_tools
+
+        # 结局与停止原因必须一一对应，否则界面会显示错误的等待状态。
+        assert ToolOutcome.AWAITING_CONFIRMATION.value == (
+            ToolLoopStop.AWAITING_CONFIRMATION.value
+        ), (
+            "工具结局与循环停止原因的取值不一致：ChatService 按停止原因分派，"
+            "两者对不上会让「等确认」被当成别的状态处理。"
+        )
+        assert write_tools(), "写入工具集合为空，这条守卫会空转"

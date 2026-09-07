@@ -841,3 +841,228 @@ def test_cannot_reject_after_executed(
     # 尝试拒绝已执行的请求
     with pytest.raises(CanonWriteError, match="已被处理过"):
         state_mgr.reject_action_request(request_id, reason="想反悔")
+
+
+# ============================================================================
+# 批量 candidate 提案（工具循环的 propose_settings）
+#
+# ## 这一组为什么存在
+#
+# `propose_settings` 工具产出的卡带的是 `payload.items`（一个列表），而
+# `_execute_create_candidate_proposal` 原先只认单条形状。批次落到那条路上时
+# **不会报错**：`payload.get("asset_type")` 取不到值，于是造出一条名叫
+# 「未命名提案」、类型 `term` 的资产，而用户卡面上写的是「确认导入 5 条设定」。
+#
+# 五条设定变成一条垃圾记录，界面显示操作成功。这正是本仓库反复出现的那种
+# 「两端各自符合契约、中间没接上」的缺陷，而它是在 e2e 步骤里被发现的。
+# ============================================================================
+
+
+def _batch_item(name: str, asset_type: str = "character") -> dict[str, Any]:
+    return {
+        "asset_type": asset_type,
+        "name": name,
+        "content": f"{name} 的设定正文，长度足够被后续写作引用。",
+        "rationale": "作者在上一轮说过这一点。",
+    }
+
+
+def _run_batch(
+    state_mgr: StateManager,
+    action_service: ChatActionService,
+    project_id: str,
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    request_id = state_mgr.create_action_request(
+        project_id=project_id,
+        action_type="create_candidate_proposal",
+        summary=f"确认导入 {len(items)} 条设定",
+        payload={"items": items},
+    )
+    state_mgr.confirm_action_request(request_id)
+    return action_service.execute_action(request_id)
+
+
+def test_batch_creates_every_item(
+    db: Database, state_mgr: StateManager, action_service: ChatActionService,
+    project_id: str,
+) -> None:
+    """批次里每条都要落成一条 candidate。
+
+    断言库里的**条数**，不是「执行成功」——执行成功正是那个缺陷的表现。
+    """
+    items = [_batch_item(f"角色{i}") for i in range(5)]
+    result = _run_batch(state_mgr, action_service, project_id, items)
+
+    assert result["success"] is True
+    rows = db.query_all(
+        "SELECT name, asset_type, status FROM bible_assets WHERE project_id = ?",
+        (project_id,),
+    )
+    names = sorted(row["name"] for row in rows)
+    assert names == [f"角色{i}" for i in range(5)], (
+        f"批次里 5 条设定只落了 {len(rows)} 条：{names}"
+    )
+    assert {row["status"] for row in rows} == {"candidate"}, (
+        "批量提案必须落 candidate，不能直接进 canon（最高原则 13、17）"
+    )
+
+
+def test_batch_preserves_asset_types(
+    db: Database, state_mgr: StateManager, action_service: ChatActionService,
+    project_id: str,
+) -> None:
+    """每条的类型要各自保留。
+
+    落到单条那条路上时全部会变成 `term` —— 而类型错了，这条设定在设定库里
+    就出现在错误的分类下，用户找不到它。
+    """
+    items = [
+        _batch_item("林越", "character"),
+        _batch_item("觉醒纪元", "world_rule"),
+        _batch_item("不滥杀", "redline"),
+    ]
+    _run_batch(state_mgr, action_service, project_id, items)
+
+    rows = db.query_all(
+        "SELECT name, asset_type FROM bible_assets WHERE project_id = ?",
+        (project_id,),
+    )
+    by_name = {row["name"]: row["asset_type"] for row in rows}
+    assert by_name == {
+        "林越": "character", "觉醒纪元": "world_rule", "不滥杀": "redline",
+    }
+
+
+def test_batch_keeps_rationale_out_of_summary(
+    db: Database, state_mgr: StateManager, action_service: ChatActionService,
+    project_id: str,
+) -> None:
+    """依据不得进 summary。
+
+    `summary` 会进 ContextPacket 喂给写作 Agent。把「作者说过这一点」混进去，
+    模型会把它当成设定内容的一部分写进正文。
+    """
+    _run_batch(state_mgr, action_service, project_id, [_batch_item("林越")])
+
+    row = db.query_one(
+        "SELECT summary, payload FROM bible_assets WHERE project_id = ? AND name = ?",
+        (project_id, "林越"),
+    )
+    assert "作者在上一轮说过" not in (row["summary"] or ""), (
+        "依据混进了 summary，它会随上下文包进入写作提示词"
+    )
+    # 但依据本身要留着 —— 用户在设定库里审批时仍然需要它。
+    assert "作者在上一轮说过" in str(row["payload"])
+
+
+def test_batch_partial_failure_keeps_the_good_ones(
+    db: Database, state_mgr: StateManager, action_service: ChatActionService,
+    project_id: str,
+) -> None:
+    """一条坏的不该让整批丢掉。
+
+    整批回滚的代价：二十条里有一条类型不合法，用户点了确认，什么都没发生，
+    而他不知道是哪一条的问题。逐条落之后他可以只补那两条。
+
+    对 candidate 层这是安全的：它们不影响后续生成（规格 10.1）。
+    """
+    items = [
+        _batch_item("好的那条"),
+        {"asset_type": "character", "name": "", "content": "缺名字", "rationale": "x"},
+        _batch_item("另一条好的"),
+    ]
+    result = _run_batch(state_mgr, action_service, project_id, items)
+
+    assert result["success"] is True
+    names = sorted(
+        row["name"] for row in db.query_all(
+            "SELECT name FROM bible_assets WHERE project_id = ?", (project_id,)
+        )
+    )
+    assert names == ["另一条好的", "好的那条"]
+    # 失败的那条要在回执里说清楚，否则用户不知道少了什么。
+    assert "失败" in str(result.get("result_note") or ""), (
+        f"部分失败没有出现在回执里：{result.get('result_note')!r}"
+    )
+
+
+def test_batch_with_no_valid_item_fails_loudly(
+    db: Database, state_mgr: StateManager, action_service: ChatActionService,
+    project_id: str,
+) -> None:
+    """一条都落不下时必须报失败，且这条批准要能重试。
+
+    静默「成功」会让用户以为设定存好了 —— 而那正是这一组要防的形状。
+
+    ## 为什么断言的是返回值而不是抛异常
+
+    `execute_action` 刻意把执行异常兜成 `success=False` + `retryable=True`，
+    状态留在 `confirmed` 而不转终态 `executed` —— 那是它既有的设计：一次失败
+    不该把这条批准永久烧掉（见该方法里的注释）。批量分支必须落在这套语义里，
+    而不是让异常穿透出去。
+    """
+    items = [{"asset_type": "", "name": "", "content": "", "rationale": ""}]
+    result = _run_batch(state_mgr, action_service, project_id, items)
+
+    assert result["success"] is False
+    assert "一条都没能创建" in str(result.get("result_note") or "")
+    assert result.get("retryable") is True, (
+        "这条批准必须还能再点：一次失败烧掉批准会让用户无法重试"
+    )
+    # 什么都不该落库。
+    assert db.query_all(
+        "SELECT name FROM bible_assets WHERE project_id = ?", (project_id,)
+    ) == []
+
+
+def test_single_item_payload_still_works(
+    db: Database, state_mgr: StateManager, action_service: ChatActionService,
+    project_id: str,
+) -> None:
+    """单条形状不能被批次分支破坏。
+
+    历史卡片与「整理为设定」那条路发的都是单条载荷。加批次支持时把它弄坏，
+    表现是那几张卡确认后落不下东西。
+    """
+    request_id = state_mgr.create_action_request(
+        project_id=project_id,
+        action_type="create_candidate_proposal",
+        summary="创建角色「单条」的设定提案",
+        payload={"asset_type": "character", "name": "单条"},
+    )
+    state_mgr.confirm_action_request(request_id)
+    result = action_service.execute_action(request_id)
+
+    assert result["success"] is True
+    row = db.query_one(
+        "SELECT name, status FROM bible_assets WHERE project_id = ? AND name = ?",
+        (project_id, "单条"),
+    )
+    assert row is not None and row["status"] == "candidate"
+
+
+def test_empty_items_list_falls_back_to_single(
+    db: Database, state_mgr: StateManager, action_service: ChatActionService,
+    project_id: str,
+) -> None:
+    """`items` 是空列表时走单条路径，不是「批次里零条」。
+
+    空列表在契约层已经被拦住（`ProposeSettingsArgs` 要求至少 1 条），
+    这里守的是「万一有一张旧卡带着空 items」时不要抛「一条都没能创建」——
+    那个错误文案会让人以为批次逻辑坏了，而真实情况是这张卡本来就是单条的。
+    """
+    request_id = state_mgr.create_action_request(
+        project_id=project_id,
+        action_type="create_candidate_proposal",
+        summary="旧卡",
+        payload={"items": [], "asset_type": "character", "name": "回落单条"},
+    )
+    state_mgr.confirm_action_request(request_id)
+    result = action_service.execute_action(request_id)
+
+    assert result["success"] is True
+    assert db.query_one(
+        "SELECT name FROM bible_assets WHERE project_id = ? AND name = ?",
+        (project_id, "回落单条"),
+    ) is not None

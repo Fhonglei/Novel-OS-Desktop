@@ -867,6 +867,159 @@ def main() -> int:
 
     print(f"[6.8/9] 对话 → 向导管线：{'通' if chat_ok else '有缺口'}")
 
+    # ------------------------------------------------------------------
+    # [6.9/9] 工具循环：AI 自己查设定、提问、提交提案
+    #
+    # ## 为什么这一步必须在 e2e 里跑
+    #
+    # 工具调用的整条链只有走真 socket 才成立：
+    #
+    #   1. `tools` 要真的进请求体。`drop_params=True` 会静默丢掉上游不接受的
+    #      参数，丢掉 tools 的表现是「AI 光说不做」——它收不到工具，只能用
+    #      自然语言描述意图，而调用方在等 tool_calls。没有任何报错。
+    #   2. 只发工具调用时 `content` 是 null，而本项目的适配器原先会把它判成
+    #      EMPTY_RESPONSE。那一行判断在 MockTransport 之外。
+    #   3. 工具结果要以 `role="tool"` 回到下一轮，且 `tool_call_id` 要对得上。
+    #      对不上不报错，只让模型读到错位的数据。
+    #
+    # 三条都是「单测两侧都绿、功能是坏的」那一类。
+    # ------------------------------------------------------------------
+    tools_ok = True
+    calls_before = len(stub.CALLS)
+
+    agentic_session = client.post(
+        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"},
+    )
+    if agentic_session.status_code >= 400:
+        print(f"      [x] 建工具对话会话失败 {agentic_session.status_code}")
+        tools_ok = False
+        agentic_sid = ""
+    else:
+        agentic_sid = agentic_session.json()["session_id"]
+
+    if agentic_sid:
+        first = client.post(
+            f"/api/chat/sessions/{agentic_sid}/agentic",
+            json={"content": "帮我开一本新书"},
+            timeout=120,
+        )
+        if first.status_code >= 400:
+            print(f"      [x] 工具对话请求失败 {first.status_code}：{first.text[:200]}")
+            tools_ok = False
+        else:
+            said = first.json()
+            # 桩的剧本第 0 轮是 read_settings、第 1 轮是 ask_user，所以这次
+            # 应当停在「等你回答」并带回两个选项。
+            if said.get("stop_reason") != "awaiting_answer":
+                print(f"      [x] 期望停在 awaiting_answer，实际 {said.get('stop_reason')!r}")
+                tools_ok = False
+            elif len(said.get("pending_options") or []) != 2:
+                print(f"      [x] 选项数不对：{said.get('pending_options')}")
+                tools_ok = False
+            elif "read_settings" not in (said.get("tools_used") or []):
+                # 这一条是最要紧的：它证明工具调用真的被解析出来并执行了。
+                print(f"      [x] 没有执行 read_settings：{said.get('tools_used')}")
+                tools_ok = False
+            else:
+                fills = said["pending_options"][0].get("fills", "")
+                if len(fills) < 8 or fills == said["pending_options"][0].get("label"):
+                    print(f"      [x] 选项的回填话术不成句：{fills!r}")
+                    tools_ok = False
+                else:
+                    print(f"      [ok] AI 查了设定并反问，带 2 个选项"
+                          f"（{said.get('rounds')} 轮）")
+
+            # tools 有没有真的进请求体 —— 看桩记下的 tool_count。
+            new_calls = stub.CALLS[calls_before:]
+            with_tools = [c for c in new_calls if int(c.get("tool_count") or 0) > 0]
+            if not with_tools:
+                print("      [x] 桩没有在任何一次请求里看到 tools："
+                      "工具定义被丢掉了，模型收不到工具（表现为「AI 光说不做」）")
+                tools_ok = False
+            else:
+                print(f"      [ok] tools 真的进了请求体（{with_tools[0]['tool_count']} 个）")
+
+    # 点选项 → 回填话术当成下一句话发出去 → 桩剧本走到 propose_settings。
+    if agentic_sid and tools_ok:
+        second = client.post(
+            f"/api/chat/sessions/{agentic_sid}/agentic",
+            json={"content": "我想写东方玄幻，宗门与灵气那一套，主角一路突破境界。"},
+            timeout=120,
+        )
+        if second.status_code >= 400:
+            print(f"      [x] 第二轮工具对话失败 {second.status_code}")
+            tools_ok = False
+        else:
+            said2 = second.json()
+            cards = said2.get("cards") or []
+            if said2.get("stop_reason") != "awaiting_confirmation":
+                print(f"      [x] 期望停在 awaiting_confirmation，"
+                      f"实际 {said2.get('stop_reason')!r}")
+                tools_ok = False
+            elif not cards:
+                print("      [x] 说是等确认却没有卡片")
+                tools_ok = False
+            elif not cards[0].get("request_id"):
+                # 没有 request_id 就是死钮 —— 本仓库修过一次的形状
+                # （`append_chat_message` 的文档记着）。
+                print(f"      [x] 确认卡没有 request_id，审批钮是死的：{cards[0]}")
+                tools_ok = False
+            elif "payload" in cards[0]:
+                print("      [x] 卡外露了 payload，说明这条出口没走展开")
+                tools_ok = False
+            else:
+                print(f"      [ok] 提交设定产出待确认卡（request_id="
+                      f"{str(cards[0]['request_id'])[:8]}）")
+
+            # 最要紧的一条：确认之前，设定**不得**已经出现在提案里。
+            #
+            # 查 proposals 而不是 canon：如果闸门失效，桩造的设定会以 candidate
+            # 身份出现在这里 —— 那比直接进 canon 更可能是实际的失效形态
+            # （执行逻辑本身只造 candidate）。
+            pending = client.get(f"/api/projects/{project_id}/proposals")
+            if pending.status_code < 400:
+                leaked = [
+                    a.get("name") for a in pending.json()
+                    if "桩造的" in str(a.get("name") or "")
+                ]
+                if leaked:
+                    print(f"      [x] 用户还没确认，设定已经落成提案了：{leaked}"
+                          "（违反最高原则 13、17）")
+                    tools_ok = False
+                else:
+                    print("      [ok] 确认之前设定没有落库（闸门生效）")
+
+            # 确认之后才落 candidate。
+            if tools_ok and cards and cards[0].get("request_id"):
+                rid = cards[0]["request_id"]
+                confirmed = client.post(f"/api/chat/actions/{rid}/confirm")
+                executed = client.post(
+                    "/api/chat/actions/execute", json={"request_id": rid},
+                )
+                if confirmed.status_code >= 400 or executed.status_code >= 400:
+                    print(f"      [x] 确认或执行失败："
+                          f"{confirmed.status_code}/{executed.status_code}")
+                    tools_ok = False
+                else:
+                    after = client.get(f"/api/projects/{project_id}/proposals")
+                    landed = [
+                        a for a in (after.json() if after.status_code < 400 else [])
+                        if "桩造的" in str(a.get("name") or "")
+                    ]
+                    if not landed:
+                        print("      [x] 确认之后设定仍然没落成提案")
+                        tools_ok = False
+                    elif any(a.get("status") == "canon" for a in landed):
+                        # 一道确认不该直接进 Canon —— 还要在设定库里再批一次。
+                        print("      [x] 一次确认就进了 Canon，跳过了第二道闸门")
+                        tools_ok = False
+                    else:
+                        statuses = {a.get("status") for a in landed}
+                        print(f"      [ok] 确认后落成 candidate（{len(landed)} 条，"
+                              f"状态 {statuses}），仍需在设定库再批一次")
+
+    print(f"[6.9/9] 工具循环（AI 自己查设定/提问/提案）：{'通' if tools_ok else '有缺口'}")
+
     # ---------- 生成 ----------
     started = time.time()
     accepted = post(f"/api/chapters/{chapter_id}/generate", {
@@ -1062,7 +1215,11 @@ def main() -> int:
         return 3
     # 记忆链断了必须让脚本失败，否则这段验证等于只是打印。退出码单独一个：
     # 「第 1 章的 Canon 没传给第 2 章」与「生成链跑不通」的处置完全不同。
-    return 0 if chapter2_ok else 4
+    if not chapter2_ok:
+        return 4
+    # 工具循环单独一个码：它的失败面与上面三条都不同（工具没进请求体、
+    # 闸门失效、卡片形状不对），处置也不同。
+    return 0 if tools_ok else 5
 
 
 if __name__ == "__main__":

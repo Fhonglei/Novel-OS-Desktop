@@ -22,11 +22,51 @@ import { ProposalCard, type Proposal } from '@/features/dock/ProposalCard';
 import { isRunActive, RUN_STATES, type RunState } from '@/features/dock/runStates';
 import {
   confirmAction, createSession, deleteSession, executeAction,
-  listMessages, listSessions, rejectAction, streamMessage, structureMessage,
+  listMessages, listSessions, rejectAction, sendMessageAgentic, streamMessage,
+  structureMessage,
 } from '@/services/chatClient';
 import type { MessageSendResponse } from '@/types/chat';
-import type { ChatMessage, ChatSession } from '@/types/chat';
+import type { ChatMessage, ChatSession, ClarifyingOption } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
+
+/**
+ * 工具名 → 给用户看的中文说法。
+ *
+ * ## 为什么要有这张表
+ *
+ * 直接显示 `read_settings`、`propose_settings` 等于把内部标识摆给作者看。
+ * 而这一行提示的用处恰恰是让他判断「AI 有没有真的去查」——用他看得懂的
+ * 词说出来才有这个用处。
+ *
+ * 表里没有的名字原样显示：那说明后端加了工具而这里没跟上，露出原名比
+ * 显示「未知操作」更好排查。
+ */
+const TOOL_LABELS: Record<string, string> = {
+  read_project_info: '看了本书信息',
+  read_settings: '查了现有设定',
+  read_outline: '看了大纲',
+  read_chapter: '读了正文',
+  read_redlines: '查了红线',
+  read_foreshadows: '查了伏笔',
+  search_project: '检索了全书',
+  ask_user: '问了你',
+  propose_settings: '整理出设定',
+};
+
+/**
+ * 把这次用过的工具压成一句话。
+ *
+ * 去重并保序：模型常常连续调同一个读取工具两次（第一次不够）。
+ * 「查了现有设定、查了现有设定」读起来像出了 bug。
+ */
+function describeTools(tools: string[]): string {
+  const seen: string[] = [];
+  for (const tool of tools) {
+    const label = TOOL_LABELS[tool] ?? tool;
+    if (!seen.includes(label)) seen.push(label);
+  }
+  return seen.join('、');
+}
 
 export function requiresCloudConsent(providerType: ProviderType | null): boolean {
   return providerType !== 'local';
@@ -125,6 +165,28 @@ export function AiDock({
    * 于是每条回复显示两次。
    */
   const [streamingText, setStreamingText] = useState('');
+  /**
+   * 助手模式：让 AI 自己查设定、提问、提交提案（后端 `POST .../agentic`）。
+   *
+   * 默认开。这是这个功能存在的理由——关掉它就退回「分类 → 按意图挑分支」，
+   * 而那条路模型拿不到项目数据。留开关是因为两条路的产出形状不同，
+   * 出问题时要能对照（也因为工具循环一次最多六轮，比单次调用慢）。
+   */
+  const [agenticMode, setAgenticMode] = useState(true);
+  /**
+   * AI 正在等你回答的那个问题。
+   *
+   * ## 为什么是 state 而不是消息的一部分
+   *
+   * 选项**不落库**（见后端 `ToolOutcome.AWAITING_ANSWER` 的说明）：它们是
+   * 当轮的输入辅助，不是待执行的操作。问题正文已经在消息里，所以刷新之后
+   * 用户仍看得到问题，只是按钮没了——他可以自己打字回答。
+   *
+   * 这与操作卡刻意不同：那些必须落库，丢了会出现死钮或凭空消失的提案。
+   */
+  const [pendingAsk, setPendingAsk] = useState<{
+    messageId: string; question: string; options: ClarifyingOption[];
+  } | null>(null);
   /** 用于中断进行中的流。停止按钮要真的能停，不能只改本地状态。 */
   const abortRef = useRef<AbortController | null>(null);
   /** ⋯ 菜单的锚。菜单挂在它下面，不用魔数 top。 */
@@ -210,6 +272,101 @@ export function AiDock({
   }
 
   /**
+   * 助手模式的发送：一次请求，AI 自己查、自己问、自己提交提案。
+   *
+   * ## 为什么不流式
+   *
+   * 工具循环里模型的产出多数是工具调用，逐字推没有意义（用户看到的会是
+   * 一串 JSON 参数）。真正该让用户看到进度的是「它在查什么」，而那要等
+   * 一轮结束才知道。所以这条路一次返回，用 `tools_used` 事后说明它查了什么。
+   *
+   * ## 五种停止原因各自要做什么
+   *
+   * 这个分派是这条路的核心。漏一种的表现是「界面停在思考中」或者更糟——
+   * 把不完整的答复当成完整的显示出来。
+   */
+  async function submitAgentic(
+    target: ChatSession, content: string,
+  ): Promise<boolean> {
+    setRunState('thinking');
+    try {
+      const result = await sendMessageAgentic(target.session_id, content);
+
+      // 历史是唯一来源：后端已经把 assistant 消息与卡片落库了。
+      // 与流式那条同一纪律 —— 不把响应内容自己拼进 messages。
+      const updated = await listMessages(target.session_id);
+      setMessages(updated);
+      setMessageChapters(current => ({
+        ...current,
+        [result.message_id]: chapter.contextChapterId,
+      }));
+
+      const steps = result.tools_used.length > 0
+        ? `（查了 ${result.rounds} 步：${describeTools(result.tools_used)}）`
+        : '';
+
+      if (result.stop_reason === 'awaiting_answer' && result.pending_question) {
+        setPendingAsk({
+          messageId: result.message_id,
+          question: result.pending_question,
+          options: result.pending_options,
+        });
+        report(`需要你定一下${steps}`);
+        setRunState('awaiting-input');
+        return true;
+      }
+
+      if (result.stop_reason === 'awaiting_confirmation') {
+        report(`有内容等你确认${steps}`);
+        setRunState('awaiting-input');
+        return true;
+      }
+
+      if (result.stop_reason === 'max_rounds') {
+        /*
+          撞轮数上限：答复基于不完整的信息。
+
+          后端已经在消息正文末尾加了说明，这里再给一条**红色**提示——
+          正文里那句话在一段长文末尾容易被跳过，而用户需要知道这个答复
+          不完整。两处都说不算重复：一处是记录，一处是当下的警示。
+        */
+        report(`这次步骤较多，上面的答复可能不完整${steps}`, true);
+        setRunState('succeeded');
+        return true;
+      }
+
+      if (result.stop_reason === 'cost_limit') {
+        // 与撞轮数分开提示：这个要去改配置，那个是拆开问。
+        report('达到成本上限，答复可能不完整。可在模型设置里调整上限。', true);
+        setRunState('succeeded');
+        return true;
+      }
+
+      report(steps);
+      setRunState('succeeded');
+      return true;
+    } catch (error) {
+      report(
+        error instanceof Error ? error.message : '发送失败，输入内容已保留，可重试。',
+        true,
+      );
+      setRunState('failed');
+      return false;
+    }
+  }
+
+  /**
+   * 点了某个选项：把它的 `fills` 当成用户的下一句话发出去。
+   *
+   * 发的是 `fills` 而不是 `label`——按钮文字发回去模型照样判不出来，
+   * 用户点一次转一圈回到同一个问题（见后端 `ClarifyingOption` 的说明）。
+   */
+  async function chooseOption(option: ClarifyingOption): Promise<void> {
+    setPendingAsk(null);
+    await submit(option.fills, [], 'answer');
+  }
+
+  /**
    * 发送。返回值告诉 Composer 能不能清空输入框。
    *
    * `false` 的三种情形：建会话失败、被门禁拦下、请求本身失败。这三种下用户
@@ -234,6 +391,18 @@ export function AiDock({
     // 没有会话就先建一个：让用户为了发第一句话先点「新建会话」是多一道手续。
     const target = session ?? await start();
     if (target === null) return false;
+
+    /*
+      发出新的一句话就清掉上一个待回答的问题。
+
+      不清的后果：用户没点选项、自己打字回答了，而那组按钮还留在界面上。
+      他之后再点一下，就会把一句已经过时的回填话术发出去 —— 而界面上没有
+      任何迹象表明那组按钮属于上一轮。
+    */
+    setPendingAsk(null);
+
+    if (agenticMode) return submitAgentic(target, content);
+
     setRunState('thinking');
     try {
       /*
@@ -371,6 +540,32 @@ export function AiDock({
     同为 26px，这一组内部本来就是齐的。
   */
   const menuItems = <>
+    {/*
+      助手模式开关。
+
+      ## 为什么给用户这个开关
+
+      两条路的行为差别很大：助手模式下 AI 会先查设定、可能反问，一次交互
+      最多六轮模型调用，慢且贵；关掉之后是单次调用，快但它拿不到项目数据。
+
+      默认开——那是这个功能存在的理由。留开关的实际用途是出问题时能对照：
+      「关掉之后还这样吗」是判断问题出在循环还是在别处的第一步。
+
+      ## 为什么不叫「Agentic 模式」
+
+      那是实现词。作者关心的是行为差别，所以文案说的是它会做什么。
+    */}
+    <button
+      type="button"
+      onClick={() => {
+        setAgenticMode(current => !current);
+        setPendingAsk(null);
+        setMenuOpen(false);
+        report(agenticMode
+          ? '已关闭助手模式：AI 不再自己查设定，回复更快但看不到你的项目内容。'
+          : '已开启助手模式：AI 会先查你的设定，需要你定的地方它会问。');
+      }}
+    >{agenticMode ? '关闭助手模式（AI 自己查设定）' : '开启助手模式（AI 自己查设定）'}</button>
     <button
       type="button"
       disabled={!session}
@@ -611,6 +806,43 @@ export function AiDock({
       role={isError ? 'alert' : 'status'}
       style={{ padding: '0 var(--s2)' }}
     >{notice}</p>}
+
+    {/*
+      AI 正在等你定的那个问题。
+
+      ## 为什么问题正文在这里也显示一次
+
+      它已经在上面的消息里了（后端把它写进了 assistant 消息正文）。但那条
+      消息可能在滚动区上方看不见，而这组按钮就在输入框正上方 —— 一组没有
+      问题的按钮，用户不知道自己在回答什么。
+
+      ## 为什么用 fieldset 而不是一排裸按钮
+
+      这是一道单选题，`fieldset` + `legend` 让读屏软件把问题与选项关联起来。
+      一排 button 各自孤立，读屏时听到的是四个没有上文的短语。
+    */}
+    {pendingAsk !== null && <fieldset className="ask-choices">
+      <legend>{pendingAsk.question}</legend>
+      <div className="ask-choices-options">
+        {pendingAsk.options.map(option => <button
+          key={option.label}
+          type="button"
+          className="btn small"
+          disabled={running}
+          /* 说明进 title：选项多时全部铺在界面上会把输入框挤下去。 */
+          title={option.description ?? option.fills}
+          onClick={() => { void chooseOption(option); }}
+        >{option.label}</button>)}
+      </div>
+      {/*
+        开放问题（后端没给选项）时这里是空的，但问题本身仍然要显示 ——
+        用户直接在输入框回答。这种情况不该看起来像「按钮没加载出来」，
+        所以明说一句。
+      */}
+      {pendingAsk.options.length === 0 && <p className="hint ask-choices-open">
+        直接在下面输入你的想法。
+      </p>}
+    </fieldset>}
 
     <ContextBar onOpenDetail={onOpenContext} />
 

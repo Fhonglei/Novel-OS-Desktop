@@ -49,8 +49,11 @@ from services.chat_agent_factory import (
     DeferredAgent,
     ResponderBuild,
 )
+from schemas.chat_tools import ToolLoopStop
 from services.chat_action_service import ChatActionService
 from services.chat_query_service import ChatQueryService
+from services.chat_tool_executor import ChatToolExecutor
+from services.chat_tool_loop import ChatToolLoop
 from services.context_builder import ContextBuilder
 
 logger = logging.getLogger(__name__)
@@ -143,6 +146,175 @@ class ChatService:
             self._intent_agent = DeferredAgent(agent_factory.run_intent)
             self._structurer_agent = DeferredAgent(agent_factory.run_structurer)
             self._responder_agent = DeferredAgent(agent_factory.run_responder)
+
+    # ========================================================================
+    # 工具对话（Agentic 循环）
+    # ========================================================================
+
+    def handle_user_message_with_tools(
+        self,
+        *,
+        session_id: str,
+        project_id: str,
+        user_input: str,
+    ) -> dict[str, Any]:
+        """让模型自己用工具查、问、提交（规格 4.2、4.3）。
+
+        ## 与 `handle_user_message` 的区别
+
+        那条路是「分类 → 服务层按意图挑一条分支 → 回一段话」：模型只能表达
+        一个意图，拿不到数据，也没法说「我想先看看现有设定再决定」。
+
+        这条路让模型自己决定读什么、什么时候该问作者、什么时候提交设定。
+        用户的实感差别是「AI 知道我书里有什么」。
+
+        ## 闸门没有变松
+
+        写操作仍然只产出待确认卡，落库仍然由 `append_chat_message` 在同事务
+        建 `chat_action_requests`，candidate 仍然要在设定库里再批一次才成为
+        Canon（最高原则 13、17）。变的只是「谁决定调什么」。
+
+        ## 为什么不走意图分发
+
+        意图分发的产出是「这句话属于 16 类里的哪一类」，而工具循环需要的是
+        「下一步做什么」——后者的取值空间是工具集，不是意图集。硬套一层
+        分类只会多一次模型调用，且它的结论在循环里没有用处。
+
+        `unknown` 那条反问路径的功能由 `ask_user` 工具承担，且更强：
+        它能带选项。
+        """
+        if self._agent_factory is None:
+            raise AgentNotConfiguredError(
+                "对话所需的模型槽位还没配好，无法使用工具对话。"
+                "请到「模型设置」里给 conversation_reasoning 槽位绑定一个模型。"
+            )
+
+        user_msg_id = self._state.append_chat_message(
+            session_id=session_id, role="user", content=user_input,
+        )
+        self._state.name_session_from_first_message(session_id, user_input)
+        logger.info("工具对话：用户消息 %s（会话 %s）", user_msg_id, session_id)
+
+        # 上下文包在这里只当**索引**用：告诉模型这本书里有哪些条目名，
+        # 具体内容由它自己用 read_settings 取。
+        #
+        # persist=True 的理由与另一条路相同：消息行的 packet_id 有外键。
+        packet = self._context_builder.build_for_chat(
+            project_id=project_id, tags=[], persist=True,
+        )
+
+        agent = self._agent_factory.build_tool_conversation()
+        loop = ChatToolLoop(
+            agent=agent,
+            executor=self._tool_executor(),
+            record_run=self._agent_factory.record,
+        )
+
+        recent_turns = self._render_recent_turns(session_id)
+        system_prompt = agent.render_system_prompt(
+            {
+                "user_message": user_input,
+                "recent_turns": recent_turns,
+                "context_packet": packet.render(),
+            }
+        )
+
+        outcome = loop.run(
+            project_id=project_id,
+            system_prompt=system_prompt,
+            messages=[{"role": "user", "content": user_input}],
+        )
+        logger.info(
+            "工具对话结束：%s（%d 轮，用了 %s）",
+            outcome.stop.value, outcome.rounds, outcome.tools_used or "无工具",
+        )
+
+        if outcome.stop is ToolLoopStop.FAILED:
+            # 不落 assistant 消息：这一轮没有产出，落一条空消息会让历史里
+            # 出现一段没有内容的 AI 发言。
+            raise ChatServiceError(outcome.error or "工具对话失败。")
+
+        content = self._compose_tool_reply(outcome)
+        assistant_msg_id = self._state.append_chat_message(
+            session_id=session_id,
+            role="assistant",
+            content=content,
+            packet_id=packet.packet_id if packet else None,
+            cards=outcome.cards or None,
+        )
+
+        return {
+            "message_id": assistant_msg_id,
+            "content": content,
+            # 与另外三条出口同形（参数在顶层，不带 payload）。
+            # 不同形的表现是「刚发能点、刷新变死钮」。
+            "cards": self._contract_shaped_cards(outcome.cards),
+            "stop_reason": outcome.stop.value,
+            "pending_question": outcome.pending_question,
+            "pending_options": [
+                option.model_dump() for option in outcome.pending_options
+            ],
+            "rounds": outcome.rounds,
+            "tools_used": outcome.tools_used,
+        }
+
+    def _tool_executor(self) -> ChatToolExecutor:
+        """造工具执行器。
+
+        `ChatQueryService` 直接复用 —— 12 类只读查询已经在那里实现好了，
+        重写会产出第二套「什么算查到了」的判断。
+        """
+        return ChatToolExecutor(
+            query_service=self._query_service,
+            bible_repo=BibleRepository(self._db),
+            chapter_repo=self._chapter_repo,
+        )
+
+    @staticmethod
+    def _compose_tool_reply(outcome: Any) -> str:
+        """把循环结果压成一条 assistant 消息的正文。
+
+        ## 三种结局各自要说什么
+
+        - 正常收敛：就是模型那段话。
+        - 等用户回答：问题正文。选项不进正文（它们走单独字段），
+          但问题要进 —— 刷新之后选项没了，用户至少还看得到问题是什么。
+        - 撞轮数上限：**必须加一句说明**。用户拿到的答复基于不完整的信息，
+          而正文本身读起来是完整的，他没有别的线索知道这件事。
+        """
+        text = (outcome.text or "").strip()
+
+        if outcome.stop is ToolLoopStop.AWAITING_ANSWER:
+            question = (outcome.pending_question or "").strip()
+            # 模型可能在提问那一轮也说了一段话（「我看了现有设定，还缺题材」）。
+            # 两段都留，说明在前、问题在后。
+            return f"{text}\n\n{question}".strip() if text else question
+
+        if outcome.stop is ToolLoopStop.MAX_ROUNDS:
+            note = (
+                "（这次查询的步骤比较多，上面的答复基于我已经查到的部分内容，"
+                "可能不完整。可以就具体的点再问我一次。）"
+            )
+            return f"{text}\n\n{note}".strip() if text else note
+
+        if outcome.stop is ToolLoopStop.COST_LIMIT:
+            # 与撞轮数分开写：用户要做的事不同 —— 那个是拆开问，这个是去改
+            # 配置。给同一句提示会让他在错误的方向上试。
+            #
+            # `outcome.error` 里有具体金额，那是判断「上限设得合不合理」的
+            # 依据，必须带上。
+            note = (
+                f"（{outcome.error or '这次对话达到了成本上限。'}"
+                "上面的答复基于我已经查到的部分内容，可能不完整。）"
+            )
+            return f"{text}\n\n{note}".strip() if text else note
+
+        if not text and outcome.cards:
+            # 提交设定时模型偶尔不说话，只发工具调用。卡片自己有标题，
+            # 但消息正文空着会让历史里出现一段没有内容的 AI 发言。
+            return "我整理了一批设定，等你确认。"
+
+        return text
 
     # ========================================================================
     # 会话管理

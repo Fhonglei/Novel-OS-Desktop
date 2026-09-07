@@ -1,0 +1,620 @@
+"""对话模式的工具契约（Agentic 循环）。
+
+规格依据：
+- 第 4.2 节（对话模式的只读能力，12 类查询）。
+- 第 4.3 节（10 类可触发操作，**全部**需用户确认）。
+- 第 4.5 节（`unknown` 必须反问，不得猜测执行）。
+- 最高原则 11（State Manager 是唯一 Canon 写入口）、12（Agent 不直接改 Canon）、
+  13（草稿不是事实）、17（对话产出不能自动污染小说记忆）。
+
+## 为什么需要这一层
+
+原先的对话是「分类 → 服务层按意图挑一条分支 → 回一段话」。模型只能表达
+一个意图，拿不到任何数据，也没法说「我想先看看现有设定再决定」。用户的实感
+是「AI 不知道我项目里有什么」。
+
+工具循环把这件事反过来：模型自己决定读什么、够不够、下一步做什么。它要的
+数据由**服务层**去取（`agents/` 不得访问数据库，见 `test_architecture_guards`），
+模型只看到工具名与结果。
+
+## 三类工具，闸门待遇不同
+
+| 类别 | 是否需用户确认 | 依据 |
+| --- | --- | --- |
+| 读取（`ToolKind.READ`） | 不需要 | 只读不改数据，规格 4.2 本就允许 |
+| 提问（`ToolKind.ASK`） | 不需要 | 它只往输入框回填文字，不碰任何数据 |
+| 写入（`ToolKind.WRITE`） | **必须** | 规格 4.3：10 类操作无例外 |
+
+这张表不是文档，是可执行的：`ToolSpec.kind` 决定循环层怎么处理它，
+而守卫测试会断言「每个 WRITE 工具都落到 `chat_action_requests`」。
+
+## 为什么写入工具只有一个，且是批量的
+
+OpenWrite 那类产品的顺畅感来自「AI 一次把设定写好」。但本项目每条设定要过
+两道确认（candidate → canon，最高原则 13、17）。如果每条设定一张卡，
+初始化一本书要点五次确认才只是**提出**提案，再点五次才进 Canon —— 十次点击，
+比手动录入还慢，用户会绕开它。
+
+所以写入工具收一个**批次**：一次调用 → 一张「确认导入 N 条设定」的卡 →
+用户点一次 → N 条 candidate 一起落库。闸门一道没少（candidate 仍需在设定库
+里逐条批准才成为 Canon），但点击次数从 2N 降到 1 + N。
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from schemas.bible import AssetType
+from schemas.chat import ClarifyingOption
+
+__all__ = [
+    "TOOL_ARGS",
+    "TOOL_DESCRIPTIONS",
+    "TOOL_KINDS",
+    "AskUserArgs",
+    "ProposeSettingsArgs",
+    "ProposedSettingItem",
+    "ReadChapterArgs",
+    "ReadForeshadowsArgs",
+    "ReadOutlineArgs",
+    "ReadProjectInfoArgs",
+    "ReadRedlinesArgs",
+    "ReadSettingsArgs",
+    "SearchProjectArgs",
+    "ToolKind",
+    "ToolLoopStop",
+    "ToolName",
+    "ToolOutcome",
+    "ToolResult",
+    "all_tool_schemas",
+    "tool_json_schema",
+    "tool_kind",
+    "write_tools",
+]
+
+_DTO = ConfigDict(extra="forbid", protected_namespaces=(), str_strip_whitespace=False)
+
+
+class ToolKind(str, Enum):
+    """工具的闸门类别。决定循环层怎么处理它的产出。"""
+
+    #: 只读。直接执行，结果回喂给模型。
+    READ = "read"
+    #: 向用户提问。产出选项，循环就此暂停等人回答。
+    ASK = "ask"
+    #: 会改数据。必须先落 `chat_action_requests` 等用户确认（规格 4.3）。
+    WRITE = "write"
+
+
+class ToolName(str, Enum):
+    """工具标识。
+
+    取值同时是发给上游的函数名，所以只能用 ASCII 小写与下划线：
+    部分服务商对函数名有 `^[a-zA-Z0-9_-]{1,64}$` 的硬校验，中文名会 400。
+    面向用户的中文说明放在 `ToolSpec.description`。
+    """
+
+    # ---- 读取（规格 4.2）----
+    READ_PROJECT_INFO = "read_project_info"
+    READ_SETTINGS = "read_settings"
+    READ_OUTLINE = "read_outline"
+    READ_CHAPTER = "read_chapter"
+    READ_REDLINES = "read_redlines"
+    READ_FORESHADOWS = "read_foreshadows"
+    SEARCH_PROJECT = "search_project"
+
+    # ---- 提问 ----
+    ASK_USER = "ask_user"
+
+    # ---- 写入（规格 4.3，必过确认闸门）----
+    PROPOSE_SETTINGS = "propose_settings"
+
+
+#: 工具 → 闸门类别。
+#:
+#: 写成显式常量而不是靠名字前缀推导（`read_` 开头就是只读）：那种约定会在
+#: 有人加一个叫 `read_and_fix_names` 的工具时静默失效，而失效的表现是
+#: 一个写操作绕过了确认闸门 —— 按 CLAUDE.md 的说法，这类违规会在几十章之后
+#: 表现为「设定莫名其妙变了」，届时极难追查。
+TOOL_KINDS: dict[ToolName, ToolKind] = {
+    ToolName.READ_PROJECT_INFO: ToolKind.READ,
+    ToolName.READ_SETTINGS: ToolKind.READ,
+    ToolName.READ_OUTLINE: ToolKind.READ,
+    ToolName.READ_CHAPTER: ToolKind.READ,
+    ToolName.READ_REDLINES: ToolKind.READ,
+    ToolName.READ_FORESHADOWS: ToolKind.READ,
+    ToolName.SEARCH_PROJECT: ToolKind.READ,
+    ToolName.ASK_USER: ToolKind.ASK,
+    ToolName.PROPOSE_SETTINGS: ToolKind.WRITE,
+}
+
+
+def tool_kind(name: ToolName) -> ToolKind:
+    """这个工具属于哪一类闸门。"""
+    return TOOL_KINDS[name]
+
+
+def write_tools() -> frozenset[ToolName]:
+    """所有会改数据的工具。守卫测试用它枚举需要检查的对象。"""
+    return frozenset(
+        name for name, kind in TOOL_KINDS.items() if kind is ToolKind.WRITE
+    )
+
+
+# ============================================================================
+# 工具参数（每个工具一个模型，用于生成 JSON Schema 并校验模型给的参数）
+# ============================================================================
+
+
+class ReadProjectInfoArgs(BaseModel):
+    """读项目基本信息。无参数。"""
+
+    model_config = _DTO
+
+
+class ReadSettingsArgs(BaseModel):
+    """读已确认的设定条目。"""
+
+    model_config = _DTO
+
+    #: 只读某一类。省略表示全读。
+    asset_type: AssetType | None = Field(
+        default=None, description="只读这一类设定。省略表示全部类型都读。"
+    )
+    #: 是否包含尚未确认的提案。
+    #:
+    #: 默认 False —— 最高原则 17：停在提案层的设定不影响后续生成。默认把它们
+    #: 混进来，模型会拿一条用户还没批准的设定当既成事实往下写，而用户看不出
+    #: 那一段是基于未确认内容生成的。
+    #:
+    #: 允许显式打开：模型有时确实需要知道「我上一轮提的那批还在等确认」，
+    #: 否则它会重复提一遍同样的设定。
+    include_proposals: bool = Field(
+        default=False,
+        description=(
+            "是否连尚未确认的提案一起读。默认 false。"
+            "只在你需要知道「上一批提案是否还在等确认」时设为 true —— "
+            "未确认的内容不是本书的既定事实，不要拿它当依据写正文。"
+        ),
+    )
+
+
+class ReadOutlineArgs(BaseModel):
+    """读三级大纲。无参数。"""
+
+    model_config = _DTO
+
+
+class ReadChapterArgs(BaseModel):
+    """读某一章正文。"""
+
+    model_config = _DTO
+
+    #: 章号，从 1 起。
+    #:
+    #: 用章号而不是 `chapter_id`：模型看不到内部 id，让它猜一个 uuid 只会
+    #: 让每次调用都失败。章号是它在对话里唯一能可靠指称一章的方式。
+    chapter_number: int = Field(ge=1, description="章号，从 1 开始。")
+
+
+class ReadRedlinesArgs(BaseModel):
+    """读红线清单。无参数。"""
+
+    model_config = _DTO
+
+
+class ReadForeshadowsArgs(BaseModel):
+    """读伏笔清单。"""
+
+    model_config = _DTO
+
+    #: 只看某个状态的伏笔（埋设 / 已回收等）。省略表示全看。
+    status: str | None = Field(
+        default=None, description="只看这个状态的伏笔。省略表示全部状态。"
+    )
+
+
+class SearchProjectArgs(BaseModel):
+    """在本项目里检索。"""
+
+    model_config = _DTO
+
+    keyword: str = Field(
+        min_length=1, description="要检索的关键词，例如一个人名或概念名。"
+    )
+
+
+class AskUserArgs(BaseModel):
+    """向用户提一个带选项的问题。
+
+    ## 为什么复用 `ClarifyingOption`
+
+    它已经把「选项要自带完整回填话术、不得携带意图标签」这两条约束钉在类型
+    层了（见该类文档）。这里的场景不同（循环中途提问 vs 分类判不出来），
+    但对选项本身的要求完全一致 —— 两份定义只会在其中一份被改时产生分歧。
+    """
+
+    model_config = _DTO
+
+    question: str = Field(
+        min_length=1, description="要问作者的问题，一句话，中文。"
+    )
+    #: 候选答案。数量约束与 `IntentResult.clarifying_options` 同源：
+    #: 0 个（纯开放问题）或 2 到 4 个，不允许恰好 1 个。
+    options: list[ClarifyingOption] = Field(
+        default_factory=list,
+        description=(
+            "候选答案，2 到 4 个，或者留空表示开放问题。不能只给 1 个。"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def check_option_count(self) -> AskUserArgs:
+        """选项数量与 `IntentResult` 那条同一判据。
+
+        1 个选项不是选择题而是建议 —— 用户点下去等于认领了模型的独家猜测。
+        """
+        count = len(self.options)
+        if count == 1:
+            raise ValueError(
+                "选项不能只给 1 个：一个选项不是选择题而是建议。"
+                "要么给 2 到 4 个真正的分支，要么不给选项、只问一个开放问题。"
+            )
+        if count > 4:
+            raise ValueError(
+                f"选项最多 4 个，收到 {count} 个。"
+                "问题加四个带说明的选项已占满对话区一屏。"
+            )
+        labels = [option.label for option in self.options]
+        if len(set(labels)) != len(labels):
+            raise ValueError("选项的按钮文字重复了，用户没有依据选哪一个。")
+        return self
+
+
+class ProposedSettingItem(BaseModel):
+    """一条待提出的设定。"""
+
+    model_config = _DTO
+
+    asset_type: AssetType = Field(description="这条设定属于哪一类。")
+    name: str = Field(min_length=1, description="设定条目的名字，例如人名或规则名。")
+    #: 设定正文。
+    #:
+    #: 下界取 8：一条只有几个字的设定（「他很强」）进了 Canon 之后，
+    #: 后续生成会拿它当依据却推不出任何具体内容，等于用一条无信息的记录
+    #: 占住一个名字。宁可让模型重写一遍。
+    content: str = Field(
+        min_length=8,
+        description=(
+            "设定正文。要具体到后续写作能直接引用，"
+            "不要写「他很强」这类推不出任何内容的话。"
+        ),
+    )
+    #: 这条设定的依据。模型自己编的要标明，从用户话里来的要指出是哪句。
+    #:
+    #: ## 为什么必填
+    #:
+    #: 用户在确认卡上要判断的是「这条该不该进我的书」，而那取决于它是**他说过
+    #: 的**还是**模型替他想的**。两者在卡面上看起来完全一样，缺了这个字段
+    #: 用户只能凭印象批准 —— 而印象在第三十条设定时就不可靠了。
+    rationale: str = Field(
+        min_length=1,
+        description=(
+            "这条设定的来源。是作者说过的就指出是哪一句，"
+            "是你补充的就说明依据什么推出来的。作者靠这句话决定要不要批准。"
+        ),
+    )
+
+
+class ProposeSettingsArgs(BaseModel):
+    """批量提出设定提案。
+
+    这个工具**不写 Canon**。它产出一张待确认卡（规格 4.3），用户确认后落成
+    candidate；candidate 还要在设定库里逐条批准才成为 Canon（最高原则 13、17）。
+    """
+
+    model_config = _DTO
+
+    #: 一次提出的设定。
+    #:
+    #: 上界 20：初始化一本书的五项要求（主角、初始处境、核心冲突、世界规则
+    #: 骨架、初始红线）加上配角与规则细节，二十条足够。而一张卡上列出二十条
+    #: 已经到了用户会直接点确认而不逐条看的边界 —— 再多不是效率而是橡皮章。
+    items: list[ProposedSettingItem] = Field(
+        min_length=1,
+        max_length=20,
+        description=(
+            "这一批要提交的设定，1 到 20 条。"
+            "同一类型下不能有两条同名。"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def check_no_duplicate_names(self) -> ProposeSettingsArgs:
+        """同一批次里不允许同类型同名。
+
+        两条同名设定进了 candidate，用户在设定库里看到的是两行一样的名字，
+        无法判断该批哪一条；而如果都批了，Canon 里就有两条同名条目，
+        后续检索按名字取会拿到不确定的那一条。
+        """
+        seen: set[tuple[str, str]] = set()
+        for item in self.items:
+            key = (item.asset_type.value, item.name)
+            if key in seen:
+                raise ValueError(
+                    f"同一批次里出现了两条同名的{item.asset_type.value}：{item.name}。"
+                    "请合并成一条，或给出可区分的名字。"
+                )
+            seen.add(key)
+        return self
+
+
+#: 工具 → 参数模型。JSON Schema 由这里生成，不手写。
+#:
+#: 手写 schema 的问题不是麻烦，是它会与校验用的模型**分头演进**：
+#: schema 说某字段可选、模型说必填，于是模型按 schema 省略了它，
+#: 然后在校验那一步失败 —— 而错误信息指向模型「参数不对」，
+#: 真正的原因是我们给它的说明书是错的。
+TOOL_ARGS: dict[ToolName, type[BaseModel]] = {
+    ToolName.READ_PROJECT_INFO: ReadProjectInfoArgs,
+    ToolName.READ_SETTINGS: ReadSettingsArgs,
+    ToolName.READ_OUTLINE: ReadOutlineArgs,
+    ToolName.READ_CHAPTER: ReadChapterArgs,
+    ToolName.READ_REDLINES: ReadRedlinesArgs,
+    ToolName.READ_FORESHADOWS: ReadForeshadowsArgs,
+    ToolName.SEARCH_PROJECT: SearchProjectArgs,
+    ToolName.ASK_USER: AskUserArgs,
+    ToolName.PROPOSE_SETTINGS: ProposeSettingsArgs,
+}
+
+
+#: 工具 → 给模型看的中文说明。
+#:
+#: 这些话直接进 prompt，是模型判断「什么时候该调这个工具」的唯一依据。
+#: 写得含糊的后果不是它不调，是它**在错误的时机调** —— 例如把
+#: `propose_settings` 当成保存草稿的地方，一轮提二十条没依据的设定。
+TOOL_DESCRIPTIONS: dict[ToolName, str] = {
+    ToolName.READ_PROJECT_INFO: (
+        "读取本书的基本信息：书名、题材、预计总字数、单章目标字数。"
+        "在你需要知道这本书的体裁与规模时调用。"
+    ),
+    ToolName.READ_SETTINGS: (
+        "读取本书已确认的设定条目（角色、地点、物品、世界规则等）。"
+        "**在提出任何新设定之前必须先调用一次**：不看现有设定就提议，"
+        "会重复已有条目或与既定设定冲突。"
+    ),
+    ToolName.READ_OUTLINE: "读取三级大纲（卷纲、章纲、场景）。讨论剧情走向时调用。",
+    ToolName.READ_CHAPTER: (
+        "读取某一章的正文。按章号取，章号从 1 起。"
+        "在需要引用前文具体情节时调用，不要凭记忆推测已写过的内容。"
+    ),
+    ToolName.READ_REDLINES: (
+        "读取本书的红线清单（绝对不能违反的约束）。"
+        "涉及正文与设定判断时调用——违反红线的产出用户一定会退回。"
+    ),
+    ToolName.READ_FORESHADOWS: "读取伏笔清单及其状态（已埋设、待回收、已回收）。",
+    ToolName.SEARCH_PROJECT: (
+        "在本书的设定与正文里按关键词检索。"
+        "在你不确定某个名字或概念是否已经存在时调用。"
+    ),
+    ToolName.ASK_USER: (
+        "向作者提一个问题，并给出 2 到 4 个候选答案让他点选。"
+        "\n\n"
+        "**在你需要作者拍板的地方一律用这个工具，不要在正文里问。**"
+        "题材、书名、主角设定这类决定必须由作者做，你替他选了他就得推翻重来。"
+        "\n\n"
+        "每个选项要带一句完整的回填话术（`fills`）——那句话会作为作者的下一句"
+        "发言重新进入对话，所以它必须是一句能独立读懂的话，不是按钮文字的复制。"
+        "\n\n"
+        "确实没有候选答案时（缺的信息太多，列不出分支）可以只问不给选项。"
+    ),
+    ToolName.PROPOSE_SETTINGS: (
+        "把一批设定提交给作者确认。"
+        "\n\n"
+        "**这不是保存，是提交待确认。**作者点确认后它们成为提案，"
+        "还需要他在设定库里逐条批准才会真正进入本书的正式设定。"
+        "\n\n"
+        "调用前必须先 `read_settings` 看过现有设定。每条都要给出 `rationale`"
+        "（依据）：作者要靠它判断这条是他说过的，还是你替他想的。"
+    ),
+}
+
+
+def _strip_class_docstrings(schema: dict[str, Any]) -> dict[str, Any]:
+    """去掉 pydantic 从类 docstring 生成的 `description`。
+
+    ## 为什么必须去掉
+
+    Pydantic 把类的 docstring 原样放进 schema 的 `description`。而本仓库的
+    docstring 写的是**给维护者的判断依据** —— 规格章节号、「为什么不这样做」、
+    历史缺陷的成因。这些整段发给模型有两处代价：
+
+    1. **占 token。** 九个工具、每个带嵌套模型，一次请求多出几千 token，
+       而这是每一轮都要重发的。
+    2. **误导模型。** 那些话在讲 `IntentResult`、`unknown` 意图、最高原则 17
+       —— 模型没有这些上下文，读到的是一堆指向不明的约束，而它会试图遵守。
+
+    字段级的 `description`（`Field(description=...)`）**保留**：那是刻意写给
+    模型的说明书。也就是说这个函数的作用是把两种读者的文字分开 ——
+    类 docstring 给人看，字段 description 给模型看。
+    """
+    schema.pop("title", None)
+    schema.pop("description", None)
+    for definition in (schema.get("$defs") or {}).values():
+        if isinstance(definition, dict):
+            definition.pop("description", None)
+    # 字段上的 title 也是 pydantic 按字段名自动生成的（`Asset Type`），
+    # 与字段名本身重复。留着只是占位。
+    for prop in (schema.get("properties") or {}).values():
+        if isinstance(prop, dict):
+            prop.pop("title", None)
+    for definition in (schema.get("$defs") or {}).values():
+        for prop in (definition.get("properties") or {}).values():
+            if isinstance(prop, dict):
+                prop.pop("title", None)
+    return schema
+
+
+def tool_json_schema(name: ToolName) -> dict[str, Any]:
+    """生成一个工具的 OpenAI function-calling 定义。"""
+    schema = _strip_class_docstrings(TOOL_ARGS[name].model_json_schema())
+    return {
+        "type": "function",
+        "function": {
+            "name": name.value,
+            "description": TOOL_DESCRIPTIONS[name],
+            "parameters": schema,
+        },
+    }
+
+
+def all_tool_schemas() -> list[dict[str, Any]]:
+    """全部工具的定义，可直接放进 `CompletionRequest.tools`。
+
+    顺序按 `ToolName` 的声明顺序（读取 → 提问 → 写入），刻意让读取工具排在
+    前面：模型对靠前的工具略有偏好，而这个顺序恰好也是我们希望的行为
+    —— 先看再问再提。
+    """
+    return [tool_json_schema(name) for name in ToolName]
+
+
+# ============================================================================
+# 工具执行结果
+# ============================================================================
+
+
+class ToolOutcome(str, Enum):
+    """一次工具执行的结局。
+
+    ## 为什么「等用户」要拆成两个值
+
+    两种暂停在**持久化要求**上完全不同，而合成一个值会让这个差别消失：
+
+    - `AWAITING_CONFIRMATION`：产出了待执行的操作卡。卡片**必须**落库 ——
+      它代表一个已经提出、等待授权的动作。丢了它用户会看到一个点了没反应的
+      死钮，或者一批凭空消失的提案（`append_chat_message` 的文档记着这个
+      已经修过一次的缺陷）。
+    - `AWAITING_ANSWER`：向用户提了个带选项的问题。选项是**当轮的输入辅助**，
+      不是待执行的动作。问题正文已经在消息里，刷新后用户照样能自己打字回答。
+
+    拆开的实际收益：`ToolResult` 的构造期校验能各自要求正确的载荷（卡片 vs
+    选项），而不是笼统地要求「至少有点什么」。
+    """
+
+    #: 执行完成，`data` 里是结果。
+    OK = "ok"
+    #: 参数不合法或对象不存在。`message` 是给**模型**看的中文说明，
+    #: 它应当据此改参数重试。
+    FAILED = "failed"
+    #: 产出了待确认的操作卡，循环暂停等用户授权。
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    #: 向用户提了问题，循环暂停等回答。
+    AWAITING_ANSWER = "awaiting_answer"
+
+
+class ToolResult(BaseModel):
+    """一次工具执行的结果，回喂给模型。
+
+    ## 为什么失败也要回给模型，而不是抛异常中断循环
+
+    模型给错参数是常态（章号写成不存在的 99、asset_type 拼错）。中断整个
+    回合意味着用户看到一句「生成失败」，而模型本来只需要换个参数再试一次。
+
+    但这有个前提：错误信息必须让模型**知道怎么改**。所以 `message` 不能是
+    「参数校验失败」，要是「第 99 章不存在，本书目前有 12 章」。
+    """
+
+    model_config = _DTO
+
+    call_id: str
+    tool_name: str
+    outcome: ToolOutcome
+    #: 成功时的结果数据。
+    data: dict[str, Any] | None = None
+    #: 失败原因，或需要用户确认时的说明。中文（规格 23.1）。
+    message: str | None = None
+    #: `AWAITING_CONFIRMATION` 时产出的操作卡。形状与 `chat_action_cards` 一致，
+    #: 交给 `StateManager.append_chat_message` 落库（那里同事务建确认单据）。
+    cards: list[dict[str, Any]] = Field(default_factory=list)
+    #: `AWAITING_ANSWER` 时要问的问题。
+    pending_question: str | None = None
+    #: `AWAITING_ANSWER` 时给用户点选的候选答案。可以为空（开放问题）。
+    pending_options: list[ClarifyingOption] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_shape_matches_outcome(self) -> ToolResult:
+        """结局与载荷必须一致。
+
+        四条，让每个结局都对应一种确定的载荷形状。循环层于是只看 `outcome`
+        就知道该读哪个字段，不必逐个判空。
+        """
+        if self.outcome is ToolOutcome.FAILED and not (self.message or "").strip():
+            raise ValueError(
+                "工具执行失败时必须给出 message —— 那是模型据以修正参数的"
+                "唯一信息。缺了它模型只会用同样的参数再试一次。"
+            )
+        if self.outcome is ToolOutcome.AWAITING_CONFIRMATION and not self.cards:
+            raise ValueError(
+                "结局是「等用户确认」却没有任何操作卡，用户没有可点的东西，"
+                "这一轮会永久停住。"
+            )
+        if self.outcome is ToolOutcome.AWAITING_ANSWER and not (
+            self.pending_question or ""
+        ).strip():
+            raise ValueError(
+                "结局是「等用户回答」却没有问题正文，界面无从显示要问什么。"
+            )
+        if self.outcome is not ToolOutcome.AWAITING_ANSWER and self.pending_options:
+            raise ValueError(
+                "只有「等用户回答」才能携带候选答案。别的结局带选项，"
+                "界面会渲染出一组点了不知道会发生什么的按钮。"
+            )
+        return self
+
+    def for_model(self) -> str:
+        """把结果压成回喂给模型的文本。
+
+        ## 为什么用 JSON 文本而不是让模型看结构
+
+        工具结果在协议上就是字符串（`role: "tool"` 的 content）。这里统一
+        序列化，而不是各调用点自己拼 —— 拼法不一致会让模型在不同工具之间
+        看到不同的数据形状，从而对同一类结果给出不一致的解读。
+        """
+        import json
+
+        if self.outcome is ToolOutcome.FAILED:
+            return json.dumps(
+                {"error": self.message}, ensure_ascii=False, default=str
+            )
+        payload: dict[str, Any] = {"result": self.data if self.data is not None else {}}
+        if self.message:
+            payload["note"] = self.message
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+class ToolLoopStop(str, Enum):
+    """循环为什么停下来。
+
+    每个取值都对应一种**用户能看懂的**结局。刻意不设「其他」：那会让界面
+    只能显示「已结束」，而用户真正想知道的是「AI 说完了」还是「它卡住了」。
+    """
+
+    #: 模型给出了最终答复，不再要求调工具。正常收敛。
+    ANSWERED = "answered"
+    #: 模型提出了需要用户授权的操作。等确认。
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    #: 模型问了用户一个问题。等回答。
+    AWAITING_ANSWER = "awaiting_answer"
+    #: 撞上轮数上限。这是**异常**，界面必须明示（见循环层的说明）。
+    MAX_ROUNDS = "max_rounds"
+    #: 撞上成本上限（`agents.max_cost`，规格 3.3）。
+    #:
+    #: 与 `MAX_ROUNDS` 分开而不是合成「被限制了」：两者用户要做的事不同。
+    #: 撞轮数说明这个问题需要的步骤多，可以拆开问；撞成本说明模型太贵或
+    #: 上限设得太低，要去改配置。合成一个值会让界面只能给一句两头不着的提示。
+    COST_LIMIT = "cost_limit"
+    #: 模型调用失败且无法继续。
+    FAILED = "failed"

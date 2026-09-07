@@ -226,3 +226,34 @@ describe('streamMessage 事件解析', () => {
     expect(tags.some(tag => tag.startsWith('intent:'))).toBe(false);
   });
 });
+
+describe('sendMessageAgentic', () => {
+  /**
+   * 这条路的失败方式特别安静：路径写错得到 404，前端只显示「发送失败」，
+   * 排查要从网络面板开始。所以钉死路径与请求体。
+   */
+  it('打到 /agentic 且只带 content', async () => {
+    const { sendMessageAgentic } = await import('@/services/chatClient');
+    const mock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      new Response(JSON.stringify({
+        message_id: 'm-a', content: '好。', cards: [],
+        stop_reason: 'answered', pending_question: null, pending_options: [],
+        rounds: 1, tools_used: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    );
+    vi.stubGlobal('fetch', mock);
+
+    const result = await sendMessageAgentic('s-agentic', '帮我开一本新书');
+
+    expect(mock).toHaveBeenCalledTimes(1);
+    const url = mock.mock.calls[0]?.[0] ?? '';
+    expect(url).toContain('/api/chat/sessions/s-agentic/agentic');
+    expect(url).not.toContain('/messages');
+    const body = JSON.parse(String(mock.mock.calls[0]?.[1]?.body ?? '{}')) as Record<string, unknown>;
+    expect(body).toEqual({ content: '帮我开一本新书' });
+    // 刻意不带 tags / requested_action / chapter_id：那几个字段这条路用不上，
+    // 收下但用不上比不收更坏（调用方会以为自己传的东西起了作用）。
+    expect(body).not.toHaveProperty('tags');
+    expect(result.stop_reason).toBe('answered');
+  });
+});

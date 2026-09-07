@@ -1,6 +1,6 @@
 import { callSidecar, callSidecarStream } from '@/services/sidecarClient';
 import { consumeSse } from '@/services/sseClient';
-import type { ChatMessage, ChatMode, ChatSession, MessageSendResponse, MessageStructureResponse } from '@/types/chat';
+import type { AgenticMessageResponse, ChatMessage, ChatMode, ChatSession, MessageSendResponse, MessageStructureResponse } from '@/types/chat';
 
 export function listSessions(projectId: string, mode: ChatMode): Promise<ChatSession[]> {
   return callSidecar(`/api/chat/sessions?project_id=${encodeURIComponent(projectId)}&mode=${mode}`);
@@ -58,6 +58,36 @@ export function sendMessage(
     }),
   });
 }
+/**
+ * 发一句话，让 AI 自己查设定、提问、提交提案（规格 4.2、4.3）。
+ *
+ * ## 与 `sendMessage` 的区别
+ *
+ * `sendMessage` 那条路先分类，再由后端按意图挑一条分支——模型拿不到项目
+ * 数据，也没法说「我想先看看现有设定再决定」。这条路让模型自己决定读什么、
+ * 什么时候该问作者、什么时候把整理好的设定提交上来。
+ *
+ * ## 闸门没有变松
+ *
+ * 写操作仍然只产出待确认卡；用户确认后落成 candidate，还要在设定库里再批
+ * 一次才成为 Canon（最高原则 13、17）。变的只是「谁决定调什么」。
+ *
+ * ## 调用方要按 `stop_reason` 分派
+ *
+ * 四种停止原因对应四种界面反应，见 `ToolStopReason`。特别是 `max_rounds`：
+ * 那种情况的答复基于不完整的信息，界面**必须**明示，否则用户会把它当成
+ * 完整答案——而正文本身读起来是完整的。
+ */
+export function sendMessageAgentic(
+  sessionId: string,
+  content: string,
+): Promise<AgenticMessageResponse> {
+  return callSidecar(`/api/chat/sessions/${encodeURIComponent(sessionId)}/agentic`, {
+    method: 'POST',
+    body: JSON.stringify({ content }),
+  });
+}
+
 /** 流式回复的一次事件。`done` 的载荷与 `sendMessage` 的响应同构。 */
 export type ChatStreamEvent =
   | { type: 'delta'; text: string }

@@ -298,6 +298,10 @@ class Handler(BaseHTTPRequestHandler):
                 "max_tokens": body.get("max_tokens") or body.get("max_completion_tokens"),
                 "temperature": body.get("temperature"),
                 "has_schema": "response_format" in body,
+                #: 这次请求带了几个工具。驱动脚本靠它断言「工具真的进了请求体」
+                #: —— `drop_params=True` 会静默丢参数，而丢掉 tools 的表现是
+                #: 「AI 光说不做」且没有任何报错。
+                "tool_count": len(body.get("tools") or []),
                 "prompt_chars": sum(
                     len(str(m.get("content", ""))) for m in body.get("messages", [])
                 ),
@@ -319,6 +323,12 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
 
+        # 带 `tools` 的请求走工具循环那条路，它要的不是结构化 JSON 而是
+        # 一次工具调用（或一段最终答复）。
+        if body.get("tools"):
+            self._json(self._tool_round(body))
+            return
+
         content = self._answer(body)
         self._json({
             "id": "chatcmpl-stub",
@@ -332,6 +342,161 @@ class Handler(BaseHTTPRequestHandler):
             }],
             "usage": {"prompt_tokens": 1200, "completion_tokens": 800, "total_tokens": 2000},
         })
+
+    def _tool_round(self, body: dict[str, Any]) -> dict[str, Any]:
+        """工具循环的一轮回包。
+
+        ## 桩按什么决定这一轮做什么
+
+        看 `messages` 里已经有几条 `role="tool"` 的结果 —— 那就是「已经调过
+        几轮」。据此走一条固定剧本：
+
+            第 0 轮（还没有任何工具结果）→ read_settings
+            第 1 轮（已有 1 条结果）    → ask_user，带两个选项
+            第 2 轮                    → propose_settings，两条设定
+            第 3 轮及以后               → 一段最终答复
+
+        ## 为什么用固定剧本而不是「读懂 prompt 再决定」
+
+        桩读不懂中文指令（README 的「它不能告诉你什么」那节记着同样的局限）。
+        而这条链要验的是**管线**：工具定义有没有真的进请求体、工具调用有没有
+        被适配器解析出来、结果有没有回到下一轮、暂停有没有让循环停下来。
+        这些都与「模型选得对不对」无关。
+
+        剧本刻意覆盖三类工具各一次：只读、提问、写入。少任何一类，对应的
+        分支就没走过 —— 而写入那一类正是闸门所在。
+        """
+        messages = body.get("messages") or []
+        tool_rounds = sum(
+            1 for m in messages if str(m.get("role", "")) == "tool"
+        )
+        available = {
+            str((t.get("function") or {}).get("name"))
+            for t in body.get("tools") or []
+        }
+
+        # 用户已经答过题材了吗？
+        #
+        # ## 为什么要看这个，而不是只数 tool 结果
+        #
+        # 循环每轮 `run()` 都从「只有当前这句用户话」的线程开始 —— 上一轮的
+        # 历史在**系统提示的 `recent_turns`** 里，不在 messages 里。这是刻意的
+        # 设计：上一轮的工具结果可能已经过期（用户在两轮之间改了设定），
+        # 每轮重新取比复用旧结果安全。
+        #
+        # 于是只数 tool 结果的话，第二次提问会从剧本第 0 步重新开始，
+        # 桩会把题材问第二遍。真实模型不会 —— 它读 `recent_turns` 就知道
+        # 问过了。
+        #
+        # ## 为什么只看 role="user" 的消息
+        #
+        # 第一版扫的是整个请求体，结果**恒为真** —— prompt 的 EXAMPLES 段里
+        # 就写着「东方玄幻」和「宗门」（那是给模型看的示例），而系统提示包含
+        # 整份 prompt。于是桩第一轮就跳到提交设定，`ask_user` 那条链一次都
+        # 没走过。
+        #
+        # 这类假阳性在桩里格外危险：它让被验的链**看起来通了**，
+        # 而实际上是桩自己走错了路。
+        user_said = " ".join(
+            str(m.get("content") or "")
+            for m in messages
+            if str(m.get("role", "")) == "user"
+        )
+        already_answered = "东方玄幻" in user_said and "宗门" in user_said
+
+        script: list[tuple[str, dict[str, Any]]] = [
+            ("read_settings", {}),
+            ("ask_user", {
+                "question": "题材定哪个？",
+                "options": [
+                    {
+                        "label": "东方玄幻",
+                        "fills": "我想写东方玄幻，宗门与灵气那一套，主角一路突破境界。",
+                        "description": "宗门、灵气、大道争锋",
+                    },
+                    {
+                        "label": "都市悬疑",
+                        "fills": "我想写都市悬疑，现代背景，案件推理加暗线阴谋。",
+                        "description": "现代都市，案件与阴谋",
+                    },
+                ],
+            }),
+            ("propose_settings", {
+                "items": [
+                    {
+                        "asset_type": "character",
+                        "name": "桩造的主角",
+                        "content": "这条设定由端到端桩生成，长度足以通过契约校验。",
+                        "rationale": "桩按固定剧本产出，用于验证闸门是否生效。",
+                    },
+                    {
+                        "asset_type": "world_rule",
+                        "name": "桩造的世界规则",
+                        "content": "这条世界规则同样由桩生成，仅用于管线验证。",
+                        "rationale": "桩按固定剧本产出。",
+                    },
+                ],
+            }),
+        ]
+
+        # 用户已经答过题材，就跳过 ask_user 那一步。
+        #
+        # 只跳这一步，不整段跳到最后：第二轮仍要先 `read_settings`
+        # ——那正是 prompt 第 2 条要求的（提设定之前必须先看现有设定），
+        # 而这一步能验证「提设定之前真的查过」这条链。
+        if already_answered:
+            script = [item for item in script if item[0] != "ask_user"]
+
+        if tool_rounds < len(script):
+            name, args = script[tool_rounds]
+            if name in available:
+                return {
+                    "id": "chatcmpl-stub-tools",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": body.get("model", "stub-writer"),
+                    "choices": [{
+                        "index": 0,
+                        # content 为 null：真实上游决定调工具时就是这个形状，
+                        # 而它曾经会被本项目的适配器判成 EMPTY_RESPONSE。
+                        # 桩必须复现这一点，否则那个缺陷在 e2e 里也照不出来。
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": f"call_stub_{tool_rounds}",
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(args, ensure_ascii=False),
+                                },
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                    "usage": {
+                        "prompt_tokens": 900, "completion_tokens": 120,
+                        "total_tokens": 1020,
+                    },
+                }
+
+        return {
+            "id": "chatcmpl-stub-final",
+            "object": "chat.completion",
+            "created": 0,
+            "model": body.get("model", "stub-writer"),
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "桩已按剧本走完工具循环，这是最终答复。",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 1100, "completion_tokens": 60, "total_tokens": 1160,
+            },
+        }
 
     def _answer(self, body: dict[str, Any]) -> str:
         """按请求里能找到的结构线索作答，找不到就给一段正文。

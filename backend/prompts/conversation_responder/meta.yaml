@@ -4,6 +4,14 @@
 # 有测试从库里读出来逐个比对——两处给出不同建议温度不会让任何代码报错，
 # 只会让实际行为取决于哪一处被读到。
 agent_id: conversation_responder
+# current_version 刻意留在 v1，不跟着最新版本走。
+#
+# v1 与 v2 是这个槽位的**两种调用方式**，不是新旧替代关系：
+#   v1 —— 服务层查好数据、Agent 把它说成人话，输出 ConversationReply。
+#   v2 —— Agent 自己用工具决定查什么，输出是工具调用或一段最终答复。
+# 两条路同时在生产里跑（`ChatService` 按会话模式选），所以「当前版本」这个
+# 概念对这个 Agent 不成立。v1 作为默认值，v2 由工具循环显式指定
+# （`ToolConversationAgent(prompt_version="v2")`）。
 current_version: v1
 versions:
   - version: v1
@@ -11,8 +19,19 @@ versions:
     note: >-
       首个版本。承载规格 3.1 `conversation_reasoning` 槽位四项职责里的前三项
       （对话、问设定、剧情讨论）——第四项「自然语言控制」由 intent_dispatcher 承载。
+  - version: v2
+    created_at: "2026-09-06"
+    note: >-
+      工具调用变体。Agent 自己决定读什么、什么时候问作者、什么时候提交设定，
+      产出是工具调用而不是 ConversationReply。给 Agentic 循环
+      （services/chat_tool_loop.py）用，不走结构化输出那条路。
 # 输出 ConversationReply，必须是结构化 JSON（规格 17 章）。
 # agents.requires_structured_output = 1，有测试钉住两者一致。
+#
+# 这一项描述的是 v1。v2 那条路不要求结构化输出——它的产出是工具调用，
+# 而工具调用与 response_format 争夺同一个出口（见 `CompletionRequest.tools`）。
+# 这个字段留 true 是因为它对齐的是 `agents` 表里那一行，而那一行的语义是
+# 「这个 Agent 的默认调用方式要结构化输出」。
 requires_json_output: true
 # 回复要像人说话。分类任务取最低温，这个相反：0.1 会让每次回复都像同一个模板，
 # 而「像模板」正是这个 Agent 要解决的问题。

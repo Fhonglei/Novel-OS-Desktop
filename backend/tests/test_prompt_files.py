@@ -94,6 +94,25 @@ _SECTION_PATTERN = re.compile(r"^## (.+)$", re.MULTILINE)
 #: 或更糟的「正例被当成反例跳过」，两者都不会让测试变红。
 _FENCE_PATTERN = re.compile(r"^```(json|json-bad)\n(.*?)^```", re.MULTILINE | re.DOTALL)
 
+#: 工具参数正例的围栏：`json-args-<工具名>`。
+#:
+#: ## 为什么工具参数不能标成 `json`
+#:
+#: `OUTPUT_CONTRACTS` 的前提是「一个 Agent 一个输出契约，正例展示那个输出」。
+#: 工具对话不满足这个前提：它一轮的产出是**某个工具的调用参数**，而九个工具
+#: 各有自己的参数模型。标成 `json` 会让这些例子被拿去校验
+#: `ConversationReply`，必然失败。
+#:
+#: 而标成 `json-bad`（跳过校验）是错的：那个标签的含义是「这是反面示范」，
+#: 用它藏起正例会让读者以为例子写错了，也让例子真的失去校验 ——
+#: 按本文件开头那句话，没人校验的正例比反例有害。
+#:
+#: 所以给它自己的标签，并在下面单独校验：每个块按围栏里写的工具名找到对应的
+#: 参数模型。这比标 `json` 覆盖得更准 —— 校验的是真正的目标契约。
+_TOOL_ARGS_FENCE = re.compile(
+    r"^```json-args-([a-z_]+)\n(.*?)^```", re.MULTILINE | re.DOTALL
+)
+
 #: agent_id → 校验正例前需要补上的「调用方拥有」字段。
 #:
 #: 有些契约字段模型无从得知（正文的 SHA-256、本机时间），prompt 里明确写了
@@ -335,6 +354,70 @@ class TestPromptExamples:
                 # 反例只要求是合法 JSON（否则读者也看不懂它在示范什么），
                 # 不要求通过契约。
                 json.loads(block)
+
+
+class TestToolArgumentExamples:
+    """工具对话的正例必须通过对应工具的参数模型。
+
+    围栏标签是 `json-args-<工具名>`（见 `_TOOL_ARGS_FENCE` 的说明）。
+    """
+
+    def test_every_tool_arg_example_validates(self) -> None:
+        from schemas.chat_tools import TOOL_ARGS, ToolName
+
+        checked = 0
+        unknown: list[str] = []
+        for agent_id in _agent_ids():
+            for version_file in _version_files(PROMPTS_DIR / agent_id):
+                text = version_file.read_text(encoding="utf-8")
+                for tool_name, block in _TOOL_ARGS_FENCE.findall(text):
+                    if tool_name not in {n.value for n in ToolName}:
+                        unknown.append(f"{version_file.name}:{tool_name}")
+                        continue
+                    TOOL_ARGS[ToolName(tool_name)].model_validate(json.loads(block))
+                    checked += 1
+        assert not unknown, (
+            f"围栏里写了不存在的工具名：{unknown}。"
+            "要么拼错了，要么工具已经改名而例子没跟上。"
+        )
+        assert checked >= 1, (
+            "没有找到任何 `json-args-<工具名>` 围栏。"
+            "工具对话的正例必须用这个标签，才能被对应的参数模型校验。"
+        )
+
+    def test_json_fences_are_not_used_for_tool_args(self) -> None:
+        """工具参数不得标成 `json`。
+
+        那会让它们被拿去校验 Agent 的输出契约（对 `conversation_responder`
+        来说是 `ConversationReply`），必然失败；而失败信息指向「正例不合法」，
+        真正的原因却是标签用错了。这条把原因钉在标签上。
+        """
+        from schemas.chat_tools import TOOL_ARGS, ToolName
+
+        # 启发式：块里有工具参数独有的字段（fills / rationale / items）
+        # 却标成了 json。宁可漏报也不要误报普通正例。
+        tool_only_keys = {"fills", "rationale"}
+        leaked: list[str] = []
+        for agent_id in _agent_ids():
+            for version_file in _version_files(PROMPTS_DIR / agent_id):
+                text = version_file.read_text(encoding="utf-8")
+                for info, block in _FENCE_PATTERN.findall(text):
+                    if info != "json":
+                        continue
+                    try:
+                        payload = json.loads(block)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    if tool_only_keys & payload.keys() or (
+                        "items" in payload and "options" in str(payload)
+                    ) or "fills" in json.dumps(payload, ensure_ascii=False):
+                        leaked.append(version_file.name)
+        assert not leaked, (
+            f"这些文件把工具参数标成了 ```json：{leaked}。"
+            "应改为 ```json-args-<工具名>，否则会被拿去校验输出契约。"
+        )
 
 
 class TestMetaYaml:

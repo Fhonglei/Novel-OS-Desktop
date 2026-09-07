@@ -57,3 +57,50 @@ export interface MessageSendResponse { message_id: string; intent: string; confi
 
 /** 把某条 AI 回复整理成待确认的设定提案卡（没有意图分发字段）。 */
 export interface MessageStructureResponse { message_id: string; content: string; cards: ActionCard[]; }
+
+/**
+ * 工具对话里 AI 给出的一个候选答案。
+ *
+ * `fills` 是点选后**代替用户说出的整句话**，不是按钮文字。两者分开的理由在
+ * 后端契约里（`ClarifyingOption`）：把按钮文字当成用户的下一句发回去，
+ * 模型照样判不出来，用户点一次转一圈回到原地。
+ */
+export interface ClarifyingOption {
+  label: string;
+  fills: string;
+  description?: string | null;
+}
+
+/**
+ * 工具循环为什么停下来。前端按它决定读哪些字段，也决定界面显示什么。
+ *
+ * `max_rounds` 与 `cost_limit` 都必须与 `answered` 区分对待：那两种情况下的
+ * 答复基于不完整的信息，而正文本身读起来是完整的——用户没有别的线索知道
+ * 这件事。
+ *
+ * 两者也要彼此区分：撞轮数说明这个问题需要的步骤多，用户可以拆开问；
+ * 撞成本说明模型太贵或上限设得太低，要去改配置。给同一句提示会让他在错误的
+ * 方向上试。
+ */
+export type ToolStopReason =
+  | 'answered' | 'awaiting_confirmation' | 'awaiting_answer'
+  | 'max_rounds' | 'cost_limit' | 'failed';
+
+/**
+ * 工具对话的响应（`POST /api/chat/sessions/{id}/agentic`）。
+ *
+ * 与 `MessageSendResponse` 刻意不同形：这条路没有意图分发，`intent` 与
+ * `confidence` 填什么都是假的。字段少两个、多四个，但每个都成立。
+ */
+export interface AgenticMessageResponse {
+  message_id: string;
+  content: string;
+  cards: ActionCard[];
+  stop_reason: ToolStopReason;
+  pending_question?: string | null;
+  pending_options: ClarifyingOption[];
+  /** 这次跑了几轮模型调用。 */
+  rounds: number;
+  /** 用了哪些工具，按顺序。让「AI 到底看了什么」可见。 */
+  tools_used: string[];
+}
