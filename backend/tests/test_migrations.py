@@ -47,7 +47,7 @@ class TestMigrationDiscovery:
 
 class TestMigrationApplication:
     def test_fresh_database_reaches_latest_version(self, tmp_path: Path) -> None:
-        db = make_test_db(tmp_path)
+        db = make_test_db(tmp_path, fresh=True)
         try:
             expected = max(m.version for m in discover_migrations())
             assert get_current_version(db) == expected
@@ -67,7 +67,7 @@ class TestMigrationApplication:
         这条很重要：runner 在「脚本成功但版本记录失败」的极端情况下会重跑，
         所以每个脚本都必须幂等。
         """
-        db = make_test_db(tmp_path)
+        db = make_test_db(tmp_path, fresh=True)
         try:
             applied_again = migrate(db)
             assert applied_again == []
@@ -79,7 +79,7 @@ class TestMigrationApplication:
             db.close()
 
     def test_records_checksum_and_name(self, tmp_path: Path) -> None:
-        db = make_test_db(tmp_path)
+        db = make_test_db(tmp_path, fresh=True)
         try:
             applied = get_applied_migrations(db)
             available = {m.version: m for m in discover_migrations()}
@@ -91,7 +91,7 @@ class TestMigrationApplication:
 
     def test_modified_applied_migration_is_rejected(self, tmp_path: Path) -> None:
         """已应用的迁移被改动后必须报错，不能静默重跑。"""
-        db = make_test_db(tmp_path)
+        db = make_test_db(tmp_path, fresh=True)
         try:
             db.execute(
                 "UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1"
@@ -799,7 +799,7 @@ class TestJobTypeRebuild:
         形状。没有 `PRAGMA foreign_keys=OFF` 的话，检查点与运行记录会在这一步
         静默消失，而 `PRAGMA foreign_key_check` 事后报干净。
         """
-        db = make_test_db(tmp_path)
+        db = make_test_db(tmp_path, fresh=True)
         try:
             db.execute(
                 "INSERT INTO projects (project_id, title, created_at, updated_at) "
