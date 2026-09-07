@@ -32,6 +32,7 @@ import { DesktopShell } from '@/layouts/DesktopShell';
 import type { ThemeController } from '@/hooks/useTheme';
 import { chapterContextStub } from '@/test/chapterContextFixture';
 import { novelTreeStub } from '@/test/novelTreeFixture';
+import { topBarStatsStub } from '@/test/topBarStatsFixture';
 
 vi.mock('@/features/phase8/Phase8Workspace', () => ({ Phase8Workspace: () => <div>Phase 8 验证面板</div> }));
 vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: () => <div>Canon 验证面板</div> }));
@@ -114,6 +115,9 @@ function renderShell(layout = createLayout()) {
     createProjectRequested={false}
     onCreateProjectHandled={vi.fn()}
     onRequestCreateProject={vi.fn()}
+    paletteRequested={false}
+    onPaletteHandled={vi.fn()}
+    topBarStats={topBarStatsStub()}
   />);
   return { layout, onOverlayChange, ...rendered };
 }
@@ -302,4 +306,5 @@ describe('DesktopShell', () => {
     await user.keyboard('{Control>}k{/Control}');
     expect(screen.getByRole('dialog', { name: '命令面板' })).toBeTruthy();
   });
+
 });

@@ -20,7 +20,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { resolveReadiness } from '@/features/settings/readinessState';
-import { formatCost, formatTokens, useTopBarStats } from '@/hooks/useTopBarStats';
+import { formatCost, formatTokens, type TopBarStats } from '@/hooks/useTopBarStats';
 import { NavRail } from '@/layouts/NavRail';
 import type { NavDestination } from '@/layouts/navDestinations';
 import type { NovelTreeController } from '@/hooks/useNovelTree';
@@ -51,6 +51,15 @@ interface TopBarProps {
   onToggleTheme: () => void;
   /** 当前生效的模型 wire ID。取不到时为 null，不能编一个出来。 */
   activeModelName: string | null;
+  /**
+   * 右侧那几个状态胶囊的数据。
+   *
+   * 由调用方持有、往下传，不在本组件里调 `useTopBarStats`——顶栏有**两个**渲染点
+   * （首页的 `App` 与工作区的 `DesktopShell`），树里位置不同，每次首页↔工作区
+   * 切换都会让它卸载重挂。hook 在组件里的话，重挂就重拉一遍 dashboard 与 usage，
+   * 而 dashboard 要扫全部项目。跟 `novelTree` 同一个理由、同一个形状。
+   */
+  stats: TopBarStats;
   /**
    * 外部要求新建项目（纸内空态的「新建项目」按钮）。
    *
@@ -266,11 +275,10 @@ export function TopBar({
   projectId, chapterId, onProjectIdChange, onChapterIdChange, novelTree,
   sidecarStatus, sidecarVersion, sidecarError, onRecheck,
   readiness, readinessLoading, readinessError, onOpenSettings, onOpenPrefs,
-  operation, theme, onToggleTheme, activeModelName,
+  operation, theme, onToggleTheme, activeModelName, stats,
   createProjectRequested = false, onCreateProjectHandled, onGoHome,
   navCurrent, onNavigate, onOpenPalette, onOpenCanon,
 }: TopBarProps) {
-  const stats = useTopBarStats(projectId);
   const unboundRequired = readiness?.unbound_required_slots.length ?? 0;
   const [detailOpen, setDetailOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);

@@ -37,6 +37,7 @@ import type { NovelTreeController } from '@/hooks/useNovelTree';
 import type { OperationController } from '@/hooks/useOperation';
 import type { ReadinessController } from '@/hooks/useReadiness';
 import type { ThemeController } from '@/hooks/useTheme';
+import type { TopBarStats } from '@/hooks/useTopBarStats';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 import { OVERLAY_TITLES, type OverlayView } from '@/types/ui';
@@ -62,6 +63,13 @@ interface DesktopShellProps {
   onRefreshStudioProvider: () => Promise<void>;
   /** 当前生效的模型 wire ID。取不到时为 null。 */
   activeModelName: string | null;
+  /**
+   * 顶栏统计。只是转发给 TopBar，本组件不用它。
+   *
+   * 由 App 持有的理由见 `TopBarProps.stats`：顶栏在首页与工作区各有一个渲染点，
+   * 切换 place 会重挂，hook 放在组件里就会跟着重拉。
+   */
+  topBarStats: TopBarStats;
   /** 回驾驶舱。 */
   onGoHome: () => void;
   /**
@@ -75,6 +83,17 @@ interface DesktopShellProps {
   onCreateProjectHandled: () => void;
   /** 壳内入口（纸面空态）请求新建项目。 */
   onRequestCreateProject: () => void;
+  /**
+   * 外部请求打开命令面板。
+   *
+   * 与 `createProjectRequested` 同形状、同理由：面板的 state 与快捷键都在壳内，
+   * 而首页顶栏的放大镜在壳外。首页点它要先进工作区再开面板，跨了组件边界。
+   *
+   * 原先首页那处只做了 `setPlace('workspace')`，面板从没打开——按钮的
+   * tooltip 却写着「命令面板 Ctrl+K」。控件陈述了一件没发生的事。
+   */
+  paletteRequested: boolean;
+  onPaletteHandled: () => void;
 }
 
 /**
@@ -200,6 +219,16 @@ export function DesktopShell(props: DesktopShellProps) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [layout, props.overlay]);
 
+  /*
+   * 首页的放大镜请求开面板。挂载后立刻消费掉请求标记，
+   * 否则关掉面板它会再次弹出（标记还是 true）。
+   */
+  useEffect(() => {
+    if (!props.paletteRequested) return;
+    setPaletteOpen(true);
+    props.onPaletteHandled();
+  }, [props.paletteRequested, props.onPaletteHandled]);
+
   const handleSelectionChange = useCallback((next: ManuscriptSelection | null) => {
     setSelection(next);
   }, []);
@@ -225,6 +254,7 @@ export function DesktopShell(props: DesktopShellProps) {
     if (tree.length === 1) return tree[0]?.volume.volume_id ?? '';
     return '';
   }
+
 
   /** 选中即问：把选区连同意图送进 AI 坞的输入框。 */
   const askAboutSelection = useCallback((intent: string, target: ManuscriptSelection) => {
@@ -282,6 +312,7 @@ export function DesktopShell(props: DesktopShellProps) {
         theme={theme.theme}
         onToggleTheme={theme.toggleTheme}
         activeModelName={props.activeModelName}
+        stats={props.topBarStats}
         createProjectRequested={props.createProjectRequested}
         onCreateProjectHandled={props.onCreateProjectHandled}
         onGoHome={props.onGoHome}

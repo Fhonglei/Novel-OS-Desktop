@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from '@/app/App';
 import { LAST_PLACE_STORAGE_KEY } from '@/hooks/useLastPlace';
+import { fetchDashboard } from '@/services/dashboardClient';
 
 vi.mock('@/features/phase8/Phase8Workspace', () => ({ Phase8Workspace: () => null }));
 vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: () => null }));
@@ -118,5 +119,74 @@ describe('上次停在哪', () => {
     render(<App initialPlace="home" />);
     await screen.findByText(HOME_TITLE);
     expect(screen.queryByText(HOME_TITLE)).not.toBeNull();
+  });
+});
+
+/*
+ * 借用本文件的 App 层 mock 台架：这一组守的是同一形状的缺陷——判断对了但
+ * 线断了，用户看到的是控件说了一件没发生的事。
+ */
+describe('首页放大镜打开命令面板', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.clearAllMocks();
+  });
+
+  /**
+   * 原先这里只做了 `setPlace('workspace')`：点下去进了工作区，面板不开。
+   * 而按钮的 aria-label 与 tooltip 都写着「命令面板 Ctrl+K」。
+   *
+   * 断言落在面板的内容上（命令项文字），不落在「离开了首页」——后者在只换页
+   * 的旧实现下同样成立，那样这条测试就守不住任何东西。
+   */
+  it('点了之后进工作区并且面板真的开着', async () => {
+    render(<App initialPlace="home" />);
+    await screen.findByText(HOME_TITLE);
+
+    const search = screen.getByLabelText('命令面板 Ctrl+K');
+    search.click();
+
+    // 面板里的命令项。选一个不依赖项目数据的界面类命令。
+    await screen.findByText('专注模式');
+  });
+});
+
+/*
+ * 顶栏有两个渲染点：首页分支里的那个，与工作区分支里 DesktopShell 渲染的那个。
+ * 树里位置不同，所以切 place 会让顶栏卸载重挂。统计 hook 原先在 TopBar 内部，
+ * 于是每切一次就重拉一遍 dashboard 与 usage——而 dashboard 要扫全部项目。
+ */
+describe('切换首页与工作区不重拉顶栏统计', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.clearAllMocks();
+  });
+
+  it('来回切一轮，跨项目的 dashboard 只拉一次', async () => {
+    render(<App initialPlace="home" />);
+    await screen.findByText(HOME_TITLE);
+
+    /*
+     * 首页自己也拉一次 dashboard（驾驶舱要项目卡片），与顶栏统计那次是两件事。
+     * 所以基线取「进工作区之前的次数」，断言的是切换本身有没有新增，
+     * 而不是一个写死的总数——写死总数会把首页那次也锁进断言里。
+     */
+    const baseline = vi.mocked(fetchDashboard).mock.calls.length;
+
+    // 进工作区：首页的顶栏卸载，DesktopShell 里的顶栏挂上。
+    screen.getByLabelText('命令面板 Ctrl+K').click();
+    await screen.findByText('专注模式');
+
+    // 回首页：反向再来一次。
+    screen.getByLabelText('回首页').click();
+    await screen.findByText(HOME_TITLE);
+
+    /*
+     * 首页重新挂载会让 HomeDashboard 再拉一次（那是它自己的数据，本条不管）。
+     * 顶栏统计不该贡献任何新增，所以允许的新增上限就是 HomeDashboard 那一次。
+     */
+    await waitFor(() => expect(screen.queryByText(HOME_TITLE)).not.toBeNull());
+    const added = vi.mocked(fetchDashboard).mock.calls.length - baseline;
+    expect(added).toBeLessThanOrEqual(1);
   });
 });

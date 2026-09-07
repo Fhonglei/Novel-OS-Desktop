@@ -49,11 +49,18 @@ export function useTopBarStats(projectId: string): TopBarStats {
   const [cost, setCost] = useState<number | null>(null);
   const [costIsPartial, setCostIsPartial] = useState(false);
 
-  const refresh = useCallback(() => {
-    /*
-     * 两个请求各自 catch。一个失败不该把另一个的结果也丢掉——顶栏胶囊是
-     * 各自独立的事实，没有「要么全有要么全无」的道理。
-     */
+  /*
+   * 两个请求各自 catch、各自一个 effect。
+   *
+   * 各自 catch：一个失败不该把另一个的结果也丢掉——顶栏胶囊是各自独立的事实，
+   * 没有「要么全有要么全无」的道理。
+   *
+   * 各自一个 effect 而不是合成一个：Canon 待确认数是**跨项目**聚合
+   * （dashboard 把所有项目的 pending 加起来），换项目它的值不会变。原先两个请求
+   * 挂在同一个 `[projectId]` 依赖上，于是每切一次项目就白拉一次 dashboard——
+   * 那个接口要扫全部项目，是这一屏最贵的请求之一。
+   */
+  const refreshCanon = useCallback(() => {
     void fetchDashboard()
       .then(data => {
         const total = data.projects.reduce(
@@ -62,7 +69,9 @@ export function useTopBarStats(projectId: string): TopBarStats {
         setPendingCanon(total);
       })
       .catch(() => setPendingCanon(null));
+  }, []);
 
+  const refreshUsage = useCallback(() => {
     void fetchUsageSummary(projectId === '' ? undefined : projectId)
       .then(usage => {
         // run_count 为 0 时不显示 0 token，显示「还没有调用」——见文件头。
@@ -73,7 +82,17 @@ export function useTopBarStats(projectId: string): TopBarStats {
       .catch(() => { setTotalTokens(null); setCost(null); });
   }, [projectId]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => { refreshCanon(); }, [refreshCanon]);
+  useEffect(() => { refreshUsage(); }, [refreshUsage]);
+
+  /*
+   * 对外仍然是一个 refresh：调用方要的是「把顶栏数字刷新一遍」，
+   * 不该让它去关心内部分了几个请求。
+   */
+  const refresh = useCallback(() => {
+    refreshCanon();
+    refreshUsage();
+  }, [refreshCanon, refreshUsage]);
 
   return { pendingCanon, totalTokens, cost, costIsPartial, refresh };
 }

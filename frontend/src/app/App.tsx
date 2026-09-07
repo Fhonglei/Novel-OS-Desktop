@@ -9,8 +9,8 @@ import { useNovelTree } from '@/hooks/useNovelTree';
 import { useOperation } from '@/hooks/useOperation';
 import { usePersistentLayout } from '@/hooks/usePersistentLayout';
 import { useReadiness } from '@/hooks/useReadiness';
-import { useStudioProviderType } from '@/hooks/useStudioProviderType';
 import { useTheme } from '@/hooks/useTheme';
+import { useTopBarStats } from '@/hooks/useTopBarStats';
 import { DesktopShell } from '@/layouts/DesktopShell';
 import { navMetaOf, type NavDestination } from '@/layouts/navDestinations';
 import { TopBar } from '@/layouts/TopBar';
@@ -48,13 +48,24 @@ export function App(props: AppProps = {}) {
   const [chapterId, setChapterId] = useState('');
   const [overlay, setOverlay] = useState<OverlayView | null>(null);
   const [createProjectRequested, setCreateProjectRequested] = useState(false);
+  // 首页点放大镜要「进工作区并开面板」，面板 state 在壳内，所以请求由这里持有。
+  const [paletteRequested, setPaletteRequested] = useState(false);
   const layout = usePersistentLayout();
   const theme = useTheme();
   const operation = useOperation();
   const readiness = useReadiness();
   const cloudTransmission = useCloudTransmissionConsent();
-  const studioProvider = useStudioProviderType();
+  /*
+   * 顶栏要 wire ID 显示，AI 坞要 provider 类型判断云端告知——同一个
+   * `intent_dispatcher` 的两个字段，所以只读一次。原先是两个 hook 各读一次。
+   */
   const activeModel = useActiveModel();
+  /*
+   * 顶栏统计由这里持有而不是 TopBar 自己调 hook：顶栏有两个渲染点（下面的首页
+   * 分支、以及工作区分支里 DesktopShell 渲染的那个），树里位置不同，切换 place
+   * 会让它卸载重挂。放在组件里的话每切一次就重拉一遍 dashboard 与 usage。
+   */
+  const topBarStats = useTopBarStats(projectId);
 
   // 选中值仍由本组件的 useState 持有；useNovelTree 只管数据，不存第二份选中态。
   // 否则会出现顶栏显示 A 项目、手稿读 B 项目章节这类不一致。
@@ -184,6 +195,7 @@ export function App(props: AppProps = {}) {
         theme={theme.theme}
         onToggleTheme={theme.toggleTheme}
         activeModelName={activeModel.wireModelId}
+        stats={topBarStats}
         createProjectRequested={createProjectRequested}
         onCreateProjectHandled={() => setCreateProjectRequested(false)}
         onGoHome={() => setPlace('home')}
@@ -193,8 +205,11 @@ export function App(props: AppProps = {}) {
          * 首页没有命令面板（它挂在 DesktopShell 的快捷键上），所以这里
          * 点放大镜直接进工作区再开——比在首页复制一份面板实现简单，
          * 也符合「命令面板操作的是工作区里的东西」。
+         *
+         * 两件事都要做。只 setPlace 的话进了工作区而面板不开，而按钮的
+         * tooltip 写着「命令面板 Ctrl+K」——用户按它是为了开面板，不是换页。
          */
-        onOpenPalette={() => setPlace('workspace')}
+        onOpenPalette={() => { setPlace('workspace'); setPaletteRequested(true); }}
         onOpenCanon={() => openOverlayInWorkspace('canon')}
       />
       <HomeDashboard
@@ -235,13 +250,16 @@ export function App(props: AppProps = {}) {
       overlay={overlay}
       onOverlayChange={setOverlay}
       cloudTransmission={cloudTransmission}
-      studioProviderType={studioProvider.providerType}
-      onRefreshStudioProvider={studioProvider.refresh}
+      studioProviderType={activeModel.providerType}
+      onRefreshStudioProvider={activeModel.refresh}
       activeModelName={activeModel.wireModelId}
+      topBarStats={topBarStats}
       onGoHome={() => setPlace('home')}
       createProjectRequested={createProjectRequested}
       onCreateProjectHandled={() => setCreateProjectRequested(false)}
       onRequestCreateProject={() => setCreateProjectRequested(true)}
+      paletteRequested={paletteRequested}
+      onPaletteHandled={() => setPaletteRequested(false)}
     />
   </>;
 }

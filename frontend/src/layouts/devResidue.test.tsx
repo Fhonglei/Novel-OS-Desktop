@@ -33,6 +33,7 @@ import type { ThemeController } from '@/hooks/useTheme';
 import { DesktopShell } from '@/layouts/DesktopShell';
 import { chapterContextStub } from '@/test/chapterContextFixture';
 import { chapterStub, novelTreeStub, projectStub, volumeStub } from '@/test/novelTreeFixture';
+import { topBarStatsStub } from '@/test/topBarStatsFixture';
 import { OVERLAY_TITLES, type OverlayView } from '@/types/ui';
 
 /**
@@ -239,6 +240,9 @@ function renderShell(options: {
     createProjectRequested={false}
     onCreateProjectHandled={vi.fn()}
     onRequestCreateProject={vi.fn()}
+    paletteRequested={false}
+    onPaletteHandled={vi.fn()}
+    topBarStats={topBarStatsStub()}
   />);
 }
 

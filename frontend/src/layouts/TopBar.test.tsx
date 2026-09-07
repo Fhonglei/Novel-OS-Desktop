@@ -22,8 +22,10 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { NovelTreeController } from '@/hooks/useNovelTree';
+import type { TopBarStats } from '@/hooks/useTopBarStats';
 import { TopBar } from '@/layouts/TopBar';
 import { chapterStub, novelTreeStub, projectStub, volumeStub } from '@/test/novelTreeFixture';
+import { topBarStatsStub } from '@/test/topBarStatsFixture';
 import type { ReadinessReport } from '@/types/models';
 import type { OperationState, Theme } from '@/types/ui';
 import type { SidecarStatus } from '@/stores/sidecarStore';
@@ -62,6 +64,12 @@ function renderTopBar(options: {
   novelTree?: Partial<NovelTreeController>;
   /* 要能单独给操作态：验「别的地方出错别染红后端胶囊」必须让两者不一致。 */
   operation?: OperationState;
+  /*
+   * 顶栏统计现在是入参（原先组件自己调 hook）。默认全空对应「还没取到」。
+   * 之所以要能覆写：那几个胶囊此前没有任何断言——hook 在组件里时，测试环境
+   * 没有 sidecar 连接信息，请求必失败，三个值永远是 null，写不出有内容的断言。
+   */
+  stats?: Partial<TopBarStats>;
 } = {}) {
   const {
     readiness = null,
@@ -97,6 +105,7 @@ function renderTopBar(options: {
     theme={theme}
     onToggleTheme={vi.fn()}
     activeModelName={activeModelName}
+    stats={topBarStatsStub(options.stats)}
     novelTree={novelTree}
     onGoHome={vi.fn()}
     navCurrent="write"
@@ -540,5 +549,57 @@ describe('顶栏齿轮的去处', () => {
     const { onOpenPrefs } = renderTopBar({ projectId: 'p1' });
     await user.click(screen.getByRole('button', { name: '设置' }));
     expect(onOpenPrefs).toHaveBeenCalledTimes(1);
+  });
+});
+
+/*
+ * 右侧三个状态胶囊。
+ *
+ * 这一组是把统计 hook 从组件里提到入参之后才写得出来的：hook 在组件内部时，
+ * 测试环境没有 sidecar 连接信息，两个请求必然失败落进 catch，三个值恒为 null。
+ * 也就是说这几个胶囊此前只被验过「不崩」，没被验过显示的是什么。
+ */
+describe('顶栏状态胶囊', () => {
+  /*
+   * 取不到显示「—」而不是 0：0 是「确实花了 0 元」，— 是「还不知道」。
+   * 顶栏是常驻元信息，把「不知道」显示成 0 会让用户以为统计是通的。
+   */
+  it('还没取到时显示破折号而不是 0', () => {
+    renderTopBar({ projectId: 'p1' });
+    // Token 与费用在空态共用同一句 title，所以两个一起取、一起断言。
+    const pills = screen.getAllByTitle('还没有模型调用记录');
+    expect(pills).toHaveLength(2);
+    for (const pill of pills) {
+      expect(pill.textContent).toContain('—');
+      expect(pill.textContent).not.toContain('0');
+    }
+  });
+
+  it('有数字时按缩写显示', () => {
+    renderTopBar({ projectId: 'p1', stats: { totalTokens: 356_071, cost: 0.1234 } });
+    // 12_800_000 → 12.8M 这类缩写：顶栏空间小，长数字会把别的胶囊挤掉。
+    expect(screen.getByText('356.1K')).not.toBeNull();
+    // 小于 1 元多给两位，否则一堆 $0.00 分不出大小。
+    expect(screen.getByText('$0.1234')).not.toBeNull();
+  });
+
+  /* 金额被低估时要说明，否则用户会把它当账单。 */
+  it('有模型没配价格时标注金额被低估', () => {
+    renderTopBar({ projectId: 'p1', stats: { cost: 2.5, costIsPartial: true } });
+    expect(screen.getByTitle('有模型没填价格，实际花费高于这个数')).not.toBeNull();
+  });
+
+  /* Canon 胶囊是唯一需要用户拍板的一项，为 0 时不该占位。 */
+  it('没有待确认设定时不显示 Canon 胶囊', () => {
+    renderTopBar({ projectId: 'p1', stats: { pendingCanon: 0 } });
+    expect(screen.queryByRole('button', { name: /^Canon/ })).toBeNull();
+  });
+
+  it('有待确认设定时显示条数并可点开', async () => {
+    const user = userEvent.setup();
+    renderTopBar({ projectId: 'p1', stats: { pendingCanon: 3 } });
+    const pill = screen.getByTitle('3 条设定变更等你确认');
+    await user.click(pill);
+    expect(pill.textContent).toContain('3');
   });
 });

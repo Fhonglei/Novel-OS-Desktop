@@ -28,13 +28,14 @@ import type { CloudTransmissionConsentController } from '@/hooks/useCloudTransmi
 import { DEFAULT_LAYOUT, type LayoutController } from '@/hooks/usePersistentLayout';
 import type { OperationController } from '@/hooks/useOperation';
 import type { ReadinessController } from '@/hooks/useReadiness';
-import type { StudioProviderTypeController } from '@/hooks/useStudioProviderType';
+import type { ActiveModelController } from '@/hooks/useActiveModel';
 import type { ThemeController } from '@/hooks/useTheme';
-import { useStudioProviderType } from '@/hooks/useStudioProviderType';
+import { useActiveModel } from '@/hooks/useActiveModel';
 
 vi.mock('@/features/phase8/Phase8Workspace', () => ({ Phase8Workspace: () => null }));
 vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: () => null }));
 vi.mock('@/features/settings/ModelSettingsPanel', () => ({ ModelSettingsPanel: () => null }));
+vi.mock('@/hooks/useActiveModel', () => ({ useActiveModel: vi.fn() }));
 vi.mock('@/hooks/useCloudTransmissionConsent', () => ({ useCloudTransmissionConsent: vi.fn() }));
 vi.mock('@/hooks/useOperation', () => ({ useOperation: vi.fn() }));
 vi.mock('@/hooks/usePersistentLayout', async importOriginal => ({
@@ -42,7 +43,6 @@ vi.mock('@/hooks/usePersistentLayout', async importOriginal => ({
   usePersistentLayout: vi.fn(),
 }));
 vi.mock('@/hooks/useReadiness', () => ({ useReadiness: vi.fn() }));
-vi.mock('@/hooks/useStudioProviderType', () => ({ useStudioProviderType: vi.fn() }));
 vi.mock('@/hooks/useTheme', () => ({ useTheme: vi.fn() }));
 vi.mock('@/stores/sidecarStore', () => ({ useSidecarStore: () => ({ status: 'ready', health: { version: '1.0.0' }, errorMessage: null, checkHealth: vi.fn() }) }));
 // 顶栏的项目选择器会真的请求 /api/projects。这个文件测的是 provider_type
@@ -87,8 +87,13 @@ const CONSENT_NOTICE = '请先在设置中同意云端传输告知。';
  * 不打字的话「被门禁拦住」与「还没写东西」两种情况长得一模一样，
  * 断言就废了。
  */
-async function renderDock(providerType: StudioProviderTypeController['providerType']) {
-  vi.mocked(useStudioProviderType).mockReturnValue({ providerType, loading: false, error: providerType ? null : '读取失败', refresh: vi.fn(async () => {}) });
+async function renderDock(providerType: ActiveModelController['providerType']) {
+  vi.mocked(useActiveModel).mockReturnValue({
+    providerType,
+    // 这一组用例只关心 provider_type 接到闸门上没有，模型名给个固定值。
+    wireModelId: providerType ? 'wire-model-id' : null,
+    loading: false, error: providerType ? null : '读取失败', refresh: vi.fn(async () => {}),
+  });
   const user = userEvent.setup();
   render(<App initialPlace="workspace" />);
 
