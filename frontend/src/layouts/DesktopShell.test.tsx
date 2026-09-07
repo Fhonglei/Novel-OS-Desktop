@@ -31,7 +31,7 @@ import type { OperationController } from '@/hooks/useOperation';
 import { DesktopShell } from '@/layouts/DesktopShell';
 import type { ThemeController } from '@/hooks/useTheme';
 import { chapterContextStub } from '@/test/chapterContextFixture';
-import { novelTreeStub } from '@/test/novelTreeFixture';
+import { chapterStub, novelTreeStub, volumeStub } from '@/test/novelTreeFixture';
 import { topBarStatsStub } from '@/test/topBarStatsFixture';
 
 vi.mock('@/features/phase8/Phase8Workspace', () => ({ Phase8Workspace: () => <div>Phase 8 验证面板</div> }));
@@ -307,4 +307,49 @@ describe('DesktopShell', () => {
     expect(screen.getByRole('dialog', { name: '命令面板' })).toBeTruthy();
   });
 
+  it('有章节但没选中时，纸面给出最后一个有草稿的章', () => {
+    /*
+     * 这一档的文案在 ManuscriptPane.test.tsx 里已经锁过。这里锁的是
+     * **选哪一章**：`ChapterSummary` 没有 updated_at，「最近编辑」算不出来，
+     * 所以规则是「最后一个有草稿的章，没有就第 1 章」。按钮名必须写出
+     * 实际会打开的那一章，否则又是一句假话。
+     */
+    const tree = [volumeStub({}, [
+      chapterStub({ chapter_id: 'c1', chapter_number: 1, title: '起风了', has_draft: false }),
+      chapterStub({ chapter_id: 'c2', chapter_number: 2, title: '入城', has_draft: true }),
+      chapterStub({ chapter_id: 'c3', chapter_number: 3, title: '暗流', has_draft: true }),
+    ])];
+    render(<DesktopShell
+      projectId="project-1"
+      chapterId=""
+      onProjectIdChange={vi.fn()}
+      onChapterIdChange={vi.fn()}
+      novelTree={novelTreeStub({ tree })}
+      overlay={null}
+      onOverlayChange={vi.fn()}
+      sidecarStatus="ready"
+      sidecarVersion="1.0.0"
+      sidecarError={null}
+      onRecheck={vi.fn()}
+      layout={createLayout()}
+      theme={theme}
+      operation={createOperation()}
+      readiness={readiness}
+      cloudTransmission={cloudTransmission}
+      studioProviderType={null}
+      onRefreshStudioProvider={vi.fn(async () => {})}
+      activeModelName={null}
+      onGoHome={vi.fn()}
+      createProjectRequested={false}
+      onCreateProjectHandled={vi.fn()}
+      onRequestCreateProject={vi.fn()}
+      paletteRequested={false}
+      onPaletteHandled={vi.fn()}
+      topBarStats={topBarStatsStub()}
+    />);
+
+    expect(screen.queryByText('还没有章节')).toBeNull();
+    expect(screen.getByText(/这个项目有 3 章/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '继续写 第 3 章 暗流' })).toBeTruthy();
+  });
 });

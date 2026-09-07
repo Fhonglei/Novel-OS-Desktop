@@ -12,7 +12,7 @@
  * 三条不可动摇的原则见 shell.css 文件头。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { MkScope } from '@/components/MkScope';
 import { PaneDivider } from '@/components/PaneDivider';
@@ -255,6 +255,35 @@ export function DesktopShell(props: DesktopShellProps) {
     return '';
   }
 
+  /**
+   * 纸面空态「有章节但没选中」那一档要的两样：总章数，与「继续写哪一章」。
+   *
+   * ## 为什么不是「最近编辑的一章」
+   *
+   * `ChapterSummary`（`types/novel.ts`）没有 `updated_at`——树接口不返回时间戳。
+   * 所以「最近编辑」在这一层**算不出来**。硬按某个顺序挑一章却把按钮写成
+   * 「打开最近编辑的一章」，是用一句新的假话替换旧的那句。
+   *
+   * 拿得到的最强信号是 `has_draft`：有草稿意味着那一章动过笔。规则因此是
+   * 「最后一个有草稿的章，没有就第 1 章」——它是「写到哪儿了」的可解释近似，
+   * 而按钮名直接写出章号与标题，用户点之前就知道会打开哪一章，
+   * 不依赖这条规则猜得准不准。
+   */
+  const chapterSummary = useMemo(() => {
+    const all = novelTree.tree.flatMap(entry => entry.chapters);
+    if (all.length === 0) return { count: 0, resume: null };
+    const drafted = all.filter(item => item.has_draft);
+    const target = drafted.length > 0 ? drafted[drafted.length - 1] : all[0];
+    if (target === undefined) return { count: all.length, resume: null };
+    return {
+      count: all.length,
+      resume: {
+        chapterId: target.chapter_id,
+        label: `第 ${target.chapter_number} 章 ${target.title || '未命名'}`,
+      },
+    };
+  }, [novelTree.tree]);
+
 
   /** 选中即问：把选区连同意图送进 AI 坞的输入框。 */
   const askAboutSelection = useCallback((intent: string, target: ManuscriptSelection) => {
@@ -392,6 +421,7 @@ export function DesktopShell(props: DesktopShellProps) {
             display={editorDisplay.display}
             onDisplayChange={editorDisplay.toggle}
             hasVolumes={novelTree.tree.length > 0}
+            chapterSummary={chapterSummary}
             /*
               新建项目走顶栏浮层，不走左栏卷章树：项目还不存在时，
               卷章树自己是空的（它在 !projectId 时只显示「先在顶栏选一个项目」），
