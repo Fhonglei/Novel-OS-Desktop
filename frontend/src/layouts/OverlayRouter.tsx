@@ -245,7 +245,16 @@ export function OverlayRouter(props: Props) {
       operation={props.operation}
       readiness={props.readiness.readiness}
       consentedToCloudTransmission={props.cloudTransmission.consented}
-      onOpenSettings={() => { /* 已经在覆盖层里，交给用户自己从命令面板去设置。 */ }}
+      /*
+        覆盖层之间能直接互相切换，不需要绕命令面板。
+
+        这里原先是个空函数，注释设想的是「不提供入口」——但下游
+        （StyleProfilePanel:157）已经把这个 prop 当成「一定能用的入口」
+        在渲染一个可点、不禁用的「打开模型设置」。于是点它什么都不发生。
+        判据写在 navDestinations.ts：要「可点、点开说明原因」，
+        不能留一个点了没反应的死按钮。同文件 :308 早就是这个写法。
+      */
+      onOpenSettings={() => props.onOpenView('settings')}
       onPatchesChanged={props.onPatchesChanged}
       onOpenCanon={() => props.onOpenView('canon')}
       onOpenKnowledge={() => props.onOpenView('knowledge')}

@@ -125,6 +125,24 @@ interface Props {
 /** 纸面当前显示什么。对比视图不是「另一个工作区」，是同一章的另一种看法。 */
 type SheetMode = 'edit' | 'diff';
 
+/**
+ * 章节状态的中文标签。
+ *
+ * 六个值取自 `001_initial_schema.sql:182` chapters.status 的 CHECK 约束，
+ * 与那份清单一一对应。加状态要同时改这里，否则会掉到下面的兜底分支。
+ *
+ * 只在**只读预览**的头条里用。编辑态那一格显示的是保存状态——正在写的时候
+ * 「存上了没有」才是要随时能看到的事实（见 `.ed-tab` 那段注释）。
+ */
+const CHAPTER_STATUS_LABEL: Record<string, string> = {
+  planned: '已规划',
+  drafting: '起草中',
+  reviewing: '审阅中',
+  revising: '修订中',
+  awaiting_confirm: '待确认',
+  committed: '已提交',
+};
+
 export function ManuscriptPane({
   onCreateProject, onCreateVolume, onCreateChapter, onSelectionChange, onAskAboutSelection,
   hasVolumes, projectId, prose, onProseChange, onWordsChange, onSaveStateChange, patchesChangedAt,
@@ -618,8 +636,22 @@ export function ManuscriptPane({
       {readOnly
         ? <span className="tag">只读</span>
         : <span className="tag purple">创作中</span>}
+      {/*
+        只读预览这一格不谈保存，因为没有可保存的东西。
+
+        预览态 `disabled: readOnly` 关掉了自动保存，于是 `savedAt` 恒为 null，
+        下面那条三元链永远落到最后一档「尚未保存」——而库里这一章有正文，
+        这句话是假的，同时底部状态线还在说「与已保存内容一致」，两处互相矛盾。
+
+        换成章节状态：只读时用户真正想知道的是「这一章走到哪一步了」。
+        状态取自已经在手上的聚合上下文，不额外发请求。
+      */}
       <span className="sp hint">
-        {autoSave.state === 'saving' ? '保存中…'
+        {readOnly
+          ? (identity === null
+              ? '只读预览'
+              : CHAPTER_STATUS_LABEL[identity.status] ?? identity.status)
+          : autoSave.state === 'saving' ? '保存中…'
           : autoSave.state === 'failed' ? '未保存'
           : autoSave.savedAt !== null ? `自动保存 ${autoSave.savedAt}`
           : '尚未保存'}

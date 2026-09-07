@@ -751,6 +751,45 @@ describe('预览态', () => {
     expect(saveChapterDraft).not.toHaveBeenCalled();
   });
 
+  it('只读预览不显示保存状态，改为显示章节状态', async () => {
+    /*
+     * 只读态关掉了自动保存（`disabled: readOnly`），于是 `savedAt` 永远是
+     * null，头条那格永远落到最后一档「尚未保存」。而库里这一章有正文——
+     * 这句话是假的，同时底部状态线还在说「与已保存内容一致」，两处互相矛盾。
+     *
+     * 断言具体文案而不是「元素存在」：这条守的就是那一句话本身。
+     */
+    getChapter.mockImplementation(async (id: string) => chapterResponse({
+      chapter_id: id,
+      // 预览的那一章：库里有正文、状态是已提交，没有任何「未保存」的东西。
+      draft_content: null,
+      content: '库里已有的正文',
+      status: 'committed',
+    }));
+    /*
+     * 两个接口都要给同一个状态。它们读的是同一行数据库记录，所以造数据时
+     * 也必须一致——只改一处会让测试台出现一个真实环境不存在的组合，
+     * 而断言恰好落在另一处时就变成了空转。
+     */
+    fetchChapterContext.mockImplementation(async (id: string) => chapterContextStub({
+      identity: { ...chapterContextStub().identity, chapter_id: id, status: 'committed' },
+    }));
+
+    render(<Bench />);
+    await ready();
+
+    await act(async () => {
+      screen.getByRole('button', { name: '预览另一章' }).click();
+    });
+    await waitFor(() => expect(screen.getByTestId('display-chapter').textContent).toBe('c2'));
+
+    const tab = document.querySelector('.ed-tab');
+    expect(tab).not.toBeNull();
+    // 只读态没有可保存的东西，所以这一格不该谈保存。
+    expect(tab?.textContent).not.toContain('尚未保存');
+    expect(tab?.textContent).toContain('已提交');
+  });
+
   it('选区操作栏在编辑态出现、进预览态后消失', async () => {
     /*
      * 必须先在编辑态把操作栏弄出来。只断言「预览态里没有改写按钮」是空的：
