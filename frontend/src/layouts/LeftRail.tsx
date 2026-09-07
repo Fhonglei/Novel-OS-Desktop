@@ -204,11 +204,26 @@ export function LeftRail({
       生成后由 Findings 报违规。前两项后端已实现（REDLINE 是 UNTRIMMABLE
       第 1 项），UI 只需让用户知道它在生效。
     */}
+    {/*
+      三档，不是两档。
+
+      上下文包按章拉，所以「没选章节」时 context 必然是 null——那是正常状态。
+      原先以 `context === null` 作唯一判据，于是没选章节时显示「红线条数未取到」，
+      读起来像接口挂了，用户会去查一个不存在的问题。
+
+      但也不能反过来把读取失败一并说成正常：红线是会拦住生成的硬约束，
+      「以为在生效、实际一条都没注入」比一句「未取到」危险得多。
+      所以真失败时仍然明说未取到。
+    */}
     <button type="button" className="redline-mark" onClick={onOpenRedlines}>
       <span aria-hidden="true">▲</span>
-      {context === null
-        ? '红线条数未取到'
-        : `${context.redline_count} 条红线生效中`}
+      {chapter.displayChapterId === ''
+        ? '选中章节后显示生效的红线'
+        : context !== null
+          ? `${context.redline_count} 条红线生效中`
+          : chapter.contextLoading
+            ? '正在读取红线'
+            : '红线条数未取到'}
     </button>
 
     {/*

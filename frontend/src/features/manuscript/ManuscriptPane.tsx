@@ -72,6 +72,21 @@ interface Props {
   onAskAboutSelection: (intent: string, selection: ManuscriptSelection) => void;
   /** 项目下是否已有卷。决定空态给哪个按钮。 */
   hasVolumes: boolean;
+  /**
+   * 项目里已有的章节，供纸面空态的第三档用。
+   *
+   * 「有章节但当前没选中」原先没有自己的一档，被并进了「还没有章节」——
+   * 而后者是一句假话。这一档要说清有几章，并给出一个能直接开始写的动作。
+   *
+   * `resume` 是「点了会打开哪一章」。取不到时给 null：拿不出具体目标就不能
+   * 声称有章节可续，那一档退回「还没有章节」的常规空态。
+   *
+   * 省略整个字段等于「树里没有章节」。
+   */
+  chapterSummary?: {
+    count: number;
+    resume: { chapterId: string; label: string } | null;
+  } | undefined;
   projectId: string;
   /**
    * 字数与保存状态上报给底部状态线。
@@ -145,7 +160,8 @@ const CHAPTER_STATUS_LABEL: Record<string, string> = {
 
 export function ManuscriptPane({
   onCreateProject, onCreateVolume, onCreateChapter, onSelectionChange, onAskAboutSelection,
-  hasVolumes, projectId, prose, onProseChange, onWordsChange, onSaveStateChange, patchesChangedAt,
+  hasVolumes, chapterSummary, projectId, prose, onProseChange, onWordsChange,
+  onSaveStateChange, patchesChangedAt,
   display, onDisplayChange, notReady = null, onOpenReview,
 }: Props) {
   const chapter = useChapterContext();
@@ -726,9 +742,12 @@ export function ManuscriptPane({
           ? <EmptySheet
               hasProject={projectId !== ''}
               hasVolumes={hasVolumes}
+              chapterSummary={chapterSummary}
               onCreateProject={onCreateProject}
               onCreateVolume={onCreateVolume}
               onCreateChapter={onCreateChapter}
+              /* 打开哪一章由这一层决定，Provider 已经在手上，不用再加回调。 */
+              onResume={id => { void chapter.open(id); }}
             />
           : <>
               <p className="sheet-eyebrow">
@@ -1073,13 +1092,19 @@ function SheetToolbar({
  * 那是让用户去看另一个面板，而不是让他能在这里做点什么。
  */
 function EmptySheet({
-  hasProject, hasVolumes, onCreateProject, onCreateVolume, onCreateChapter,
+  hasProject, hasVolumes, chapterSummary,
+  onCreateProject, onCreateVolume, onCreateChapter, onResume,
 }: {
   hasProject: boolean;
   hasVolumes: boolean;
+  chapterSummary?: {
+    count: number;
+    resume: { chapterId: string; label: string } | null;
+  } | undefined;
   onCreateProject: () => void;
   onCreateVolume: () => void;
   onCreateChapter: () => void;
+  onResume: (chapterId: string) => void;
 }) {
   if (!hasProject) {
     return <div className="sheet-empty">
@@ -1096,6 +1121,40 @@ function EmptySheet({
       </div>
     </div>;
   }
+  /*
+    有章节、只是当前没选中。
+
+    这一档原先不存在，于是「未选中」被并进了「不存在」，纸面在一个有章节的
+    项目里说「还没有章节」。而这是**稳定态**：切项目会主动清空章节选择
+    （TopBar / DesktopShell / useNovelTree 三处刻意为之，理由是上个项目的章节
+    留着会让手稿继续显示别的项目的正文），而卷章树加载完不会自动选中任何一章。
+    所以它会一直显示，直到用户自己去左栏点一章。
+
+    按现有原则「给动作而不是指路」，这里给的是直接开始写，而不是让用户回左栏找。
+    按钮名写成它实际会打开的那一章——写成「打开最近编辑的一章」而实际打开的是
+    别的章，等于用一句新的假话替换旧的假话。
+
+    `resume` 为 null 时不进这一档：拿不出具体目标就不能声称有章节可续。
+  */
+  const resume = chapterSummary?.resume ?? null;
+  if (chapterSummary !== undefined && chapterSummary.count > 0 && resume !== null) {
+    return <div className="sheet-empty">
+      <span className="empty-mark" aria-hidden="true">□</span>
+      <strong>选一章开始写</strong>
+      <p>这个项目有 {chapterSummary.count} 章，当前没有打开任何一章。</p>
+      <div className="empty-actions">
+        <button
+          type="button"
+          className="btn primary small"
+          onClick={() => onResume(resume.chapterId)}
+        >继续写 {resume.label}</button>
+        {hasVolumes && <button type="button" className="btn small" onClick={onCreateChapter}>
+          新建章节
+        </button>}
+      </div>
+    </div>;
+  }
+
   return <div className="sheet-empty">
     <span className="empty-mark" aria-hidden="true">□</span>
     <strong>还没有章节</strong>

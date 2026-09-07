@@ -255,11 +255,14 @@ function Bench({
   onAskAboutSelection = vi.fn(),
   onOpenReview = vi.fn(),
   notReady = null,
+  chapterSummary,
 }: {
   initialChapterId?: string;
   projectId?: string;
   hasVolumes?: boolean;
   target?: string;
+  /** 「有章节但没选中」那一档要的两样。省略即「树里没有章节」。 */
+  chapterSummary?: { count: number; resume: { chapterId: string; label: string } | null };
   onCreateProject?: () => void;
   onCreateVolume?: () => void;
   onCreateChapter?: () => void;
@@ -294,6 +297,7 @@ function Bench({
       display={display}
       onDisplayChange={key => setDisplay(current => ({ ...current, [key]: !current[key] }))}
       hasVolumes={hasVolumes}
+      chapterSummary={chapterSummary}
       onCreateProject={onCreateProject}
       onCreateVolume={onCreateVolume}
       onCreateChapter={onCreateChapter}
@@ -531,6 +535,49 @@ describe('纸内空态给动作而不是指路', () => {
     render(<Bench initialChapterId="" hasVolumes onCreateChapter={onCreateChapter} />);
     await userEvent.click(screen.getByRole('button', { name: '新建章节' }));
     expect(onCreateChapter).toHaveBeenCalled();
+  });
+
+  it('有章节但没选中时不说「还没有章节」，而是给出打开哪一章', async () => {
+    /*
+     * 这是一个**稳定态**，不是一闪而过的加载中间态：切项目会主动清空章节
+     * 选择（TopBar.tsx / DesktopShell.tsx / useNovelTree.ts 三处刻意为之），
+     * 而卷章树加载完不会自动选中任何一章。于是「切到一个有章节的项目」之后，
+     * 界面会一直显示「还没有章节」，直到用户自己去左栏点一章。
+     *
+     * `ExtractPanel.test.tsx:319` 定过判据：把 X 显示成「还没有章节」是在
+     * 陈述一个错误的事实。那条守的是读取失败，这里是同一类错误的另一个入口。
+     */
+    render(<Bench
+      initialChapterId=""
+      hasVolumes
+      chapterSummary={{
+        count: 3,
+        resume: { chapterId: 'c9', label: '第 3 章 暗流' },
+      }}
+    />);
+
+    // 假陈述本身。这一档存在的全部意义就是不再说这句话。
+    expect(screen.queryByText('还没有章节')).toBeNull();
+    // 有几章要说出来——它是「你没选」与「没有」之间的区别证据。
+    expect(screen.getByText(/这个项目有 3 章/)).toBeTruthy();
+
+    /*
+     * 按钮名必须是它实际会打开的那一章。写成「打开最近编辑的一章」而实际
+     * 打开的是别的章，等于用一句新的假话替换旧的假话——本组守的就是这个。
+     */
+    await userEvent.click(screen.getByRole('button', { name: '继续写 第 3 章 暗流' }));
+    // 断言真的切过去了，不是只调了个回调。
+    await waitFor(() => expect(screen.getByTestId('display-chapter').textContent).toBe('c9'));
+  });
+
+  it('章节数为 0 时仍然是「还没有章节」那一档', () => {
+    /*
+     * 反向锁：新增那一档不能把真正的空项目也吞进去。
+     * 没有 resume 目标时也一样——拿不出要打开哪一章，就不能声称有章节可续。
+     */
+    render(<Bench initialChapterId="" hasVolumes chapterSummary={{ count: 0, resume: null }} />);
+    expect(screen.getByText('还没有章节')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '新建章节' })).toBeTruthy();
   });
 
   it('无章节时排版按钮整个不渲染', () => {
