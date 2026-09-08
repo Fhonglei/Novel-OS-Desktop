@@ -37,6 +37,19 @@
     var(--left-width) auto minmax(0, 1fr) auto var(--right-width);
   /* minmax(0,…) 之外还要 min-height:0，否则内部滚动区会把整页顶高。 */
   min-height: 0;
+  /*
+   * min-width:0 不是补一句保险，它是 A4 那个缺陷的一半成因。
+   *
+   * 本元素自己是 `.shell` 这个栅格的**项**，而栅格项默认 `min-width:auto`
+   * ＝ min-content。于是内部五列（左 200 + 右 356 + 两条分隔条 + 中栏内容
+   * 下限）会把它撑到比视口宽，而不是收缩：1024px 视口实测 scrollWidth 1273。
+   * 中栏那个 `minmax(0,1fr)` 管不到这一层——它约束的是列，不是本元素在
+   * 父栅格里的最小尺寸。
+   *
+   * 配合 base.css 的 `overflow-x: clip`，溢出被直接裁掉且没有滚动条，
+   * 表现为「看得见输入框左边缘、打不出字、也没办法拉回来」。
+   */
+  min-width: 0;
   overflow: hidden;
 }
 
@@ -161,6 +174,58 @@
 
 .left-pane.is-collapsed { border-right: 1px solid var(--ed-line); }
 .right-pane.is-collapsed { border-left: 1px solid var(--ed-line); }
+
+/* ------------------------------------------------- 窄窗口下的 AI 坞抽屉 */
+
+/*
+ * 1280px 以下右坞离开栅格，改成从右边滑出的一层。
+ *
+ * ## 为什么不是把那一列折叠成 rail-strip
+ *
+ * 走查实测：1024px 时 Ctrl+J 把 `--right-width` 收到 32px 之后，
+ * `scrollWidth` 仍然是 1273——溢出的下限里还有左栏 200 加中栏内容，
+ * 折叠救不回来。所以窄窗口必须让那一列彻底不占位（`--right-width: 0`），
+ * 内容改由这一层承载。
+ *
+ * ## 为什么不复用 OverlayHost
+ *
+ * 覆盖层是**整页**（`inset: var(--nav-h) 0 0`，`--z-overlay`），语义是
+ * 「换一块工作区」。坞是「在手稿旁边搭一只手」，用户要能一边看纸一边用它，
+ * 所以只盖右侧一条，层级压在覆盖层与命令面板之下（`--z-dock`）。
+ *
+ * 顶栏与状态线都不盖：那两条是「我在哪、写了多少」，坞挡住它们没有理由。
+ */
+.dock-drawer-backdrop {
+  position: fixed;
+  inset: var(--nav-h) 0 var(--status-h) 0;
+  z-index: var(--z-dock);
+  /* 比覆盖层的遮罩浅：这一层不阻塞阅读，纸还要看得见。 */
+  background: rgba(10, 8, 6, .28);
+}
+
+:root[data-theme='light'] .dock-drawer-backdrop {
+  background: rgba(30, 24, 18, .16);
+}
+
+/*
+ * 宽度跟用户拖过的栏宽一致（由内联 style 给 `--drawer-width`）：
+ * 窄窗口不该顺手把他调过的坞宽改掉。`max-width: 100%` 兜住「视口比
+ * 坞的下限 300 还窄」这种极端情况。
+ */
+.dock-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  width: var(--drawer-width);
+  max-width: 100%;
+  border-left: 1px solid var(--ed-line);
+  background: var(--ed-tree);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
 
 /* ------------------------------------------------------------ 分隔条 */
 

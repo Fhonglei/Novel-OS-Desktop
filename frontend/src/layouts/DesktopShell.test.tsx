@@ -12,6 +12,8 @@
  * 三条要守住的意图逐条对应：三栏与状态线都在；左右折叠按钮键盘可达并真的
  * 调到布局控制器；折叠时各区仍固定在正确的 grid 列。
  *
+ * A4 另守窄窗口：1280px 以下右坞离开栅格变成抽屉，不靠横向滚动、也不靠 clip。
+ *
  * ## 为什么要 mock 两个 client
  *
  * ManuscriptPane 会真发 `getChapter`，ChapterContextProvider 会真发
@@ -19,12 +21,17 @@
  * 测试会随环境飘。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CloudTransmissionConsentController } from '@/hooks/useCloudTransmissionConsent';
 import { DEFAULT_LAYOUT, type LayoutController } from '@/hooks/usePersistentLayout';
+import { NARROW_VIEWPORT_QUERY } from '@/hooks/useNarrowViewport';
 import { DEFAULT_PROSE } from '@/hooks/useProsePreferences';
 import type { ReadinessController } from '@/hooks/useReadiness';
 import type { OperationController } from '@/hooks/useOperation';
@@ -36,6 +43,41 @@ import { topBarStatsStub } from '@/test/topBarStatsFixture';
 
 vi.mock('@/features/phase8/Phase8Workspace', () => ({ Phase8Workspace: () => <div>Phase 8 验证面板</div> }));
 vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: () => <div>Canon 验证面板</div> }));
+
+/**
+ * jsdom 没有 matchMedia。宽屏是历史布局，也是本文件原有用例的默认；
+ * 窄屏那一组自己再 stub 成 true。
+ *
+ * ## 为什么要按查询串分发，不像 useTheme 那份一样只返一个对象
+ *
+ * 这棵树里 matchMedia 有**两个**使用者：本组件的窄屏判断，和 CodeMirror
+ * 的 `print` 监听（DOMObserver.onPrint）。一个共享对象会让 `emit` 把
+ * CodeMirror 的监听也叫起来，而它拿不到事件对象直接抛
+ * 「Cannot read properties of undefined (reading 'type')」——报错位置在
+ * @codemirror/view 里，看着完全像被测代码坏了。
+ */
+function stubMatchMedia(matches: boolean) {
+  const state = { narrow: matches };
+  const narrowListeners = new Set<() => void>();
+  vi.stubGlobal('matchMedia', vi.fn((query: string) => {
+    const isNarrow = query === NARROW_VIEWPORT_QUERY;
+    return {
+      media: query,
+      get matches() { return isNarrow ? state.narrow : false; },
+      addEventListener: (_: string, fn: () => void) => {
+        if (isNarrow) narrowListeners.add(fn);
+      },
+      removeEventListener: (_: string, fn: () => void) => { narrowListeners.delete(fn); },
+    };
+  }));
+  return {
+    /** 模拟窗口拉宽 / 拉窄。只惊动窄屏那条查询的订阅者。 */
+    emit(next: boolean) {
+      state.narrow = next;
+      narrowListeners.forEach(fn => fn());
+    },
+  };
+}
 
 const getChapter = vi.fn();
 const saveChapterDraft = vi.fn();
@@ -68,7 +110,10 @@ beforeEach(() => {
   saveChapterTitle.mockResolvedValue({});
   fetchChapterContext.mockReset();
   fetchChapterContext.mockResolvedValue(chapterContextStub());
+  stubMatchMedia(false);
 });
+
+afterEach(() => { vi.unstubAllGlobals(); });
 
 function createLayout(preferences = DEFAULT_LAYOUT): LayoutController {
   return {
@@ -351,5 +396,133 @@ describe('DesktopShell', () => {
     expect(screen.queryByText('还没有章节')).toBeNull();
     expect(screen.getByText(/这个项目有 3 章/)).toBeTruthy();
     expect(screen.getByRole('button', { name: '继续写 第 3 章 暗流' })).toBeTruthy();
+  });
+});
+
+/**
+ * A4：1280px 以下右坞离开栅格变成抽屉。
+ *
+ * 走查实测 1024px 时 body.scrollWidth=1273、overflow-x:clip，发送钮只露出 8px
+ * 且滚不回来；Ctrl+J 把右坞收成 32px 图标带之后 scrollWidth 仍是 1273。
+ * 所以「折叠成 rail-strip」救不了，必须把右列从栅格里拿出去。
+ *
+ * 本文件默认 stub 成宽屏，原有五列 / Ctrl+J 折叠断言不受影响。
+ */
+describe('窄窗口下右坞变成抽屉', () => {
+  beforeEach(() => { stubMatchMedia(true); });
+
+  it('右坞不占栅格列，--right-width 为 0', () => {
+    const { container } = renderShell();
+    const shell = container.querySelector('.shell') as HTMLElement;
+    expect(shell.style.getPropertyValue('--right-width')).toBe('0px');
+    expect(container.querySelector('.shell-main .right-pane')).toBeNull();
+    expect(screen.queryByRole('complementary', { name: 'AI 编辑部面板' })).toBeNull();
+    // 状态线给出打开入口——窄窗口没有 rail-strip，不靠这个钮就找不到坞。
+    expect(screen.getByRole('button', { name: 'AI 坞' })).toBeTruthy();
+  });
+
+  it('Ctrl+J 打开抽屉，不改持久化的折叠偏好', async () => {
+    const user = userEvent.setup();
+    const { layout, container } = renderShell();
+
+    await user.keyboard('{Control>}j{/Control}');
+
+    expect(layout.toggleCollapsed).not.toHaveBeenCalled();
+    const drawer = screen.getByRole('dialog', { name: 'AI 编辑部面板' });
+    expect(drawer.className).toContain('dock-drawer');
+    expect(container.querySelector('.dock-drawer-backdrop')).toBeTruthy();
+    /*
+     * 抽屉里五态都在，功能没有丢。查询限定在抽屉内：「上下文」在状态线上
+     * 也有一个同名钮，全局查会撞上它。
+     */
+    const tabs = within(drawer);
+    for (const label of ['助手', '审阅', '编辑部', '上下文', '日志']) {
+      expect(tabs.getByRole('button', { name: label })).toBeTruthy();
+    }
+  });
+
+  it('状态线「AI 坞」打开抽屉，再点一次关上', async () => {
+    const user = userEvent.setup();
+    renderShell();
+    await user.click(screen.getByRole('button', { name: 'AI 坞' }));
+    expect(screen.getByRole('dialog', { name: 'AI 编辑部面板' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'AI 坞' }).getAttribute('aria-pressed')).toBe('true');
+
+    await user.click(screen.getByRole('button', { name: 'AI 坞' }));
+    expect(screen.queryByRole('dialog', { name: 'AI 编辑部面板' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'AI 坞' }).getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('命令面板「开关 AI 坞」打开抽屉，不调 toggleCollapsed', async () => {
+    const user = userEvent.setup();
+    const { layout } = renderShell();
+    await user.keyboard('{Control>}k{/Control}');
+    await user.click(screen.getByRole('button', { name: /开关 AI 坞/ }));
+    expect(layout.toggleCollapsed).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'AI 编辑部面板' })).toBeTruthy();
+  });
+
+  it('抽屉里切审阅仍然走 setDockMode，五态都还在', async () => {
+    const user = userEvent.setup();
+    const { layout } = renderShell();
+    await user.click(screen.getByRole('button', { name: 'AI 坞' }));
+    await user.click(screen.getByRole('button', { name: '审阅' }));
+    expect(layout.setDockMode).toHaveBeenCalledWith('inspector');
+  });
+
+  it('点遮罩或 Escape 关上抽屉', async () => {
+    const user = userEvent.setup();
+    const { container } = renderShell();
+    await user.click(screen.getByRole('button', { name: 'AI 坞' }));
+    expect(screen.getByRole('dialog', { name: 'AI 编辑部面板' })).toBeTruthy();
+
+    fireEvent.pointerDown(container.querySelector('.dock-drawer-backdrop') as HTMLElement);
+    expect(screen.queryByRole('dialog', { name: 'AI 编辑部面板' })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'AI 坞' }));
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'AI 编辑部面板' })).toBeNull();
+  });
+
+  it('拉回宽屏后抽屉卸掉，栅格右栏按持久化偏好回来', () => {
+    /*
+     * 走查当时 Ctrl+J 收坞救不了溢出。反过来也成立：窄窗口开过抽屉，
+     * 拉宽之后不该把那次「打开」写进 rightCollapsed——宽屏该回到用户
+     * 上次在宽屏留下的折叠偏好。
+     */
+    const media = stubMatchMedia(true);
+    const { container } = renderShell(
+      createLayout({ ...DEFAULT_LAYOUT, rightCollapsed: true }),
+    );
+    expect(container.querySelector('.shell-main .right-pane')).toBeNull();
+
+    act(() => media.emit(false));
+
+    expect(screen.queryByRole('dialog', { name: 'AI 编辑部面板' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'AI 坞' })).toBeNull();
+    const right = container.querySelector('.shell-main .right-pane') as HTMLElement;
+    expect(right).toBeTruthy();
+    expect(right.className).toContain('is-collapsed');
+    expect((container.querySelector('.shell') as HTMLElement)
+      .style.getPropertyValue('--right-width')).toBe('32px');
+  });
+
+  it('.shell-main 自己能在父级里收缩，html/body 仍是 clip 不是 auto', () => {
+    /*
+     * 走查的根因有两层：栅格项默认 min-width:auto，五列按 min-content 把
+     * .shell 撑到 1273；html/body overflow-x:clip 再把溢出裁掉。
+     * 右坞离栅格之后，.shell-main 仍必须能收缩，否则左栏 200 + 中栏下限
+     * 还会把窗口撑破。clip 不能改成 auto——那是走查建议的第 2 条，
+     * 产品决策明确否决了「给一条横向滚动条」。
+     */
+    const styles = join(dirname(dirname(fileURLToPath(import.meta.url))), 'styles');
+    const shell = readFileSync(join(styles, 'shell.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ');
+    const base = readFileSync(join(styles, 'base.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ');
+    const main = /\.shell-main\s*\{[^}]*\}/.exec(shell)?.[0] ?? '';
+    expect(main).toMatch(/min-width:\s*0/);
+    expect(base).toMatch(/overflow-x:\s*clip/);
+    expect(base).not.toMatch(/overflow-x:\s*auto/);
   });
 });

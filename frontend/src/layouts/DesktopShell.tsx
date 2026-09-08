@@ -10,6 +10,15 @@
  *   状态线    本章字数 · 今日新增 · 已保存时间 · 入口       28px
  *
  * 三条不可动摇的原则见 shell.css 文件头。
+ *
+ * ## 窄窗口（1280px 以下）
+ *
+ * 右坞离开栅格，改成一层可开关的抽屉（`.dock-drawer`）。折叠成图标带救不了
+ * 这件事：走查实测 1024px 时收掉坞之后 `scrollWidth` 仍是 1273，溢出被
+ * `overflow-x: clip` 裁掉且没有滚动条，输入框够不着也拉不回来。
+ *
+ * 抽屉的开关是**本组件的局部状态**，不写进持久化的 `rightCollapsed`：
+ * 那是用户在宽屏留下的偏好，窄窗口临时开一下坞不该改掉它。
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -17,6 +26,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { MkScope } from '@/components/MkScope';
 import { PaneDivider } from '@/components/PaneDivider';
 import { useEditorDisplay } from '@/hooks/useEditorDisplay';
+import { useNarrowViewport } from '@/hooks/useNarrowViewport';
 import { DEFAULT_PROSE, useProsePreferences } from '@/hooks/useProsePreferences';
 import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
 import { AiDock } from '@/features/dock/AiDock';
@@ -38,6 +48,7 @@ import type { OperationController } from '@/hooks/useOperation';
 import type { ReadinessController } from '@/hooks/useReadiness';
 import type { ThemeController } from '@/hooks/useTheme';
 import type { TopBarStats } from '@/hooks/useTopBarStats';
+import type { DockMode } from '@/types/layout';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 import { OVERLAY_TITLES, type OverlayView, type SettingsFocus } from '@/types/ui';
@@ -143,6 +154,19 @@ export function DesktopShell(props: DesktopShellProps) {
    * useState，于是关掉行号切一次章节又回来了，设置页也改不到它。
    */
   const editorDisplay = useEditorDisplay();
+  /*
+   * 窄窗口（1280px 以下）。它决定右坞是栅格里的一列还是一层抽屉——
+   * 是结构差异，所以必须在 JS 里知道，纯 CSS 藏起来的输入框仍然可聚焦。
+   */
+  const narrow = useNarrowViewport();
+  /**
+   * 窄窗口下抽屉开着没有。
+   *
+   * **刻意是局部 state，不进 `layout.rightCollapsed`。** 那个字段是用户在
+   * 宽屏拖出来的偏好，会被持久化；窄窗口临时开一下坞把它改掉的话，
+   * 用户回到大屏会发现坞的折叠状态莫名其妙变了。
+   */
+  const [dockDrawerOpen, setDockDrawerOpen] = useState(false);
   const currentProject = novelTree.projects.find(item => item.project_id === props.projectId);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [bibleSection, setBibleSection] = useState('characters');
@@ -214,6 +238,39 @@ export function DesktopShell(props: DesktopShellProps) {
     openOverlay(id as OverlayView);
   }
 
+  /*
+   * 拉回宽屏就把抽屉收掉：宽屏的坞是栅格里的一列，抽屉留着会变成
+   * 一层压在三栏之上的重影。只动局部 state，持久化的折叠偏好不碰。
+   */
+  useEffect(() => {
+    if (!narrow) setDockDrawerOpen(false);
+  }, [narrow]);
+
+  /**
+   * 开关 AI 坞。窄窗口开抽屉，宽屏走原来的折叠。
+   *
+   * Ctrl+J 与命令面板「开关 AI 坞」共用这一份，不各写一遍——两份一定会分叉，
+   * 而分叉的表现是「快捷键有用、命令面板点了没反应」这类极难归因的毛病。
+   */
+  const toggleDock = useCallback(() => {
+    if (narrow) { setDockDrawerOpen(current => !current); return; }
+    layout.toggleCollapsed('right');
+  }, [layout, narrow]);
+
+  /**
+   * 「把坞露出来，并落在某一态」——选区提问、AI 检查、待确认跳转都要它。
+   *
+   * 这三处原先各写一遍 `if (rightCollapsed) toggleCollapsed('right')`，
+   * 窄窗口下那句话没有意义（右列根本不在栅格里），必须改成开抽屉。
+   */
+  const revealDock = useCallback((mode: DockMode) => {
+    if (narrow) setDockDrawerOpen(true);
+    else if (rightCollapsed) layout.toggleCollapsed('right');
+    // setDockMode 自己会顺带展开（见 usePersistentLayout），所以宽屏那条
+    // 分支其实是冗余的保险；留着是因为「已经是目标态」时不会再调它。
+    if (dockMode !== mode) layout.setDockMode(mode);
+  }, [dockMode, layout, narrow, rightCollapsed]);
+
   /**
    * 快捷键。
    *
@@ -230,13 +287,32 @@ export function DesktopShell(props: DesktopShellProps) {
       const key = event.key.toLowerCase();
       if (key === 'k') { event.preventDefault(); setPaletteOpen(current => !current); return; }
       if (props.overlay !== null) return;
-      if (key === 'j') { event.preventDefault(); layout.toggleCollapsed('right'); return; }
+      if (key === 'j') { event.preventDefault(); toggleDock(); return; }
       if (key === '\\') { event.preventDefault(); layout.toggleCollapsed('left'); return; }
       if (event.shiftKey && key === 'f') { event.preventDefault(); layout.toggleFocusMode(); }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [layout, props.overlay]);
+  }, [layout, props.overlay, toggleDock]);
+
+  /*
+   * Escape 关抽屉。
+   *
+   * 覆盖层开着或命令面板开着时不接：那两层在抽屉之上（`--z-overlay` /
+   * `--z-palette`），Escape 该先关最上面那层。它们各自也监听 Escape，
+   * 这里不退让就会一次按键关掉两层。
+   */
+  useEffect(() => {
+    if (!narrow || !dockDrawerOpen) return undefined;
+    if (props.overlay !== null || paletteOpen) return undefined;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setDockDrawerOpen(false);
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [dockDrawerOpen, narrow, paletteOpen, props.overlay]);
 
   /*
    * 首页的放大镜请求开面板。挂载后立刻消费掉请求标记，
@@ -316,19 +392,135 @@ export function DesktopShell(props: DesktopShellProps) {
       content: `${prompts[intent] ?? ''}@选区`,
       tags: ['selection'],
     });
-    // 坞折叠着的话要展开，否则用户点了「改写」什么也没发生。
-    if (rightCollapsed) layout.toggleCollapsed('right');
-    if (dockMode !== 'assistant') layout.setDockMode('assistant');
+    // 坞折叠着（或窄窗口下抽屉关着）都要露出来，否则用户点了「改写」
+    // 什么也没发生。
+    revealDock('assistant');
     void target;
-  }, [dockMode, layout, rightCollapsed]);
+  }, [revealDock]);
 
   const commands = buildCommands({
     openOverlay,
     toggleFocus: layout.toggleFocusMode,
-    toggleDock: () => layout.toggleCollapsed('right'),
+    toggleDock,
     toggleSidebar: () => layout.toggleCollapsed('left'),
     hasProject: props.projectId !== '',
   });
+
+  /**
+   * 坞的内容：五态标签 + 当前那一态的面板。
+   *
+   * 抽成一处是因为它有**两个**承载面——宽屏是栅格第 5 列，窄窗口是抽屉。
+   * 各写一份的话，往坞里加第六态、改一个 props 都得记住改两处，而漏掉的
+   * 那一处只在某个窗口宽度下才看得出来。
+   *
+   * `close` 由调用方给：栅格里那份是「折叠成图标带」，抽屉那份是「关掉抽屉」，
+   * 两者动的不是同一个状态（前者持久化，后者不）。
+   */
+  function dockBody(close: { label: string; onClose: () => void }) {
+    return <div className="side-pane-body">
+      <div className="dock-head">
+        {/*
+          坞标签用设计稿的 `.dock-tabs`：激活态是顶部圆角的紫底
+          加一条下边线（类名 `on`），不是本项目原来的 `is-active`。
+          `mk` 是设计稿样式的作用域标记，见 styles/mockup.css。
+
+          默认落点必须是「助手」。另外四态（审阅 / 编辑部 / 上下文 /
+          日志）是切过去才看的工具，不能把助手换成 Agent 网格。
+        */}
+        <MkScope><div className="dock-tabs" role="group" aria-label="坞模式">
+          <button
+            type="button"
+            className={dockMode === 'assistant' ? 'on' : ''}
+            aria-pressed={dockMode === 'assistant'}
+            onClick={() => layout.setDockMode('assistant')}
+          >助手</button>
+          <button
+            type="button"
+            className={dockMode === 'inspector' ? 'on' : ''}
+            aria-pressed={dockMode === 'inspector'}
+            onClick={() => layout.setDockMode('inspector')}
+          >审阅</button>
+          <button
+            type="button"
+            className={dockMode === 'editorial' ? 'on' : ''}
+            aria-pressed={dockMode === 'editorial'}
+            onClick={() => layout.setDockMode('editorial')}
+          >编辑部</button>
+          {/*
+            上下文态（设计稿第四个标签）。它回答写作时最常问的一句
+            「这次生成 AI 到底读到了什么」——放在坞里是因为那是
+            写作时唯一常驻可见的地方，而裁剪必须可见（规格 11.4）。
+          */}
+          <button
+            type="button"
+            className={dockMode === 'context' ? 'on' : ''}
+            aria-pressed={dockMode === 'context'}
+            onClick={() => layout.setDockMode('context')}
+          >上下文</button>
+          <button
+            type="button"
+            className={dockMode === 'log' ? 'on' : ''}
+            aria-pressed={dockMode === 'log'}
+            onClick={() => layout.setDockMode('log')}
+          >日志</button>
+        </div></MkScope>
+        <button
+          type="button"
+          className="btn-icon"
+          aria-expanded
+          aria-label={close.label}
+          onClick={close.onClose}
+        >›</button>
+      </div>
+      {dockPanel()}
+    </div>;
+  }
+
+  /** 当前那一态的面板。跟标签行分开只是为了让上面那个函数读得完。 */
+  function dockPanel() {
+    if (dockMode === 'assistant') return <AiDock
+      projectId={props.projectId}
+      readiness={props.readiness.readiness}
+      consented={props.cloudTransmission.consented}
+      providerType={props.studioProviderType}
+      hasSelection={selection !== null}
+      selection={selection}
+      seed={dockSeed}
+      onSeedConsumed={() => setDockSeed(null)}
+      onPendingCountChange={setPendingCount}
+      onOpenSettings={focus => openOverlay('settings', focus)}
+      onOpenContext={() => openOverlay('context')}
+      onOpenWizard={chapterId => {
+        // 先切章再开向导：向导用挂载时的 chapterId 去拉未完成任务
+        // （ChapterWizard 的那段 effect），顺序反了它会先按旧章拉一次。
+        props.onChapterIdChange(chapterId);
+        openOverlay('wizard');
+      }}
+      onOpenCharacters={assetId => {
+        setBibleSection('characters');
+        setBibleAssetId(assetId);
+        openOverlay('bible');
+      }}
+    />;
+    if (dockMode === 'inspector') return <ReviewDock
+      projectId={props.projectId}
+      onOpenCanon={() => openOverlay('canon')}
+    />;
+    if (dockMode === 'editorial') return <EditorialDock
+      projectId={props.projectId}
+      onOpenSettings={() => openOverlay('settings')}
+    />;
+    if (dockMode === 'context') return <ContextDock
+      chapterId={props.chapterId}
+      onOpenReport={() => openOverlay('context')}
+      onOpenModels={() => openOverlay('settings')}
+    />;
+    /*
+      创作日志读的是「当前显示的那一章」，所以用 chapterId 而不是
+      projectId。补丁确认会产生新的 run 记录，复用同一个信号重取。
+    */
+    return <LogDock chapterId={props.chapterId} refreshKey={patchesChangedAt} />;
+  }
 
   return <ChapterContextProvider
     chapterId={props.chapterId}
@@ -338,7 +530,11 @@ export function DesktopShell(props: DesktopShellProps) {
       className={`shell ${focusMode ? 'is-focus' : ''}`}
       style={{
         ['--left-width' as string]: leftCollapsed ? '32px' : `${leftWidth}px`,
-        ['--right-width' as string]: rightCollapsed ? '32px' : `${rightWidth}px`,
+        /*
+         * 窄窗口把右列彻底从栅格里拿出去。折叠成 32px 图标带救不了溢出
+         * （走查实测 Ctrl+J 之后 scrollWidth 仍是 1273），所以这里是 0 不是 32。
+         */
+        ['--right-width' as string]: narrow ? '0px' : (rightCollapsed ? '32px' : `${rightWidth}px`),
       }}
     >
       <TopBar
@@ -473,10 +669,7 @@ export function DesktopShell(props: DesktopShellProps) {
             */
             notReady={aiBlockedReason(props.readiness.readiness)}
             /* 「AI 检查」打开右坞审阅，那是已有的审校通路，不是新东西。 */
-            onOpenReview={() => {
-              if (rightCollapsed) layout.toggleCollapsed('right');
-              layout.setDockMode('inspector');
-            }}
+            onOpenReview={() => revealDock('inspector')}
           />
         </section>
 
@@ -486,7 +679,12 @@ export function DesktopShell(props: DesktopShellProps) {
           onNudge={direction => layout.nudgeWidth('right', direction)}
         />}
 
-        <aside
+        {/*
+          窄窗口下右坞整块不在栅格里——不是宽度为 0 的一列，是根本不渲染。
+          留在树里的话输入框仍可聚焦、发送钮仍在 tab 序列上，正是走查
+          「看得见左边缘、打不出字」那个形状。内容由下面的抽屉承载。
+        */}
+        {!narrow && <aside
           className={`side-pane right-pane ${rightCollapsed ? 'is-collapsed' : ''}`}
           aria-label="AI 编辑部面板"
           style={{ gridColumn: 5 }}
@@ -525,114 +723,38 @@ export function DesktopShell(props: DesktopShellProps) {
                   onClick={() => layout.setDockMode('log')}
                 >⋮</button>
               </div>
-            : <div className="side-pane-body">
-                <div className="dock-head">
-                  {/*
-                    坞标签用设计稿的 `.dock-tabs`：激活态是顶部圆角的紫底
-                    加一条下边线（类名 `on`），不是本项目原来的 `is-active`。
-                    `mk` 是设计稿样式的作用域标记，见 styles/mockup.css。
-
-                    默认落点必须是「助手」。另外四态（审阅 / 编辑部 / 上下文 /
-                    日志）是切过去才看的工具，不能把助手换成 Agent 网格。
-                  */}
-                  <MkScope><div className="dock-tabs" role="group" aria-label="坞模式">
-                    <button
-                      type="button"
-                      className={dockMode === 'assistant' ? 'on' : ''}
-                      aria-pressed={dockMode === 'assistant'}
-                      onClick={() => layout.setDockMode('assistant')}
-                    >助手</button>
-                    <button
-                      type="button"
-                      className={dockMode === 'inspector' ? 'on' : ''}
-                      aria-pressed={dockMode === 'inspector'}
-                      onClick={() => layout.setDockMode('inspector')}
-                    >审阅</button>
-                    <button
-                      type="button"
-                      className={dockMode === 'editorial' ? 'on' : ''}
-                      aria-pressed={dockMode === 'editorial'}
-                      onClick={() => layout.setDockMode('editorial')}
-                    >编辑部</button>
-                    {/*
-                      上下文态（设计稿第四个标签）。它回答写作时最常问的一句
-                      「这次生成 AI 到底读到了什么」——放在坞里是因为那是
-                      写作时唯一常驻可见的地方，而裁剪必须可见（规格 11.4）。
-                    */}
-                    <button
-                      type="button"
-                      className={dockMode === 'context' ? 'on' : ''}
-                      aria-pressed={dockMode === 'context'}
-                      onClick={() => layout.setDockMode('context')}
-                    >上下文</button>
-                    <button
-                      type="button"
-                      className={dockMode === 'log' ? 'on' : ''}
-                      aria-pressed={dockMode === 'log'}
-                      onClick={() => layout.setDockMode('log')}
-                    >日志</button>
-                  </div></MkScope>
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    aria-expanded
-                    aria-label="折叠右栏 AI 编辑部面板"
-                    onClick={() => layout.toggleCollapsed('right')}
-                  >›</button>
-                </div>
-
-                {dockMode === 'assistant' && <AiDock
-                  projectId={props.projectId}
-                  readiness={props.readiness.readiness}
-                  consented={props.cloudTransmission.consented}
-                  providerType={props.studioProviderType}
-                  hasSelection={selection !== null}
-                  selection={selection}
-                  seed={dockSeed}
-                  onSeedConsumed={() => setDockSeed(null)}
-                  onPendingCountChange={setPendingCount}
-                  onOpenSettings={focus => openOverlay('settings', focus)}
-                  onOpenContext={() => openOverlay('context')}
-                  onOpenWizard={chapterId => {
-                    // 先切章再开向导：向导用挂载时的 chapterId 去拉未完成任务
-                    // （ChapterWizard 的那段 effect），顺序反了它会先按旧章拉一次。
-                    props.onChapterIdChange(chapterId);
-                    openOverlay('wizard');
-                  }}
-                  onOpenCharacters={assetId => {
-                    setBibleSection('characters');
-                    setBibleAssetId(assetId);
-                    openOverlay('bible');
-                  }}
-                />}
-
-                {dockMode === 'inspector' && <ReviewDock
-                  projectId={props.projectId}
-                  onOpenCanon={() => openOverlay('canon')}
-                />}
-
-                {dockMode === 'editorial' && <EditorialDock
-                  projectId={props.projectId}
-                  onOpenSettings={() => openOverlay('settings')}
-                />}
-
-                {/*
-                  创作日志读的是「当前显示的那一章」，所以用 chapterId 而不是
-                  projectId。补丁确认会产生新的 run 记录，复用同一个信号重取。
-                */}
-                {dockMode === 'context' && <ContextDock
-                  chapterId={props.chapterId}
-                  onOpenReport={() => openOverlay('context')}
-                  onOpenModels={() => openOverlay('settings')}
-                />}
-
-                {dockMode === 'log' && <LogDock
-                  chapterId={props.chapterId}
-                  refreshKey={patchesChangedAt}
-                />}
-              </div>}
-        </aside>
+            : dockBody({
+                label: '折叠右栏 AI 编辑部面板',
+                onClose: () => layout.toggleCollapsed('right'),
+              })}
+        </aside>}
       </div>
+
+      {/*
+        窄窗口的坞：一层从右边滑出的抽屉，压在纸上面但不盖顶栏与状态线。
+        专注模式下不渲染——那个模式的定义就是「只留纸」。
+
+        role="dialog" 而不是 complementary：它是临时浮层，遮罩点掉、Escape
+        关掉，与栅格里那块常驻补充内容不是一回事。但不加 aria-modal——
+        底下的手稿仍然可读可选，声明成模态会对读屏用户说假话。
+      */}
+      {narrow && dockDrawerOpen && !focusMode && <div
+        className="dock-drawer-backdrop"
+        role="presentation"
+        onPointerDown={event => {
+          if (event.target === event.currentTarget) setDockDrawerOpen(false);
+        }}
+      >
+        <div
+          className="side-pane right-pane dock-drawer"
+          role="dialog"
+          aria-label="AI 编辑部面板"
+          /* 宽度沿用用户拖过的坞宽，窄窗口不顺手改掉他的偏好。 */
+          style={{ ['--drawer-width' as string]: `${rightWidth}px` }}
+        >
+          {dockBody({ label: '关闭 AI 编辑部面板', onClose: () => setDockDrawerOpen(false) })}
+        </div>
+      </div>}
 
       <StatusLine
         draftWords={draftWords}
@@ -645,10 +767,15 @@ export function DesktopShell(props: DesktopShellProps) {
         pendingCount={pendingCount}
         onOpenConsole={() => openOverlay('console')}
         onOpenContext={() => openOverlay('context')}
-        onJumpToPending={() => {
-          if (rightCollapsed) layout.toggleCollapsed('right');
-          layout.setDockMode('assistant');
-        }}
+        onJumpToPending={() => revealDock('assistant')}
+        /*
+          窄窗口下右坞不在栅格里，也没有折叠图标带，所以状态线要给一个
+          常驻入口——不然「坞在哪」只剩 Ctrl+J 与命令面板两条不可见的路。
+          宽屏不给这个钮：那里图标带就在屏幕上，再加一个是重复入口。
+        */
+        {...(narrow && !focusMode
+          ? { dockToggle: { open: dockDrawerOpen, onToggle: toggleDock } }
+          : {})}
         onToggleFocus={layout.toggleFocusMode}
       />
 

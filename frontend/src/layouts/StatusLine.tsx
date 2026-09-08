@@ -42,6 +42,14 @@ interface Props {
   /** 点待确认徽标跳到第一个待确认项。 */
   onJumpToPending: () => void;
   onToggleFocus: () => void;
+  /**
+   * 窄窗口（1280px 以下）下开关 AI 坞抽屉。
+   *
+   * 只有那种宽度才传：那时右坞不在栅格里，屏幕上既没有坞也没有折叠图标带，
+   * 不给一个常驻入口的话「坞在哪」只剩 Ctrl+J 与命令面板两条看不见的路。
+   * 宽屏不传——图标带就在屏幕右边，再加一个是重复入口。
+   */
+  dockToggle?: { open: boolean; onToggle: () => void };
 }
 
 /** 保存状态文案。五态各自不同，「改过没存」绝不能显示成「已保存」。 */
@@ -56,6 +64,7 @@ function saveText(state: SaveState, savedAt: string | null): string {
 export function StatusLine({
   draftWords, todayDelta, showWordCount = true, saveState, savedAt, saveError,
   operation, pendingCount, onOpenConsole, onOpenContext, onJumpToPending, onToggleFocus,
+  dockToggle,
 }: Props) {
   const chapter = useChapterContext();
   const identity = chapter.context?.identity ?? null;
@@ -116,6 +125,15 @@ export function StatusLine({
       换过去会把这条底栏撑到近两倍高。设计稿里也没有状态线可参照
       （它是改版时把整块控制台降级成一条线的产物，见 shell.css 那段注释）。
     */}
+    {/* 窄窗口专属：坞的常驻入口。aria-pressed 说出它现在是开还是关。 */}
+    {dockToggle !== undefined && <button
+      type="button"
+      className="btn-quiet"
+      aria-pressed={dockToggle.open}
+      onClick={dockToggle.onToggle}
+      title="AI 编辑部面板（Ctrl+J）"
+    >AI 坞</button>}
+
     <button type="button" className="btn-quiet" onClick={onOpenContext}>上下文</button>
     <button type="button" className="btn-quiet" onClick={onOpenConsole}>运行日志</button>
     <button
