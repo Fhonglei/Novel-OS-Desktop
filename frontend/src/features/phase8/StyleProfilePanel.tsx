@@ -41,9 +41,11 @@
  * 但每个数字都有出处。
  */
 
+import { InterceptBar } from '@/components/InterceptBar';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
 import type { StyleProfile } from '@/types/phase8';
+import type { SettingsFocus } from '@/types/ui';
 
 /** 来源类型的中文名。当前只有本人样章一种进得来。 */
 const SOURCE_LABEL: Record<string, string> = {
@@ -61,16 +63,22 @@ interface Props {
   onLoad: () => void;
   onDistill: () => void;
   disabled: boolean;
-  /** 被什么挡住了。null 表示没被挡。 */
-  blockedReason: string | null;
-  onOpenSettings: () => void;
+  /**
+   * 被什么挡住了，以及去哪解决。`null` 表示没被挡。
+   *
+   * 原因与落点一起传：这一页的去处按钮原先只把设置打开，而蒸馏要的那枚
+   * 同意钮在设置面板整屏最底部，点了仍然看不见（缺陷 B2）。
+   */
+  intercept: { reason: string; focus: SettingsFocus } | null;
+  onOpenSettings: (focus: SettingsFocus) => void;
 }
 
 export function StyleProfilePanel({
   profile, loaded, sample, onSampleChange, onLoad, onDistill,
-  disabled, blockedReason, onOpenSettings,
+  disabled, intercept, onOpenSettings,
 }: Props) {
   const sampleWords = sample.trim().length;
+  const blockedReason = intercept?.reason ?? null;
 
   return <MkScope><div className="cx-wrap">
     <div className="cx-main">
@@ -151,13 +159,19 @@ export function StyleProfilePanel({
           title={blockedReason ?? undefined}
           onClick={onDistill}
         >蒸馏新版本</button>
-        {/* 置灰必须说明去哪配（规格 18.5），不能只让按钮变灰。 */}
-        {blockedReason !== null && <span className="warning">
-          {blockedReason}
-          <button type="button" className="btn small" onClick={onOpenSettings}>
-            打开模型设置
-          </button>
-        </span>}
+        {/*
+          置灰必须说明去哪配（规格 18.5），不能只让按钮变灰。
+          用公共拦截条而不是自己再写一份：这一条曾是四份各自演化的实现之一，
+          它坏的地方是落点（见 InterceptBar 文件头）。
+        */}
+        {intercept !== null && <InterceptBar
+          reason={intercept.reason}
+          focus={intercept.focus}
+          onOpenSettings={onOpenSettings}
+          label="打开模型设置"
+          className="warning"
+          buttonClassName="btn small"
+        />}
       </div>
     </div>
 

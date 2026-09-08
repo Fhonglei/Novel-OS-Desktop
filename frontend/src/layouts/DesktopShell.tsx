@@ -40,7 +40,7 @@ import type { ThemeController } from '@/hooks/useTheme';
 import type { TopBarStats } from '@/hooks/useTopBarStats';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
-import { OVERLAY_TITLES, type OverlayView } from '@/types/ui';
+import { OVERLAY_TITLES, type OverlayView, type SettingsFocus } from '@/types/ui';
 
 interface DesktopShellProps {
   projectId: string;
@@ -148,6 +148,12 @@ export function DesktopShell(props: DesktopShellProps) {
   const [bibleSection, setBibleSection] = useState('characters');
   /** 打开设定库时要定位到哪一条（`view_character` 卡的 target_id）。 */
   const [bibleAssetId, setBibleAssetId] = useState<string | null>(null);
+  /**
+   * 打开设置时要落在哪个控件上。跟 `bibleSection` 同一形状：覆盖层身份
+   * 在 App（`overlay`），落点在外壳。关覆盖层时清掉，避免下次从齿轮进来
+   * 还带着上一次拦截的落点。
+   */
+  const [settingsFocus, setSettingsFocus] = useState<SettingsFocus | null>(null);
   const [selection, setSelection] = useState<ManuscriptSelection | null>(null);
   const [dockSeed, setDockSeed] = useState<{ content: string; tags: string[] } | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
@@ -167,7 +173,20 @@ export function DesktopShell(props: DesktopShellProps) {
     error: string | null;
   }>({ state: 'clean', savedAt: null, error: null });
 
-  const openOverlay = props.onOverlayChange;
+  /**
+   * 打开 / 关闭覆盖层。第二参只在打开设置时有意义：拦截提示带进来的落点。
+   *
+   * 默认 `null`，于是现有所有 `openOverlay('settings')`（顶栏齿轮、命令面板、
+   * 导航）都不带落点——用户自己进来浏览，不该被抢走焦点。拦截条那几处
+   * 显式传 `'consent'` / `'assignment'`。
+   *
+   * 每次调用都重置落点（包括打开别的覆盖层、关掉覆盖层）：否则「去设置
+   * 同意」关掉之后再从齿轮进来，同意钮还会被自动聚焦。
+   */
+  function openOverlay(view: OverlayView | null, focus: SettingsFocus | null = null) {
+    setSettingsFocus(view === 'settings' ? focus : null);
+    props.onOverlayChange(view);
+  }
 
   /**
    * 主导航当前落在哪一项。
@@ -572,7 +591,7 @@ export function DesktopShell(props: DesktopShellProps) {
                   seed={dockSeed}
                   onSeedConsumed={() => setDockSeed(null)}
                   onPendingCountChange={setPendingCount}
-                  onOpenSettings={() => openOverlay('settings')}
+                  onOpenSettings={focus => openOverlay('settings', focus)}
                   onOpenContext={() => openOverlay('context')}
                   onOpenWizard={chapterId => {
                     // 先切章再开向导：向导用挂载时的 chapterId 去拉未完成任务
@@ -673,6 +692,8 @@ export function DesktopShell(props: DesktopShellProps) {
             words: draftWords,
           }}
         onOpenView={openOverlay}
+        onOpenSettings={focus => openOverlay('settings', focus)}
+        settingsFocus={settingsFocus}
         /*
           跳到设定页的某个分类。模型中心的红线管理页用它把「添加/编辑」
           导到设定页的红线分类——红线是 Canon 资产，改动必须走那条带

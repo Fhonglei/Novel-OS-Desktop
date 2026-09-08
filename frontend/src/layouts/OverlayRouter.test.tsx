@@ -78,11 +78,15 @@ beforeEach(() => {
   fetchChapterContext.mockResolvedValue(chapterContextStub());
 });
 
-function renderRouter(view: OverlayView, onOpenView = vi.fn()) {
+function renderRouter(view: OverlayView, onOpenView = vi.fn(), onOpenSettings = vi.fn()) {
   /*
    * `consented: false` 是让拦截提示出现的那一档：未同意云端传输时
-   * Phase8Workspace 会算出 blockedReason，StyleProfilePanel 才渲染
+   * Phase8Workspace 会算出 intercept，StyleProfilePanel 才渲染
    * 「打开模型设置」。已同意的话这个按钮根本不存在，测试会变成空断言。
+   *
+   * `settingsFocus={null}` 是这里的正确值：本文件断言的是**发出去**的落点
+   * （OverlayRouter 把 `onOpenSettings` 接到了哪里），不是收回来的落点
+   * ——后者归 ModelSettingsPanel.test.tsx 的焦点用例。
    */
   const cloudTransmission = {
     consented: false,
@@ -116,16 +120,18 @@ function renderRouter(view: OverlayView, onOpenView = vi.fn()) {
       onDisplayChange={vi.fn()}
       project={null}
       onOpenView={onOpenView}
+      onOpenSettings={onOpenSettings}
+      settingsFocus={null}
       onOpenBibleSection={vi.fn()}
     />
   </ChapterContextProvider>);
 
-  return { onOpenView };
+  return { onOpenView, onOpenSettings };
 }
 
 describe('覆盖层里的「去设置」不能是死按钮', () => {
-  it('文风档案的「打开模型设置」真的把设置覆盖层打开', async () => {
-    const { onOpenView } = renderRouter('style');
+  it('文风档案的「打开模型设置」带着 consent 目标打开设置', async () => {
+    const { onOpenView, onOpenSettings } = renderRouter('style');
 
     /*
      * 覆盖层全部 React.lazy，所以要等 chunk 到位。
@@ -138,10 +144,28 @@ describe('覆盖层里的「去设置」不能是死按钮', () => {
     button.click();
 
     /*
-     * 断言落在「设置覆盖层被要求打开」这件事上，而不是「回调被调过」。
-     * 传 vi.fn() 进 Phase8Workspace 的测试拦不住这个缺陷，因为缺陷正是
-     * OverlayRouter 传了一个什么都不做的函数下来。
+     * 断言落在「带着目标打开设置」这件事上。
+     *
+     * 原先只断言 onOpenView('settings')：那会把用户丢在模型管理页，
+     * 同意钮在整屏最底部（缺陷 B2）。拦截成因是未同意，所以目标必须是
+     * consent——接线错误只在真正接线的这一层看得见。
      */
-    await waitFor(() => expect(onOpenView).toHaveBeenCalledWith('settings'));
+    await waitFor(() => expect(onOpenSettings).toHaveBeenCalledWith('consent'));
+    expect(onOpenView).not.toHaveBeenCalled();
+  });
+
+  it('章节向导被拦下时，「去设置」同样带着目标打开设置', async () => {
+    const { onOpenSettings } = renderRouter('wizard');
+
+    const button = await screen.findByRole('button', { name: '去设置' });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+
+    button.click();
+
+    /*
+     * 向导原先连按钮都没有（缺陷 B1）。接线必须经过 OverlayRouter 这一层，
+     * 不能只在 ChapterWizard 自己的测试里传 vi.fn()——那拦不住「路由没传」。
+     */
+    await waitFor(() => expect(onOpenSettings).toHaveBeenCalledWith('consent'));
   });
 });

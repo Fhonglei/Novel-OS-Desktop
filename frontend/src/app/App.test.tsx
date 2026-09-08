@@ -134,13 +134,14 @@ describe('App 的 AI 坞 provider_type 接线', () => {
     expect(send.disabled).toBe(true);
     // 原因要能被看到，也要挂在按钮上——用户先摸到的是那个按不动的按钮。
     expect(send.title).toBe(CONSENT_NOTICE);
-    expect(screen.getAllByText(CONSENT_NOTICE).length).toBeGreaterThan(0);
+    // 同一句只渲染一次：起始区再复述一遍是缺陷 B3。
+    expect(screen.getAllByText(CONSENT_NOTICE).length).toBe(1);
   });
 
   it('未知或读取失败时保持保守门禁', async () => {
     const send = await renderDock(null);
     expect(send.disabled).toBe(true);
     expect(send.title).toBe(CONSENT_NOTICE);
-    expect(screen.getAllByText(CONSENT_NOTICE).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(CONSENT_NOTICE).length).toBe(1);
   });
 });

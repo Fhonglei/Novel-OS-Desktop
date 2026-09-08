@@ -33,8 +33,9 @@ vi.mock('@/services/novelClient', () => ({
 const operation = { busy: false, run: vi.fn(), reportError: vi.fn(), reportNotice: vi.fn(), operation: { status: 'idle', label: null, error: null, notice: null, cancellable: false }, entries: [], cancel: vi.fn(), beginBusy: vi.fn(), endBusy: vi.fn(), clearConsole: vi.fn() } as unknown as OperationController;
 const ready: ReadinessReport = { ready: true, unbound_required_slots: [], unbound_optional_slots: [], blocked_features: [], degraded_features: [], provider_issues: [] };
 
-function renderWizard(readiness = ready, consented = true) {
-  return render(<ChapterWizard chapterId="chapter-1" projectId="project-1" operation={operation} readiness={readiness} consented={consented} />);
+function renderWizard(readiness = ready, consented = true, onOpenSettings = vi.fn()) {
+  const result = render(<ChapterWizard chapterId="chapter-1" projectId="project-1" operation={operation} readiness={readiness} consented={consented} onOpenSettings={onOpenSettings} />);
+  return { ...result, onOpenSettings };
 }
 
 describe('ChapterWizard 步骤纪律', () => {
@@ -67,6 +68,45 @@ describe('ChapterWizard 步骤纪律', () => {
     expect(screen.getByText(/生成前需绑定必需槽位/)).toBeTruthy();
     fireEvent.click(blueprint);
     expect(generateBlueprint).not.toHaveBeenCalled();
+  });
+
+  /*
+    拦截提示必须给得出去处（缺陷 B1）。
+
+    原先这里只有一行 `<p class="warning">` 干说原因：向导七步里每一个生成钮
+    都是灰的，用户读到「请先在设置中同意云端传输告知」却没有任何可点的东西——
+    向导是覆盖层，设置也是覆盖层，他得先关掉向导、再想起设置在顶栏那枚齿轮里。
+
+    比「没有按钮」更关键的是**落点**：设置面板的同意区段在整屏最底部
+    （模型管理页之下，实测 y=2551），只把设置打开等于把用户丢在模型管理页，
+    他仍然找不到那个同意按钮。所以这里断言的是「带着 consent 这个目标打开」，
+    而不只是「onOpenSettings 被调过」。
+  */
+  it('未同意云端传输时，拦截提示旁边的「去设置」直接指向同意区段', () => {
+    const { onOpenSettings } = renderWizard(ready, false);
+
+    expect(screen.getByText('请先在设置中同意云端传输告知。')).toBeTruthy();
+    const go = screen.getByRole('button', { name: '去设置' }) as HTMLButtonElement;
+    // 死按钮的第一个特征：可点、不禁用，看起来完全正常。
+    expect(go.disabled).toBe(false);
+
+    fireEvent.click(go);
+
+    expect(onOpenSettings).toHaveBeenCalledWith('consent');
+  });
+
+  it('槽位未绑定时同样给得出去处，且落点是模型路由不是同意区段', () => {
+    const { onOpenSettings } = renderWizard(
+      { ...ready, ready: false, unbound_required_slots: ['creative_longform'] }, true,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '去设置' }));
+
+    /*
+      两种拦截成因的去处不同：缺绑定要去模型路由页绑槽位，缺授权要去同意区段。
+      合成一个「打开设置」的话，缺绑定的用户会被送到一个与他的问题无关的地方。
+    */
+    expect(onOpenSettings).toHaveBeenCalledWith('assignment');
   });
 
   it('绑定并同意后 Blueprint 恢复可用且只发起一次请求', async () => {

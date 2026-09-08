@@ -32,7 +32,7 @@ import type { EditorDisplay } from '@/hooks/useEditorDisplay';
 import type { ProsePreferences } from '@/hooks/useProsePreferences';
 import type { ReadinessController } from '@/hooks/useReadiness';
 import type { ThemeController } from '@/hooks/useTheme';
-import type { OverlayView } from '@/types/ui';
+import type { OverlayView, SettingsFocus } from '@/types/ui';
 
 const AgentCenterOverlay = lazy(() => import('@/features/agents/AgentCenterOverlay').then(m => ({ default: m.AgentCenterOverlay })));
 const ArchivePanel = lazy(() => import('@/features/archive/ArchivePanel').then(m => ({ default: m.ArchivePanel })));
@@ -98,6 +98,21 @@ interface Props {
   project: { name: string; chapters: number; totalChapters: number; words: number } | null;
   /** 设置页里跳到别的覆盖层（例如归档）。 */
   onOpenView: (view: OverlayView) => void;
+  /**
+   * 打开设置并落在指定控件上。
+   *
+   * 与 `onOpenView('settings')` 的差别是它同时定位控件：拦截提示要的
+   * 不是「设置开了」，是「同意钮 / 模型路由页出现在眼前」。没有特定
+   * 目标时传 `null`（顶栏那枚齿轮、命令面板进来的就是这一档）。
+   */
+  onOpenSettings: (focus: SettingsFocus | null) => void;
+  /**
+   * 设置面板当前该落在哪。`null` 表示用户自己进来浏览。
+   *
+   * 由 DesktopShell 持有（跟 `bibleSection` 同一形状），关覆盖层时清掉，
+   * 避免下次从齿轮进来还带着上一次拦截的落点。
+   */
+  settingsFocus: SettingsFocus | null;
   /**
    * 跳到设定页的某个分类。
    *
@@ -233,6 +248,7 @@ export function OverlayRouter(props: Props) {
       operation={props.operation}
       readiness={props.readiness.readiness}
       consented={props.cloudTransmission.consented}
+      onOpenSettings={props.onOpenSettings}
     />}
 
     {view === 'prompts' && <PromptsWorkspace />}
@@ -248,13 +264,15 @@ export function OverlayRouter(props: Props) {
       /*
         覆盖层之间能直接互相切换，不需要绕命令面板。
 
-        这里原先是个空函数，注释设想的是「不提供入口」——但下游
-        （StyleProfilePanel:157）已经把这个 prop 当成「一定能用的入口」
-        在渲染一个可点、不禁用的「打开模型设置」。于是点它什么都不发生。
-        判据写在 navDestinations.ts：要「可点、点开说明原因」，
-        不能留一个点了没反应的死按钮。同文件 :308 早就是这个写法。
+        这里原先是个空函数，注释设想的是「不提供入口」——但下游已经把
+        这个 prop 当成「一定能用的入口」在渲染一个可点、不禁用的
+        「打开模型设置」。于是点它什么都不发生。
+
+        现在走 `onOpenSettings` 而不是 `onOpenView('settings')`：拦截成因
+        决定落点（缺授权去同意区段、缺绑定去模型路由页）。只打开设置
+        会把用户丢在模型管理页，同意钮在整屏最底部（缺陷 B2）。
       */
-      onOpenSettings={() => props.onOpenView('settings')}
+      onOpenSettings={props.onOpenSettings}
       onPatchesChanged={props.onPatchesChanged}
       onOpenCanon={() => props.onOpenView('canon')}
       onOpenKnowledge={() => props.onOpenView('knowledge')}
@@ -314,7 +332,7 @@ export function OverlayRouter(props: Props) {
       projectId={projectId}
       readiness={props.readiness.readiness}
       onOpenPrompts={() => props.onOpenView('prompts')}
-      onOpenSettings={() => props.onOpenView('settings')}
+      onOpenSettings={() => props.onOpenSettings(null)}
     />}
 
     {view === 'stats' && <StatsPanel
@@ -356,6 +374,7 @@ export function OverlayRouter(props: Props) {
         'redlines' 是 bibleSections.ts 里红线分类的 id，不是 asset_type。
       */
       onOpenBibleRedlines={() => props.onOpenBibleSection('redlines')}
+      focus={props.settingsFocus}
     />}
 
     {view === 'prefs' && <GeneralSettingsPanel

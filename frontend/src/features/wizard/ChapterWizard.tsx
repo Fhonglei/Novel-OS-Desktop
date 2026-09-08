@@ -19,7 +19,9 @@
 
 import { useEffect, useState } from 'react';
 
+import { InterceptBar, gateIntercept } from '@/components/InterceptBar';
 import { CanonConfirmPanel } from '@/features/phase9/CanonConfirmPanel';
+import type { SettingsFocus } from '@/types/ui';
 import { BlueprintView } from '@/features/wizard/BlueprintView';
 import { CandidateCards } from '@/features/wizard/CandidateCards';
 import { FallbackGate } from '@/features/wizard/FallbackGate';
@@ -45,8 +47,13 @@ const PHASES: { name: string; steps: { n: number; label: string }[] }[] = [
   { name: '收尾', steps: [{ n: 6, label: '审校' }, { n: 7, label: '入库' }] },
 ];
 
-export function ChapterWizard({ chapterId, projectId, operation, readiness, consented }: {
+export function ChapterWizard({ chapterId, projectId, operation, readiness, consented, onOpenSettings }: {
   chapterId: string; projectId: string; operation: OperationController; readiness: ReadinessReport | null; consented: boolean;
+  /**
+   * 拦截提示旁边的去处。必须带落点：只把设置打开会把用户丢在模型管理页，
+   * 同意钮在整屏最底部（缺陷 B1 / B2）。
+   */
+  onOpenSettings: (focus: SettingsFocus) => void;
 }) {
   const [step, setStep] = useState(1);
   const [completed, setCompleted] = useState<Set<number>>(new Set());
@@ -104,9 +111,11 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
     return () => { active = false; };
   }, [step, projectId]);
 
-  const blocked = !readiness?.ready
-    ? `生成前需绑定必需槽位：${readiness?.unbound_required_slots.join('、') ?? '未读取'}`
-    : !consented ? '请先在设置中同意云端传输告知。' : '';
+  const intercept = gateIntercept({
+    readiness, needsConsent: true, consented,
+    slotPrefix: '生成前需绑定必需槽位：',
+  });
+  const blocked = intercept?.reason ?? '';
   const canGenerate = !blocked && Boolean(chapterId && projectId) && [1, 2, 3, 4].every(item => completed.has(item));
   const markDone = (current: number, next: number) => {
     setCompleted(items => new Set([...items, current]));
@@ -305,8 +314,18 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
       </div>)}
     </nav>
 
-    {/* 阻断原因常驻可见。置灰而不说原因是这类界面最不该有的东西。 */}
-    {blocked !== '' && <p className="warning">{blocked}</p>}
+    {/*
+      阻断原因常驻可见，且旁边必须有能点的去处。
+      原先这里只有一行干说原因的红字：向导七步里每一个生成钮都是灰的，
+      用户读到「请先在设置中同意云端传输告知」却没有任何可点的东西——
+      向导是覆盖层、设置也是覆盖层，他得先关掉向导再去顶栏找齿轮（缺陷 B1）。
+    */}
+    {intercept !== null && <InterceptBar
+      reason={intercept.reason}
+      focus={intercept.focus}
+      onOpenSettings={onOpenSettings}
+      className="warning"
+    />}
     {notice !== '' && <p className={isError ? 'error-note' : 'notice'} role={isError ? 'alert' : 'status'}>{notice}</p>}
 
     <div className="job-line">

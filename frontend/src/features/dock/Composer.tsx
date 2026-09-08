@@ -15,10 +15,12 @@
 
 import { useEffect, useRef, useState } from 'react';
 
+import { InterceptBar } from '@/components/InterceptBar';
 import {
   buildMentionCandidates, filterMentions, findMentionQuery, type MentionCandidate,
 } from '@/features/dock/mentions';
 import type { ChapterContextResponse } from '@/features/chapter/chapterContextTypes';
+import type { SettingsFocus } from '@/types/ui';
 
 /** 这一条消息想要什么。 */
 export type SendIntent = 'answer' | 'prose';
@@ -28,8 +30,13 @@ interface Props {
   hasSelection: boolean;
   /** 运行中：按钮变停止。 */
   running: boolean;
-  /** 不可发送的中文原因。有值则发送禁用并把原因挂在 title 上。 */
-  blockedReason: string;
+  /**
+   * 被什么挡住了，以及去哪解决。`null` = 没被挡。
+   *
+   * 原因与去处一起传，不是两个 prop：只有原因没有去处正是缺陷 B1 的形状，
+   * 合成一个可空对象之后类型上就不可能再出现「有红字、没按钮」。
+   */
+  intercept: { reason: string; focus: SettingsFocus } | null;
   /**
    * 发送。返回「这条消息是否已经交给后端」。
    *
@@ -48,19 +55,21 @@ interface Props {
   seed: { content: string; tags: string[] } | null;
   onSeedConsumed: () => void;
   /**
-   * 打开设置。给 `blockedReason` 那行提示配一个能点的去处。
+   * 打开设置。给拦截提示配一个能点的去处。
    *
-   * 两种拦截成因（槽位未绑定 / 未同意云端传输）都要去设置面板解决，而只说原因
-   * 不给去处的提示会让用户卡在一句正确的话上——发送钮是灰的，红字说去设置，
-   * 但设置在哪要自己找。
+   * 两种拦截成因（槽位未绑定 / 未同意云端传输）都在设置面板里解决，但**不在
+   * 同一处**：一个在模型路由页，一个在常驻最底部的同意区段。所以带落点，
+   * 只说原因不给去处会让用户卡在一句正确的话上，只把设置打开会把他丢在
+   * 一屏模型列表里（缺陷 B2）。
    */
-  onOpenSettings: () => void;
+  onOpenSettings: (focus: SettingsFocus) => void;
 }
 
 export function Composer({
-  context, hasSelection, running, blockedReason, onSend, onStop, seed, onSeedConsumed,
+  context, hasSelection, running, intercept, onSend, onStop, seed, onSeedConsumed,
   onOpenSettings,
 }: Props) {
+  const blockedReason = intercept?.reason ?? '';
   const [content, setContent] = useState('');
   const [tags, setTags] = useState<string[]>([]);
   const [intent, setIntent] = useState<SendIntent>('answer');
@@ -235,9 +244,14 @@ export function Composer({
         ? '派活会产出一张待确认的任务卡，正文在向导里生成。Ctrl+Enter 发送。'
         : '输入 @ 引用角色、章节或选区。Ctrl+Enter 发送。'}
     </p>
-    {blockedReason !== '' && <p className="helper is-error">
-      {blockedReason}
-      <button type="button" className="btn-quiet" onClick={onOpenSettings}>去设置</button>
-    </p>}
+    {/*
+      整个右坞只有这一条拦截提示：它紧贴发送钮，也就是用户真正被挡住的
+      那个动作。起始区曾经再复述一遍，同一句在一屏上出现两次（缺陷 B3）。
+    */}
+    {intercept !== null && <InterceptBar
+      reason={intercept.reason}
+      focus={intercept.focus}
+      onOpenSettings={onOpenSettings}
+    />}
   </div>;
 }

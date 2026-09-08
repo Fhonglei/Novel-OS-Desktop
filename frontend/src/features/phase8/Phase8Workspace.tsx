@@ -26,6 +26,7 @@ import type { ChapterVersion } from '@/types/chapterVersion';
 import type { Finding } from '@/types/inspector';
 import type { CraftReference, RevisionPatch, StyleProfile } from '@/types/phase8';
 import type { ReadinessReport } from '@/types/models';
+import type { SettingsFocus } from '@/types/ui';
 import type { OperationController } from '@/hooks/useOperation';
 
 /**
@@ -56,7 +57,8 @@ interface Phase8WorkspaceProps {
   operation: OperationController;
   readiness: ReadinessReport | null;
   consentedToCloudTransmission: boolean;
-  onOpenSettings: () => void;
+  /** 打开设置并落在指定控件上。落点由拦截成因决定，见 `SettingsFocus`。 */
+  onOpenSettings: (focus: SettingsFocus) => void;
   /**
    * 确认 / 拒绝补丁成功后通知外层。
    *
@@ -277,11 +279,23 @@ export function Phase8Workspace({ view, projectId, chapterId, operation, readine
       两道闸门分开算，各自给出自己的原因（规格 18.5：置灰要说明去哪配）。
       合成一个布尔量的话，用户看到按钮灰着但不知道是缺授权还是缺绑定。
     */
-    const blockedReason = !consentedToCloudTransmission
-      ? '蒸馏要把样章发给模型，需要先在设置里同意云端传输告知。'
-      : readiness?.unbound_required_slots.includes('setting_structuring') === true
-        ? '「结构化提取」槽位还没绑定模型，蒸馏用的就是它。'
-        : null;
+    /*
+      落点跟着成因走：缺授权去同意区段，缺绑定去模型路由页。
+      两者都在设置面板里，但不在同一处——只把设置打开会把用户丢在
+      模型管理页，而同意钮在整屏最底部（缺陷 B2）。
+    */
+    const intercept: { reason: string; focus: SettingsFocus } | null =
+      !consentedToCloudTransmission
+        ? {
+          reason: '蒸馏要把样章发给模型，需要先在设置里同意云端传输告知。',
+          focus: 'consent',
+        }
+        : readiness?.unbound_required_slots.includes('setting_structuring') === true
+          ? {
+            reason: '「结构化提取」槽位还没绑定模型，蒸馏用的就是它。',
+            focus: 'assignment',
+          }
+          : null;
     return <StyleProfilePanel
       profile={style}
       loaded={styleLoaded}
@@ -290,7 +304,7 @@ export function Phase8Workspace({ view, projectId, chapterId, operation, readine
       onLoad={() => void loadStyle()}
       onDistill={() => void distill()}
       disabled={busy}
-      blockedReason={blockedReason}
+      intercept={intercept}
       onOpenSettings={onOpenSettings}
     />;
   }

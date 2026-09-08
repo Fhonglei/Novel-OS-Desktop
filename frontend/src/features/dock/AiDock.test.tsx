@@ -41,6 +41,7 @@ import {
 import { chapterContextStub } from '@/test/chapterContextFixture';
 import type { AgenticMessageResponse, ChatMessage, MessageSendResponse } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
+import type { SettingsFocus } from '@/types/ui';
 
 vi.mock('@/services/chatClient', () => ({
   confirmAction: vi.fn(async () => ({ ok: true })),
@@ -131,7 +132,12 @@ function renderDock(overrides: {
   selection?: { start: number; end: number } | null;
   onOpenWizard?: (chapterId: string) => void;
   onOpenCharacters?: (assetId: string | null) => void;
-  onOpenSettings?: () => void;
+  /*
+    与生产签名一致地收落点。写成 `() => void` 也能编译（少参数可赋值给
+    多参数），但那样这个 helper 就在对契约撒谎：`toHaveBeenCalledWith('consent')`
+    要断言的正是这个参数，类型上却看不出它存在。
+  */
+  onOpenSettings?: (focus: SettingsFocus | null) => void;
 } = {}) {
   const selection = overrides.selection ?? null;
   const onOpenSettings = overrides.onOpenSettings ?? vi.fn();
@@ -819,8 +825,9 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
      * 本文件「等你拍板」那条的理由——这条断言只回答「说没说清缺什么」，
      * 留几处提示是布局决定，不该由这里顺手判死。
      */
+    // 同一句拦截只渲染一次（输入区）。起始区再复述一遍是缺陷 B3。
     expect(screen.getAllByText(/需要先绑定必需槽位：creative_longform、review_reasoning/).length)
-      .toBeGreaterThan(0);
+      .toBe(1);
     expect(screen.getByRole('button', { name: '帮我想这一章的冲突' })
       .hasAttribute('disabled')).toBe(true);
 
@@ -839,7 +846,7 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
      * `null` 是「还没读到」，不是「就绪」。这里若写成乐观放行，UI 在读取
      * readiness 的那一小段窗口里是可发送的，用户手快就绕过了门禁。
      */
-    expect(screen.getAllByText(/需要先绑定必需槽位：未读取/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/需要先绑定必需槽位：未读取/).length).toBe(1);
 
     await tryEveryEntry(user);
 
@@ -852,7 +859,8 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
     renderDock({ providerType: 'anthropic', consented: false });
 
     // 两种拦截原因的文案必须可区分：一个去绑槽位，一个去点同意，动作不同。
-    expect(screen.getAllByText('请先在设置中同意云端传输告知。').length).toBeGreaterThan(0);
+    // 同一句只渲染一次：起始区再复述一遍是缺陷 B3。
+    expect(screen.getAllByText('请先在设置中同意云端传输告知。').length).toBe(1);
     expect(screen.queryByText(/需要先绑定必需槽位/)).toBeNull();
 
     await tryEveryEntry(user);
@@ -873,13 +881,17 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
     const onOpenSettings = vi.fn();
     renderDock({ providerType: 'anthropic', consented: false, onOpenSettings });
 
+    /*
+      输入区那一条是拦截提示；⋯ 菜单里还有一条「去设置」但菜单默认关着，
+      所以打开坞时只能看见这一枚。起始区再复述一遍是缺陷 B3。
+    */
     const buttons = screen.getAllByRole('button', { name: '去设置' });
-    // 起始区与输入区各有一条拦截提示，两处都要能点。
-    expect(buttons.length).toBeGreaterThanOrEqual(2);
+    expect(buttons).toHaveLength(1);
 
     await user.click(buttons[0]!);
 
-    expect(onOpenSettings).toHaveBeenCalled();
+    // 落点必须是同意区段：设置面板默认停在模型管理，同意钮在整屏最底部。
+    expect(onOpenSettings).toHaveBeenCalledWith('consent');
   });
 
   it('槽位未绑定时同样给得出「去设置」', async () => {
@@ -894,9 +906,11 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
       onOpenSettings,
     });
 
-    await user.click(screen.getAllByRole('button', { name: '去设置' })[0]!);
+    const buttons = screen.getAllByRole('button', { name: '去设置' });
+    expect(buttons).toHaveLength(1);
+    await user.click(buttons[0]!);
 
-    expect(onOpenSettings).toHaveBeenCalled();
+    expect(onOpenSettings).toHaveBeenCalledWith('assignment');
   });
 
   it('本地模型不要求同意云端告知：未同意也照常发送', async () => {

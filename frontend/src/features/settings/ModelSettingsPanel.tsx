@@ -39,7 +39,7 @@
  * 不再堆在底部动作条里——底部那条离用户正在看的内容有一整屏远。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
@@ -72,6 +72,7 @@ import type {
   AgentModelStatus, CapabilityBinding, CapabilitySlot, ConnectionTestResult,
   DiscoveredModel, ModelConfig, ProviderView, ReadinessReport,
 } from '@/types/models';
+import type { SettingsFocus } from '@/types/ui';
 
 interface ModelSettingsPanelProps {
   readiness: ReadinessReport | null;
@@ -87,12 +88,21 @@ interface ModelSettingsPanelProps {
   projectId: string;
   /** 红线的增删改回设定页做（理由见 RedlinePage.tsx 文件头）。 */
   onOpenBibleRedlines: () => void;
+  /**
+   * 打开时要落在哪个控件上。`null` = 用户自己进来浏览，不抢焦点。
+   *
+   * 拦截提示（`InterceptBar`）带进来的。「把设置打开」不等于「把用户送到
+   * 那个控件跟前」：云端传输告知那一段常驻在当前页内容的最下面，而面板
+   * 默认落在模型管理页——实测那枚同意钮在 y=2551，要往下滚一屏半才看得见。
+   * 于是提示说得对、去处也对，用户仍然到不了（缺陷 B2）。
+   */
+  focus?: SettingsFocus | null;
 }
 
 export function ModelSettingsPanel({
   readiness, readinessLoading = false, readinessError = null,
   onRefreshReadiness, onRefreshStudioProvider, consented, onGrantConsent, onRevokeConsent,
-  projectId, onOpenBibleRedlines,
+  projectId, onOpenBibleRedlines, focus = null,
 }: ModelSettingsPanelProps) {
   const [providers, setProviders] = useState<ProviderView[]>([]);
   const [models, setModels] = useState<ModelConfig[]>([]);
@@ -143,6 +153,11 @@ export function ModelSettingsPanel({
   const [busy, setBusy] = useState(false);
 
   const [page, setPage] = useState<ModelCenterPage>(DEFAULT_MODEL_CENTER_PAGE);
+  /**
+   * 同意区段那枚按钮。同意 / 撤回共用同一个 ref：同一时刻只渲染其中一个，
+   * 拦截提示要落的是「同意这件事」的控件，不是某个按钮名。
+   */
+  const consentActionRef = useRef<HTMLButtonElement | null>(null);
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageError, setUsageError] = useState<string | null>(null);
@@ -212,6 +227,43 @@ export function ModelSettingsPanel({
     再留一个 open 只是多一个可能和真实显隐不同步的状态。
   */
   useEffect(() => { void reload(); }, []);
+
+  /*
+    拦截提示带进来的落点。面板默认停在模型管理页，而云端传输告知那一段
+    常驻在当前页内容的最下面——只把设置打开，用户看到的是一屏模型列表，
+    那枚同意钮在 2551px 之外（缺陷 B2）。
+
+    两档处理：
+      - assignment：切到模型路由页。绑定槽位的控件就在那一页顶部，
+        切页本身就是落点，不必再抢焦点。
+      - consent：同意区段不属于任何一页，所以页签不动，滚到那段并
+        把焦点放到那枚按钮上。滚动在 jsdom 里没有实现（`scrollIntoView`
+        不存在），所以可选调用——测试验的是焦点，那才是键盘用户真正
+        用得到的一半。
+    `null` 表示用户自己进来浏览，不抢任何东西。
+  */
+  useEffect(() => {
+    if (focus === 'assignment') {
+      setPage('assignment');
+      return;
+    }
+    if (focus !== 'consent') return;
+    /*
+      OverlayHost 打开时会把焦点移进对话框（`panelRef.current?.focus()`），
+      而 React 的 effect 是子先父后——我们这一帧先跑、它后跑，会把刚放上
+      同意钮的焦点抢走。microtask 排到这一轮 effect 全部跑完再执行，
+      落点才能压过外壳。jsdom 没有 OverlayHost 时 microtask 仍然会落到
+      同一枚按钮上，测试不受影响。
+    */
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const target = consentActionRef.current;
+      target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      target?.focus();
+    });
+    return () => { cancelled = true; };
+  }, [focus]);
 
   // 用量与模型配置分开取：它查的是 agent_runs，与 providers/models 无关，
   // 且失败时不该让整屏配置读不出来。
@@ -860,10 +912,20 @@ export function ModelSettingsPanel({
               {consented ? '已同意云端传输' : '尚未同意云端传输'}
             </span>
             {consented
-              ? <button type="button" className="btn small" onClick={onRevokeConsent}>
+              ? <button
+                type="button"
+                className="btn small"
+                ref={consentActionRef}
+                onClick={onRevokeConsent}
+              >
                 撤回云端传输同意
               </button>
-              : <button type="button" className="btn primary small" onClick={onGrantConsent}>
+              : <button
+                type="button"
+                className="btn primary small"
+                ref={consentActionRef}
+                onClick={onGrantConsent}
+              >
                 我已知悉并同意云端传输
               </button>}
           </div>

@@ -15,6 +15,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { gateIntercept } from '@/components/InterceptBar';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { Composer, type SendIntent } from '@/features/dock/Composer';
 import { ContextBar } from '@/features/dock/ContextBar';
@@ -28,6 +29,7 @@ import {
 import type { MessageSendResponse } from '@/types/chat';
 import type { ChatMessage, ChatSession, ClarifyingOption } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
+import type { SettingsFocus } from '@/types/ui';
 
 /**
  * 工具名 → 给用户看的中文说法。
@@ -115,7 +117,15 @@ interface Props {
   onSeedConsumed: () => void;
   /** 待确认数量变化时通知状态线。 */
   onPendingCountChange: (count: number) => void;
-  onOpenSettings: () => void;
+  /**
+   * 打开设置，并落在指定控件上。
+   *
+   * 收 `SettingsFocus` 而不是裸的 `() => void`：拦截提示的落点必须跟着
+   * 拦截成因走——缺授权去同意区段，缺绑定去模型路由页。只把设置打开
+   * 会把用户丢在模型管理页，而同意钮在整屏最底部（缺陷 B2）。
+   * 没有特定目标时传 `null`（⋯ 菜单里那条「去设置」就是这一档）。
+   */
+  onOpenSettings: (focus: SettingsFocus | null) => void;
   /** 打开上下文明细覆盖层。 */
   onOpenContext: () => void;
   /**
@@ -193,9 +203,11 @@ export function AiDock({
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
 
   const needsConsent = requiresCloudConsent(providerType);
-  const blocked = !readiness?.ready
-    ? `需要先绑定必需槽位：${readiness?.unbound_required_slots.join('、') ?? '未读取'}`
-    : needsConsent && !consented ? '请先在设置中同意云端传输告知。' : '';
+  const intercept = gateIntercept({
+    readiness, needsConsent, consented,
+    slotPrefix: '需要先绑定必需槽位：',
+  });
+  const blocked = intercept?.reason ?? '';
 
   const report = useCallback((message: string, failed = false) => {
     setNotice(message);
@@ -598,8 +610,13 @@ export function AiDock({
     >删除这个会话</button>
     {/* 内联在文字流里的钮保持 `.btn-quiet`：`.btn` 是 34px 的块级片，
         塞进 `<p class="hint">` 会把这行的行高顶开。 */}
+    {/*
+      菜单里这条不是拦截提示，是「顺便去看一下模型配置」，所以不带落点：
+      用户没有被挡住，把他的焦点拽到某个控件上等于替他决定要看哪里。
+      不能直接 `onClick={onOpenSettings}`——那会把 click 事件当成 focus 传下去。
+    */}
     <p className="hint">模型：{readiness?.ready ? '按槽位绑定' : '未绑定'}
-      <button type="button" className="btn-quiet" onClick={onOpenSettings}>去设置</button>
+      <button type="button" className="btn-quiet" onClick={() => onOpenSettings(null)}>去设置</button>
     </p>
   </>;
 
@@ -712,22 +729,13 @@ export function AiDock({
               >{item.label}</button>)}
             </div>
             {/*
-              拦截提示旁边必须有能点的东西。
+              这里**不再**复述一遍拦截原因。
 
-              原先这里只有一行红字「请先在设置中同意云端传输告知」——说清了原因，
-              却没给去处：右坞四个建议钮加发送钮全禁用，用户看着一句正确的话却
-              不知道往哪走。而 `onOpenSettings` 早就传进来了，只是那个入口藏在
-              ⋯ 菜单里的一行 hint 里，得先想到去开菜单。
-
-              两种拦截成因（槽位未绑定 / 未同意云端传输）的落点都在设置面板，
-              所以一个钮就够，不必按成因分叉。
+              曾经起始区与输入区各渲染一条，同一句红字在一屏上出现两次，
+              中间只隔着四个灰掉的建议钮——读起来像出了两个不同的问题
+              （缺陷 B3）。留在输入区那一条：它紧贴发送钮，也就是用户真正
+              被挡住的那个动作。建议钮的原因仍然给得出来，挂在各自的 title 上。
             */}
-            {blocked !== '' && <p className="helper is-error">
-              {blocked}
-              <button type="button" className="btn-quiet" onClick={onOpenSettings}>
-                去设置
-              </button>
-            </p>}
           </div>
         : <div className="run-stream">
             {messages.map(message => <RunStep
@@ -850,7 +858,7 @@ export function AiDock({
       context={chapter.context}
       hasSelection={hasSelection}
       running={running}
-      blockedReason={blocked}
+      intercept={intercept}
       onOpenSettings={onOpenSettings}
       onSend={submit}
       onStop={stop}

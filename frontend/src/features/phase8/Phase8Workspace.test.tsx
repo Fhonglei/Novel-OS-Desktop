@@ -62,16 +62,17 @@ const unbound: ReadinessReport = {
   ...bound, ready: false, unbound_required_slots: ['setting_structuring'],
 };
 
-function renderWorkspace(readiness: ReadinessReport, consented: boolean) {
-  return render(<Phase8Workspace
+function renderWorkspace(readiness: ReadinessReport, consented: boolean, onOpenSettings = vi.fn()) {
+  const result = render(<Phase8Workspace
     view="style"
     projectId="project-1"
     chapterId="chapter-1"
     operation={operation}
     readiness={readiness}
     consentedToCloudTransmission={consented}
-    onOpenSettings={vi.fn()}
+    onOpenSettings={onOpenSettings}
   />);
+  return { ...result, onOpenSettings };
 }
 
 function fillSample() {
@@ -82,7 +83,7 @@ const DISTILL = '蒸馏新版本';
 
 describe('文风档案的门禁', () => {
   it('未绑定 setting_structuring 时置灰，说明是哪个槽位并给去处', () => {
-    renderWorkspace(unbound, true);
+    const { onOpenSettings } = renderWorkspace(unbound, true);
     fillSample();
 
     const button = screen.getByRole('button', { name: DISTILL });
@@ -91,11 +92,12 @@ describe('文风档案的门禁', () => {
     expect(distillStyleProfile).not.toHaveBeenCalled();
 
     expect(screen.getByText(/「结构化提取」槽位还没绑定模型/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: '打开模型设置' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '打开模型设置' }));
+    expect(onOpenSettings).toHaveBeenCalledWith('assignment');
   });
 
   it('已绑定但未同意云端传输时置灰，原因是授权不是绑定', () => {
-    renderWorkspace(bound, false);
+    const { onOpenSettings } = renderWorkspace(bound, false);
     fillSample();
 
     const button = screen.getByRole('button', { name: DISTILL });
@@ -106,6 +108,9 @@ describe('文风档案的门禁', () => {
     expect(screen.getByText(/需要先在设置里同意云端传输告知/)).toBeTruthy();
     // 两道闸门不能互相冒充：这一条不该报成缺绑定。
     expect(screen.queryByText(/槽位还没绑定模型/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '打开模型设置' }));
+    expect(onOpenSettings).toHaveBeenCalledWith('consent');
   });
 
   it('已绑定、已同意且样章非空时启用', () => {

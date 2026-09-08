@@ -21,6 +21,7 @@ import type {
   AgentModelStatus, CapabilitySlot, DiscoveredModel, ModelConfig,
   ProviderView, ReadinessReport,
 } from '@/types/models';
+import type { SettingsFocus } from '@/types/ui';
 import * as modelsClient from '@/services/modelsClient';
 
 vi.mock('@/services/modelsClient', () => ({
@@ -159,6 +160,9 @@ function renderPanel(consented = false, overrides: {
   /** 红线管理页要项目 id；默认空串＝没选项目，其余页面不受影响。 */
   projectId?: string;
   onOpenBibleRedlines?: () => void;
+  /** 打开时要落在哪个控件上（拦截提示的「去设置」带进来的）。 */
+  focus?: SettingsFocus | null;
+  onGrantConsent?: () => void;
 } = {}) {
   /*
     没有 open / onClose 两个 prop：外壳（含关闭键）由 OverlayHost 出，
@@ -174,8 +178,9 @@ function renderPanel(consented = false, overrides: {
     onRefreshReadiness={refreshReadiness}
     onRefreshStudioProvider={refreshStudioProvider}
     consented={consented}
-    onGrantConsent={vi.fn()}
+    onGrantConsent={overrides.onGrantConsent ?? vi.fn()}
     onRevokeConsent={vi.fn()}
+    focus={overrides.focus ?? null}
   />);
 }
 
@@ -1562,6 +1567,57 @@ describe('云端传输告知', () => {
     baseline();
     renderPanel(true);
     expect(await screen.findByRole('button', { name: '撤回云端传输同意' })).toBeTruthy();
+  });
+
+  /*
+    缺陷 B2：把设置打开不等于把用户送到那个控件跟前。
+
+    同意区段常驻在整屏最底部（在当前页内容之下），而面板默认落在模型管理页。
+    于是拦截提示说「去设置同意云端传输」，用户点开设置看到的是一屏模型列表，
+    那枚同意钮在 2551px 之外——实测要往下滚整整一屏半才看得见。
+
+    所以「带 consent 目标打开」这件事必须落到焦点上：滚动在 jsdom 里没有实现
+    （`scrollIntoView` 不存在，所以生产代码用可选调用），但焦点有，而焦点
+    恰好是这里更强的那一半——它同时保证了键盘用户不用 Tab 穿过整屏表单。
+  */
+  it('带 consent 目标打开时，焦点直接落在同意按钮上', async () => {
+    baseline();
+    renderPanel(false, { focus: 'consent' });
+
+    const grant = await screen.findByRole('button', { name: '我已知悉并同意云端传输' });
+    await waitFor(() => expect(document.activeElement).toBe(grant));
+  });
+
+  it('已同意时带 consent 目标打开，焦点落在撤回按钮上', async () => {
+    baseline();
+    renderPanel(true, { focus: 'consent' });
+
+    // 已同意的那一档渲染的是撤回钮。目标是「同意这件事」的控件，不是某个按钮名。
+    const revoke = await screen.findByRole('button', { name: '撤回云端传输同意' });
+    await waitFor(() => expect(document.activeElement).toBe(revoke));
+  });
+
+  it('不带目标打开时不抢焦点，用户在自己浏览设置', async () => {
+    baseline();
+    renderPanel(false);
+
+    const grant = await screen.findByRole('button', { name: '我已知悉并同意云端传输' });
+    /*
+      反向守卫：顶栏那枚齿轮进来的用户没有被任何东西拦住，
+      把他的焦点拽到最底部的同意钮上等于替他决定要看哪里。
+    */
+    expect(document.activeElement).not.toBe(grant);
+  });
+
+  it('带 assignment 目标打开时落在模型路由页，不是模型管理页', async () => {
+    baseline();
+    renderPanel(true, { focus: 'assignment' });
+
+    /*
+      槽位未绑定那一档的落点。默认页是模型管理，绑定槽位的控件在模型路由页——
+      两页都在设置里，但点「去设置」的人要的是后者。
+    */
+    expect(await screen.findByRole('heading', { name: '模型路由' })).toBeTruthy();
   });
 });
 
