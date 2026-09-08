@@ -527,7 +527,12 @@ export function DesktopShell(props: DesktopShellProps) {
     onChapterIdChange={props.onChapterIdChange}
   >
     <div
-      className={`shell ${focusMode ? 'is-focus' : ''}`}
+      /*
+       * `is-narrow` 与右坞抽屉同一个 `narrow`，因此阈值只有 useNarrowViewport
+       * 那一处。顶栏在窄窗口要让出品牌名与两枚纯展示胶囊，理由见 shell.css
+       * 里 `.shell.is-narrow` 那段——不让的话收缩会全压在导航栏上。
+       */
+      className={`shell ${focusMode ? 'is-focus' : ''} ${narrow ? 'is-narrow' : ''}`}
       style={{
         ['--left-width' as string]: leftCollapsed ? '32px' : `${leftWidth}px`,
         /*

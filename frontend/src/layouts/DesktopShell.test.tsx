@@ -507,6 +507,53 @@ describe('窄窗口下右坞变成抽屉', () => {
       .style.getPropertyValue('--right-width')).toBe('32px');
   });
 
+  it('窄窗口给外壳挂 is-narrow，宽屏不挂', () => {
+    /*
+     * 顶栏那半边的开关。阈值只能有一处（useNarrowViewport），所以顶栏的
+     * 窄窗口规则由这个类名驱动，不在 CSS 里另写一份 @media。
+     */
+    const { container, unmount } = renderShell();
+    expect((container.querySelector('.shell') as HTMLElement).className)
+      .toContain('is-narrow');
+    unmount();
+
+    stubMatchMedia(false);
+    const wide = renderShell();
+    expect((wide.container.querySelector('.shell') as HTMLElement).className)
+      .not.toContain('is-narrow');
+  });
+
+  it('顶栏也能在父级里收缩，窄窗口让出的是空气与两枚纯展示胶囊', () => {
+    /*
+     * 与 .shell-main 同一个成因的第二处：顶栏也是 .shell 的栅格项，
+     * min-content 实测 1275，于是右坞换成抽屉之后剩下的 251px 溢出全是它——
+     * ⚙、☀ 以及上面那枚窄窗口专用的「AI 坞」钮全被裁到屏外，点不到。
+     *
+     * 光加 min-width:0 不够：收缩会全压在 .nav-rail 上（这一行唯一可伸缩的
+     * 孩子），1024px 下它只剩 345 而六项要 376，「模型配置」落进那个
+     * scrollbar-width:none 的滚动区里——等于把裁切换了个地方。所以窄窗口
+     * 还要让出品牌名、两枚非交互的 .is-usage 胶囊，以及三条 22px 间距。
+     *
+     * 反向那两条是这组规则的边界：可点的去处一个都不能藏。
+     */
+    const styles = join(dirname(dirname(fileURLToPath(import.meta.url))), 'styles');
+    const css = readFileSync(join(styles, 'shell.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, ' ');
+
+    const topBar = /\.top-bar\s*\{[^}]*\}/.exec(css)?.[0] ?? '';
+    expect(topBar).toMatch(/min-width:\s*0/);
+
+    const narrowRules = css.match(/\.shell\.is-narrow[^{]*\{[^}]*\}/g) ?? [];
+    const narrow = narrowRules.join('\n');
+    expect(narrow).toMatch(/\.brand-name/);
+    expect(narrow).toMatch(/\.is-usage/);
+    expect(narrow).toMatch(/gap:\s*\d+px/);
+    // 品牌标记本身留着（它是回首页的去处），只藏名字。
+    expect(narrow).not.toMatch(/\.brand-mark/);
+    // 可点的胶囊与图标钮不许进这组隐藏规则。
+    expect(narrow).not.toMatch(/is-alert|is-warn|btn-icon/);
+  });
+
   it('.shell-main 自己能在父级里收缩，html/body 仍是 clip 不是 auto', () => {
     /*
      * 走查的根因有两层：栅格项默认 min-width:auto，五列按 min-content 把

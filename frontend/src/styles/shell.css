@@ -276,6 +276,18 @@
   padding: 0 18px;
   border-bottom: 1px solid var(--chrome-edge);
   background: var(--chrome-bar);
+  /*
+   * 与 `.shell-main` 同一个成因，A4 的另一半：本元素也是 `.shell` 的栅格项，
+   * 默认 `min-width: auto` ＝ min-content。而顶栏的 min-content 是实测
+   * 1275px（18 + 品牌 143 + 22 + 项目 166 + 22 + 导航 376 + 22 + 右侧一组
+   * 487 + 18），于是 1024px 视口下它把整个 `.shell` 撑到 1275——右坞换成
+   * 抽屉之后，剩下的 251px 溢出全是它。
+   *
+   * 状态线不需要这一条：它自己的 min-content 只有 344，是被撑宽的受害者。
+   * 顶栏一收，`.status-line-spacer` 立刻缩回去，右端那几枚钮（含窄窗口
+   * 专用的「AI 坞」）就回到屏内。
+   */
+  min-width: 0;
   z-index: var(--z-nav);
 }
 
@@ -450,6 +462,40 @@
 .top-actions .dot-ready { background: var(--chrome-up); }
 .top-actions .dot-warn { background: var(--chrome-warn); }
 .top-actions .dot-error { background: var(--chrome-down); }
+
+/*
+ * 窄窗口（A4，与右坞抽屉同一个阈值）：顶栏要腾出地方，否则收缩全落在
+ * `.nav-rail` 身上——它是这一行唯一 `flex: 0 1 auto` 的孩子，1024px 下会被
+ * 压到 126px，六个去处只剩两个露头。而它的滚动条是 `scrollbar-width: none`
+ * 藏掉的（理由见那里的注释：42px 行高经不起一条横向滚动条），于是鼠标用户
+ * 没有任何提示可以把它拉出来——那等于把「不裁切」换成了「换个地方裁」。
+ *
+ * `.is-narrow` 由 useNarrowViewport() 同一个查询给出，不在 CSS 里另写一份
+ * `@media`：阈值只有一处，两处各写必然漂。
+ *
+ * 让出的是两样最不吃亏的东西：
+ *
+ * - 品牌名（约 105px）。品牌块 `aria-label="回首页"` 已经在按钮上，紫色标记
+ *   还在，去处与可访问名都不丢，只是不再重复一遍产品名。
+ * - Token 与费用两枚 `.is-usage`（约 104px 含间距）。它们是**非交互的
+ *   `<span>`**，纯展示；同样的数在「数据统计」与首页驾驶舱都有，且走查当时
+ *   两枚显示的都是「—」。相比之下，同一行里「已连接」「主创模型」
+ *   「Canon N」是可点的去处，⚙ 与 ☀ 是操作——那些一个都不能藏。
+ */
+.shell.is-narrow .brand-name,
+.shell.is-narrow .top-actions .status-pill.is-usage {
+  display: none;
+}
+
+/*
+ * 四个孩子之间的 22px 是给宽屏定的（设计稿 `.topbar` gap 22）。窄窗口下
+ * 光藏掉上面那两样还差约 31px——导航栏拿到 345，六项要 376，「模型配置」
+ * 正好落在那个藏起来的滚动区里。三条间距各让 12px 就够，而且让的是空气，
+ * 不是任何一个去处。
+ */
+.shell.is-narrow .top-bar {
+  gap: 10px;
+}
 
 /*
  * 状态胶囊（设计稿 `.status-pill`）。
