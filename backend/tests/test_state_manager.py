@@ -54,6 +54,11 @@ def project(db: Database) -> tuple[str, str, str]:
     return project_id, volume_id, chapter_id
 
 
+#: 与前端守卫读同一份。别在这一侧再抄一遍样本——两份会各自漂，漂了之后两边都是绿的。
+_SAMPLES_PATH = Path(__file__).resolve().parents[2] / "shared" / "word-count-samples.json"
+_SAMPLES = json.loads(_SAMPLES_PATH.read_text(encoding="utf-8"))["samples"]
+
+
 class TestWordCount:
     """规格 29.3：字数用代码统计，中文按字符数计，排除空白与常见标点。"""
 
@@ -71,6 +76,18 @@ class TestWordCount:
 
     def test_empty_string(self) -> None:
         assert count_chinese_words("") == 0
+
+    def test_shared_samples_file_is_there(self) -> None:
+        # 表驱动的固有风险：文件空了或路径写错，下面整组静默不跑，套件照绿。
+        assert len(_SAMPLES) > 8
+
+    @pytest.mark.parametrize(
+        "text,words",
+        [(item["text"], item["words"]) for item in _SAMPLES],
+        ids=[item["why"][:40] for item in _SAMPLES],
+    )
+    def test_shared_samples(self, text: str, words: int) -> None:
+        assert count_chinese_words(text) == words
 
 
 class TestDraftIsNotFact:

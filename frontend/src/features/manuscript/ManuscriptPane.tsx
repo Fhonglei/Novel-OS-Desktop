@@ -32,6 +32,7 @@ import { GoalChecklist } from '@/features/manuscript/GoalChecklist';
 import { InsertPicker } from '@/features/manuscript/InsertPicker';
 import { ProseSurface, type ProseMark, type ProseSurfaceHandle } from '@/features/manuscript/ProseSurface';
 import { useAutoSave, type SaveState } from '@/features/manuscript/useAutoSave';
+import { countWords } from '@/features/manuscript/wordCount';
 import { VersionMenu } from '@/features/manuscript/VersionMenu';
 import { TypePopover } from '@/features/manuscript/TypePopover';
 import { SelectionBar } from '@/features/manuscript/SelectionBar';
@@ -246,12 +247,14 @@ export function ManuscriptPane({
   useEffect(() => chapter.registerFlush(autoSave.flush), [chapter, autoSave.flush]);
 
   /**
-   * 字数与保存状态上报给状态线。
+   * 字数上报给状态线。
    *
-   * 字数按去空白字符计：中文写作里「字数」指的是字，不是含换行的串长度。
+   * 走 `countWords`，与后端 `count_chinese_words` 同口径（规格 29.3：排除空白
+   * 与常见标点）。曾经只去空白、纸面那条还用裸 `draft.length`，同一章在界面上
+   * 出现三个值（缺陷 C1）。口径的权威在后端，镜像由 `wordCount.ts` 守。
    */
   useEffect(() => {
-    onWordsChange(draft.replace(/\s/g, '').length);
+    onWordsChange(countWords(draft));
   }, [draft, onWordsChange]);
 
   useEffect(() => {
@@ -772,7 +775,7 @@ export function ManuscriptPane({
                 编一个出来会被当成计划值。只显示真有的那个。
               */}
               <p className="sheet-meta">
-                <span>当前字数 {draft.length.toLocaleString('zh-CN')}</span>
+                <span>当前字数 {countWords(draft).toLocaleString('zh-CN')}</span>
                 {readOnly && <span className="sheet-meta-flag">只读</span>}
               </p>
 

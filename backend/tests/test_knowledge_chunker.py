@@ -32,7 +32,7 @@ class TestParse:
     def test_utf8_text_is_read_as_is(self) -> None:
         doc = parse_text_file("第一章 起风了\n\n城门开了。".encode(), filename="设定.txt")
         assert "起风了" in doc.text
-        # 字数是去空白口径，与章节字数一致。
+        # 导入资料按去空白计。章节字数还要排除标点（规格 29.3），两套口径。
         assert doc.char_count == len("第一章起风了城门开了。")
         assert doc.notes == []
 

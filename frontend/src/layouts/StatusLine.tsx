@@ -20,7 +20,7 @@ import type { SaveState } from '@/features/manuscript/useAutoSave';
 import type { OperationState } from '@/types/ui';
 
 interface Props {
-  /** 当前草稿字数。去空白字符计——中文写作里「字数」指的是字。 */
+  /** 当前草稿字数。由手稿用 `countWords` 上报，与后端 `count_chinese_words` 同口径。 */
   draftWords: number;
   /** 今日新增字数。取不到时为 null，显示为暂不可用而不是 0。 */
   todayDelta: number | null;

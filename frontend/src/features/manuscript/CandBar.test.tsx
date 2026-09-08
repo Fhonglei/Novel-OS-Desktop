@@ -119,6 +119,7 @@ describe('候选按钮显示真实数据', () => {
       items: [
         candidateStub({ candidate_id: 'a', ordinal: 1, content: '一二三四五', selected: true, status: 'selected' }),
         candidateStub({ candidate_id: 'b', ordinal: 2, content: '一二三 四五六七' }),
+        candidateStub({ candidate_id: 'c', ordinal: 3, content: '他说：“走。”\t然后转身——离开了。' }),
       ],
       message: null,
     });
@@ -126,9 +127,11 @@ describe('候选按钮显示真实数据', () => {
 
     const first = await screen.findByRole('button', { name: '方案 A · 5 字' });
     expect(first.className).toContain('on');
-    // 空白不计入字数（与 CandidateCards 同口径）。
+    // 空白不计入（与 CandidateCards / countWords 同口径）。
     const second = screen.getByRole('button', { name: '方案 B · 7 字' });
     expect(second.className).not.toContain('on');
+    // 标点也不计入。旧的私有 countWords 会把这一条算成 17。
+    expect(screen.getByRole('button', { name: '方案 C · 10 字' })).toBeTruthy();
   });
 
   it('已失效的候选禁用并写明，不让用户点了才被拒绝', async () => {

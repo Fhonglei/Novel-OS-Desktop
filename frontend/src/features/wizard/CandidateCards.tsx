@@ -27,6 +27,7 @@
 
 import { useState } from 'react';
 
+import { countWords } from '@/features/manuscript/wordCount';
 import type { Candidate } from '@/types/candidate';
 
 interface Props {
@@ -36,11 +37,6 @@ interface Props {
   /** 切换进行中，拦住重复点击。 */
   selecting: boolean;
   onSelect: (candidateId: string) => void;
-}
-
-/** 中文字数口径与全项目一致：去空白字符计。 */
-function countWords(text: string): number {
-  return text.replace(/\s/g, '').length;
 }
 
 export function CandidateCards({ candidates, findingCount, selecting, onSelect }: Props) {

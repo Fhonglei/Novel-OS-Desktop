@@ -9,7 +9,7 @@
  * 手稿区接管了正文编辑，所以这条断言必须在这里重新成立。
  * 写作软件里最不能原谅的事就是弄丢用户刚写的字。
  *
- * 同批迁过来的还有 ProseEditor.test.tsx:59 的去空白字数口径，与
+ * 同批迁过来的还有 ProseEditor.test.tsx:59 的字数口径（现已与规格 29.3 对齐），与
  * :112 的「四个排版控件把值写进承载正文的容器」——后者的容器从
  * `.prose-editor` 变成 `.sheet`，控件从常驻工具条收进「排版设置」浮层。
  *
@@ -598,21 +598,25 @@ describe('纸内空态给动作而不是指路', () => {
 });
 
 describe('字数口径（自 ProseEditor.test.tsx:59 迁入）', () => {
-  it('按去空白字符计，且显示在状态线上', async () => {
+  it('排除空白与标点，状态线与纸面显示同一个数', async () => {
+    /*
+     * 这一条三种算法全不同：裸串长 18、只去空白 17、权威口径 10。
+     * 走查 C1 就是这个缺口——同一章在界面上出现三个值。样本必须能把
+     * 旧实现判红，所以不用「风从城门 灌进来」那种只有空白要排除的句子：
+     * 那种句子在旧口径下也是绿的。
+     */
     getChapter.mockResolvedValue(
-      chapterResponse({ draft_content: '风从城门 灌进来\n共十个字' }),
+      chapterResponse({ draft_content: '他说：“走。”\t然后转身——离开了。' }),
     );
     render(<Bench />);
     await ready();
     /*
-     * 「风从城门灌进来共十个字」= 11 字，空格与换行不计。
-     * 断言位置从编辑器内挪到状态线：字数现在显示在那里。
-     *
      * 必须 await：字数是手稿区往上报、由 Bench 的 state 交给状态线的，
      * 比 `ready()` 等的那个 disabled 翻转晚一个渲染周期。同步断言在机器
      * 负载高时会早到一拍——本轮全量跑里就这么闪红过一次，单跑却是绿的。
      */
-    expect(await screen.findByText('本章 11 字')).toBeTruthy();
+    expect(await screen.findByText('本章 10 字')).toBeTruthy();
+    expect(screen.getByText('当前字数 10')).toBeTruthy();
   });
 
   it('目标字数拿不到时不显示目标，也不拿字数冒充', async () => {

@@ -42,6 +42,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { MkScope } from '@/components/MkScope';
+import { countWords } from '@/features/manuscript/wordCount';
 import {
   getCandidates, getFindings, listUnfinishedJobs, selectCandidate, type JobView,
 } from '@/services/wizardClient';
@@ -52,11 +53,6 @@ const ACTIVE_STATUSES = ['pending', 'running', 'paused', 'awaiting_user'];
 
 /** 候选还会继续产出的状态（轮询窗口）。 */
 const POLLING_STATUSES = ['pending', 'running'];
-
-/** 中文字数口径与全项目一致：去空白字符计（CandidateCards 同款）。 */
-function countWords(text: string): number {
-  return text.replace(/\s/g, '').length;
-}
 
 /** ordinal 1/2/3 → 方案 A/B/C。超出 26 个候选不存在，兜底回数字。 */
 function planLetter(ordinal: number): string {

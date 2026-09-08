@@ -53,13 +53,13 @@ describe('并排呈现', () => {
     expect(screen.queryAllByRole('radio')).toHaveLength(0);
   });
 
-  it('每张卡给字数，字数按去空白字符计', () => {
+  it('每张卡给字数，口径与规格 29.3 一致', () => {
     render(<CandidateCards
-      candidates={[candidate({ content: '风从城门 灌进来\n共十个字' })]}
+      candidates={[candidate({ content: '他说：“走。”\t然后转身——离开了。' })]}
       findingCount={0} selecting={false} onSelect={vi.fn()}
     />);
-    // 「风从城门灌进来共十个字」= 11 字，空格与换行不计。
-    expect(screen.getByText('11 字')).toBeTruthy();
+    // 裸串长 18、只去空白 17、权威口径 10。旧的私有 countWords 会显示 17。
+    expect(screen.getByText('10 字')).toBeTruthy();
   });
 
   it('多段正文按段落渲染，不塌成一行', () => {

@@ -60,7 +60,7 @@ class KnowledgeDocumentView(BaseModel):
     #: 小写扩展名，不带点。
     source_format: str
     byte_size: int
-    #: 去空白字符数，与章节字数同一口径。
+    #: 去空白字符数。导入资料的体积，不是章节字数——章节走规格 29.3，还要排除标点。
     char_count: int
     parse_status: str
     parse_error: str | None = None
