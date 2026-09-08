@@ -209,8 +209,8 @@
   align-items: center;
   gap: 22px;
   padding: 0 18px;
-  border-bottom: 1px solid var(--ed-line);
-  background: #090d14;
+  border-bottom: 1px solid var(--chrome-edge);
+  background: var(--chrome-bar);
   z-index: var(--z-nav);
 }
 
@@ -223,7 +223,7 @@
   border: 0;
   padding: 0;
   background: none;
-  color: var(--ink-1);
+  color: var(--chrome-ink-1);
 }
 
 .brand-mark {
@@ -257,17 +257,17 @@
   border: 0;
   border-radius: 7px;
   background: none;
-  color: var(--ink-1);
+  color: var(--chrome-ink-1);
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
 }
 
-.proj-btn:hover { background: var(--panel-3); }
-.proj-btn .chev { color: var(--ink-3); font-size: 9px; }
+.proj-btn:hover { background: var(--chrome-hover); }
+.proj-btn .chev { color: var(--chrome-ink-3); font-size: 9px; }
 
 .top-bar-chapter {
-  color: var(--ink-3);
+  color: var(--chrome-ink-3);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -309,12 +309,12 @@
   border-radius: 0;
   background: transparent;
   box-shadow: inset 0 -2px transparent;
-  color: #a9b2c1;
+  color: var(--chrome-ink-2);
   font-size: 12px;
   white-space: nowrap;
 }
 
-.nav-item:hover:not(:disabled) { color: var(--ink-1); }
+.nav-item:hover:not(:disabled) { color: var(--chrome-ink-1); }
 
 /*
  * 用 --accent 而不是 --accent-brand。
@@ -328,8 +328,8 @@
  * 一个 2px 紫条在顶栏、一个在左栏，颜色不同会读成两种含义。
  */
 .nav-item.is-active {
-  box-shadow: inset 0 -2px var(--accent);
-  color: #f1f3f7;
+  box-shadow: inset 0 -2px var(--chrome-accent);
+  color: var(--chrome-ink-1);
   font-weight: 600;
 }
 
@@ -341,8 +341,8 @@
 .nav-tag {
   padding: 0 3px;
   border-radius: var(--r-sm);
-  background: var(--warn-soft);
-  color: var(--warn);
+  background: var(--chrome-warn-soft);
+  color: var(--chrome-warn);
   font-size: 9px;
   font-weight: 400;
 }
@@ -364,14 +364,27 @@
  * 和胶囊一样高。按通用档渲染，这一行就是「圆角的 32、方角的 26」，
  * 差 6px，在同一水平线上并排时看得出来。
  *
- * 只覆写尺寸不覆写颜色：顶栏底色是 #090d14（比面板更暗），
- * `.btn-icon` 的 hover 底 `--panel-2` 在这个底上仍然可辨，换成稿的
- * `--surface-3` 反而要连带重算这一处的对比度。
+ * 尺寸和颜色都覆写。原先只覆写尺寸，注释写「hover 底 `--panel-2` 在这个底上
+ * 仍然可辨」——那只对深色主题成立。浅色下 `--panel-2` 是近白、`--ink-3` 是
+ * 深灰，压在恒定深栏上分别是一块亮斑和 3.62:1 的字。颜色改走 --chrome-*。
  */
 .top-actions .btn-icon {
   width: 32px;
   min-height: 32px;
+  color: var(--chrome-ink-3);
 }
+
+.top-actions .btn-icon:hover:not(:disabled) {
+  background: var(--chrome-hover);
+  color: var(--chrome-ink-1);
+}
+
+/* 状态点是通用件（bits.css 用 --up / --warn / --down），浅色下压在胶囊
+   深底上只有 2.41:1。顶栏内改走 --chrome-*，不跟主题翻。 */
+.top-actions .dot { background: var(--chrome-ink-3); }
+.top-actions .dot-ready { background: var(--chrome-up); }
+.top-actions .dot-warn { background: var(--chrome-warn); }
+.top-actions .dot-error { background: var(--chrome-down); }
 
 /*
  * 状态胶囊（设计稿 `.status-pill`）。
@@ -386,31 +399,31 @@
   gap: 7px;
   min-height: 32px;
   padding: 5px 10px;
-  border: 1px solid #202a38;
+  border: 1px solid var(--chrome-line);
   border-radius: 999px;
-  background: #0c111a;
-  color: var(--ink-2);
+  background: var(--chrome-pill);
+  color: var(--chrome-ink-2);
   font-size: 11px;
   line-height: 1.15;
   white-space: nowrap;
 }
 
-.status-pill b { color: var(--ink-1); font-size: 11px; font-weight: 600; }
-.status-pill small { display: block; color: #727e90; font-size: 9px; margin-top: 2px; }
-.status-pill:hover { border-color: var(--border-strong); }
+.status-pill b { color: var(--chrome-ink-1); font-size: 11px; font-weight: 600; }
+.status-pill small { display: block; color: var(--chrome-ink-3); font-size: 9px; margin-top: 2px; }
+.status-pill:hover { border-color: var(--chrome-line-strong); }
 
 /* 后端断了：整枚胶囊转红，因为此时别的数字都不可信。 */
-.status-pill.is-down { border-color: var(--down-line, rgba(238,124,136,.4)); color: var(--down); }
+.status-pill.is-down { border-color: var(--chrome-down-line); color: var(--chrome-down); }
 
 /* 未绑定必需槽位：琥珀色，它是「还没配好」不是「坏了」。 */
-.status-pill.is-warn { border-color: var(--warn-line); color: var(--warn); }
-.status-pill.is-warn b { color: var(--warn); }
+.status-pill.is-warn { border-color: var(--chrome-warn-line); color: var(--chrome-warn); }
+.status-pill.is-warn b { color: var(--chrome-warn); }
 
 /* Canon 待确认：唯一需要用户拍板的一项，用强调色（设计稿 `.alert`）。 */
 .status-pill.is-alert {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
+  border-color: var(--chrome-accent-line);
+  background: var(--chrome-accent-soft);
+  color: var(--chrome-accent);
   font-weight: 600;
 }
 
@@ -421,7 +434,7 @@
   height: 17px;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--accent-fill);
+  background: var(--chrome-accent-fill);
   color: var(--on-accent);
   font-size: 10px;
 }
@@ -436,13 +449,13 @@
 }
 
 .status-pill.is-usage b {
-  color: var(--ink-1);
+  color: var(--chrome-ink-1);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
 /* 金额被低估时的星号。不靠 hover——那是账单数字，误读代价大。 */
-.pill-warn { color: var(--warn); font-weight: 700; }
+.pill-warn { color: var(--chrome-warn); font-weight: 700; }
 
 /* 状态摘要按钮：一个点 + 一句话。点开是详情浮层。 */
 .status-summary {
@@ -451,11 +464,11 @@
   gap: var(--s2);
   border-color: transparent;
   background: transparent;
-  color: var(--ink-2);
+  color: var(--chrome-ink-2);
   font-size: 12px;
 }
 
-.status-summary:hover:not(:disabled) { background: var(--panel-2); }
+.status-summary:hover:not(:disabled) { background: var(--chrome-hover); }
 
 /* 详情浮层。挂在顶栏下方，不是模态框——它不阻塞任何操作。 */
 .status-popover {
