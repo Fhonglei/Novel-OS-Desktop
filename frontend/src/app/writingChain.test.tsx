@@ -203,8 +203,32 @@ async function selectProject(
   await user.keyboard('{Escape}');
 }
 
+/**
+ * 左栏卷章树里的某一章。
+ *
+ * 必须限定在 `.tree-pane` 内。纸面空态「有章节但没选中」那一档也会渲染一枚
+ * 「继续写 第 N 章 标题」（`ManuscriptPane` 的 `EmptySheet`），而本文件所有
+ * 用例都从「选了项目、还没选章」出发——正是那一档。于是 `/第 1 章 起风了/`
+ * 同时命中左栏那一行和纸面那枚续写钮，`getByRole` 直接报
+ * Found multiple elements。
+ *
+ * 两枚钮确实是两个不同的控件（一个选章、一个续写），所以这里说清要哪一枚，
+ * 而不是把断言放宽成 `getAllByRole()[0]`——那样左栏那一行整个消失时测试还会绿。
+ * 同 `treeHeadScope` 的理由。
+ */
+function treePaneScope() {
+  const pane = document.querySelector('.tree-pane');
+  if (pane === null) throw new Error('未找到左栏卷章树。');
+  return within(pane as HTMLElement);
+}
+
 function chapterRow(pattern: RegExp): HTMLElement {
-  return screen.getByRole('button', { name: pattern });
+  return treePaneScope().getByRole('button', { name: pattern });
+}
+
+/** 等卷章树把某一章渲染出来。选完项目后树是异步加载的。 */
+function findChapterRow(pattern: RegExp): Promise<HTMLElement> {
+  return waitFor(() => chapterRow(pattern));
 }
 
 /**
@@ -267,7 +291,7 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
     render(<App initialPlace="workspace" />);
     await selectProject(user);
 
-    await user.click(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await user.click(await findChapterRow(/第 1 章 起风了/));
 
     await waitFor(() => expect(mockedGetChapter).toHaveBeenCalledWith('c1'));
     await waitFor(() => expect(proseValue()).toBe('草稿内容'));
@@ -282,7 +306,7 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
     render(<App initialPlace="workspace" />);
     await selectProject(user);
 
-    const row = await screen.findByRole('button', { name: /第 1 章 起风了/ });
+    const row = await findChapterRow(/第 1 章 起风了/);
     // 双击前：纸上还没有正文编辑区。
     expect(queryProseBox()).toBeNull();
 
@@ -301,7 +325,7 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
     render(<App initialPlace="workspace" />);
     await selectProject(user);
 
-    const row = await screen.findByRole('button', { name: /第 1 章 起风了/ });
+    const row = await findChapterRow(/第 1 章 起风了/);
     row.focus();
     await user.keyboard('{Enter}');
 
@@ -313,7 +337,7 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
     const user = userEvent.setup();
     render(<App initialPlace="workspace" />);
     await selectProject(user);
-    await user.dblClick(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await user.dblClick(await findChapterRow(/第 1 章 起风了/));
     await waitFor(() => expect(proseReadOnly()).toBe(false));
 
     // 先聚焦再改内容：下面靠 tab 把焦点切走来触发失焦保存，
@@ -336,7 +360,7 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
     const user = userEvent.setup();
     render(<App initialPlace="workspace" />);
     await selectProject(user);
-    await user.dblClick(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await user.dblClick(await findChapterRow(/第 1 章 起风了/));
     await waitFor(() => expect(mockedGetChapter).toHaveBeenCalledWith('c1'));
     await waitFor(() => expect(proseReadOnly()).toBe(false));
 
@@ -376,7 +400,7 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
     ]);
     render(<App initialPlace="workspace" />);
     await selectProject(user);
-    await user.dblClick(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await user.dblClick(await findChapterRow(/第 1 章 起风了/));
     await waitFor(() => expect(proseReadOnly()).toBe(false));
 
     mockedLoadTree.mockResolvedValue([]);
@@ -583,7 +607,7 @@ describe('写作链路的失败路径', () => {
     const user = userEvent.setup();
     render(<App initialPlace="workspace" />);
     await selectProject(user);
-    await user.dblClick(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await user.dblClick(await findChapterRow(/第 1 章 起风了/));
     await waitFor(() => expect(proseReadOnly()).toBe(false));
 
     mockedSaveDraft.mockRejectedValue(new Error('调用后端接口失败：HTTP 500'));
@@ -607,7 +631,7 @@ describe('写作链路的失败路径', () => {
     const user = userEvent.setup();
     render(<App initialPlace="workspace" />);
     await selectProject(user);
-    await user.dblClick(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await user.dblClick(await findChapterRow(/第 1 章 起风了/));
     await waitFor(() => expect(proseReadOnly()).toBe(false));
 
     mockedSaveDraft.mockRejectedValue(new Error('调用后端接口失败：HTTP 500'));
@@ -643,7 +667,7 @@ describe('mk 专属类名不能落在作用域外', () => {
     const user = userEvent.setup();
     const { container } = render(<App initialPlace="workspace" />);
     await selectProject(user);
-    await user.dblClick(await screen.findByRole('button', { name: /第 1 章 起风了/ }));
+    await user.dblClick(await findChapterRow(/第 1 章 起风了/));
     await waitFor(() => expect(proseReadOnly()).toBe(false));
 
     const found = findMkScopeViolations(container, computeMkOnlyClasses());
