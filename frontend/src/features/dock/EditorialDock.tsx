@@ -24,6 +24,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { usePanelData } from '@/hooks/usePanelData';
+import { useVisiblePolling } from '@/hooks/useVisiblePolling';
 import { fetchEditorialStatus } from '@/services/editorialClient';
 import type { AgentCard, AgentActivity } from '@/types/editorial';
 
@@ -76,12 +77,9 @@ export function EditorialDock({ projectId, onOpenSettings }: EditorialDockProps)
   const [expanded, setExpanded] = useState<string | null>(null);
   const hasActive = data?.active_job_id !== null && data?.active_job_id !== undefined;
 
-  // 有活动任务才轮询。没有任务时轮询是纯浪费，且会让日志一直滚。
-  useEffect(() => {
-    if (!hasActive) return;
-    const timer = window.setInterval(() => { void reload(); }, POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [hasActive, reload]);
+  // 有活动任务、且页面可见才轮询。没有任务时轮询是纯浪费，且会让日志一直滚；
+  // 后台标签页同理（浏览器模式多标签同开会成倍放大），回到前台立即补一次。
+  useVisiblePolling(() => { void reload(); }, POLL_MS, hasActive);
 
   if (loading && data === null) {
     return <div className="editorial-dock" aria-busy="true">

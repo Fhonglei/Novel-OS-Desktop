@@ -43,6 +43,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { MkScope } from '@/components/MkScope';
 import { countWords } from '@/features/manuscript/wordCount';
+import { useVisiblePolling } from '@/hooks/useVisiblePolling';
 import {
   getCandidates, getFindings, listUnfinishedJobs, selectCandidate, type JobView,
 } from '@/services/wizardClient';
@@ -125,14 +126,14 @@ export function CandBar({ projectId, chapterId, readOnly, onJobFinished }: Props
   useEffect(() => { void load(); }, [load]);
 
   /*
-   * 任务还在跑时轮询：候选是逐个产出的（第一稿好了第二稿还在写）。
-   * awaiting_user / paused 不轮询——候选集不会自己变，等用户操作。
+   * 任务还在跑时轮询（页面可见才跑）：候选是逐个产出的（第一稿好了第二稿
+   * 还在写）。awaiting_user / paused 不轮询——候选集不会自己变，等用户操作。
    */
-  useEffect(() => {
-    if (job === null || !POLLING_STATUSES.includes(job.status)) return;
-    const timer = window.setInterval(() => { void load(); }, 5000);
-    return () => window.clearInterval(timer);
-  }, [job, load]);
+  useVisiblePolling(
+    () => { void load(); },
+    5000,
+    job !== null && POLLING_STATUSES.includes(job.status),
+  );
 
   /** 点了某个候选：有审校结论可丢就先确认，没有就直接换。 */
   const requestSelect = useCallback(async (candidate: Candidate) => {

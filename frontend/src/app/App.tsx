@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { AuthLostBanner } from '@/components/AuthLostBanner';
 import { IconSprite } from '@/components/IconSprite';
 import { HomeDashboard } from '@/features/home/HomeDashboard';
 import { useActiveModel } from '@/hooks/useActiveModel';
@@ -176,6 +177,8 @@ export function App(props: AppProps = {}) {
         两条路径互斥（同一时刻只渲染一个 place），不会产生重复 id。
       */}
       <IconSprite />
+      {/* 令牌失效横幅两条 place 各挂一次，与 IconSprite 同理：树里位置互斥。 */}
+      <AuthLostBanner />
       <TopBar
         projectId={projectId}
         chapterId={chapterId}
@@ -233,6 +236,7 @@ export function App(props: AppProps = {}) {
 
   return <>
     <IconSprite />
+    <AuthLostBanner />
     <DesktopShell
       projectId={projectId}
       chapterId={chapterId}

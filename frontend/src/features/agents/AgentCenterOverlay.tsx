@@ -9,6 +9,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { AgentCenter } from '@/features/agents/AgentCenter';
 import { EMPTY_WORKFLOW, type WorkflowState } from '@/features/agents/WorkflowTimeline';
+import { useVisiblePolling } from '@/hooks/useVisiblePolling';
 import { fetchJobNodeEvents, fetchJobs } from '@/services/inspectorClient';
 import { listAgents } from '@/services/modelsClient';
 import type { JobStatus } from '@/types/inspector';
@@ -79,17 +80,17 @@ export function AgentCenterOverlay({ projectId, readiness, onOpenPrompts, onOpen
   useEffect(() => { void loadWorkflow(); }, [loadWorkflow]);
 
   /*
-   * 任务还在往前走时轮询刷新（5s）。SSE 是向导在用的实时通道；
+   * 任务还在往前走时轮询刷新（5s，页面可见才跑）。SSE 是向导在用的实时通道；
    * 这一页是「回放 + 概览」，轮询的一致性代价低得多，也不用管断线重连。
    * awaiting_user / paused 不轮询：状态只会因用户操作而变，
    * 而操作发生在向导里——那时这个覆盖层已经关了，重新打开会重新取。
    */
-  useEffect(() => {
-    const status = workflow.job?.status;
-    if (status !== 'pending' && status !== 'running') return;
-    const timer = window.setInterval(() => { void loadWorkflow(); }, 5000);
-    return () => window.clearInterval(timer);
-  }, [workflow.job?.status, loadWorkflow]);
+  const jobStatus = workflow.job?.status;
+  useVisiblePolling(
+    () => { void loadWorkflow(); },
+    5000,
+    jobStatus === 'pending' || jobStatus === 'running',
+  );
 
   /*
    * `ai_style_detection` 在未绑定可选槽位清单里就是「没绑」。

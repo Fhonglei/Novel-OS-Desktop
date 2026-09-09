@@ -144,6 +144,9 @@ function chapterDetail(overrides: Record<string, unknown> = {}) {
     chapter_id: 'c1', project_id: 'p1', title: '起风了',
     content: '正式正文内容', draft_content: '草稿内容',
     status: 'drafting', word_count: 1200,
+    // 乐观锁的 base。真实后端每次保存都会前进，测试给个常量就够——
+    // 这里的 mock 保存从不真正比对它。
+    updated_at: '2026-09-08T00:00:00+00:00',
     ...overrides,
   };
 }
@@ -347,7 +350,8 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
     // 保存按钮已删。失焦是三条自动保存路径之一（另两条是空闲 1.2 秒与 Ctrl+S）。
     await user.tab();
 
-    await waitFor(() => expect(mockedSaveDraft).toHaveBeenCalledWith('c1', '风从城门灌进来。'));
+    await waitFor(() => expect(mockedSaveDraft)
+      .toHaveBeenCalledWith('c1', '风从城门灌进来。', '2026-09-08T00:00:00+00:00'));
     /*
      * 原断言是「草稿已保存；未写入正式正文。」这句提示随手动保存按钮一起下线，
      * 保存状态改由底部状态线承载。「草稿不是事实」这条原则没有变，

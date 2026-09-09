@@ -39,6 +39,7 @@ import { ChapterContextProvider, useChapterContext } from '@/features/chapter/Ch
 import { ManuscriptPane } from '@/features/manuscript/ManuscriptPane';
 import type { SaveState } from '@/features/manuscript/useAutoSave';
 import { StatusLine } from '@/layouts/StatusLine';
+import { ApiError } from '@/services/sidecarClient';
 import { chapterContextStub } from '@/test/chapterContextFixture';
 import {
   blurProse, proseBox, proseReadOnly, proseScroller, proseSelection, proseValue,
@@ -163,6 +164,13 @@ const idleOperation: OperationState = {
   status: 'idle', label: null, error: null, notice: null, cancellable: false,
 };
 
+/**
+ * 乐观锁的 base。载入与每次保存成功都会把它记下来、下次保存带回去，
+ * 所以对保存接口的断言里它是第三个参数。mock 的读取与保存都返回这个
+ * 常量，链条在测试里保持稳定。
+ */
+const BASE_UPDATED_AT = '2026-09-08T00:00:00+00:00';
+
 function chapterResponse(overrides: Record<string, unknown> = {}) {
   return {
     chapter_id: 'c1',
@@ -172,6 +180,7 @@ function chapterResponse(overrides: Record<string, unknown> = {}) {
     draft_content: '草稿内容',
     status: 'drafting',
     word_count: 4,
+    updated_at: BASE_UPDATED_AT,
     ...overrides,
   };
 }
@@ -352,6 +361,31 @@ describe('保存失败不能丢字（自 ProseEditor.test.tsx:88 迁入）', () 
     expect(screen.getByRole('alert').getAttribute('title')).toContain('HTTP 500');
   });
 
+  it('保存撞上并发冲突（409）时弹冲突横幅，内容保留，让用户自己选', async () => {
+    /*
+     * 乐观锁的前端半边：另一个标签页先存了，这边带着旧 base 的保存被后端
+     * 409 拒绝。此时既不能静默覆盖（后端已经拦了），也不能只说「保存失败」
+     * ——用户需要知道是「别处改过」，以及两条出路（重载 / 先不管）。
+     */
+    render(<Bench />);
+    await ready();
+    saveChapterDraft.mockRejectedValue(new ApiError(
+      '调用后端接口失败：这一章在你读取之后已被改动。', 409, 'chapter_conflict',
+    ));
+
+    setProse('两个标签页里较晚的这一份');
+    blurProse();
+
+    await waitFor(() => expect(screen.getByText(/被别处更新过/)).toBeTruthy());
+    // 冲突不等于丢字：编辑器内容原封不动，选择权在用户。
+    expect(proseValue()).toBe('两个标签页里较晚的这一份');
+    expect(screen.getByRole('button', { name: '重新载入' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '先不管' })).toBeTruthy();
+    // 状态线同时如实说「没存上」，不能一边横幅报冲突一边写着已保存。
+    // 横幅（setStaleDraft）比 failed 状态早一个渲染批次，所以要等。
+    await waitFor(() => expect(screen.getByText('保存失败，内容仍在')).toBeTruthy());
+  });
+
   it('空闲超时触发的自动保存失败时同样不回滚内容', async () => {
     vi.useFakeTimers();
     try {
@@ -379,7 +413,7 @@ describe('保存失败不能丢字（自 ProseEditor.test.tsx:88 迁入）', () 
       fireEvent.keyDown(window, { key: 's', ctrlKey: true });
     });
 
-    expect(saveChapterDraft).toHaveBeenCalledWith('c1', '肌肉记忆保存');
+    expect(saveChapterDraft).toHaveBeenCalledWith('c1', '肌肉记忆保存', BASE_UPDATED_AT);
   });
 
   it('逐字输入也进得去，且原样送进保存接口', async () => {
@@ -396,7 +430,8 @@ describe('保存失败不能丢字（自 ProseEditor.test.tsx:88 迁入）', () 
     // 原有草稿是「草稿内容」，光标默认在文首，所以敲进去的字在最前面。
     await waitFor(() => expect(proseValue()).toBe('风起草稿内容'));
     blurProse();
-    await waitFor(() => expect(saveChapterDraft).toHaveBeenLastCalledWith('c1', '风起草稿内容'));
+    await waitFor(() => expect(saveChapterDraft)
+      .toHaveBeenLastCalledWith('c1', '风起草稿内容', BASE_UPDATED_AT));
   });
 });
 
@@ -470,7 +505,7 @@ describe('自动保存状态流转', () => {
 
     // 第二次保存必须带上最新内容，否则最后几个字会停在「已保存」的假象里。
     await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledTimes(2));
-    expect(saveChapterDraft).toHaveBeenLastCalledWith('c1', '第一批字加上后来的');
+    expect(saveChapterDraft).toHaveBeenLastCalledWith('c1', '第一批字加上后来的', BASE_UPDATED_AT);
   });
 
   it('flush 失败时拦住切章，并把原因说出来', async () => {
@@ -1148,7 +1183,7 @@ describe('版本对比', () => {
 
     // 用户看着自己刚打的字，如果 diff 用的是旧草稿，他会觉得算错了。
     await waitFor(() => expect(saveChapterDraft)
-      .toHaveBeenCalledWith('c1', '刚打的新内容还没存'));
+      .toHaveBeenCalledWith('c1', '刚打的新内容还没存', BASE_UPDATED_AT));
     await waitFor(() => expect(fetchChapterDiff).toHaveBeenCalled());
   });
 
@@ -1331,7 +1366,7 @@ describe('回滚到历史版本', () => {
     await userEvent.click(screen.getByRole('button', { name: '确认回滚' }));
 
     await waitFor(() => expect(saveChapterDraft)
-      .toHaveBeenCalledWith('c1', '刚写的、还没存的内容'));
+      .toHaveBeenCalledWith('c1', '刚写的、还没存的内容', BASE_UPDATED_AT));
     await waitFor(() => expect(restoreChapterVersion).toHaveBeenCalled());
   });
 
@@ -1958,7 +1993,7 @@ describe('插入设定：不调模型，也不走 diff 确认', () => {
 
     blurProse();
     await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledWith(
-      'c1', expect.stringContaining('【设定：北境】'),
+      'c1', expect.stringContaining('【设定：北境】'), BASE_UPDATED_AT,
     ));
   });
 });

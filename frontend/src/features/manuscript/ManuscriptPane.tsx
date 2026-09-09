@@ -37,9 +37,14 @@ import { VersionMenu } from '@/features/manuscript/VersionMenu';
 import { TypePopover } from '@/features/manuscript/TypePopover';
 import { SelectionBar } from '@/features/manuscript/SelectionBar';
 import { useAiCommand } from '@/hooks/useAiCommand';
+import { useChapterPresence } from '@/hooks/useChapterPresence';
 import type { EditorDisplay } from '@/hooks/useEditorDisplay';
 import type { ProsePreferences } from '@/hooks/useProsePreferences';
-import { getChapter, saveChapterDraft, saveChapterTitle } from '@/services/chapterClient';
+import { useUnloadGuard } from '@/hooks/useUnloadGuard';
+import {
+  getChapter, saveChapterDraft, saveChapterDraftOnUnload, saveChapterTitle,
+} from '@/services/chapterClient';
+import { ApiError } from '@/services/sidecarClient';
 import {
   fetchChapterDiff, fetchChapterVersions, restoreChapterVersion,
 } from '@/services/chapterVersionClient';
@@ -222,14 +227,40 @@ export function ManuscriptPane({
    * `useAutoSave` 的 `doSave`）。载入时本来就空则是新章节，空内容正常。
    */
   const loadedContentRef = useRef('');
+  /**
+   * 乐观锁的 base：读取或保存成功时服务端给的 updated_at，下次保存原样带回。
+   * 对不上时后端拒绝写入（409 chapter_conflict）——说明这一章在别处
+   * （另一个标签页、修订确认、AI 生成）被改过，静默覆盖会吃掉那边的字。
+   */
+  const baseUpdatedAtRef = useRef<string | null>(null);
 
   const chapterId = chapter.displayChapterId;
   const readOnly = chapter.isPreview;
 
+  /**
+   * 草稿保存（自动保存与关页保护共用的语义）。
+   *
+   * 撞上乐观锁冲突时置 staleDraft（横幅让用户选重载还是先不管），错误本身
+   * 仍然抛给 useAutoSave 置 failed——状态线要如实说「没存上」，
+   * 只弹横幅不置 failed 的话，底部还写着「已保存」，两处陈述互相打架。
+   */
+  const saveDraftWithBase = useCallback(async (id: string, content: string) => {
+    try {
+      const saved = await saveChapterDraft(id, content, baseUpdatedAtRef.current ?? undefined);
+      baseUpdatedAtRef.current = saved.updated_at;
+      return saved;
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.code === 'chapter_conflict') {
+        setStaleDraft(true);
+      }
+      throw caught;
+    }
+  }, []);
+
   const autoSave = useAutoSave({
     chapterId,
     getContent: () => draftRef.current,
-    save: saveChapterDraft,
+    save: saveDraftWithBase,
     disabled: readOnly,
     // 见 useAutoSave 里 doSave 的说明：载入时有正文的章节被清空是异常信号
     // （撤销撤过头了），不能把空串落盘去遮住 content。
@@ -275,6 +306,31 @@ export function ManuscriptPane({
   autoSaveStateRef.current = autoSave.state;
 
   /**
+   * 同一章在另一个标签页打开时的在场警告（预防层；后端乐观锁是兜底）。
+   * 预览态传空串：只读的纸不参与互踩，也不该吓到只是开着预览的用户。
+   */
+  const duplicateTab = useChapterPresence(readOnly ? '' : chapterId);
+
+  /**
+   * 关页保护（浏览器模式）：自动保存是「空闲 1.2 秒 + 失焦」触发的，
+   * Ctrl+W / 关机不保证先失焦，最后一段字可能只在内存里。
+   * failed 也算未落盘——失败恰恰意味着内容还没到服务端。
+   */
+  useUnloadGuard({
+    hasPendingWork: () => !readOnly && chapterId !== ''
+      && (autoSaveStateRef.current === 'dirty'
+        || autoSaveStateRef.current === 'saving'
+        || autoSaveStateRef.current === 'failed'),
+    onLeave: () => {
+      const content = draftRef.current;
+      // 清空闸门与 useAutoSave.doSave 同款：载入时有字、现在空了，是撤销
+      // 过头的形状，最后一搏也不能把空串写上去遮住正文。
+      if (content === '' && loadedContentRef.current !== '') return;
+      saveChapterDraftOnUnload(chapterId, content, baseUpdatedAtRef.current ?? undefined);
+    },
+  });
+
+  /**
    * 从服务端重新读一遍章节内容，覆盖编辑器。
    *
    * 与下面「读章节」那个 effect 分开：这个是**主动重载**（回滚、补丁应用后），
@@ -286,6 +342,7 @@ export function ManuscriptPane({
       const loaded = await getChapter(chapterId);
       const reloaded = loaded.draft_content ?? loaded.content ?? '';
       loadedContentRef.current = reloaded;
+      baseUpdatedAtRef.current = loaded.updated_at;
       updateDraft(reloaded);
       setTitle(loaded.title);
       autoSave.reset();
@@ -317,6 +374,7 @@ export function ManuscriptPane({
     setStaleDraft(false);
     if (!chapterId) {
       loadedContentRef.current = '';
+      baseUpdatedAtRef.current = null;
       updateDraft('');
       setTitle('');
       setLoadError(null);
@@ -330,6 +388,7 @@ export function ManuscriptPane({
       if (!active) return;
       const value = loaded.draft_content ?? loaded.content ?? '';
       loadedContentRef.current = value;
+      baseUpdatedAtRef.current = loaded.updated_at;
       updateDraft(value);
       setTitle(loaded.title);
       autoSave.reset();
@@ -726,14 +785,26 @@ export function ManuscriptPane({
         {loadError !== null && <p className="op-error" role="alert">{loadError}</p>}
 
         {/*
+          同一章开在多个标签页里（预防层，配合后端乐观锁的兜底）。
+          只警告不锁编辑：探测靠广播，可能有假阳性残留（对端崩溃没来得及
+          说再见），锁住纸面的代价高于让用户自己确认。
+        */}
+        {duplicateTab && <div className="sheet-stale-bar" role="alert">
+          <span>
+            这一章正同时在另一个窗口或标签页里打开。两边同时编辑会互相覆盖——
+            请只保留一处编辑，另一处关掉或切去别的章。
+          </span>
+        </div>}
+
+        {/*
           服务端草稿变了但本地有未保存改动。两条路都会丢东西，所以让用户选：
           自动重载吞掉他没存住的字，不重载则下一次自动保存会把服务端的改动
-          覆盖回去。
+          覆盖回去（带乐观锁时表现为保存一直 409）。
         */}
         {staleDraft && <div className="sheet-stale-bar" role="alert">
           <span>
-            修订记录里的改动已写入服务端草稿，但你这里还有未保存的内容。
-            重新载入会用服务端那份覆盖当前内容。
+            服务端的这一章刚被别处更新过（修订确认、AI 生成或另一个标签页），
+            而你这里还有未保存的内容。重新载入会用服务端那份覆盖当前内容。
           </span>
           <button type="button" onClick={() => void reloadChapter()}>重新载入</button>
           <button type="button" onClick={() => setStaleDraft(false)}>先不管</button>

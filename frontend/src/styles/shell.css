@@ -638,3 +638,50 @@
   color: var(--accent);
   font-weight: 600;
 }
+
+/* ------------------------------------------------------- 连接级警报 */
+
+/*
+ * 启动令牌失效横幅（AuthLostBanner）。
+ *
+ * fixed 而不是塞进布局流：它可能在任何界面浮现（首页、工作区、覆盖层开着时），
+ * 塞进布局流意味着每个容器都要为它预留位置。用错误色而不是警示色：此刻所有
+ * 请求都在被拒绝，这是「已经坏了」，不是「需要用户选择」。
+ * 背景用不透明的 --bg 垫底再叠 --down-soft 的边框色，避免半透明底叠在
+ * 任意内容上时文字对比度塌掉（禁用态用 opacity 踩过同一类坑）。
+ */
+.auth-lost-bar {
+  position: fixed;
+  top: var(--s3);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-alert);
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  max-width: min(680px, calc(100vw - 2 * var(--s3)));
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--down);
+  border-radius: var(--r);
+  background: var(--bg);
+  box-shadow: var(--shadow-lg);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.auth-lost-bar span { flex: 1; line-height: 1.6; }
+
+.auth-lost-bar button {
+  min-height: 24px;
+  flex: 0 0 auto;
+  padding: 0 10px;
+  border-color: var(--down);
+  background: transparent;
+  color: var(--down);
+  font-size: 11.5px;
+}
+
+.auth-lost-bar button:hover:not(:disabled) {
+  background: var(--down);
+  color: var(--bg);
+}

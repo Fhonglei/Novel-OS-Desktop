@@ -51,8 +51,40 @@ export async function connectToSidecar(): Promise<SidecarConnection> {
     return connection;
   }
 
-  connection = await invoke<SidecarConnection>('get_sidecar_connection');
-  return connection;
+  try {
+    connection = await invoke<SidecarConnection>('get_sidecar_connection');
+    return connection;
+  } catch (error) {
+    // 第三条路，只在开发构建里存在：vite dev server（HMR 联调，
+    // scripts\dev-web.ps1 起的那条）。那里既没有注入（页面由 vite 端出，
+    // 不经 web_main 渲染），也没有 Tauri（invoke 在浏览器里抛错落到这里）。
+    const dev = devProxyConnection();
+    if (dev) {
+      connection = dev;
+      return connection;
+    }
+    throw error;
+  }
+}
+
+/**
+ * vite dev 联调的连接信息（import.meta.env.DEV 为 false 时整段被摇树掉）。
+ *
+ * host/port 取页面自己的地址：请求发回 vite dev server，由它的 proxy 转给
+ * 后端。token 是**占位符**——真令牌由 vite 代理从环境变量 NOVEL_OS_DEV_TOKEN
+ * 注进每个转发请求（见 vite.config.ts），从头到尾不进浏览器。这让文件头
+ * 「连接信息不进任何会被持久化的地方」的约定在联调路径上以更强的形式成立。
+ */
+function devProxyConnection(): SidecarConnection | null {
+  if (!import.meta.env.DEV) return null;
+  if (typeof window === 'undefined' || !window.location.port) return null;
+  return {
+    host: window.location.hostname,
+    port: Number(window.location.port),
+    token: 'dev-proxy-token-injected-upstream',
+    pid: 0,
+    version: 'dev',
+  };
 }
 
 /**
@@ -126,6 +158,62 @@ async function fetchOrExplain(url: string, init: RequestInit): Promise<Response>
   }
 }
 
+/**
+ * 结构化的接口错误。
+ *
+ * 为什么需要它：`message` 是给人看的，但有些调用方需要**程序**分辨失败的
+ * 种类——令牌失效要弹全局横幅，草稿保存撞上并发冲突（409）要走冲突处理
+ * 而不是普通的「保存失败」。让调用方去 match 中文文案是最脆的做法，
+ * 文案一改判断就断，而且断得毫无声响。
+ *
+ * 仍继承 Error 且 message 形状不变（「调用后端接口 X 失败：原因」），
+ * 所以既有的 `instanceof Error` 与文案断言全部照旧成立。
+ */
+export class ApiError extends Error {
+  /** HTTP 状态码。 */
+  readonly status: number;
+  /** 后端错误体的 `error` 字段（如 `invalid_launch_token`）；后端没给则 null。 */
+  readonly code: string | null;
+
+  constructor(message: string, status: number, code: string | null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** 令牌失效的两种成因，与 backend/utils/auth.py 的错误码一一对应。 */
+export type AuthLostCode = 'missing_launch_token' | 'invalid_launch_token';
+
+type AuthLostListener = (code: AuthLostCode) => void;
+
+const authLostListeners = new Set<AuthLostListener>();
+
+/**
+ * 订阅「启动令牌已失效」。返回取消订阅的函数。
+ *
+ * 为什么是全局广播而不是让各调用点自己处理：令牌失效不是某一次调用的失败，
+ * 是**整个页面的连接作废了**——服务重启过而标签页还开着（令牌每次启动都换），
+ * 此后每个请求都会 403。失败散在各处的局部错误里，用户看到的是「到处都坏了」，
+ * 其实一次刷新就能修好。把它收拢成一个事件，顶层横幅统一说清成因与动作。
+ */
+export function onAuthLost(listener: AuthLostListener): () => void {
+  authLostListeners.add(listener);
+  return () => {
+    authLostListeners.delete(listener);
+  };
+}
+
+function isAuthLost(status: number, code: string | null): code is AuthLostCode {
+  // 状态码与错误码都要对上：别的接口也可能用 401/403 表达业务拒绝，
+  // 只有 auth.py 的这两种组合才意味着「连接凭证作废」。
+  return (
+    (status === 401 && code === 'missing_launch_token')
+    || (status === 403 && code === 'invalid_launch_token')
+  );
+}
+
 function formatApiError(body: ApiErrorBody | null): string | null {
   if (body?.message) return body.message;
   if (typeof body?.detail === 'string') return body.detail;
@@ -143,18 +231,36 @@ function formatApiError(body: ApiErrorBody | null): string | null {
 }
 
 /**
- * 从失败响应里取出中文原因。
+ * 从失败响应里取出中文原因与错误码。
  *
  * `callSidecar` / `callSidecarStream` / `downloadFile` 三条出口共用：
  * 流式那条曾经只拼 `HTTP ${status}`，会话不存在、选区不合法这类 4xx
  * 在对话坞里就只剩状态码，规格 23.1 要求的「发生了什么、可以怎么做」全丢了。
+ *
+ * 这里带一个刻意的副作用：识别到令牌失效就广播 onAuthLost。放在这个汇聚点
+ * 而不是各出口，是因为令牌失效对**任何**请求都成立，漏掉一条出口就漏掉
+ * 一类入口（比如只在 callSidecar 里判，流式对话先撞上 403 时横幅就不出现）。
  */
-async function errorDetailFrom(response: Response, fallback: string): Promise<string> {
+async function apiFailureFrom(
+  response: Response,
+  fallback: string,
+): Promise<{ detail: string; code: string | null }> {
+  let body: ApiErrorBody | null = null;
   try {
-    return formatApiError((await response.json()) as ApiErrorBody) ?? fallback;
+    body = (await response.json()) as ApiErrorBody;
   } catch {
-    return fallback;
+    // 响应体不是 JSON（网关错误页之类）：没有错误码可言，保底文案交给调用方。
   }
+  // 错误码有两个可能的位置：中间件直接回 {error, message}（auth.py），
+  // 业务路由回 {detail: {error, message}}（HTTPException 的对象 detail）。
+  const code = typeof body?.error === 'string'
+    ? body.error
+    : (body?.detail && typeof body.detail === 'object' && !Array.isArray(body.detail)
+      && typeof body.detail.error === 'string' ? body.detail.error : null);
+  if (isAuthLost(response.status, code)) {
+    for (const listener of authLostListeners) listener(code);
+  }
+  return { detail: formatApiError(body) ?? fallback, code };
 }
 
 /**
@@ -191,8 +297,8 @@ export async function callSidecar<T>(
   const response = await fetchOrExplain(url, { ...init, headers });
 
   if (!response.ok) {
-    const detail = await errorDetailFrom(response, `HTTP ${response.status}`);
-    throw new Error(`调用后端接口 ${path} 失败：${detail}`);
+    const { detail, code } = await apiFailureFrom(response, `HTTP ${response.status}`);
+    throw new ApiError(`调用后端接口 ${path} 失败：${detail}`, response.status, code);
   }
 
   return (await response.json()) as T;
@@ -230,8 +336,8 @@ export async function callSidecarStream(
      * 这些响应体是 JSON，不是 SSE。只报状态码的话，对话坞里只剩
      * 「流式请求 … 失败：HTTP 404」，中文原因全丢。
      */
-    const detail = await errorDetailFrom(response, `HTTP ${response.status}`);
-    throw new Error(`流式请求 ${path} 失败：${detail}`);
+    const { detail, code } = await apiFailureFrom(response, `HTTP ${response.status}`);
+    throw new ApiError(`流式请求 ${path} 失败：${detail}`, response.status, code);
   }
   if (!response.body) {
     throw new Error(`流式请求 ${path} 未返回响应流。`);
@@ -267,8 +373,8 @@ export async function downloadFile(path: string, fallbackName: string): Promise<
   const response = await fetchOrExplain(buildUrl(conn, path), { headers });
 
   if (!response.ok) {
-    const detail = await errorDetailFrom(response, `HTTP ${response.status}`);
-    throw new Error(`下载失败：${detail}`);
+    const { detail, code } = await apiFailureFrom(response, `HTTP ${response.status}`);
+    throw new ApiError(`下载失败：${detail}`, response.status, code);
   }
 
   const name = filenameFromDisposition(response.headers.get('Content-Disposition'))
