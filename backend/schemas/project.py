@@ -259,6 +259,13 @@ class ChapterUpdateRequest(BaseModel):
     #: 草稿。与 content 分开：草稿不是事实，不产生历史版本，不进检索
     #: （规格最高原则 13）。
     draft_content: str | None = None
+    #: 乐观锁：调用方声明「我基于这个时间点的章节做的修改」（就是读取时
+    #: 拿到的 updated_at，原样带回）。给了且与当前值不一致 → 整个请求被拒
+    #: （409），一个字段都不写。浏览器模式下两个标签页开同一章、修订确认
+    #: 或 AI 生成改了草稿——这些场景里静默的「最后写入赢」会吃掉正文，
+    #: 而正文丢失是这个软件里最不可原谅的事故（撤销吃正文那次的教训）。
+    #: None 表示不校验，兼容不带 base 的旧调用方。
+    expected_updated_at: datetime | None = None
 
     @model_validator(mode="after")
     def check_status_not_committed(self) -> ChapterUpdateRequest:

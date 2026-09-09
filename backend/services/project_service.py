@@ -58,6 +58,14 @@ class ProjectNotFoundError(ProjectServiceError):
     pass
 
 
+class ChapterConflictError(ProjectServiceError):
+    """乐观锁拒绝：章节在调用方读取之后被别处改过。
+
+    单独成类是为了让路由层映射成 409 + 专属错误码——前端要靠错误码
+    把它与普通保存失败区分开（走冲突处理而不是重试）。
+    """
+
+
 def build_word_count_report(
     *, word_count: int, target_words: int, tolerance: float
 ) -> WordCountReport:
@@ -310,6 +318,25 @@ class ProjectService:
         """
         if self._chapters.get(chapter_id) is None:
             raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+
+        # 乐观锁：调用方带了 base 就必须对上，对不上一个字段都不写。
+        #
+        # 比对用详情视图的 updated_at 而不是行里的原始字符串：请求里的值经
+        # Pydantic 解析成 datetime，DB 行里是 utcnow_iso() 的文本，只有两边
+        # 走同一条解析路径（ChapterView）才落在同一编码域；字符串直比会因
+        # 格式差异（T/空格分隔、时区后缀写法）永远不等，闸就成了永远关着的门。
+        #
+        # 防的是浏览器模式的互踩：两个标签页开同一章、修订确认或 AI 生成
+        # 改了草稿，此后「最后写入赢」会静默吃掉正文。前端的在场警告是预防，
+        # 这里是兜底——预防靠广播，广播可以错过，落库前的这道必须过。
+        if request.expected_updated_at is not None:
+            current = self.get_chapter(chapter_id)
+            if current.updated_at != request.expected_updated_at:
+                raise ChapterConflictError(
+                    "这一章在你读取之后已被改动（另一个标签页、修订确认或 AI 生成"
+                    "都会改它）。为避免互相覆盖，本次保存没有写入：请重新载入最新"
+                    "内容；若当前编辑器里有要保留的文字，先复制一份再重新载入。"
+                )
 
         try:
             if (

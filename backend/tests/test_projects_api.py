@@ -622,3 +622,109 @@ class TestStatusListsStayInSync:
         assert dto_fields <= whitelist, (
             f"DTO 有这些字段但 State Manager 白名单里没有：{sorted(dto_fields - whitelist)}"
         )
+
+
+# ============================================================================
+# 章节保存的乐观锁（expected_updated_at）
+#
+# 防的是浏览器模式的互踩：两个标签页开同一章、修订确认或 AI 生成改了草稿，
+# 「最后写入赢」会静默吃掉正文。正文丢失是这个软件里最不可原谅的事故。
+# ============================================================================
+
+
+class TestChapterOptimisticLock:
+    @pytest.fixture
+    def chapter(self, client: TestClient, volume_id: str) -> dict:
+        created = client.post(
+            f"/api/volumes/{volume_id}/chapters", json={"title": "第一章"}
+        ).json()
+        # 用详情接口的返回做 base：前端拿到的就是这一份序列化结果，
+        # 测试必须与真实调用方同源，否则测的是另一条编码路径。
+        return client.get(f"/api/chapters/{created['chapter_id']}").json()
+
+    def test_save_with_current_base_succeeds_and_advances(
+        self, client: TestClient, chapter: dict
+    ) -> None:
+        """带着最新 base 保存：放行，且返回体里能拿到新的 base 供下次用。"""
+        response = client.put(
+            f"/api/chapters/{chapter['chapter_id']}",
+            json={
+                "draft_content": "林烬睁开眼。",
+                "expected_updated_at": chapter["updated_at"],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["draft_content"] == "林烬睁开眼。"
+
+    def test_stale_base_is_rejected_with_409_and_writes_nothing(
+        self, client: TestClient, chapter: dict
+    ) -> None:
+        """拿旧 base 保存（另一个标签页的典型时序）：409，且一个字都没写进去。"""
+        chapter_id = chapter["chapter_id"]
+        stale_base = chapter["updated_at"]
+
+        # 标签页 A 先保存成功，updated_at 前进。
+        first = client.put(
+            f"/api/chapters/{chapter_id}",
+            json={"draft_content": "标签页 A 写的新内容。", "expected_updated_at": stale_base},
+        )
+        assert first.status_code == 200
+
+        # 标签页 B 还拿着旧 base，试图用旧正文覆盖。
+        second = client.put(
+            f"/api/chapters/{chapter_id}",
+            json={"draft_content": "标签页 B 的旧内容。", "expected_updated_at": stale_base},
+        )
+        assert second.status_code == 409
+        assert second.json()["detail"]["error"] == "chapter_conflict"
+        # 规格 23.1：说明发生了什么、可以怎么做。
+        assert "被改动" in message_of(second)
+        assert "重新载入" in message_of(second)
+
+        # 拒绝必须是真拒绝：A 的内容原封不动。
+        current = client.get(f"/api/chapters/{chapter_id}").json()
+        assert current["draft_content"] == "标签页 A 写的新内容。"
+
+    def test_conflict_rejects_every_field_not_just_draft(
+        self, client: TestClient, chapter: dict
+    ) -> None:
+        """冲突时标题等元数据也不能写：写一半会造出两边各占一半的科学怪人。"""
+        chapter_id = chapter["chapter_id"]
+        stale_base = chapter["updated_at"]
+        client.put(
+            f"/api/chapters/{chapter_id}",
+            json={"draft_content": "先行保存。", "expected_updated_at": stale_base},
+        )
+
+        response = client.put(
+            f"/api/chapters/{chapter_id}",
+            json={"title": "被拒的新标题", "expected_updated_at": stale_base},
+        )
+        assert response.status_code == 409
+        assert client.get(f"/api/chapters/{chapter_id}").json()["title"] == "第一章"
+
+    def test_omitting_base_keeps_last_write_wins(
+        self, client: TestClient, chapter: dict
+    ) -> None:
+        """不带 base 维持旧行为：老调用方（标题保存、脚本）不因此坏掉。"""
+        chapter_id = chapter["chapter_id"]
+        client.put(f"/api/chapters/{chapter_id}", json={"draft_content": "第一次。"})
+        response = client.put(
+            f"/api/chapters/{chapter_id}", json={"draft_content": "第二次。"}
+        )
+        assert response.status_code == 200
+        assert response.json()["draft_content"] == "第二次。"
+
+    def test_returned_base_chains_into_next_save(
+        self, client: TestClient, chapter: dict
+    ) -> None:
+        """自动保存的实际用法：每次成功保存后用返回的 updated_at 当下一次的 base。"""
+        chapter_id = chapter["chapter_id"]
+        base = chapter["updated_at"]
+        for index in range(3):
+            response = client.put(
+                f"/api/chapters/{chapter_id}",
+                json={"draft_content": f"第 {index} 稿。", "expected_updated_at": base},
+            )
+            assert response.status_code == 200, response.json()
+            base = response.json()["updated_at"]

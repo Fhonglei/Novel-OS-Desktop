@@ -63,6 +63,7 @@ from schemas.project import (
     VolumeView,
 )
 from services.project_service import (
+    ChapterConflictError,
     ProjectNotFoundError,
     ProjectService,
     ProjectServiceError,
@@ -97,6 +98,15 @@ def _bad_request(message: str) -> HTTPException:
 
 def _conflict(message: str) -> HTTPException:
     return HTTPException(status_code=409, detail={"error": "conflict", "message": message})
+
+
+def _chapter_conflict(message: str) -> HTTPException:
+    """乐观锁的 409。错误码与通用 conflict 分开：前端要靠 `chapter_conflict`
+    把「这一章被别处改过」路由到冲突横幅（提示重载），而不是普通的保存失败。
+    """
+    return HTTPException(
+        status_code=409, detail={"error": "chapter_conflict", "message": message}
+    )
 
 
 def build_projects_router() -> APIRouter:
@@ -240,11 +250,18 @@ def build_projects_router() -> APIRouter:
         （规格最高原则 13：草稿不是事实）。
 
         `status` 不接受 `committed`——提交必须走 Canon 变更确认流程。
+
+        `expected_updated_at`（可选）启用乐观锁：与当前 updated_at 不一致时
+        整个请求被拒（409 `chapter_conflict`），防多标签页互踩。
         """
         try:
             return _service(request).update_chapter(chapter_id, payload)
         except ProjectNotFoundError as exc:
             raise _not_found(str(exc)) from exc
+        # 必须排在 ProjectServiceError 之前：它是后者的子类，
+        # 顺序反了会被吞成 400，前端的冲突处理就永远走不到。
+        except ChapterConflictError as exc:
+            raise _chapter_conflict(str(exc)) from exc
         except ProjectServiceError as exc:
             raise _bad_request(str(exc)) from exc
 
