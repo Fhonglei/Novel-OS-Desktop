@@ -96,6 +96,29 @@ def _preflight_dist() -> Path:
     return index
 
 
+def _resolve_launch_token(token_env: str | None) -> str:
+    """定启动令牌。默认每次启动随机生成（规格 19.2）。
+
+    `--token-env` 是给 vite dev 联调（scripts\\dev-web.ps1）的：vite 代理要把
+    同一个令牌注进每个转发请求，后端与代理只能约在环境变量里。代价是令牌
+    对本机同用户的其他进程可见——比「只存在于一次 HTML 响应里」弱一档，
+    所以仅限联调脚本使用，自用生产路径（serve-web.ps1）不传，语义不变。
+
+    长度下限挡的是「变量设了但设错」（空串、复制了半截）：那种情况下服务
+    照常起来、页面照常打开，但每个请求都 403，排查方向会指向前端。
+    """
+    if token_env is None:
+        return _main_module.generate_launch_token()
+    token = os.environ.get(token_env, "")
+    if len(token) < 24:
+        raise WebModeError(
+            f"环境变量 {token_env} 里没有可用的启动令牌（为空或短于 24 字符）。\n"
+            f"--token-env 应由 scripts\\dev-web.ps1 这类联调脚本设置；"
+            f"手工使用请先在本会话设好该变量再启动。"
+        )
+    return token
+
+
 def _bind_or_explain(port: int) -> socket.socket:
     """绑定固定端口并进入 listen，把 socket 交给调用方。
 
@@ -342,6 +365,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="启动后自动打开默认浏览器。",
     )
+    parser.add_argument(
+        "--token-env",
+        type=str,
+        default=None,
+        help=(
+            "从指定环境变量读启动令牌，替代随机生成。"
+            "仅供 vite dev 联调（scripts\\dev-web.ps1）：代理要把同一个令牌"
+            "注进每个转发请求，双方只能约在环境变量里。日常使用不要传。"
+        ),
+    )
     args = parser.parse_args(argv)
 
     paths = RuntimePaths.resolve(args.data_dir)
@@ -359,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         # 先占端口再建应用：create_app() 要跑数据库迁移，首次启动最慢，
         # 端口在那之后才占上的话，用户按着 URL 刷新会吃「连接被拒」。
         listener = _bind_or_explain(args.port)
-        launch_token = _main_module.generate_launch_token()
+        launch_token = _resolve_launch_token(args.token_env)
         app = build_web_app(launch_token=launch_token, paths=paths, port=args.port)
     except WebModeError as exc:
         # 已经绑上的 socket 必须显式关掉。

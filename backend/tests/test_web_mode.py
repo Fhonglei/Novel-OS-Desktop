@@ -568,3 +568,43 @@ class TestIndexRendering:
         template.write_text("<html><head></head><body></body></html>", encoding="utf-8")
         rendered = web_main._render_index(template, "unique-token-abc123", 8760)
         assert rendered.count("unique-token-abc123") == 1
+
+
+class TestTokenEnvForDevProxy:
+    """`--token-env`：vite dev 联调的令牌来源（scripts\\dev-web.ps1 那条路）。"""
+
+    def test_default_stays_random(self) -> None:
+        """不传参数时语义不变：每次随机生成（规格 19.2）。"""
+        first = web_main._resolve_launch_token(None)
+        second = web_main._resolve_launch_token(None)
+        assert first != second
+        assert len(first) >= 40
+
+    def test_reads_token_from_named_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """指定环境变量时用它的值——后端与 vite 代理必须拿到同一个令牌。"""
+        monkeypatch.setenv("NOVEL_OS_DEV_TOKEN", "dev-token-0123456789abcdefghij")
+        assert (
+            web_main._resolve_launch_token("NOVEL_OS_DEV_TOKEN")
+            == "dev-token-0123456789abcdefghij"
+        )
+
+    @pytest.mark.parametrize("bad", ["", "too-short"])
+    def test_empty_or_short_env_fails_before_startup(
+        self, monkeypatch: pytest.MonkeyPatch, bad: str
+    ) -> None:
+        """变量没设/设错必须在启动前报中文错。
+
+        放行的话服务照常起、页面照常开，但每个请求都 403——
+        现象指向前端令牌，真实原因在启动参数，这种错位最耗排查时间。
+        """
+        monkeypatch.setenv("NOVEL_OS_DEV_TOKEN", bad)
+        with pytest.raises(web_main.WebModeError) as excinfo:
+            web_main._resolve_launch_token("NOVEL_OS_DEV_TOKEN")
+        message = str(excinfo.value)
+        assert "NOVEL_OS_DEV_TOKEN" in message
+        assert "dev-web.ps1" in message
+
+    def test_unset_env_fails_the_same_way(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("NOVEL_OS_DEV_TOKEN", raising=False)
+        with pytest.raises(web_main.WebModeError):
+            web_main._resolve_launch_token("NOVEL_OS_DEV_TOKEN")

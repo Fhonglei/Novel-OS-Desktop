@@ -26,6 +26,37 @@ export default defineConfig({
     // 端口被占用时直接失败，不要静默换端口，否则 Tauri 会加载不到前端。
     strictPort: true,
     host: '127.0.0.1',
+    /*
+     * 浏览器模式的 HMR 联调（scripts\dev-web.ps1）：改前端不再需要整包
+     * `npm run build`，请求由这里转给 web_main 起的后端（固定 8760）。
+     *
+     * 令牌走 NOVEL_OS_DEV_TOKEN 环境变量、由代理注进每个转发请求，
+     * 不进浏览器——比生产注入（令牌在 HTML 里）更强。环境变量没设时
+     * 不加头，后端会 401 missing_launch_token，页面顶部横幅会指出成因。
+     *
+     * 对 Tauri dev 无影响：Tauri 的前端经 invoke 拿到随机端口后**直连**
+     * sidecar，请求根本不经过 5183，这两条 proxy 规则只被浏览器联调命中。
+     */
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:8760',
+        configure: proxy => {
+          proxy.on('proxyReq', proxyReq => {
+            const token = process.env.NOVEL_OS_DEV_TOKEN;
+            if (token) proxyReq.setHeader('X-Novel-OS-Token', token);
+          });
+        },
+      },
+      '/health': {
+        target: 'http://127.0.0.1:8760',
+        configure: proxy => {
+          proxy.on('proxyReq', proxyReq => {
+            const token = process.env.NOVEL_OS_DEV_TOKEN;
+            if (token) proxyReq.setHeader('X-Novel-OS-Token', token);
+          });
+        },
+      },
+    },
   },
 
   // 构建产物目录。相对 frontend/，被 .gitignore 排除。

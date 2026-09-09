@@ -39,6 +39,17 @@ Tauri + React + TypeScript 前端，Python FastAPI 作为 sidecar 后端。
 
 ## 命令
 
+跑起来（浏览器模式，规格 19.5——当前主形态，桌面打包暂缓）：
+
+```powershell
+# 日常写作：按需构建前端 + 起后端，入口 http://127.0.0.1:8760
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-web.ps1
+
+# 改前端代码：vite 热更新，入口 http://127.0.0.1:5183（后端自动带起，
+# 令牌经环境变量给后端、由 vite 代理注入请求头，不进浏览器）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev-web.ps1
+```
+
 测试必须串行执行，不要用 `pytest -n` 或 xdist——测试共用 D 盘临时目录与
 mock transport 状态，并发会互相污染。
 
