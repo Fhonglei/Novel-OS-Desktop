@@ -83,3 +83,4 @@ Novel-OS-Desktop-vendor/
 Thumbs.db
 desktop.ini
 $RECYCLE.BIN/
+backend/prompts/**/.write.lock

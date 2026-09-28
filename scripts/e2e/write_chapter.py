@@ -1209,17 +1209,37 @@ def main() -> int:
 
     # 退出码要分得开：生成链和对话链是两条独立的链，一个笼统的「失败」
     # 会让人从错误的那头开始查。
+    # 除了终端输出，落一份机器可读的验收摘要，便于 CI、人工复核和多模型横向比较。
+    # 不写入密钥、正文或完整 prompt；详细请求仍由 calls.json / draft.md 单独保存。
+    exit_code = 0
     if job.get("status") != "completed":
-        return 2
-    if not chat_ok:
-        return 3
+        exit_code = 2
+    elif not chat_ok:
+        exit_code = 3
     # 记忆链断了必须让脚本失败，否则这段验证等于只是打印。退出码单独一个：
     # 「第 1 章的 Canon 没传给第 2 章」与「生成链跑不通」的处置完全不同。
-    if not chapter2_ok:
-        return 4
+    elif not chapter2_ok:
+        exit_code = 4
     # 工具循环单独一个码：它的失败面与上面三条都不同（工具没进请求体、
     # 闸门失效、卡片形状不对），处置也不同。
-    return 0 if tools_ok else 5
+    elif not tools_ok:
+        exit_code = 5
+    summary = {
+        "live": LIVE,
+        "exit_code": exit_code,
+        "job_id": job_id,
+        "chapter_id": chapter_id,
+        "job_status": job.get("status"),
+        "chat_ok": chat_ok,
+        "chapter2_ok": chapter2_ok,
+        "tools_ok": tools_ok,
+        "node_event_count": len(events),
+        "prompt_call_count": len(stub.CALLS),
+    }
+    (WORK / "summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"      验收摘要：{WORK / 'summary.json'}（exit_code={exit_code}）")
+    return exit_code
 
 
 if __name__ == "__main__":

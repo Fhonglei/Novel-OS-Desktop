@@ -159,6 +159,75 @@ def _disabled_button_opacity() -> float | None:
     return float(match.group(1)) if match else None
 
 
+#: 写死色值的自洽色对：前景与背景写在同一条 CSS 规则里，不经令牌。
+#:
+#: ## 为什么这一组要单独列出来
+#:
+#: 上面所有检查读的都是 `tokens.css` 的变量，而设计稿拷贝里有一批规则把
+#: 十六进制值直接写在规则内。它们**整个不在脚本视野里**——2026-09-10 审查
+#: 报出的浅色章节条 1.19:1 就是这个盲区：`.ed-tab` 写死深底 `#0d1320`，
+#: 而文字取 `var(--text)` 跟着主题变浅，两者在浅色主题下撞在一起。
+#:
+#: 这里只收「自洽」的那些：前景与背景都写死在同一条规则，两个主题下渲染
+#: 结果相同，所以能静态实算。**前景或背景任一取自令牌的不属于这一组**——
+#: 那种要看主题覆写，见下面 `LITERAL_BG_NEEDS_LIGHT_OVERRIDE`。
+#:
+#: 每条附上它在界面上承载什么，因为「是不是正文」决定判 4.5 还是 3.0。
+SELF_CONTAINED_PAIRS: tuple[tuple[str, str, str, float], ...] = (
+    ("--brand-mark 标识字", "#fff", "#6750d9", NORMAL_TEXT),
+    ("--ed-avatar 首字母", "#bcaeff", "#2d2a58", NORMAL_TEXT),
+    ("--ed-avatar.blue 首字母", "#a9c8ff", "#243c66", NORMAL_TEXT),
+    ("--ed-avatar.cyan 首字母", "#9ce6f3", "#214553", NORMAL_TEXT),
+    ("--ed-avatar.pink 首字母", "#f1b8f2", "#4b3050", NORMAL_TEXT),
+    ("--chat-bubble 正文", "#bec9d8", "#182337", NORMAL_TEXT),
+    ("--chat-row.user 正文", "#ddd7ff", "#382b73", NORMAL_TEXT),
+)
+
+#: 写死背景、但前景取自令牌的规则——必须有浅色覆写，否则浅色主题下错配。
+#:
+#: 判据不是对比度而是**存在性**：只要背景写死而前景跟着主题走，就必须有一条
+#: `[data-theme=light]` 覆写把背景也换掉。`.ed-tab` 当年缺的正是这条覆写
+#: （而且它写成了 `[data-theme=light] .ed-tab`，在 `.mk {}` 嵌套里选不中，
+#: 等于没写）。所以这里连「覆写是否真的能选中」一起查。
+LITERAL_BG_NEEDS_LIGHT_OVERRIDE: tuple[str, ...] = (
+    "ed-tab", "ed-toolbar", "ed-footer", "stream-bar", "topbar",
+    "status-pill", "tree-search", "tree-stats", "score-card", "composer",
+)
+
+
+def _check_literal_pairs(checked: int, failures: list[str]) -> tuple[int, list[str]]:
+    """核算设计稿里写死的色对，并确认「写死背景 + 令牌前景」都有浅色覆写。"""
+    for label, fg, bg, threshold in SELF_CONTAINED_PAIRS:
+        checked += 1
+        got = ratio(_rgb(fg), _rgb(bg))
+        if got < threshold:
+            failures.append(
+                f"写死色对 {label}：{got:.2f}:1，需 {threshold}"
+                "（前景与背景都写死在同一条规则，两个主题同值）"
+            )
+
+    if not MOCKUP.is_file():
+        failures.append("找不到 mockup.css，写死色值的检查无法进行。")
+        return checked, failures
+
+    text = MOCKUP.read_text(encoding="utf-8")
+    for name in LITERAL_BG_NEEDS_LIGHT_OVERRIDE:
+        checked += 1
+        # 覆写必须写成 `:root[data-theme=light] &`：稿规则整体嵌在 `.mk {}` 内，
+        # 裸写 `[data-theme=light] .x` 在嵌套里选不中当前元素（当年 1.19:1 的成因）。
+        if not re.search(
+            rf":root\[data-theme=(?:'|\")?light(?:'|\")?\]\s*&[^{{]*\.{re.escape(name)}\b",
+            text,
+        ):
+            failures.append(
+                f".{name} 写死了背景色但没有可生效的浅色覆写。"
+                "稿规则嵌在 `.mk {}` 内，覆写必须写成 `:root[data-theme=light] &`；"
+                "裸写 `[data-theme=light] .x` 选不中，浅色主题会拿深底配浅色文字"
+                "（2026-09-10 审查实测 1.19:1）。"
+            )
+    return checked, failures
+
+
 def main() -> int:
     tokens = parse_tokens()
     failures: list[str] = []
@@ -501,6 +570,8 @@ def main() -> int:
                     f"{got:.2f}:1，需 {NORMAL_TEXT}"
                     "（禁用钮上写着用户需要读的功能名，所以不取 3.0 豁免）"
                 )
+
+    checked, failures = _check_literal_pairs(checked, failures)
 
     print(f"检查了 {checked} 个色对。")
     if failures:
