@@ -213,8 +213,19 @@ export function ModelSettingsPanel({
   );
   const selectedProviderRef = useRef(selectedProviderId);
   selectedProviderRef.current = selectedProviderId;
+  /*
+    「正在编辑哪条」的同步镜像。除了渲染时跟上 state，进入/退出编辑时也要**当场**写：
+    模型列表加载完的那次渲染会排上「切服务商清空表单」的 effect，而 React 处理
+    下一次点击前会先跑掉排队的 effect。用户恰在此时点了「配置价格」，effect
+    读到的 ref 还是渲染前的 null，就把刚填好的编辑表单清空了（本机约 1/8 复现，
+    CI 上随机红过）。只靠渲染时同步，ref 总比 state 慢一拍。
+  */
   const editingModelRef = useRef(editingModelId);
   editingModelRef.current = editingModelId;
+  function setEditing(id: string | null) {
+    editingModelRef.current = id;
+    setEditingModelId(id);
+  }
 
   async function reload() {
     setLoading(true);
@@ -428,7 +439,7 @@ export function ModelSettingsPanel({
    * 但语义得对——下一个人会按语义读它。
    */
   function beginEditModel(model: ModelConfig) {
-    setEditingModelId(model.model_config_id);
+    setEditing(model.model_config_id);
     setModelForm({
       wireModelId: '',
       manualWireModelId: model.wire_model_id,
@@ -452,7 +463,7 @@ export function ModelSettingsPanel({
   }
 
   function cancelEditModel() {
-    setEditingModelId(null);
+    setEditing(null);
     setModelForm(EMPTY_MODEL_FORM);
     setPriceFocusId(null);
   }
@@ -482,7 +493,7 @@ export function ModelSettingsPanel({
           // 总是带上：清空文本框就是要清除，与其它可空字段的写法一致。
           extra_body: extraBody,
         });
-        setEditingModelId(null);
+        setEditing(null);
         setModelForm(EMPTY_MODEL_FORM);
         return '模型配置已更新。';
       });
