@@ -182,6 +182,26 @@ class ReviewerPort(Protocol):
         ...
 
 
+class ReviewFindingWriterPort(Protocol):
+    """将一个完整审校轮写入章节审阅数据，返回含稳定标识的意见。"""
+
+    def record_review(
+        self,
+        *,
+        project_id: str,
+        chapter_id: str | None,
+        job_id: str,
+        review_batch_id: str,
+        selected_candidate_id: str | None,
+        prose_draft: str,
+        revision_round: int,
+        review_round: int,
+        findings: list[dict[str, Any]],
+        checked_sources: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        ...
+
+
 @runtime_checkable
 class CheckerPort(Protocol):
     """检测端口（规格 8.1 第 11-12 步，连续性与红线）。
@@ -440,4 +460,3 @@ class NotWiredDraftRevisor:
         raise WorkflowDependencyNotWiredError(
             "draft_revisor", planned_phase="Phase 7 W24"
         )
-

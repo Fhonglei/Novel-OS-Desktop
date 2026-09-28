@@ -162,7 +162,14 @@ class ProjectService:
         if current is None:
             raise ProjectNotFoundError(f"项目 {project_id} 不存在。")
 
-        changes = request.model_dump(exclude_none=True)
+        # 省略字段维持原值；两个可空上限允许用显式 null 清空。
+        # 其余字段延续旧接口的 null = 不修改语义，避免写入非空数据库列。
+        nullable_fields = {"target_total_words", "chapter_token_budget"}
+        changes = {
+            key: value
+            for key, value in request.model_dump(exclude_unset=True).items()
+            if value is not None or key in nullable_fields
+        }
         if not changes:
             return self.get_project(project_id)
 

@@ -6,8 +6,9 @@ import json
 import logging
 from typing import Any
 
-from schemas.writing import Finding
-from workflows.crews.editorial_review_crew import build_editorial_review_crew
+from schemas.writing import Finding, ReviewReport
+from workflows.crew_prompts import prepare_prompt, flush_audits
+from workflows.crews.editorial_review_crew import EDITORIAL_REVIEW_MEMBERS, build_editorial_review_crew
 from workflows.ports import ContextPacketBridgePort, WorkflowDomainError
 
 logger = logging.getLogger(__name__)
@@ -35,13 +36,12 @@ class EditorialReviewCrewAdapter:
     （架构红线，`test_architecture_guards.py` 静态强制）。Crew 只接纯数据，
     取包由适配器做——`AgentReviewerAdapter` 已经是这个形状，照它对齐。
 
-    ## 已知缺口：这条链不进 `agent_runs`
-
-    与 `PlanningCrewAdapter` 同一个：Crew 走 `kickoff()`，拿不到
-    `AgentEnvelope`，所以三个成员的调用都不进 `agent_runs`，那部分花费在成本
-    统计里不存在。补它要先定「聚合 usage 怎么归属到成员」的规则，见
-    `workflows/adapters.py::PlanningCrewAdapter` 文档里那一节。
+    成员 LLM 逐次保留用量与实际模板版本，本适配器校验后提交审计。
     """
+
+    # review 仅在完整三项 Task 输出均通过校验后返回，节点随后才记录这组成员。
+    # 使用不可变声明，避免共享适配器的并行任务互相覆盖本轮来源；空意见也算已审。
+    reviewed_agent_ids = tuple(member.agent_id for member in EDITORIAL_REVIEW_MEMBERS)
 
     def __init__(
         self,
@@ -54,24 +54,81 @@ class EditorialReviewCrewAdapter:
         self._bridge = bridge
 
     def review(self, *, context: dict[str, Any], job_id: str, node_name: str) -> list[dict[str, Any]]:
-        from workflows.crews.editorial_review_crew import EDITORIAL_REVIEW_MEMBERS
-
         llms = {
             member.agent_id: self._llm_factory(agent_id=member.agent_id, job_id=job_id)
             for member in EDITORIAL_REVIEW_MEMBERS
         }
-        crew = self._crew_builder(llms=llms, context=self._with_packet(context))
-        result = crew.kickoff()
-        raw = getattr(result, "raw", result)
+        accepted = False
+        error = None
         try:
-            payload = json.loads(raw) if isinstance(raw, str) else raw
-        except (TypeError, ValueError) as exc:
-            raise WorkflowDomainError(f"Editorial Review Crew 输出不是合法 JSON：{exc}") from exc
-        if isinstance(payload, dict) and "findings" in payload:
-            payload = payload["findings"]
-        if not isinstance(payload, list):
-            raise WorkflowDomainError("Editorial Review Crew 输出必须是 Finding 列表。")
-        return [Finding.model_validate(item).model_dump(mode="json") for item in payload]
+            resolved = self._with_packet(context)
+            for member in EDITORIAL_REVIEW_MEMBERS:
+                prepare_prompt(llms[member.agent_id], {
+                    'prose_draft': str(resolved.get('prose_draft') or resolved.get('content') or ''),
+                    'chapter_blueprint': json.dumps(resolved.get('chapter_blueprint') or resolved.get('blueprint') or {}, ensure_ascii=False),
+                    'context_packet': resolved['context_packet'],
+                    'output_schema': json.dumps({'type': 'array', 'items': Finding.model_json_schema()}, ensure_ascii=False),
+                }, 'editorial', node_name)
+            crew = self._crew_builder(llms=llms, context=resolved)
+            result = crew.kickoff()
+            # CrewOutput.raw 只有末任务结果；三视角必须从真实 TaskOutput 分别收集。
+            outputs = getattr(result, "tasks_output", None)
+            members = {member.agent_id: member for member in EDITORIAL_REVIEW_MEMBERS}
+            if not isinstance(outputs, list) or len(outputs) != len(members):
+                raise WorkflowDomainError("审校 Crew 未返回完整的三个任务结果，不能确认本轮审校已完成。")
+
+            findings_by_member: dict[str, list[dict[str, Any]]] = {}
+            for output in outputs:
+                task_name = getattr(output, "name", None)
+                member = members.get(task_name) if isinstance(task_name, str) else None
+                if member is None or member.agent_id in findings_by_member:
+                    raise WorkflowDomainError("审校 Crew 的任务标识缺失、重复或未注册，无法核对意见来源。")
+                # name 与 agent 都由 CrewAI 执行层写入，正文里的 source_agent 无权覆盖。
+                if getattr(output, "agent", None) != member.role:
+                    raise WorkflowDomainError(f"{member.role}的实际执行者与任务不符，无法核对意见来源。")
+                if getattr(output, "tool_failures", None):
+                    raise WorkflowDomainError(f"{member.role}存在未完成的工具调用，不能确认本轮审校已完成。")
+
+                raw = getattr(output, "raw", None)
+                try:
+                    payload = json.loads(raw) if isinstance(raw, str) else raw
+                except (TypeError, ValueError) as exc:
+                    raise WorkflowDomainError(f"{member.role}输出不是合法 JSON：{exc}") from exc
+                if isinstance(payload, dict) and "findings" in payload:
+                    payload = payload["findings"]
+                if not isinstance(payload, list):
+                    raise WorkflowDomainError(f"{member.role}输出必须是 Finding 列表。")
+
+                owned_findings: list[dict[str, Any]] = []
+                for item in payload:
+                    if not isinstance(item, dict):
+                        raise WorkflowDomainError(f"{member.role}的审校意见必须是 JSON 对象。")
+                    try:
+                        owned_findings.append(Finding.model_validate({
+                            **item, "source_agent": member.agent_id,
+                        }).model_dump(mode="json"))
+                    except (TypeError, ValueError) as exc:
+                        raise WorkflowDomainError(f"{member.role}的审校意见不符合约定：{exc}") from exc
+                findings_by_member[member.agent_id] = owned_findings
+                accept = getattr(llms[member.agent_id], 'accept_task_output', None)
+                if callable(accept):
+                    accept(ReviewReport(
+                        perspective=member.agent_id,
+                        findings=[Finding.model_validate(item) for item in owned_findings],
+                        summary="",
+                    ))
+
+            accepted = True
+            return [
+                finding
+                for member in EDITORIAL_REVIEW_MEMBERS
+                for finding in findings_by_member[member.agent_id]
+            ]
+        except Exception as caught:
+            error = str(caught)
+            raise
+        finally:
+            flush_audits(llms, accepted=accepted, error=error)
 
     def _with_packet(self, context: dict[str, Any]) -> dict[str, Any]:
         """把 `context_packet_id` 换成渲染后的包正文。

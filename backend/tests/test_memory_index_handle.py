@@ -70,6 +70,20 @@ def _fake_chroma(indexes_dir: Path, *, entries: int) -> Path:
 
 
 class TestIndexEntryCountReleasesHandle:
+    def test_project_count_uses_exact_prefix_and_keeps_other_projects_out(self, tmp_path: Path) -> None:
+        from contextlib import closing
+
+        path = tmp_path / "chroma.sqlite3"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE embeddings (embedding_id TEXT)")
+            conn.executemany("INSERT INTO embeddings VALUES (?)", [(value,) for value in (
+                "p1:chapter:c1", "p1:bible_asset:a1", "p10:chapter:c2", "p2:chapter:c3",
+            )])
+            conn.commit()
+        assert MemoryService._count_index_entries(path, "p1") == 2
+        assert MemoryService._count_index_entries(path, "empty") == 0
+        assert MemoryService._count_index_entries(path) == 4
+
     def test_count_is_read_correctly(self, tmp_path: Path) -> None:
         chroma_dir = _fake_chroma(tmp_path / "indexes", entries=7)
         assert MemoryService._count_index_entries(chroma_dir / "chroma.sqlite3") == 7

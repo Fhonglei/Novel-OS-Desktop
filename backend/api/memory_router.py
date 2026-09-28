@@ -57,13 +57,16 @@ def build_memory_router() -> APIRouter:
     router = APIRouter(prefix="/api/memory", tags=["memory"])
 
     @router.get("/status", response_model=MemorySystemStatus)
-    def get_status(request: Request) -> MemorySystemStatus:
+    def get_status(request: Request, project_id: str | None = None) -> MemorySystemStatus:
         """记忆系统状态。
 
         未绑定 embedding 时不返回错误：这是可选槽位的**预期状态**，
         响应里的 `degraded_reason` 会说明语义检索不可用但写作不受阻塞。
         """
-        return _service(request).status()
+        try:
+            return _service(request).status(project_id=project_id)
+        except MemoryConfigError as exc:
+            raise HTTPException(status_code=404, detail={"error": "project_not_found", "message": str(exc)}) from exc
 
     @router.put("/embedding", response_model=MemorySystemStatus)
     def bind_embedding(

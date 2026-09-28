@@ -332,6 +332,7 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         from workflows.agent_factory import WorkflowAgentFactory
         from services.context_builder import ContextBuilder
         from providers.crew_llm import build_crew_llm
+        from database.agent_run_audit import AgentRunAuditStore
         from models.resolver import ModelResolver
 
         # W24 范围：PlanningCrewAdapter 已实现，替换占位。
@@ -347,6 +348,7 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
                 resolver=resolver,
                 secret_store=secret_store,
                 job_id=job_id,
+                audit_callback=AgentRunAuditStore(database).record,
             )
 
         # W24：模型仅在节点实际执行时由 workflow 工厂解析与构造；未绑定时

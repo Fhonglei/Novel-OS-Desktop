@@ -491,6 +491,7 @@ class RevisionPatch(BaseModel):
     base_draft_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     created_at: datetime = Field()
     reject_reason: str | None = Field(default=None, max_length=2000)
+    stale_reason: str | None = Field(default=None, max_length=2000)
     unresolved_finding_ids: list[str] = Field(default_factory=list)
     summary: str = Field(default="", max_length=2000)
 

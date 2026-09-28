@@ -292,6 +292,11 @@ class TestPlanningCrewAdapter:
             "scene_list": [{"scene_id": 1, "summary": "开场"}],
             "key_beats": ["主角发现线索"],
             "chapter_goal": "推进主线",
+            "reader_pull": {
+                "opening_hook": "发现线索", "central_question": "线索指向何处",
+                "question_resolution": "partial", "ending_hook": "出现新线索",
+                "hook_type": "suspense", "expectation_curve": "逐步上升",
+            },
         }
         raw_json = json.dumps(blueprint, ensure_ascii=False)
 

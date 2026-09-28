@@ -42,7 +42,7 @@ class SettingStructurerAgent(BaseAgent[SettingProposal]):
         max_cost: float | None = None,
         model_max_output_tokens: int | None = None,
         max_attempts: int = 3,
-        prompt_version: str = "v1",
+        prompt_version: str | None = None,
     ) -> None:
         """接收 composition root 已解析、已构造的 Provider。"""
         super().__init__(

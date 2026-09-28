@@ -162,6 +162,32 @@ class TestProjectCrud:
         response = client.put(f"/api/projects/{project_id}", json={"genre": "mystery"})
         assert response.json()["chapter_target_words"] == 4000
 
+    def test_optional_targets_distinguish_omission_from_explicit_null(
+        self, client: TestClient, project_id: str
+    ) -> None:
+        """清空必须经过 StateManager 真正落库，省略与其他字段的 null 不应覆盖旧值。"""
+        url = f"/api/projects/{project_id}"
+        initial = client.put(url, json={
+            "target_total_words": 300_000, "chapter_token_budget": 90_000,
+            "genre": "custom", "candidate_count": 4,
+        })
+        assert initial.status_code == 200
+        renamed = client.put(url, json={"title": "修改标题"})
+        assert renamed.json()["target_total_words"] == 300_000
+        assert renamed.json()["chapter_token_budget"] == 90_000
+
+        cleared = client.put(url, json={
+            "target_total_words": None, "chapter_token_budget": None,
+            "genre": None, "candidate_count": None,
+        })
+        assert cleared.status_code == 200
+        stored = client.get(url).json()
+        assert stored["target_total_words"] is None
+        assert stored["chapter_token_budget"] is None
+        assert stored["genre"] == "custom"
+        assert stored["candidate_count"] == 4
+        assert stored["title"] == "修改标题"
+
     def test_cross_field_check_uses_merged_values(
         self, client: TestClient, project_id: str
     ) -> None:

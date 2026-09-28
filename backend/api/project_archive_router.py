@@ -16,20 +16,31 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from database.connection import Database
-from schemas.project_archive import ArchiveSecurityError, ArchiveValidationError
+from schemas.project_archive import ArchivePreviewChangedError, ArchiveSecurityError, ArchiveValidationError
 from services.backup_service import BackupError, BackupService
-from services.project_archive_service import ProjectArchiveService
+from services.project_archive_service import MAX_ARCHIVE_BYTES, ProjectArchiveService
+from services.project_archive_uploads import ProjectArchiveUploads
 from utils.paths import RuntimePaths
 
 
 class ImportArchiveRequest(BaseModel):
-    archive_path: str = Field(min_length=1)
+    archive_path: str | None = Field(default=None, min_length=1)
+    upload_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    content_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     title: str | None = Field(default=None, max_length=200)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> ImportArchiveRequest:
+        if (self.archive_path is None) == (self.upload_id is None):
+            raise ValueError("请选择一个归档文件，或填写一条本机导出路径。")
+        return self
 
 
 class RestorePointRequest(BaseModel):
@@ -58,6 +69,12 @@ def _archive_path(raw: str, paths: RuntimePaths) -> Path:
     except ValueError as exc:
         raise HTTPException(400, detail={"error": "invalid_archive_path", "message": "导入文件必须位于本地导出目录。"}) from exc
     return path
+
+
+def _import_path(payload: ImportArchiveRequest, paths: RuntimePaths) -> Path:
+    if payload.upload_id is not None:
+        return ProjectArchiveUploads(paths.exports_dir).resolve(payload.upload_id)
+    return _archive_path(payload.archive_path or "", paths)
 
 
 #: `archive_id` 是 `new_id()` 的产物：uuid4 的 32 位十六进制串，无连字符。
@@ -167,10 +184,57 @@ def build_project_archive_router() -> APIRouter:
             filename=path.name,
         )
 
+    @router.post("/projects/import/upload")
+    async def upload_project_archive(request: Request) -> dict:
+        """流式暂存浏览器选择的 ZIP，校验成功后才签发暂存编号。
+
+        请求体直接使用浏览器 File，避免把大型归档编码成 JSON，也避免
+        multipart 的临时文件写入系统临时目录。上传本身不会创建作品。
+        """
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type not in {"application/zip", "application/x-zip-compressed", "application/octet-stream"}:
+            raise HTTPException(415, detail={"error": "archive_content_type", "message": "请选择 Novel OS 导出的 ZIP 归档文件。"})
+        declared = request.headers.get("content-length")
+        if declared is not None and (not declared.isdigit() or int(declared) > MAX_ARCHIVE_BYTES):
+            raise HTTPException(413, detail={"error": "archive_too_large", "message": "归档文件不能超过 512 MB。"})
+        uploads = None
+        upload_id = None
+        accepted = False
+        try:
+            uploads = ProjectArchiveUploads(_paths(request).exports_dir)
+            upload_id, partial = uploads.begin()
+            total = 0
+            async with await anyio.open_file(partial, "xb") as destination:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > MAX_ARCHIVE_BYTES:
+                        raise HTTPException(413, detail={"error": "archive_too_large", "message": "归档文件不能超过 512 MB。"})
+                    await destination.write(chunk)
+            bundle = await run_in_threadpool(ProjectArchiveService(_db(request)).inspect_archive, partial)
+            uploads.publish(upload_id)
+            result = {
+                "upload_id": upload_id,
+                "bytes": total,
+                "expires_at": uploads.expires_at(upload_id),
+                "manifest": bundle.manifest.model_dump(),
+                "message": "归档校验通过。请核对作品与内容，导入后将创建新作品。",
+            }
+            accepted = True
+            return result
+        except ArchiveSecurityError as exc:
+            raise HTTPException(400, detail={"error": "archive_security_error", "message": str(exc)}) from exc
+        except ArchiveValidationError as exc:
+            raise HTTPException(422, detail={"error": "archive_validation_error", "message": str(exc)}) from exc
+        except OSError as exc:
+            raise HTTPException(507, detail={"error": "archive_upload_failed", "message": "归档暂存失败，请检查本机运行数据目录的可用空间后重试。"}) from exc
+        finally:
+            if not accepted and uploads is not None and upload_id is not None:
+                uploads.discard(upload_id)
+
     @router.post("/projects/import/inspect")
     def inspect_project_archive(request: Request, payload: ImportArchiveRequest) -> dict:
         try:
-            bundle = ProjectArchiveService(_db(request)).inspect_archive(_archive_path(payload.archive_path, _paths(request)))
+            bundle = ProjectArchiveService(_db(request)).inspect_archive(_import_path(payload, _paths(request)))
             return {"manifest": bundle.manifest.model_dump(), "message": "导入包校验通过；导入时将创建新项目，不会覆盖既有项目。"}
         except ArchiveSecurityError as exc:
             raise HTTPException(400, detail={"error": "archive_security_error", "message": str(exc)}) from exc
@@ -180,9 +244,15 @@ def build_project_archive_router() -> APIRouter:
     @router.post("/projects/import")
     def import_project_archive(request: Request, payload: ImportArchiveRequest) -> dict:
         try:
-            return ProjectArchiveService(_db(request)).import_archive(
-                _archive_path(payload.archive_path, _paths(request)), title=payload.title
+            paths = _paths(request)
+            result = ProjectArchiveService(_db(request)).import_archive(
+                _import_path(payload, paths), title=payload.title, expected_digest=payload.content_digest,
             ).model_dump()
+            if payload.upload_id is not None:
+                ProjectArchiveUploads(paths.exports_dir).discard(payload.upload_id)
+            return result
+        except ArchivePreviewChangedError as exc:
+            raise HTTPException(409, detail={"error": "archive_preview_changed", "message": str(exc)}) from exc
         except ArchiveSecurityError as exc:
             raise HTTPException(400, detail={"error": "archive_security_error", "message": str(exc)}) from exc
         except ArchiveValidationError as exc:
@@ -192,6 +262,11 @@ def build_project_archive_router() -> APIRouter:
     def create_restore_point(request: Request, project_id: str, payload: RestorePointRequest) -> dict:
         if _db(request).query_one("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)) is None:
             raise HTTPException(404, detail={"error": "not_found", "message": "项目不存在，无法创建还原点。"})
+        return BackupService(_db(request), _paths(request).backups_dir).create_restore_point(label=payload.label)
+
+    @router.post("/backups")
+    def create_workspace_restore_point(request: Request, payload: RestorePointRequest) -> dict:
+        """没有当前作品时也能为整个工作台保留恢复前快照。"""
         return BackupService(_db(request), _paths(request).backups_dir).create_restore_point(label=payload.label)
 
     @router.post("/backups/{backup_id}/restore")

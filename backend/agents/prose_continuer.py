@@ -39,7 +39,7 @@ import threading
 from typing import Any
 
 from agents.base import AgentExecutionResult, AgentOutputFormatError, BaseAgent
-from agents.prompt_loader import load_prompt_metadata
+from agents.prompt_loader import load_prompt_metadata, current_prompt_version
 from providers.base import CompletionRequest, ModelProvider, ProviderError, ProviderErrorType
 from schemas.writing import ProseDraft
 from utils.async_bridge import ensure_single_thread_executor, run_coroutine_sync
@@ -105,7 +105,7 @@ class ProseContinuerAgent(BaseAgent[ProseDraft]):
             #
             # 这个值会落到 `agent_runs.prompt_version` 上，写在那里是准确的：
             # 这一次调用用的确实是那份 prompt。
-            prompt_version="v1_continue",
+            prompt_version=current_prompt_version("prose_writer", "continue"),
         )
         self._provider = provider
 

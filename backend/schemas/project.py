@@ -129,7 +129,8 @@ class ProjectCreateRequest(CreationParams):
 class ProjectUpdateRequest(CreationParams):
     """修改项目与创作参数（规格 26.2 `PUT /api/projects/{id}`）。
 
-    全部字段可选，只传要改的。
+    全部字段可选，只传要改的。省略字段保留原值；全书目标与单章 token 预算
+    传 null 时清空上限，其余字段传 null 时不修改。
 
     ## 为什么 `genre` 要在这里覆盖一次
 

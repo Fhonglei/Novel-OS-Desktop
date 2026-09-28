@@ -424,7 +424,9 @@ class TestRequestedActionReachesTheDispatcher:
             requested_action="answer",
         )
 
-        assert "不要落到生成正文的意图上" in calls[0]["requested_action"]
+        instruction = calls[0]["requested_action"]
+        assert "只允许查询与讨论" in instruction
+        assert "不允许生成操作卡或派发任务" in instruction
 
     def test_no_action_sends_empty_string(
         self, service: ChatService, db: Database

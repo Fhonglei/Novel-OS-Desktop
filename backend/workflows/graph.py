@@ -83,7 +83,7 @@ from workflows.nodes import (
     make_write_prose,
     quality_gate_revision,
     reset_review_cycle,
-    aggregate_findings,
+    make_aggregate_findings,
     apply_revision,
     human_review_gate,
     quality_gate_blueprint,
@@ -98,6 +98,7 @@ from workflows.ports import (
     PacingControllerPort,
     PlanningCrewPort,
     ReviewerPort,
+    ReviewFindingWriterPort,
     ProseWriterPort,
     AiStyleDetectorPort,
     DraftRevisorPort,
@@ -150,6 +151,8 @@ class WorkflowDependencies:
     #: 也提交不了（见 `DraftWriterPort`）。这里刻意不用 `_missing` 占位，因为
     #: 那会把「装配漏了」变成运行时才暴露的失败。
     draft_writer: DraftWriterPort | None = None
+    #: 执行器注入完整审校轮持久化端口，纯图单测可只验证汇总逻辑。
+    finding_writer: ReviewFindingWriterPort | None = None
     #: 选区改写用的修订端口。
     #:
     #: 与 `draft_revisor` 分开而不是复用同一个字段：两者都调 reviser Agent，
@@ -186,6 +189,11 @@ def _review_decision_route(state: ChapterWorkflowState) -> str:
     if state.human_review_decision == "revise":
         return "revise"
     return "end"
+
+
+def _blueprint_route(state: ChapterWorkflowState) -> str:
+    # 蓝图按钮只授权规划，不能在作者核对前继续消耗写作与审校调用。
+    return "end" if state.intent_request.get("operation") == "blueprint_generate" else "write"
 
 
 #: 走选区 / 光标分支的 operation 值。
@@ -291,7 +299,7 @@ def build_chapter_workflow_graph(
     graph.add_node("detect_ai_style", make_detect_ai_style(
         deps.ai_style_detector or _missing("ai_style_detector"), deps.cancellation
     ))
-    graph.add_node("aggregate_findings", aggregate_findings)
+    graph.add_node("aggregate_findings", make_aggregate_findings(deps.finding_writer))
     graph.add_node("quality_gate_revision", quality_gate_revision)
     graph.add_node("revise_draft", make_revise_draft(
         deps.draft_revisor or _missing("draft_revisor"), deps.cancellation
@@ -364,7 +372,9 @@ def build_chapter_workflow_graph(
     graph.add_edge("plan_pacing", "plan_foreshadow")
     graph.add_edge("plan_foreshadow", "collect_constraints")
     graph.add_edge("collect_constraints", "quality_gate_blueprint")
-    graph.add_edge("quality_gate_blueprint", "write_prose")
+    graph.add_conditional_edges(
+        "quality_gate_blueprint", _blueprint_route, {"write": "write_prose", "end": END}
+    )
     graph.add_edge("write_prose", "review_editorial")
     graph.add_edge("write_prose", "check_continuity")
     graph.add_edge("write_prose", "check_redline")

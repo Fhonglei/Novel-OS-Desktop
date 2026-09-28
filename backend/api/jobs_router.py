@@ -1,6 +1,7 @@
 """Jobs 生命周期、恢复与 SSE 控制面。"""
 
 from __future__ import annotations
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -31,6 +32,7 @@ from schemas.jobs import (
     JobListResponse,
     JobStatus,
     JobView,
+    JobWorkflowSnapshot,
     RerunNodeRequest,
     ResolveInterruptRequest,
     ResumeCheckpointRequest,
@@ -44,6 +46,7 @@ from services.jobs_service import (
     WorkflowExecutorUnavailableError,
 )
 from services.sse_bridge import stream_job_events
+from workflows.ports import WorkflowDomainError
 
 
 def _db(request: Request) -> Database:
@@ -81,7 +84,7 @@ def _map_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, WorkflowExecutorUnavailableError):
         return HTTPException(status_code=503, detail=str(exc))
-    if isinstance(exc, (InvalidJobTransitionError, JobTerminalError, JobOperationNotAllowedError)):
+    if isinstance(exc, (InvalidJobTransitionError, JobTerminalError, JobOperationNotAllowedError, WorkflowDomainError)):
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, JobStoreError):
         return HTTPException(status_code=409, detail=str(exc))
@@ -146,6 +149,13 @@ def build_jobs_router() -> APIRouter:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @router.get("/{job_id}/workflow-state", response_model=JobWorkflowSnapshot)
+    def workflow_state(job_id: str, request: Request) -> JobWorkflowSnapshot:
+        try:
+            return JobWorkflowSnapshot.model_validate(_service(request).workflow_snapshot(job_id))
+        except Exception as exc:
+            raise _map_error(exc) from exc
 
     @router.post("/{job_id}/pause", response_model=JobControlResponse)
     def pause(job_id: str, body: JobControlRequest, request: Request) -> JobControlResponse:
@@ -318,17 +328,17 @@ def build_jobs_router() -> APIRouter:
         except Exception as exc:
             raise _map_error(exc) from exc
         gate = FallbackGateService(_db(request))
+        prepared: dict[str, Any] = {}
+        def prepare() -> None:
+            prepared.update(gate.prepare_retry(job_id, body.fallback_id))
         try:
-            prepared = gate.prepare_retry(job_id, body.fallback_id)
+            gate.prepare_retry(job_id, body.fallback_id, validate_only=True)
+            # 执行器内统一锁顺序，事务只包含覆盖与登记，不包住模型调用。
+            job = service.resume_checkpoint(job_id, None, before_resume=prepare)
         except FallbackGateError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "fallback_not_applicable", "message": str(exc)},
-            ) from exc
-
-        try:
-            # checkpoint_id=None 表示从最后一个检查点续。
-            job = service.resume_checkpoint(job_id, None)
+            raise HTTPException(status_code=400, detail={
+                "error": "fallback_not_applicable", "message": str(exc),
+            }) from exc
         except Exception as exc:
             raise _map_error(exc) from exc
 

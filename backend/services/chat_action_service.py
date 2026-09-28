@@ -271,11 +271,11 @@ class ChatActionService:
         if isinstance(items, list) and items:
             return self._execute_candidate_batch(project_id, items)
 
-        asset_type = str(payload.get("asset_type") or "term")
+        asset_type = str(payload.get("asset_type") or payload.get("target_asset_type") or "term")
         name = str(payload.get("name") or payload.get("suggested_name") or "未命名提案").strip()
-        content = payload.get("payload")
+        content = payload.get("proposed_fields") or payload.get("payload")
         if not isinstance(content, dict):
-            raw = str(payload.get("content", "")).strip()
+            raw = str(payload.get("content") or payload.get("source_text") or "").strip()
             content = {"custom_fields": {"proposal": raw or "待补充的候选设定"}}
         try:
             validate_payload(asset_type, content)

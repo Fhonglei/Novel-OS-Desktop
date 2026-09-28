@@ -1463,4 +1463,3 @@ class TestPromptsDoNotPromiseTools:
         assert isinstance(legal_class, ast.ClassDef)
         setter = legal_class.body[1]
         assert self._is_legal_same_name(setter), "property setter 被误判为重复定义"
-

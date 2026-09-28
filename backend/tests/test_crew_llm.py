@@ -131,6 +131,61 @@ def make_llm(transport: httpx.MockTransport, **kwargs) -> NovelOSCrewLLM:
     return NovelOSCrewLLM(provider=provider, resolution=make_resolution(), **kwargs)
 
 
+def test_crew_usage_and_template_version_are_audited_once():
+    frames = []
+    llm = make_llm(ok_transport(), job_id='job', audit_callback=frames.append)
+    prompt = llm.configure_prompt({'chapter_goal': '目标', 'context_packet': '设定', 'output_schema': '结构'}, 'default', 'plan_chapter')
+    llm.call(prompt)
+    llm.flush_audit(accepted=True)
+    llm.flush_audit(accepted=True)
+    assert len(frames) == 1
+    frame = frames[0]
+    assert (frame.agent_id, frame.job_id, frame.node_name, frame.prompt_version) == ('plot_planner', 'job', 'plan_chapter', 'v1')
+    assert (frame.tokens_in, frame.tokens_out, frame.cached_tokens) == (55, 20, 5)
+    assert frame.model_config_id == 'mc-1'
+    assert frame.status.value == 'ok'
+    assert len(frame.input_packet_hash) == 64
+
+
+def test_crew_cost_limit_stops_next_request_without_hiding_spent_tokens():
+    frames = []
+    llm = make_llm(ok_transport(), audit_callback=frames.append)
+    llm.resolution_ref = llm.resolution.model_copy(update={
+        'max_cost': .00001,
+        'resolved_model': llm.resolution.resolved_model.model_copy(update={'price_input_per_1m': 1, 'price_output_per_1m': 1}),
+    })
+    llm.call('第一轮')
+    with pytest.raises(RuntimeError, match='成本上限'):
+        llm.call('第二轮')
+    llm.flush_audit(accepted=False)
+    assert llm.call_count == 1
+    assert sum(f.tokens_in for f in frames) == 55
+    assert sum(f.cost for f in frames) == pytest.approx(.000075)
+    assert frames[-1].error_type == 'cost_limit_exceeded'
+
+
+def test_completed_member_is_not_failed_when_later_member_fails():
+    from providers.crew_llm import CrewTextOutput
+    frames = []
+    llm = make_llm(ok_transport(), audit_callback=frames.append)
+    llm.call('输入')
+    llm.accept_task_output(CrewTextOutput(text='已校验的成员结果'))
+    llm.flush_audit(accepted=False, error='后续成员调用失败')
+    assert frames[0].status.value == 'ok'
+    assert frames[0].output.text == '已校验的成员结果'
+
+
+def test_provider_failure_remains_model_error_in_audit():
+    frames = []
+    llm = make_llm(httpx.MockTransport(lambda r: httpx.Response(503, json={'error': {'message': '隔离故障'}})), audit_callback=frames.append)
+    with pytest.raises(ProviderError):
+        llm.call('输入')
+    llm.flush_audit(accepted=False, error='节点停止')
+    assert frames[0].status.value == 'model_error'
+    assert frames[0].output is None
+    assert '503' in frames[0].error_detail
+
+
 # ============================================================================
 # 契约：必须是 CrewAI 认可的 BaseLLM
 # ============================================================================

@@ -327,6 +327,45 @@ class TestProviderCrud:
 
 
 class TestModelConfigApi:
+    def test_duplicate_wire_id_keeps_existing_configuration(self, client: TestClient) -> None:
+        """换显示名不能重复创建同站模型，失败后已有配置与绑定仍然有效。"""
+        provider = create_provider(client)
+        original = create_model(client, provider["provider_id"], display_name="原有模型")
+        client.put("/api/capability-bindings/planning_reasoning", json={"model_config_id": original["model_config_id"]})
+        response = client.post("/api/models", json={
+            "provider_id": provider["provider_id"], "wire_model_id": FAKE_MODEL,
+            "display_name": "另一个显示名", "context_window": 1000,
+        })
+        assert response.status_code == 400
+        assert "已配置模型" in response.json()["detail"]["message"]
+        models = client.get("/api/models").json()
+        assert len(models) == 1
+        assert models[0]["display_name"] == "原有模型"
+        assert models[0]["context_window"] == 200_000
+        resolution = client.get("/api/agents/plot_planner/resolution")
+        assert resolution.status_code == 200
+
+    def test_renaming_to_existing_wire_id_is_rejected_atomically(self, client: TestClient) -> None:
+        provider = create_provider(client)
+        first = create_model(client, provider["provider_id"])
+        second = create_model(client, provider["provider_id"], wire_model_id="another-local-test-id")
+        response = client.patch(f"/api/models/{second['model_config_id']}", json={
+            "wire_model_id": FAKE_MODEL, "display_name": "不能被部分保存",
+        })
+        assert response.status_code == 400
+        assert "编辑已有配置" in response.json()["detail"]["message"]
+        models = {item["model_config_id"]: item for item in client.get("/api/models").json()}
+        assert models[first["model_config_id"]]["wire_model_id"] == FAKE_MODEL
+        assert models[second["model_config_id"]]["wire_model_id"] == "another-local-test-id"
+        assert models[second["model_config_id"]]["display_name"] == second["display_name"]
+
+    def test_same_wire_id_is_allowed_for_different_providers(self, client: TestClient) -> None:
+        first = create_provider(client, display_name="服务商一")
+        second = create_provider(client, display_name="服务商二")
+        create_model(client, first["provider_id"])
+        create_model(client, second["provider_id"])
+        assert len(client.get("/api/models").json()) == 2
+
     def test_create_and_list(self, client: TestClient) -> None:
         provider = create_provider(client)
         created = create_model(client, provider["provider_id"])

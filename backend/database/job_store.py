@@ -219,10 +219,15 @@ class JobStore:
         progress_note: str | None = None,
         event_type: JobEventType = JobEventType.PROGRESS,
         payload: dict[str, Any] | None = None,
+        only_if_running: bool = False,
     ) -> dict[str, Any]:
         with self._db.transaction():
-            if self.get(job_id) is None:
+            current = self.get(job_id)
+            if current is None:
                 raise JobNotFoundError(job_id)
+            # 回调可能晚于暂停、取消或终态收尾；检查与写入必须在同一事务内。
+            if only_if_running and current["status"] != JobStatus.RUNNING.value:
+                return current
             self._db.execute(
                 """
                 UPDATE jobs

@@ -604,6 +604,8 @@ class ToolLoopStop(str, Enum):
 
     #: 模型给出了最终答复，不再要求调工具。正常收敛。
     ANSWERED = "answered"
+    #: 用户要求停止；本轮不再执行工具或保存新的助手产物。
+    CANCELLED = "cancelled"
     #: 模型提出了需要用户授权的操作。等确认。
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     #: 模型问了用户一个问题。等回答。

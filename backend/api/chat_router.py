@@ -51,6 +51,7 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -72,13 +73,16 @@ from services.chat_service import (
     AgentNotConfiguredError,
     ChatService,
     ChatServiceError,
+    ChatRequestError,
 )
+from services.chat_turn_control import ChatTurnControl
 from services.coldstart_service import (
     ColdstartProjectNotFoundError,
     ColdstartService,
 )
 
 logger = logging.getLogger(__name__)
+_CHAT_TURNS = ChatTurnControl()
 
 
 # ========================================================================
@@ -173,23 +177,12 @@ class MessageStructureResponse(BaseModel):
     cards: list[dict[str, Any]]
 
 
-class AgenticMessageRequest(BaseModel):
-    """工具对话的入参。
+class AgenticMessageRequest(MessageSendRequest):
+    """两种对话路径共用明确的作用范围与行为约束。"""
 
-    刻意**不收** `tags` / `requested_action` / `chapter_id` / `span`：
-
-    - `tags` 是 Lorebook 检索标签，那条路由靠它预先取设定。工具对话里模型
-      自己决定读什么，标签没有作用点。
-    - `requested_action`（「回答」/「写正文」档位）是给意图分发当先验的，
-      而这条路不走意图分发。
-    - `chapter_id` / `span` 是造审校卡与选区卡要的参数，那几张卡不在这条路
-      的工具集里（当前只有 `propose_settings` 一个写入工具）。
-
-    收下但用不上比不收更坏：调用方会以为自己传的东西起了作用。等这条路
-    真的需要它们时再加，那时字段的语义是明确的。
-    """
-
-    content: str = Field(min_length=1)
+    turn_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=128)
+    # 前端可以引用尚未保存的文字；这段文字只是本轮资料，绝不作为正式事实。
+    selection_text: str | None = Field(default=None, max_length=100000)
 
 
 class AgenticMessageResponse(BaseModel):
@@ -236,6 +229,10 @@ class ActionExecuteResponse(BaseModel):
 
 class ActionRejectRequest(BaseModel):
     reason: str = Field(default="用户拒绝")
+
+
+class ActionEditRequest(BaseModel):
+    changes: dict[str, Any]
 
 
 # ========================================================================
@@ -515,19 +512,46 @@ def build_chat_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="会话不存在")
 
         try:
+            turn = _CHAT_TURNS.begin(session_id, body.turn_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        try:
             result = service.handle_user_message_with_tools(
                 session_id=session_id,
                 project_id=session["project_id"],
                 user_input=body.content,
+                tags=_lorebook_tags(body.tags),
+                requested_action=body.requested_action or _action_from_tags(body.tags),
+                chapter_id=body.chapter_id,
+                span=(body.span_start, body.span_end)
+                if body.span_start is not None and body.span_end is not None else None,
+                selection_text=body.selection_text,
+                is_cancelled=turn.cancel.is_set,
             )
         except (ModelResolutionError, AgentNotConfiguredError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ChatRequestError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ChatServiceError as exc:
             # 循环失败（上游不通、反复报错）。502 而不是 500：问题在上游，
             # 而错误文案已经是中文且说明了下一步（规格 23.1）。
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+        finally:
+            _CHAT_TURNS.finish(body.turn_id)
+
         return AgenticMessageResponse(**result)
+
+    @router.post("/sessions/{session_id}/agentic/{turn_id}/cancel")
+    def cancel_agentic(session_id: str, turn_id: str, request: Request) -> dict[str, Any]:
+        if not _chat_repo(request).get_session(session_id):
+            raise HTTPException(status_code=404, detail="会话不存在")
+        try:
+            status = _CHAT_TURNS.request_cancel(session_id, turn_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": status}
 
     @router.post("/sessions/{session_id}/stream")
     async def stream_response(
@@ -678,7 +702,11 @@ def build_chat_router() -> APIRouter:
         action_service = _chat_action_service(request)
         try:
             result = action_service.execute_action(body.request_id)
-            return ActionExecuteResponse(status="completed", result=result)
+            succeeded = result.get("success") is not False
+            return ActionExecuteResponse(
+                status="completed" if succeeded else "failed", result=result,
+                error=None if succeeded else result.get("result_note", "操作未执行成功，请查看原因后重试。"),
+            )
         except ValueError as exc:
             return ActionExecuteResponse(status="failed", error=str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -700,6 +728,14 @@ def build_chat_router() -> APIRouter:
         except CanonWriteError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, "request_id": request_id, "status": "confirmed"}
+
+    @router.patch("/actions/{request_id}")
+    def edit_action(request_id: str, body: ActionEditRequest, request: Request) -> dict[str, Any]:
+        try:
+            _chat_service(request).edit_pending_action(request_id, body.changes)
+        except (ChatServiceError, CanonWriteError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"ok": True, "request_id": request_id, "status": "pending"}
 
     @router.post("/actions/{request_id}/reject")
     def reject_action(

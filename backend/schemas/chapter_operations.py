@@ -24,6 +24,18 @@ class SelectionOperation(str, Enum):
     EXPAND = "expand"
 
 
+class GenerationOptions(BaseModel):
+    """本轮生成的显式覆盖；与作品默认参数分开保存。"""
+
+    model_config = _DTO
+
+    candidate_count: int = Field(ge=1, le=5)
+    revision_max_rounds: int = Field(ge=0, le=10)
+    chapter_target_words: int = Field(ge=200, le=50_000)
+    chapter_word_tolerance: float = Field(gt=0, le=1)
+    chapter_token_budget: int | None = Field(default=None, ge=1000)
+
+
 class GenerateChapterRequest(BaseModel):
     model_config = _DTO
 
@@ -31,6 +43,8 @@ class GenerateChapterRequest(BaseModel):
     outline_reference: str | None = Field(default=None, max_length=200)
     instruction: str | None = Field(default=None, max_length=5000)
     blueprint_job_id: str | None = Field(default=None, min_length=1)
+    blueprint_hash: str | None = Field(default=None, min_length=64, max_length=64)
+    generation_params: GenerationOptions | None = None
 
 
 class GenerateBlueprintRequest(BaseModel):
@@ -39,6 +53,8 @@ class GenerateBlueprintRequest(BaseModel):
     project_id: str = Field(min_length=1)
     force_regenerate: bool = False
     instruction: str | None = Field(default=None, max_length=5000)
+    blueprint_job_id: str | None = Field(default=None, min_length=1)
+    blueprint_hash: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class UpdateBlueprintRequest(BaseModel):

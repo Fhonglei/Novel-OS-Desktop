@@ -702,10 +702,10 @@ class SettingProposalItem(BaseModel):
     #: 拒收，等于把「抽得不完整」变成「抽取失败」，用户连看一眼、
     #: 补两个字段的机会都没有。缺什么应当进 `open_questions` 去问。
     #:
-    #: TODO(设定整理落库校验)：把 `PAYLOAD_MODELS` 校验接在
-    #: 「用户确认 → State Manager 写入」之间，并补一条测试证明不完整的
-    #: payload 在确认时被拒、在提案时不被拒。
-    #: 按里程碑命名而不是按轮次编号：轮次拆分会调整，位置描述不会失效。
+    #: 这条路径已经接通：`BibleService._validate()` 在写入前按
+    #: `PAYLOAD_MODELS` 拒收不完整 payload；提案宽松见
+    #: `tests/test_chat_contracts.py`，落库严格与部分成功见
+    #: `tests/test_asset_extraction.py`。不要把校验提前到提案阶段。
     payload: dict[str, Any] = Field(default_factory=dict)
     summary: str | None = None
     #: 关于**这条提案本身**的说明，例如「与已有的势力甲描述有冲突」

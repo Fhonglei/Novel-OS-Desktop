@@ -120,10 +120,10 @@ class ChatAgentFactory:
         闸门由 `ChatToolLoop` 在每轮之前判（见那里的 `_answer_within_budget`），
         与 `BaseAgent` 的位置逻辑一致：这一轮的钱已成事实，能拦的是下一轮。
 
-        ## 为什么固定 v2
+        ## 为什么按工具用途选择版本
 
-        v1 是「服务层查好数据、Agent 把它说成人话」那条路的 prompt，
-        它的 OUTPUT 段要求结构化 JSON。工具循环用 v1 会让模型试图输出
+        默认用途是「服务层查好数据、Agent 把它说成人话」那条路的 prompt，
+        它的 OUTPUT 段要求结构化 JSON。工具循环混用默认模板会让模型试图输出
         `ConversationReply`，而调用方在等工具调用。
         """
         resolution = self._resolver.resolve("conversation_responder")
@@ -137,7 +137,7 @@ class ChatAgentFactory:
             max_cost=resolution.max_cost,
             model_max_output_tokens=model.max_output_tokens,
             max_attempts=resolution.max_attempts,
-            prompt_version="v2",
+
         )
 
     def record(self, envelope: AgentEnvelope) -> None:

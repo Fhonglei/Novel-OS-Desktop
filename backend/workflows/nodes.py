@@ -62,10 +62,12 @@ from workflows.ports import (
     PlanningCrewPort,
     ProseContinuerPort,
     ReviewerPort,
+    ReviewFindingWriterPort,
     SelectionPatchWriterPort,
     StructuredCheckerPort,
     SummarizerPort,
     FactValidationPort,
+    WorkflowDomainError,
 )
 
 logger = logging.getLogger("novel_os.workflows.nodes")
@@ -711,6 +713,7 @@ def make_review_editorial(
             return {
                 "current_node": node_name,
                 "findings": findings,
+                "reviewed_sources": list(getattr(reviewer_reader, "reviewed_agent_ids", ("reviewer_reader",))),
                 "completed_nodes": _mark_done(state, node_name),
             }
 
@@ -750,6 +753,7 @@ def make_review_editorial(
         return {
             "current_node": node_name,
             "findings": reader_findings + professional_findings + editor_findings,
+            "reviewed_sources": ["reviewer_reader", "reviewer_professional", "reviewer_editor"],
             "completed_nodes": _mark_done(state, node_name),
         }
 
@@ -841,6 +845,7 @@ def make_check_continuity(
             "truth_events": fact_events,
             "fact_conflicts": fact_validation.get_last_conflicts() if fact_validation is not None else [],
             "fact_validation_skips": fact_validation.get_last_skips() if fact_validation is not None else [],
+            "reviewed_sources": ["continuity_checker"],
             "completed_nodes": _mark_done(state, node_name),
         }
 
@@ -896,6 +901,7 @@ def make_check_redline(
         return {
             "current_node": node_name,
             "findings": findings,
+            "reviewed_sources": ["redline_checker"],
             "completed_nodes": _mark_done(state, node_name),
         }
 
@@ -958,7 +964,15 @@ def make_write_prose(
         )
         drafts = written if isinstance(written, list) else [written]
         requested_count = int(intent_params(state).get("candidate_count", 1) or 1)
-        requested_count = min(max(requested_count, 1), 3)
+        requested_count = min(max(requested_count, 1), 5)
+        # 生产写手一次返回一稿；不能仅切片一个元素却声称已按候选数量生成。
+        while len(drafts) < requested_count:
+            cancellation.check(state.job_id)
+            extra = prose_writer_port.write(context=context, job_id=state.job_id, node_name=node_name)
+            extra_drafts = extra if isinstance(extra, list) else [extra]
+            if not extra_drafts:
+                raise ValueError("正文写手未返回剩余候选，请重试正文生成。")
+            drafts.extend(extra_drafts)
         drafts = drafts[:requested_count]
         if not drafts or any(not isinstance(item, str) or not item.strip() for item in drafts):
             raise ValueError("正文写手未返回有效草稿候选，无法进入审校流程。")
@@ -1068,6 +1082,8 @@ def make_detect_ai_style(
         return {
             "current_node": node_name,
             "findings": findings,  # 通过 reducer 累加
+            # 此节点只做规则与统计检查，矩阵必须说明其范围不含模型层。
+            "reviewed_sources": ["ai_style_detector"],
             "completed_nodes": _mark_done(state, node_name),
         }
 
@@ -1153,6 +1169,43 @@ def aggregate_findings(state: ChapterWorkflowState) -> dict[str, Any]:
     }
 
 
+def make_aggregate_findings(writer: ReviewFindingWriterPort | None):
+    """完整汇总后才落库；失败时不提交该轮完成标记，也不覆盖上一轮意见。"""
+    review_nodes = {
+        "review_editorial", "check_continuity", "check_redline", "detect_ai_style",
+    }
+
+    def aggregate_and_record(state: ChapterWorkflowState) -> dict[str, Any]:
+        updates = aggregate_findings(state)
+        if not updates or writer is None:
+            return updates
+        missing = review_nodes.difference(state.completed_nodes)
+        if missing:
+            raise WorkflowDomainError("审校尚未完整结束，暂不能更新章节意见。")
+        if not state.prose_draft or not state.prose_draft.strip():
+            raise WorkflowDomainError("缺少待审校正文，不能将空结果记为审校完成。")
+
+        findings = writer.record_review(
+            project_id=state.project_id,
+            chapter_id=state.chapter_id,
+            job_id=state.job_id,
+            review_batch_id=state.review_batch_id,
+            selected_candidate_id=state.selected_candidate_id,
+            prose_draft=state.prose_draft,
+            revision_round=state.revision_round,
+            review_round=len(state.findings_history),
+            findings=updates["findings_history"][-1],
+            checked_sources=state.reviewed_sources,
+        )
+        return {
+            **updates,
+            "findings": [{"__replace_findings__": True}, *findings],
+            "findings_history": [*state.findings_history, findings],
+        }
+
+    return aggregate_and_record
+
+
 def reset_review_cycle(state: ChapterWorkflowState) -> dict[str, Any]:
     """为修订后的新正文重置审校节点完成标记。
 
@@ -1170,6 +1223,7 @@ def reset_review_cycle(state: ChapterWorkflowState) -> dict[str, Any]:
             *[name for name in state.completed_nodes if name not in review_nodes],
         ],
         "findings": [{"__replace_findings__": True}],
+        "reviewed_sources": ["__replace_completed__"],
         "revision_patch_base_hash": None,
         "quality_assessment": None,
         "termination_reason": None,
@@ -1217,6 +1271,7 @@ def make_revise_draft(
             "prose_draft": state.prose_draft,
             "findings": state.findings,
             "chapter_blueprint": state.chapter_blueprint or {},
+            "user_instruction": state.human_review_feedback,
         }
 
         revision_patch = draft_revisor_port.revise(
@@ -1563,6 +1618,10 @@ def human_review_gate(state: ChapterWorkflowState) -> dict[str, Any]:
         return {
             "current_node": node_name,
             "human_review_decision": "revise",
+            "human_review_feedback": (
+                str(user_decision.get("feedback") or "").strip() or None
+                if isinstance(user_decision, dict) else None
+            ),
             # 不标记 completed；条件边会回到 reset_review_cycle。
         }
     if decision == "abort":

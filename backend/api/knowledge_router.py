@@ -27,6 +27,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from schemas.knowledge import (
     KnowledgeChunkView,
     KnowledgeDeleteResult,
+    KnowledgeDocumentContent,
     KnowledgeEmbeddingOption,
     KnowledgeImportResult,
     KnowledgeLibraryCreateRequest,
@@ -190,6 +191,14 @@ def build_knowledge_router() -> APIRouter:
             library_ids=payload.library_ids,
             include_project_content=payload.include_project_content,
         )
+
+    @router.get("/{project_id}/documents/{document_id}/content", response_model=KnowledgeDocumentContent)
+    def document_content(request: Request, project_id: str, document_id: str) -> KnowledgeDocumentContent:
+        """单份原文按需加载，按作品校验，避免列表带回所有正文。"""
+        try:
+            return _service(request).document_content(project_id, document_id)
+        except KnowledgeError as exc:
+            raise HTTPException(status_code=404, detail={"error": "document_not_found", "message": str(exc)}) from exc
 
     # ---------- 命名知识库（迁移 021） ----------
     #

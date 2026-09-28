@@ -43,6 +43,7 @@ from schemas.knowledge import (
     KnowledgeCategoryCount,
     KnowledgeChunkView,
     KnowledgeDeleteResult,
+    KnowledgeDocumentContent,
     KnowledgeDocumentView,
     KnowledgeEmbeddingOption,
     KnowledgeImportResult,
@@ -1253,14 +1254,15 @@ class KnowledgeService:
                     ),
                 )
 
-        chunk_library = self._library_of_chunks(
+        chunk_sources = self._sources_of_chunks(project_id,
             [hit.source_id for hit in raw_hits if hit.source_type == "knowledge_chunk"]
         )
         hits: list[KnowledgeSearchHit] = []
         dropped = 0
         for hit in raw_hits:
+            source = chunk_sources.get(hit.source_id) if hit.source_type == "knowledge_chunk" else None
             if hit.source_type == "knowledge_chunk":
-                owner = chunk_library.get(hit.source_id)
+                owner = source["category"] if source else None
                 if owner is None or owner not in scope:
                     # owner is None：向量还在但块记录没了（删除时向量删失败，
                     # 原则 14 允许那样降级）。命中一条查不到出处的结果比少一条差。
@@ -1273,6 +1275,11 @@ class KnowledgeService:
                 KnowledgeSearchHit(
                     source_type=hit.source_type,
                     source_id=hit.source_id,
+                    document_id=str(source["document_id"]) if source else None,
+                    title=str(source["title"]) if source else None,
+                    library_name=str(source["library_name"] or source["category"]) if source else None,
+                    chunk_seq=int(source["seq"]) if source else None,
+                    source_url=self._source_url(str(source["source_hint"] or "")) if source else None,
                     snippet=hit.text[:200],
                     distance=hit.distance,
                     relevance=_relevance_of(hit.distance),
@@ -1457,21 +1464,52 @@ class KnowledgeService:
         ]
         return (scope, excluded)
 
-    def _library_of_chunks(self, chunk_ids: list[str]) -> dict[str, str]:
-        """chunk_id → 它所属的库。一次查完，不在循环里逐条查。"""
+    def _sources_of_chunks(self, project_id: str, chunk_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """一次取得命中块的标题和出处，避免逐条查询或返回整份原文。"""
         if not chunk_ids:
             return {}
         placeholders = ", ".join("?" for _ in chunk_ids)
         rows = self._db.query_all(
             f"""
-            SELECT c.chunk_id AS chunk_id, d.category AS category
+            SELECT c.chunk_id, c.seq, d.document_id, d.category, d.title,
+                   l.name AS library_name, substr(d.extracted_text, 1, 2048) AS source_hint
               FROM knowledge_chunks c
               JOIN knowledge_documents d ON d.document_id = c.document_id
-             WHERE c.chunk_id IN ({placeholders})
+              LEFT JOIN knowledge_libraries l ON l.project_id = d.project_id
+                   AND l.library_id = d.category
+             WHERE d.project_id = ? AND c.chunk_id IN ({placeholders})
             """,
-            tuple(chunk_ids),
+            (project_id, *chunk_ids),
         )
-        return {str(row["chunk_id"]): str(row["category"]) for row in rows}
+        return {str(row["chunk_id"]): dict(row) for row in rows}
+
+    @staticmethod
+    def _source_url(text: str) -> str | None:
+        """复用链接导入已有的首行出处，不给旧资料编造来源。"""
+        first_line = text.split("\n", 1)[0].strip()
+        if not first_line.startswith("> 来源："):
+            return None
+        candidate = first_line.removeprefix("> 来源：").strip()
+        try:
+            parsed = urlparse(candidate)
+            return candidate if parsed.scheme in {"http", "https"} and parsed.hostname else None
+        except ValueError:
+            return None
+
+    def document_content(self, project_id: str, document_id: str) -> KnowledgeDocumentContent:
+        """只读取当前作品的一份资料，既不读任意路径，也不修改设定或正文。"""
+        row = self._db.query_one(
+            "SELECT document_id, project_id, title, extracted_text FROM knowledge_documents "
+            "WHERE document_id = ? AND project_id = ?",
+            (document_id, project_id),
+        )
+        if row is None:
+            raise KnowledgeError("找不到这份资料，可能已被删除或不属于当前作品。")
+        body = str(row["extracted_text"] or "")
+        return KnowledgeDocumentContent(
+            document_id=str(row["document_id"]), project_id=str(row["project_id"]),
+            title=str(row["title"]), text=body, source_url=self._source_url(body),
+        )
 
     def list_chunks(self, document_id: str) -> list[KnowledgeChunkView]:
         """一份资料的切块状态。不返回正文（规格 19.3）。"""

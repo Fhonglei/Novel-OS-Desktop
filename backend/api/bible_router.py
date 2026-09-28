@@ -175,6 +175,16 @@ def build_bible_router() -> APIRouter:
         except BibleServiceError as exc:
             raise _not_found(str(exc)) from exc
 
+    @router.get("/projects/{project_id}/bible-search", response_model=list[AssetView])
+    def search_bible(
+        request: Request, project_id: str, query: str = Query(default="", max_length=200)
+    ) -> list[AssetView]:
+        """在当前作品全部类型中检索，保留正式、计划、待确认的原始状态。"""
+        try:
+            return _service(request).search_assets(project_id, query)
+        except BibleServiceError as exc:
+            raise _not_found(str(exc)) from exc
+
     @router.get("/projects/{project_id}/bible-tags", response_model=list[TagSummary])
     def list_tags(request: Request, project_id: str) -> list[TagSummary]:
         """项目内全部标签及使用次数（规格 11.2 标签命中检索的入口）。"""

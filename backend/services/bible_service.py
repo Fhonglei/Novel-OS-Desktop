@@ -142,6 +142,20 @@ class BibleService:
         records = self._bible.list_generation_visible(project_id, asset_type.value)
         return [self._to_view(record) for record in records]
 
+    def search_assets(self, project_id: str, query: str = "") -> list[AssetView]:
+        """检索整部作品的设定名称、摘要和标签，包括大纲与待确认项。"""
+        self._require_project(project_id)
+        needle = query.strip().casefold()
+        matches = []
+        for asset_type in AssetType:
+            for record in self._bible.list_by_type(project_id, asset_type.value):
+                searchable = " ".join(
+                    [record.name, record.summary or "", *record.tags]
+                ).casefold()
+                if not needle or needle in searchable:
+                    matches.append(self._to_view(record))
+        return matches
+
     def get_asset(self, asset_id: str, *, include_archived: bool = False) -> AssetView:
         """取单个资产。不存在或已移除时抛 `AssetNotFoundError`。"""
         record = (

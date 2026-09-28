@@ -69,3 +69,7 @@ class ArchiveValidationError(ValueError):
 
 class ArchiveSecurityError(ArchiveValidationError):
     """归档含有路径穿越、未知条目或超出资源限制的内容。"""
+
+
+class ArchivePreviewChangedError(ArchiveValidationError):
+    """导入内容与作者已经预览的归档不同，需要重新确认。"""

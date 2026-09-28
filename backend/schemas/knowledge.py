@@ -87,6 +87,19 @@ class KnowledgeCategoryCount(BaseModel):
     document_count: int = 0
 
 
+class KnowledgeDocumentContent(BaseModel):
+    """按需读取单份资料的原文；概览与列表仍不携带全文。"""
+
+    model_config = _DTO
+
+    document_id: str
+    project_id: str
+    title: str
+    text: str
+    #: 链接导入保存在原文首行的出处；历史文件没有记录时为 None。
+    source_url: str | None = None
+
+
 class KnowledgeLibraryView(BaseModel):
     """一个命名知识库（迁移 021）。
 
@@ -337,6 +350,12 @@ class KnowledgeSearchHit(BaseModel):
     #: 命中的派生条目类型（chapter_summary / knowledge_chunk 等）。
     source_type: str
     source_id: str
+    #: 知识库命中的来源定位，项目派生条目允许为空。
+    document_id: str | None = None
+    title: str | None = None
+    library_name: str | None = None
+    chunk_seq: int | None = None
+    source_url: str | None = None
     #: 命中的文本。列表接口不返回正文（规格 19.3），但检索测试必须给片段——
     #: 不给片段用户没法判断这条命中是否合理，那这个测试就白做了。
     snippet: str

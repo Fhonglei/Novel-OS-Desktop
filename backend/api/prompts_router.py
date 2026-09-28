@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import re
+import os
+import tempfile
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,10 +17,13 @@ from typing import Any
 import yaml
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from prompt_versions import PROMPTS_ROOT, VERSION_PATTERN, current_versions, version_usage
+from prompt_registry import ALL_PROMPT_VARIABLES
 
-_PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
+_PROMPTS_DIR = PROMPTS_ROOT
 _AGENT_ID = re.compile(r"^[a-z0-9_]+$")
-_VERSION = re.compile(r"^v[0-9]+$")
+_VERSION = VERSION_PATTERN
+_WRITE_LOCK = threading.RLock()
 _REQUIRED_SECTIONS = ("ROLE", "INPUT", "RULES", "OUTPUT", "EXAMPLES")
 _MODEL_PROVIDER = re.compile(
     r"\b(?:anthropic|openai|deepseek|ollama|mistral|cohere|"
@@ -34,6 +41,7 @@ class PromptVersionCreate(BaseModel):
     version: str
     content: str = Field(min_length=1)
     note: str = Field(default="", max_length=500)
+    based_on: str | None = None
 
 
 class CurrentVersionUpdate(BaseModel):
@@ -80,18 +88,57 @@ def _validate_content(content: str) -> None:
         raise HTTPException(status_code=400, detail=f"Prompt 缺少必需小节：{', '.join(missing)}")
     if _MODEL_PROVIDER.search(content):
         raise HTTPException(status_code=400, detail="Prompt 不得写死具体模型名或 Provider 名")
+    if re.search(r'sk-[A-Za-z0-9]{16,}|\b(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]|\b(?:base[_-]?url|endpoint)\s*[:=]\s*https?://', content, re.IGNORECASE):
+        raise HTTPException(status_code=400, detail='Prompt 不得包含凭据或写死的服务地址，请移除后重试。')
     invalid = [match.group(1) for match in _PLACEHOLDER.finditer(content) if not _PLACEHOLDER_NAME.fullmatch(match.group(1))]
     if invalid:
         raise HTTPException(status_code=400, detail="变量注入只能使用 {{变量名}}，变量名仅可含字母、数字和下划线")
+    unknown = [m.group(1) for m in _PLACEHOLDER.finditer(content) if m.group(1) not in ALL_PROMPT_VARIABLES]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f'Prompt 包含未注册的变量：{", ".join(sorted(set(unknown)))}。请使用本用途已有的输入变量。')
 
 
 def _write_meta(directory: Path, meta: dict[str, Any]) -> None:
+    temporary: Path | None = None
     try:
-        (directory / "meta.yaml").write_text(
-            yaml.safe_dump(meta, allow_unicode=True, sort_keys=False), encoding="utf-8"
-        )
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, prefix='.meta-', suffix='.tmp', delete=False) as output:
+            temporary = Path(output.name)
+            output.write(yaml.safe_dump(meta, allow_unicode=True, sort_keys=False))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, directory / 'meta.yaml')
     except OSError as exc:
         raise HTTPException(status_code=500, detail="Prompt meta.yaml 写入失败") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def _write_lock(directory: Path):
+    """同线程、同进程和跨服务实例都串行写元数据，避免两个新版本互相丢记录。"""
+    with _WRITE_LOCK, (directory / '.write.lock').open('a+b') as stream:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b'0'); stream.flush()
+        stream.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail='Prompt 正在由另一个窗口保存，请稍后重试。') from exc
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == 'nt':
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def build_prompts_router() -> APIRouter:
@@ -118,7 +165,9 @@ def build_prompts_router() -> APIRouter:
             version = item.stem
             if _VERSION.fullmatch(version):
                 versions.append(version)
-        return {"agent_id": agent_id, **meta, "versions": versions}
+        return {"agent_id": agent_id, **meta, "versions": versions,
+                "current_versions": current_versions(agent_id, meta),
+                "version_usages": {version: version_usage(agent_id, version, meta) for version in versions}}
 
     @router.get("/{agent_id}/versions/{version}")
     def get_prompt_version(agent_id: str, version: str) -> dict[str, str]:
@@ -130,23 +179,34 @@ def build_prompts_router() -> APIRouter:
     @router.post("/{agent_id}/versions", status_code=201)
     def create_prompt_version(agent_id: str, body: PromptVersionCreate) -> dict[str, str]:
         directory = _agent_dir(agent_id)
+        if not re.fullmatch(r'v[0-9]+', body.version):
+            raise HTTPException(status_code=400, detail='新版本名称必须使用 vN。')
         path = _version_path(agent_id, body.version)
-        if path.exists():
-            raise HTTPException(status_code=409, detail="Prompt 版本已存在，禁止覆盖")
         _validate_content(body.content)
-        try:
-            path.write_text(body.content, encoding="utf-8", newline="")
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail="Prompt 新版本写入失败") from exc
-        meta = _meta(directory)
-        versions = list(meta.get("versions") or [])
-        versions.append({
-            "version": body.version,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "note": body.note,
-        })
-        meta["versions"] = versions
-        _write_meta(directory, meta)
+        with _write_lock(directory):
+            if path.exists():
+                raise HTTPException(status_code=409, detail="Prompt 版本已存在，禁止覆盖")
+            meta = _meta(directory)
+            source = body.based_on or str(meta.get('current_version') or 'v1')
+            if not _version_path(agent_id, source).is_file():
+                raise HTTPException(status_code=404, detail='来源版本不存在，请重新读取后创建。')
+            try:
+                with path.open('x', encoding='utf-8', newline='') as output:
+                    output.write(body.content); output.flush(); os.fsync(output.fileno())
+            except FileExistsError as exc:
+                raise HTTPException(status_code=409, detail='Prompt 版本已存在，禁止覆盖') from exc
+            except OSError as exc:
+                path.unlink(missing_ok=True)
+                raise HTTPException(status_code=500, detail="Prompt 新版本写入失败") from exc
+            versions = list(meta.get("versions") or [])
+            versions.append({"version": body.version, "created_at": datetime.now(timezone.utc).isoformat(),
+                             "note": body.note, "based_on": source, "usage": version_usage(agent_id, source, meta)})
+            meta["versions"] = versions
+            try:
+                _write_meta(directory, meta)
+            except HTTPException:
+                path.unlink(missing_ok=True)
+                raise
         return {"agent_id": agent_id, "version": body.version, "message": "Prompt 新版本已创建"}
 
     @router.put("/{agent_id}/current-version")
@@ -155,9 +215,15 @@ def build_prompts_router() -> APIRouter:
         path = _version_path(agent_id, body.version)
         if not path.is_file():
             raise HTTPException(status_code=404, detail="目标 Prompt 版本不存在")
-        meta = _meta(directory)
-        meta["current_version"] = body.version
-        _write_meta(directory, meta)
-        return {"agent_id": agent_id, "current_version": body.version}
+        with _write_lock(directory):
+            meta = _meta(directory)
+            usage = version_usage(agent_id, body.version, meta)
+            selected = current_versions(agent_id, meta)
+            selected[usage] = body.version
+            if usage == 'default':
+                meta["current_version"] = body.version
+            meta['current_versions'] = selected
+            _write_meta(directory, meta)
+        return {"agent_id": agent_id, "current_version": meta.get('current_version'), 'usage': usage, 'current_versions': selected}
 
     return router

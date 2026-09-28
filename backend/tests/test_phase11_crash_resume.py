@@ -645,10 +645,9 @@ class TestResumeApiSurface:
                 f"/api/jobs/{job_id}/resume-from-checkpoint", json={"checkpoint_id": None}
             )
             assert response.status_code == 200
-            assert (
-                JobStore(client.app.state.db).get_required(job_id)["status"]
-                == JobStatus.AWAITING_USER.value
-            )
+            # API 受理与节点执行是两个阶段，等待真实后台任务再核对终点。
+            client.app.state.job_executor._futures[job_id].result(timeout=5)
+            assert JobStore(client.app.state.db).get_required(job_id)["status"] == JobStatus.AWAITING_USER.value
 
     def test_unfinished_endpoint_lists_the_crashed_job(self, tmp_path: Path) -> None:
         """规格 26.5 `GET /api/jobs/unfinished`：重启后前端靠它发现可续跑任务。"""

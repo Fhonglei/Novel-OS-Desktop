@@ -43,7 +43,7 @@ from agents.envelope import AgentRunStatus
 from agents.tool_conversation import RoundResult, ToolConversationAgent
 from providers.base import ProviderError, TokenUsage, ToolCall
 from schemas.chat import ClarifyingOption
-from schemas.chat_tools import ToolLoopStop, ToolOutcome, ToolResult
+from schemas.chat_tools import ToolKind, ToolLoopStop, ToolName, ToolOutcome, ToolResult, tool_kind
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +114,8 @@ class ChatToolLoop:
         executor: Any,
         record_run: Callable[[Any], None] | None = None,
         max_rounds: int = DEFAULT_MAX_ROUNDS,
+        allow_write_tools: bool = True,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         """
         Args:
@@ -128,6 +130,8 @@ class ChatToolLoop:
         self._executor = executor
         self._record = record_run
         self._max_rounds = max(1, int(max_rounds))
+        self._allow_write_tools = allow_write_tools
+        self._is_cancelled = is_cancelled or (lambda: False)
 
     # ------------------------------------------------------------------
     # 入口
@@ -155,6 +159,8 @@ class ChatToolLoop:
         self._agent.reset_spending()
 
         for round_index in range(self._max_rounds):
+            if self._is_cancelled():
+                return self._cancelled(round_index, total, tools_used)
             # 预算闸门在**发起下一轮之前**判：这一轮的钱花没花已成事实，
             # 能拦的是下一次。与 `BaseAgent.run` 里那道闸门同一位置逻辑。
             #
@@ -175,15 +181,7 @@ class ChatToolLoop:
                     system_prompt=system_prompt, messages=thread
                 )
             except ProviderError as exc:
-                # 归因值与 `BaseAgent._classify_failure` 保持一致：
-                # `agent_runs.error_type` 上有按前缀做的统计，两条路给出
-                # 不同的写法会让同一类失败在报表里分成两行。
-                self._record_round(
-                    usage=TokenUsage(), latency_ms=0,
-                    status=AgentRunStatus.MODEL_ERROR,
-                    error_type=f"provider_{exc.error_type.value}",
-                    error_detail=str(exc),
-                )
+                self._record_provider_failure(exc)
                 return LoopOutcome(
                     stop=ToolLoopStop.FAILED,
                     error=self._describe_failure(exc),
@@ -193,7 +191,13 @@ class ChatToolLoop:
                 )
 
             total = _add_usage(total, result.usage)
-            self._record_round(usage=result.usage, latency_ms=result.latency_ms)
+            self._record_round(
+                usage=result.usage, latency_ms=result.latency_ms, round_result=result,
+            )
+
+            # 已发往模型的调用仍记账，但停止之后不能继续工具调用或返回待批准卡。
+            if self._is_cancelled():
+                return self._cancelled(round_index + 1, total, tools_used)
 
             if not result.wants_tools:
                 # 模型给了最终答复，正常收敛。
@@ -220,6 +224,8 @@ class ChatToolLoop:
                 project_id=project_id, calls=calls, thread=thread,
                 tools_used=tools_used,
             )
+            if self._is_cancelled():
+                return self._cancelled(round_index + 1, total, tools_used)
             if pause is not None:
                 # 有工具要求停下来等用户。
                 #
@@ -276,13 +282,27 @@ class ChatToolLoop:
         pause: ChatToolLoop._Pause | None = None
 
         for call in calls:
-            result = self._executor.execute(
-                project_id=project_id,
-                call_id=call.call_id,
-                tool_name=call.tool_name,
-                arguments=call.arguments,
-            )
-            tools_used.append(call.tool_name)
+            if self._is_cancelled():
+                return self._Pause(stop=ToolLoopStop.CANCELLED)
+            try:
+                writes = tool_kind(ToolName(call.tool_name)) is ToolKind.WRITE
+            except ValueError:
+                writes = False
+            if writes and not self._allow_write_tools:
+                # 这是用户指定的权限边界，不能只靠 prompt 希望模型自觉遵守。
+                result = ToolResult(
+                    call_id=call.call_id, tool_name=call.tool_name,
+                    outcome=ToolOutcome.FAILED,
+                    message="作者为本条消息选择了只回答。请直接回答或提问，不得生成操作卡或派发任务。",
+                )
+            else:
+                result = self._executor.execute(
+                    project_id=project_id,
+                    call_id=call.call_id,
+                    tool_name=call.tool_name,
+                    arguments=call.arguments,
+                )
+                tools_used.append(call.tool_name)
             thread.append(_tool_message(call.call_id, result))
 
             if pause is not None:
@@ -328,11 +348,14 @@ class ChatToolLoop:
         带着工具再问一次，模型会继续要求调用 —— 它不知道自己撞了上限。
         去掉工具是唯一能让它「用现有信息作答」的方式。
         """
+        if self._is_cancelled():
+            return self._cancelled(self._max_rounds, total, tools_used)
         try:
             result = self._agent.call_round(
                 system_prompt=system_prompt, messages=thread, allow_tools=False
             )
         except ProviderError as exc:
+            self._record_provider_failure(exc)
             return LoopOutcome(
                 stop=ToolLoopStop.FAILED,
                 error=self._describe_failure(exc),
@@ -342,7 +365,11 @@ class ChatToolLoop:
             )
 
         total = _add_usage(total, result.usage)
-        self._record_round(usage=result.usage, latency_ms=result.latency_ms)
+        self._record_round(
+            usage=result.usage, latency_ms=result.latency_ms, round_result=result,
+        )
+        if self._is_cancelled():
+            return self._cancelled(self._max_rounds + 1, total, tools_used)
 
         return LoopOutcome(
             stop=ToolLoopStop.MAX_ROUNDS,
@@ -377,11 +404,14 @@ class ChatToolLoop:
 
         这个取舍必须写下来，因为它看起来像是绕过了自己刚设的闸门。
         """
+        if self._is_cancelled():
+            return self._cancelled(rounds, total, tools_used)
         try:
             result = self._agent.call_round(
                 system_prompt=system_prompt, messages=thread, allow_tools=False
             )
         except ProviderError as exc:
+            self._record_provider_failure(exc)
             return LoopOutcome(
                 stop=ToolLoopStop.FAILED,
                 error=self._describe_failure(exc),
@@ -389,7 +419,11 @@ class ChatToolLoop:
             )
 
         total = _add_usage(total, result.usage)
-        self._record_round(usage=result.usage, latency_ms=result.latency_ms)
+        self._record_round(
+            usage=result.usage, latency_ms=result.latency_ms, round_result=result,
+        )
+        if self._is_cancelled():
+            return self._cancelled(rounds + 1, total, tools_used)
 
         return LoopOutcome(
             stop=ToolLoopStop.COST_LIMIT,
@@ -404,20 +438,41 @@ class ChatToolLoop:
     # 记账与错误
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _cancelled(rounds: int, usage: TokenUsage, tools_used: list[str]) -> LoopOutcome:
+        return LoopOutcome(
+            stop=ToolLoopStop.CANCELLED, rounds=rounds,
+            usage=usage, tools_used=list(tools_used),
+        )
+
+    def _record_provider_failure(self, exc: ProviderError) -> None:
+        """记录一次失败调用；上游未提供的用量与费用不能被视为已确认的零。"""
+        # 归因前缀与 BaseAgent 保持一致，避免同类失败在报表中分成两行。
+        # 既有审计数值列不可空，只能兼容写入 0，并在错误详情中说明未知。
+        self._record_round(
+            usage=TokenUsage(), latency_ms=0,
+            status=AgentRunStatus.MODEL_ERROR,
+            error_type=f"provider_{exc.error_type.value}",
+            error_detail=(
+                f"{exc}；模型未返回本轮用量，本轮用量与费用未知。"
+                "审计数值 0 仅为字段占位，不表示未计费。"
+            ),
+        )
+
     def _record_round(
         self,
         *,
         usage: TokenUsage,
         latency_ms: int,
+        round_result: RoundResult | None = None,
         status: AgentRunStatus = AgentRunStatus.OK,
         error_type: str | None = None,
         error_detail: str | None = None,
     ) -> None:
         """每轮记一条审计（规格 3.6）。
 
-        失败的轮次也要记：失败路径拿不到 usage 时记 0，但那条记录本身是
-        「这次调用发生过」的凭据。缺了它，排查「为什么这次对话这么贵」时
-        看到的轮数与实际不符。
+        成功轮次传入真实结果，只保留必要的审计元数据。失败轮次仍需记录，
+        并在错误详情中标明无法获得的用量与费用，避免调用次数出现缺口。
         """
         if self._record is None:
             return
@@ -425,6 +480,7 @@ class ChatToolLoop:
             self._record(
                 self._agent.envelope_for(
                     usage=usage, latency_ms=latency_ms, status=status,
+                    round_result=round_result,
                     error_type=error_type, error_detail=error_detail,
                 )
             )

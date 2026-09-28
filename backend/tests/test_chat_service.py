@@ -16,7 +16,7 @@ import pytest
 
 from database.connection import Database
 from database.state_manager import StateManager
-from schemas.chat import IntentType
+from schemas.chat import IntentType, SettingProposal, SettingProposalItem
 from services.chat_service import ChatService
 from tests.conftest_db import make_chapter, make_project, make_test_db, make_volume
 
@@ -298,15 +298,14 @@ def test_handle_write_intent_returns_action_card(
     intent_envelope = _mock_intent(IntentType.INPUT_SETTING, confidence=0.88)
 
     structurer_envelope = Mock()
-    proposal = Mock()
-    proposal.source_text = "张三是主角，性格刚毅。"
-    # 修复：.items 必须是可迭代的列表，包含可序列化的属性
-    item_mock = Mock()
-    item_mock.name = "张三"
-    item_mock.asset_type = Mock()
-    item_mock.asset_type.value = "character"
-    proposal.items = [item_mock]
-    structurer_envelope.output = proposal
+    structurer_envelope.output = SettingProposal(
+        source_text="张三是主角，性格刚毅。",
+        items=[SettingProposalItem(
+            asset_type="character", name="张三",
+            payload={"identity": "主角", "personality": "刚毅"},
+            evidence="张三是主角，性格刚毅。",
+        )],
+    )
 
     with patch.object(
         chat_service._intent_agent, "run", return_value=intent_envelope
@@ -328,6 +327,8 @@ def test_handle_write_intent_returns_action_card(
     # 顶层：契约里卡片参数都是顶层字段，`payload` 只是存储列
     # （详见 `ChatService._contract_shaped_cards`）。
     assert card["suggested_name"] == "张三"
+    assert card["proposed_fields"] == {"identity": "主角", "personality": "刚毅"}
+    assert card["evidence"] == "张三是主角，性格刚毅。"
 
 
 def test_handle_create_plan_proposal(

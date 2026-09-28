@@ -30,8 +30,14 @@ Crew 内部本来就是顺序执行（规格 9.7 第 4 条只允许 `Process.seq
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
+import time
 import threading
 from typing import Any
+from pydantic import BaseModel, Field
+from agents.envelope import AgentEnvelope, AgentRunStatus
+from agents.prompt_loader import current_prompt_version, load_prompt
 
 from crewai.llms.base_llm import BaseLLM
 
@@ -46,6 +52,11 @@ from schemas.model_config import ModelResolution
 from utils.async_bridge import ensure_single_thread_executor, run_coroutine_sync
 
 logger = logging.getLogger("novel_os.providers.crew_llm")
+
+
+class CrewTextOutput(BaseModel):
+    """原始成员输出，只有节点确认任务结果有效后才作为成功记录。"""
+    text: str
 
 
 #: 已有事件循环时复用的惰性单线程执行器。W19 与大纲导演收敛到
@@ -105,6 +116,15 @@ class NovelOSCrewLLM(BaseLLM):
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_cached_tokens: int = 0
+    total_cost: float = 0.0
+    attempt_count: int = 0
+    job_id_value: str | None = None
+    node_name_value: str | None = None
+    prompt_version_value: str = 'crew_builtin'
+    prompt_text_value: str = ''
+    audit_callback: Any = None
+    audit_frames: list[Any] = Field(default_factory=list)
+    task_output: Any = None
 
     def __init__(
         self,
@@ -112,6 +132,8 @@ class NovelOSCrewLLM(BaseLLM):
         provider: ModelProvider,
         resolution: ModelResolution,
         max_output_tokens: int | None = None,
+        job_id: str | None = None,
+        audit_callback: Any = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -130,8 +152,32 @@ class NovelOSCrewLLM(BaseLLM):
             provider_ref=provider,
             resolution_ref=resolution,
             max_output_tokens_value=limit,
+            job_id_value=job_id,
+            audit_callback=audit_callback,
             **kwargs,
         )
+
+    def configure_prompt(self, context: dict[str, Any], usage: str, node_name: str) -> str:
+        self.node_name_value = node_name
+        self.prompt_version_value = current_prompt_version(self.agent_id, usage)
+        self.prompt_text_value = load_prompt(self.agent_id, context, self.prompt_version_value)
+        return self.prompt_text_value
+
+    def accept_task_output(self, output: BaseModel) -> None:
+        """任务层校验后标记本成员的结果，其他成员失败不能改变这条事实。"""
+        self.task_output = output
+
+    def flush_audit(self, *, accepted: bool, error: str | None = None) -> None:
+        """解析完成后再给成功状态；模型失败始终保留原始失败归因。"""
+        frames, self.audit_frames = self.audit_frames, []
+        for frame in frames:
+            if self.task_output is not None and frame.status is AgentRunStatus.OK:
+                frame = frame.model_copy(update={'output': self.task_output})
+            elif not accepted and frame.status is AgentRunStatus.OK:
+                frame = frame.model_copy(update={'status': AgentRunStatus.SCHEMA_ERROR, 'output': None,
+                    'error_type': 'crew_output_invalid', 'error_detail': error or '协作节点未形成可验证的完整结果。'})
+            if self.audit_callback is not None:
+                self.audit_callback(frame)
 
     # ---------- 便捷访问 ----------
     #
@@ -187,12 +233,32 @@ class NovelOSCrewLLM(BaseLLM):
             max_output_tokens=self.max_output_tokens_value,
             temperature=self.temperature,
         )
-
+        started = time.monotonic()
+        model = self.resolution.resolved_model
+        audit_base = dict(job_id=self.job_id_value, node_name=self.node_name_value,
+            agent_id=self.agent_id, capability_slot=self.resolution.capability_slot.value,
+            prompt_version=self.prompt_version_value, model_id=f'{model.provider_type.value}/{model.model_name}',
+            model_config_id=model.model_config_id,
+            input_packet_hash=hashlib.sha256(json.dumps([system_prompt, chat_messages], ensure_ascii=False, sort_keys=True).encode()).hexdigest())
+        if self.resolution.max_cost is not None and self.total_cost > self.resolution.max_cost:
+            detail = (
+                f'已累计花费 {self.total_cost:.4f}，超过该 Agent 的单次成本上限 '
+                f'{self.resolution.max_cost}，已停止后续调用。可调整上限后重跑。'
+            )
+            self.audit_frames.append(AgentEnvelope(**audit_base, status=AgentRunStatus.BLOCKED,
+                error_type='cost_limit_exceeded', error_detail=detail))
+            raise RuntimeError(detail)
+        if self.attempt_count >= self.resolution.max_attempts:
+            # 保留最后一次真实失败的归因，不能用“次数耗尽”遮掉模型错误。
+            raise RuntimeError(f'该 Agent 已达到 {self.resolution.max_attempts} 次调用上限，请检查创作日志后重试。')
+        self.attempt_count += 1
         try:
             response = _run_sync(self.model_provider.complete(request))
         except ProviderError as exc:
             # 不吞异常：让 LangGraph 节点按规格 17.5 与 23.1 决定重试或上报。
             logger.warning("Agent %s 的模型调用失败：%s", self.agent_id, exc)
+            self.audit_frames.append(AgentEnvelope(**audit_base, status=AgentRunStatus.MODEL_ERROR, output=None,
+                error_type=exc.error_type.value, error_detail=str(exc), latency_ms=int((time.monotonic()-started)*1000)))
             raise
 
         # 累计用量，供节点写 agent_runs（规格 3.6）。
@@ -200,6 +266,14 @@ class NovelOSCrewLLM(BaseLLM):
         self.total_input_tokens += response.usage.input_tokens
         self.total_output_tokens += response.usage.output_tokens
         self.total_cached_tokens += response.usage.cached_tokens
+        cost = 0.0 if model.price_input_per_1m is None or model.price_output_per_1m is None else (
+            response.usage.input_tokens * model.price_input_per_1m
+            + response.usage.output_tokens * model.price_output_per_1m
+        ) / 1_000_000
+        self.total_cost += cost
+        self.audit_frames.append(AgentEnvelope(**audit_base, status=AgentRunStatus.OK, output=CrewTextOutput(text=response.text),
+            tokens_in=response.usage.input_tokens, tokens_out=response.usage.output_tokens,
+            cached_tokens=response.usage.cached_tokens, cost=cost, latency_ms=int((time.monotonic()-started)*1000)))
 
         return response.text
 
@@ -267,6 +341,7 @@ def build_crew_llm(
     # `litellm.Timeout` 看起来像网络问题，实际是本地掐断了正常的长文生成。
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     transport: Any = None,
+    audit_callback: Any = None,
 ) -> NovelOSCrewLLM:
     """按 agent_id 解析模型并构造 Crew 用的 LLM。
 
@@ -291,4 +366,4 @@ def build_crew_llm(
         transport=transport,
     )
 
-    return NovelOSCrewLLM(provider=provider, resolution=resolution)
+    return NovelOSCrewLLM(provider=provider, resolution=resolution, job_id=job_id, audit_callback=audit_callback)

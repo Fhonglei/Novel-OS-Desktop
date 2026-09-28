@@ -1587,6 +1587,7 @@ class StoryHealthRepository:
             FROM findings AS f
             JOIN jobs AS j ON j.job_id = f.job_id
             WHERE j.project_id = ? AND f.resolved = 0
+              AND NOT EXISTS (SELECT 1 FROM finding_supersessions s WHERE s.finding_id = f.finding_id)
             GROUP BY f.severity
             """,
             (project_id,),
@@ -1687,24 +1688,29 @@ class JobRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        """分页读取 jobs；此类仍然只读。"""
+        """分页读取任务及所属作品、章节名称；此类仍然只读。"""
         clauses: list[str] = []
         params: list[Any] = []
         if project_id is not None:
-            clauses.append("project_id = ?")
+            clauses.append("jobs.project_id = ?")
             params.append(project_id)
         if status is not None:
-            clauses.append("status = ?")
+            clauses.append("jobs.status = ?")
             params.append(status)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         total = int(self._db.query_scalar(f"SELECT COUNT(*) FROM jobs{where}", params) or 0)
         # LEFT JOIN 带出 dismissed_at（迁移 023 的 job_dismissals）。
         # 这个列表不按它过滤——划掉只影响首页待办，运行日志要能翻到所有任务；
         # 但要把值报出来，界面才能标出「这条已经划掉了」。
+        # 名称一起读取，避免界面逐行请求；缺失或不属于本作品的章节不应隐藏任务。
         rows = self._db.query_all(
-            f"SELECT jobs.*, d.dismissed_at FROM jobs"
+            f"SELECT jobs.*, d.dismissed_at, p.title AS project_title,"
+            f" c.title AS chapter_title, c.chapter_number FROM jobs"
             f" LEFT JOIN job_dismissals AS d ON d.job_id = jobs.job_id"
-            f"{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            f" LEFT JOIN projects AS p ON p.project_id = jobs.project_id"
+            f" LEFT JOIN chapters AS c ON c.chapter_id = jobs.chapter_id"
+            f" AND c.project_id = jobs.project_id"
+            f"{where} ORDER BY jobs.created_at DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         )
         return [dict(row) for row in rows], total
@@ -1726,7 +1732,8 @@ class JobRepository:
         return [dict(row) for row in rows]
 
     def list_findings(self, job_id: str, *, severity: str | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM findings WHERE job_id = ?"
+        sql = ("SELECT f.*, s.superseded_at, s.superseded_reason FROM findings f "
+               "LEFT JOIN finding_supersessions s ON s.finding_id = f.finding_id WHERE f.job_id = ?")
         params: list[Any] = [job_id]
         if severity is not None:
             sql += " AND severity = ?"
@@ -1742,6 +1749,10 @@ class JobRepository:
         category: str | None = None,
         source_agent: str | None = None,
         include_resolved: bool = False,
+        revision_round: int | None = None,
+        source_candidate_id: str | None = None,
+        source_draft_hash: str | None = None,
+        unrecorded_version: bool = False,
     ) -> list[dict[str, Any]]:
         """某章的全部 findings，跨 job 汇总（右栏审校面板的数据源）。
 
@@ -1752,26 +1763,69 @@ class JobRepository:
         知道 job_id。一章可能被生成、审校、修订多轮，每轮一个 job，
         只查最后一个 job 会漏掉前几轮尚未解决的意见。
 
-        默认排除 `resolved = 1`：已处理的意见留在面板里会让用户反复确认
-        同一条。需要回看时显式传 `include_resolved=True`。
+        默认排除已处理或已失效意见。换候选让意见失效，不会改写用户的
+        resolved 决定；需要回看全部历史时显式传 `include_resolved=True`。
 
         `revision_round` 降序在前：同一处问题的最新一轮意见更准，
         旧轮次的表述可能已经被修订过程作废。
         """
-        sql = "SELECT * FROM findings WHERE chapter_id = ?"
+        sql = ("SELECT f.*, s.superseded_at, s.superseded_reason, p.review_id, p.review_batch_id, "
+               "p.source_candidate_id, p.source_draft_hash FROM findings f "
+               "LEFT JOIN finding_supersessions s ON s.finding_id = f.finding_id "
+               "LEFT JOIN finding_review_members m ON m.finding_id = f.finding_id "
+               "LEFT JOIN finding_review_provenance p ON p.review_id = m.review_id WHERE f.chapter_id = ?")
         params: list[Any] = [chapter_id]
         if not include_resolved:
-            sql += " AND resolved = 0"
+            sql += " AND f.resolved = 0 AND s.superseded_at IS NULL"
         if category is not None:
-            sql += " AND category = ?"
+            sql += " AND f.category = ?"
             params.append(category)
         if source_agent is not None:
-            sql += " AND source_agent = ?"
+            sql += " AND f.source_agent = ?"
             params.append(source_agent)
-        sql += """ ORDER BY CASE severity
+        if revision_round is not None:
+            sql += " AND f.revision_round = ?"
+            params.append(revision_round)
+        if source_candidate_id is not None:
+            sql += " AND COALESCE(p.source_candidate_id, '') = ?"
+            params.append(source_candidate_id)
+        if source_draft_hash is not None:
+            sql += " AND p.source_draft_hash = ?"
+            params.append(source_draft_hash)
+        if unrecorded_version:
+            sql += " AND p.review_id IS NULL"
+        sql += """ ORDER BY CASE f.severity
                      WHEN 'blocker' THEN 0 WHEN 'major' THEN 1 ELSE 2 END,
-                   revision_round DESC, created_at"""
+                   f.revision_round DESC, f.created_at"""
         return [dict(row) for row in self._db.query_all(sql, params)]
+
+    def list_finding_review_rounds(
+        self, chapter_id: str, *, include_history: bool = False,
+    ) -> list[dict[str, Any]]:
+        """返回实际完成轮次，包括零意见轮；不从意见数量推断查验覆盖。"""
+        sql = (
+            "SELECT r.*, p.review_batch_id, p.source_candidate_id, p.source_draft_hash, "
+            "p.revision_round, p.checked_sources, p.superseded_at FROM finding_review_rounds r "
+            "LEFT JOIN finding_review_provenance p ON p.review_id = r.review_id "
+            "WHERE r.chapter_id = ?"
+        )
+        if not include_history:
+            sql += (
+                " AND p.superseded_at IS NULL AND (p.review_id IS NOT NULL OR NOT EXISTS "
+                "(SELECT 1 FROM finding_review_rounds newer WHERE newer.job_id = r.job_id "
+                "AND newer.completed_at > r.completed_at))"
+            )
+        sql += " ORDER BY r.completed_at DESC, r.review_id"
+        result = []
+        for row in self._db.query_all(sql, (chapter_id,)):
+            item = dict(row)
+            try:
+                sources = json.loads(item.get("checked_sources") or "[]")
+            except (TypeError, json.JSONDecodeError):
+                sources = []
+            item["checked_sources"] = [value for value in sources if isinstance(value, str)] if isinstance(sources, list) else []
+            result.append(item)
+        return result
 
     def count_blockers(self, job_id: str) -> int:
         """未解决的 blocker 数量。
@@ -1782,8 +1836,9 @@ class JobRepository:
         return int(
             self._db.query_scalar(
                 """
-                SELECT COUNT(*) FROM findings
+                SELECT COUNT(*) FROM findings f
                 WHERE job_id = ? AND severity = 'blocker' AND resolved = 0
+                  AND NOT EXISTS (SELECT 1 FROM finding_supersessions s WHERE s.finding_id = f.finding_id)
                 """,
                 (job_id,),
             )
@@ -2188,20 +2243,33 @@ class ChatRepository:
         `before_seq` 用于往前翻页。按 seq 而不是 created_at 排序：
         同一秒内的多条消息用时间戳排不稳定。
         """
+        """
+        ## 为什么要 JOIN 一次 context_packets
+
+        「这句话是在哪一章说的」此前只活在前端内存里（`AiDock` 的
+        `messageChapters`），刷新或换会话就没了，历史消息的章节标签集体消失。
+
+        章节归属其实已经在库里：`chat_messages.packet_id` 指向
+        `context_packets`，而那张表有 `chapter_id`。所以不需要加列，
+        沿这条链取出来即可——加列要动迁移、归档表清单与两份写死列表，
+        代价远大于一次 LEFT JOIN。
+
+        用 LEFT JOIN 而不是 INNER：纯本地渲染的系统消息不经模型，
+        没有 packet，INNER 会把它们整行滤掉。
+        """
+        select = """
+            SELECT m.*, p.chapter_id AS context_chapter_id
+            FROM chat_messages AS m
+            LEFT JOIN context_packets AS p ON p.packet_id = m.packet_id
+        """
         if before_seq is None:
             rows = self._db.query_all(
-                """
-                SELECT * FROM chat_messages WHERE session_id = ?
-                ORDER BY seq ASC LIMIT ?
-                """,
+                f"{select} WHERE m.session_id = ? ORDER BY m.seq ASC LIMIT ?",
                 (session_id, limit),
             )
         else:
             rows = self._db.query_all(
-                """
-                SELECT * FROM chat_messages WHERE session_id = ? AND seq < ?
-                ORDER BY seq ASC LIMIT ?
-                """,
+                f"{select} WHERE m.session_id = ? AND m.seq < ? ORDER BY m.seq ASC LIMIT ?",
                 (session_id, before_seq, limit),
             )
         return [dict(row) for row in rows]
@@ -2263,7 +2331,9 @@ class ChatRepository:
     #: UNIQUE 约束，真出现两条时按 `created_at` 取最新的那条——重放场景下旧单据
     #: 已经 executed，拿它给前端会让按钮显示成「已处理」。
     _CARD_SELECT = """
-        SELECT c.*, r.request_id AS request_id, r.status AS request_status
+        SELECT c.*, r.request_id AS request_id, r.status AS request_status,
+               r.result_note AS result_note, r.result_ref AS result_ref,
+               r.reject_reason AS reject_reason
         FROM chat_action_cards c
         LEFT JOIN chat_action_requests r ON r.request_id = (
             SELECT request_id FROM chat_action_requests

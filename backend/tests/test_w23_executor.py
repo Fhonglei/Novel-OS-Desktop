@@ -164,6 +164,30 @@ def make_executor(db, job_store, *, deps=None, registry=None):
     )
 
 
+def test_api_resume_is_background_and_does_not_hold_database_lock(db, job_store, monkeypatch):
+    import threading
+    from workflows.ports import WorkflowDomainError
+    project_id = make_project(db)
+    job_id, thread_id = make_job(db, project_id, status='failed')
+    executor = make_executor(db, job_store)
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(executor, '_load_state', lambda *args, **kwargs: {'thread_id': thread_id})
+    def run(**kwargs):
+        assert db.query_scalar('SELECT status FROM jobs WHERE job_id = ?', (job_id,)) == 'running'
+        entered.set()
+        assert release.wait(5)
+    monkeypatch.setattr(executor, '_invoke', run)
+    try:
+        executor.submit_resume_from_checkpoint(job_id, None)
+        assert entered.wait(3), '后台线程必须能在登记提交后读库'
+        assert db.query_scalar('SELECT status FROM jobs WHERE job_id = ?', (job_id,)) == 'running'
+        with pytest.raises(WorkflowDomainError, match='仍在执行'):
+            executor.submit_resume_from_checkpoint(job_id, None)
+    finally:
+        release.set()
+        executor._pool.shutdown(wait=True)
+
+
 # ============================================================================
 # CancellableExecutor 七方法契约
 # ============================================================================

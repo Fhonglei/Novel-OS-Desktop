@@ -26,6 +26,8 @@ from schemas.jobs import JobAcceptedResponse, JobStatus, JobType, JobView
 # 近纲跨度的唯一定义处。冷启动与滚动更新都用它，这里再抄一个 5 会让
 # 「近纲覆盖几章」变成两处各说一遍、迟早分叉的数字。
 from services.coldstart_service import NEAR_TERM_CHAPTER_COUNT
+from services.workflow_artifacts import blueprint_fingerprint
+from workflows.checkpointer import NovelOSCheckpointer
 
 logger = logging.getLogger("novel_os.chapter_operations")
 
@@ -117,6 +119,11 @@ class ChapterOperationsService:
         self._assert_generation_ready()
         payload = request.model_dump(mode="json")
         payload.update(self._generation_constraints(chapter, request))
+        if request.generation_params is not None:
+            # null 预算表示本轮不限，不能被作品上一次的默认预算覆盖。
+            payload.update(request.generation_params.model_dump(mode="json"))
+        if request.blueprint_job_id:
+            payload.update(self._confirmed_blueprint(chapter_id, request))
         return self._start(
             chapter_id=chapter_id,
             project_id=request.project_id,
@@ -124,6 +131,33 @@ class ChapterOperationsService:
             operation="chapter_generate",
             payload=payload,
         )
+
+    def _confirmed_blueprint(
+        self, chapter_id: str, request: GenerateChapterRequest
+    ) -> dict[str, Any]:
+        job = self.job_repo.get(request.blueprint_job_id)
+        if job is None:
+            raise ChapterOperationNotFoundError("已确认蓝图对应的任务不存在，请重新读取蓝图。")
+        if job["project_id"] != request.project_id or job["chapter_id"] != chapter_id:
+            raise ChapterOperationConflictError("蓝图任务不属于当前作品和章节。")
+        if job["status"] not in {"completed", "paused", "awaiting_user"}:
+            raise ChapterOperationConflictError("蓝图仍在生成或任务已失败，请等待规划完成后重新确认。")
+        checkpoint = NovelOSCheckpointer(self.job_store._db, job_id=job["job_id"]).get_tuple(
+            {"configurable": {"thread_id": job["thread_id"]}}
+        )
+        values = dict(checkpoint.checkpoint.get("channel_values", {})) if checkpoint else {}
+        blueprint = values.get("chapter_blueprint")
+        if not isinstance(blueprint, dict) or not blueprint:
+            raise ChapterOperationConflictError("该任务尚未产出有效蓝图，请先生成并确认蓝图。")
+        fingerprint = blueprint_fingerprint(blueprint)
+        if request.blueprint_hash and fingerprint != request.blueprint_hash:
+            raise ChapterOperationConflictError("蓝图已被修改，请重新读取并确认最新版本后再生成。")
+        # 把已确认内容冻结在新任务输入里；节点不能回查另一个任务并换成新版本。
+        return {
+            "confirmed_blueprint": blueprint, "blueprint_hash": fingerprint,
+            "confirmed_pacing_plan": values.get("pacing_plan"),
+            "confirmed_foreshadow_plan": values.get("foreshadow_plan"),
+        }
 
     def _generation_constraints(
         self, chapter: dict[str, Any], request: GenerateChapterRequest
@@ -199,12 +233,23 @@ class ChapterOperationsService:
     def generate_blueprint(
         self, chapter_id: str, request: GenerateBlueprintRequest
     ) -> JobAcceptedResponse:
+        chapter = self._chapter(chapter_id, request.project_id)
+        self._assert_generation_ready()
+        payload = request.model_dump(mode="json")
+        payload.update(self._generation_constraints(
+            chapter, GenerateChapterRequest(project_id=request.project_id, instruction=request.instruction)
+        ))
+        if request.blueprint_job_id:
+            payload.update(self._confirmed_blueprint(chapter_id, GenerateChapterRequest(
+                project_id=request.project_id, blueprint_job_id=request.blueprint_job_id,
+                blueprint_hash=request.blueprint_hash,
+            )))
         return self._start(
             chapter_id=chapter_id,
             project_id=request.project_id,
             job_type=JobType.CHAPTER_GENERATE,
             operation="blueprint_generate",
-            payload=request.model_dump(mode="json"),
+            payload=payload,
         )
 
     def update_blueprint(

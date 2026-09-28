@@ -71,6 +71,40 @@ def _upload(
     )
 
 
+def test_document_content_keeps_original_text_and_recorded_source(client: TestClient) -> None:
+    """原文按需读取，保留出处与完整内容，概览仍不带全文。"""
+    project_id = _project(client)
+    original = "> 来源：https://example.com/reference\n\n资料原文：渡船只在雾散后出发。"
+    document = _upload(client, project_id, filename="渡口资料.md", content=original.encode()).json()["document"]
+    response = client.get(f"/api/knowledge/{project_id}/documents/{document['document_id']}/content")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["text"] == original
+    assert body["title"] == "渡口资料.md"
+    assert body["source_url"] == "https://example.com/reference"
+    assert "text" not in client.get(f"/api/knowledge/{project_id}").json()["documents"][0]
+    assert client.app.state.db.query_scalar("SELECT COUNT(*) FROM bible_assets") == 0
+
+
+def test_document_content_checks_project_and_deleted_document(client: TestClient) -> None:
+    """外部资料不能跨作品读取，已删除资料不能留下可打开的假入口。"""
+    project_id = _project(client)
+    other_project = _project(client, title="另一本书")
+    document_id = _upload(client, project_id).json()["document"]["document_id"]
+    wrong = client.get(f"/api/knowledge/{other_project}/documents/{document_id}/content")
+    assert wrong.status_code == 404
+    assert "不属于" in wrong.json()["detail"]["message"]
+    assert client.delete(f"/api/knowledge/documents/{document_id}").status_code == 200
+    assert client.get(f"/api/knowledge/{project_id}/documents/{document_id}/content").status_code == 404
+
+
+def test_document_content_does_not_invent_a_source_url(client: TestClient) -> None:
+    project_id = _project(client)
+    document_id = _upload(client, project_id).json()["document"]["document_id"]
+    body = client.get(f"/api/knowledge/{project_id}/documents/{document_id}/content").json()
+    assert body["source_url"] is None
+
+
 # ============================================================================
 # 概览
 # ============================================================================

@@ -57,8 +57,30 @@ class FindingView(BaseModel):
     suggestion: str | None = None
     auto_fixable: bool = False
     resolved: bool = False
+    superseded_at: str | None = None
+    superseded_reason: str | None = None
     revision_round: int = 0
+    review_id: str | None = None
+    review_batch_id: str | None = None
+    source_candidate_id: str | None = None
+    source_draft_hash: str | None = None
     created_at: str
+
+
+class FindingReviewRoundView(BaseModel):
+    """审校轮的版本与成功来源；来源缺失的旧记录保持未知。"""
+
+    model_config = _DTO
+
+    review_id: str
+    job_id: str
+    completed_at: str
+    review_batch_id: str | None = None
+    source_candidate_id: str | None = None
+    source_draft_hash: str | None = None
+    revision_round: int | None = None
+    checked_sources: list[str] = Field(default_factory=list)
+    superseded_at: str | None = None
 
 
 class FindingsByChapterResponse(BaseModel):
@@ -76,8 +98,9 @@ class FindingsByChapterResponse(BaseModel):
     by_severity: dict[str, int] = Field(default_factory=dict)
     #: 按类别计数。三视角审校与 AI 味面板靠它分流。
     by_category: dict[str, int] = Field(default_factory=dict)
-    #: 这一章是否有过任何工作流运行记录。
+    #: 这一章是否有完整审校轮记录或历史持久化意见。
     has_any_run: bool = False
+    review_rounds: list[FindingReviewRoundView] = Field(default_factory=list)
     message: str
 
 
@@ -191,6 +214,8 @@ class FindingCategoryStatus(BaseModel):
     checked: bool = False
     #: 没查过的原因，直接给界面显示。checked 为真时是 None。
     reason: str | None = None
+    #: 已检查但范围有限时，说明限制，例如只完成 AI 味规则与统计层。
+    scope_note: str | None = None
 
 
 class ChapterFindingMatrixResponse(BaseModel):
@@ -219,7 +244,7 @@ class ChapterFindingMatrixResponse(BaseModel):
     categories: list[str] = Field(default_factory=list)
     #: 每个类别的查验状态，与 `categories` 一一对应。
     category_status: list[FindingCategoryStatus] = Field(default_factory=list)
-    #: 这一章有没有任何工作流运行记录。全 false 时用它区分「全新章节」。
+    #: 这一章是否已有审校结果；每类是否成功检查另由 category_status 表示。
     has_any_run: bool = False
     message: str
 
@@ -231,8 +256,7 @@ class ReviewPerspective(BaseModel):
 
     agent_id: str
     label: str
-    #: 这个视角是否产出过意见。False 且 `items` 为空时，
-    #: 说明这一视角还没跑过，而不是「没意见」。
+    #: 这个视角是否成功完成过检查；失败调用不能据此显示为没有意见。
     has_run: bool = False
     items: list[FindingView] = Field(default_factory=list)
 

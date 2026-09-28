@@ -27,6 +27,7 @@ from schemas.project_archive import (
     ARCHIVE_FORMAT_VERSION,
     ArchiveFile,
     ArchiveManifest,
+    ArchivePreviewChangedError,
     ArchiveSecurityError,
     ArchiveValidationError,
     ProjectArchiveBundle,
@@ -74,6 +75,10 @@ TABLE_ORDER: tuple[str, ...] = (
     # 标记，换台机器导入后那些早就看过的失败会重新爬回首页待办，用户得再划一遍。
     "job_dismissals",
     "findings",
+    "finding_supersessions",
+    "finding_review_rounds",
+    "finding_review_provenance",
+    "finding_review_members",
     "memory_patches",
     "revision_patches",
     "canon_change_decisions",
@@ -94,6 +99,11 @@ TABLE_ORDER: tuple[str, ...] = (
     # 所以库行会跟着落到新项目下。
     "knowledge_libraries",
 )
+
+# 旧归档没有失效元数据；按空旁表读取，仍逐字验证原 manifest 和摘要。
+OPTIONAL_ARCHIVE_TABLES = {
+    "finding_supersessions", "finding_review_rounds", "finding_review_provenance", "finding_review_members",
+}
 
 EXCLUDED_ENTITIES: dict[str, str] = {
     "api_keys": "密钥只保存在本机 secrets/，不得进入项目归档",
@@ -287,10 +297,16 @@ class ProjectArchiveService:
         except zipfile.BadZipFile as exc:
             raise ArchiveValidationError("导入文件不是有效的 ZIP 归档。") from exc
         self._validate_tables(manifest, tables)
+        for table in OPTIONAL_ARCHIVE_TABLES:
+            tables.setdefault(table, [])
         return ProjectArchiveBundle(manifest=manifest, tables=tables)
 
-    def import_archive(self, archive_path: Path, *, title: str | None = None) -> ProjectImportResult:
+    def import_archive(
+        self, archive_path: Path, *, title: str | None = None, expected_digest: str | None = None,
+    ) -> ProjectImportResult:
         bundle = self.inspect_archive(archive_path)
+        if expected_digest is not None and bundle.manifest.content_digest != expected_digest:
+            raise ArchivePreviewChangedError("归档内容已变化，请重新校验并确认预览后再导入。")
         result = StateManager(self._db).import_project_archive(bundle.tables, title=title)
         return ProjectImportResult(**result)
 
@@ -352,6 +368,10 @@ class ProjectArchiveService:
             # 指向未导出 job 的行，导入时外键直接失败。
             table_rows["job_dismissals"] = self._rows(query(f"SELECT * FROM job_dismissals WHERE job_id IN ({job_ids})", (project_id,)))
             table_rows["findings"] = self._rows(query(f"SELECT * FROM findings WHERE job_id IN ({job_ids})", (project_id,)))
+            table_rows["finding_supersessions"] = self._rows(query(f"SELECT * FROM finding_supersessions WHERE finding_id IN (SELECT finding_id FROM findings WHERE job_id IN ({job_ids}))", (project_id,)))
+            table_rows["finding_review_rounds"] = self._rows(query(f"SELECT * FROM finding_review_rounds WHERE job_id IN ({job_ids})", (project_id,)))
+            table_rows["finding_review_provenance"] = self._rows(query(f"SELECT * FROM finding_review_provenance WHERE review_id IN (SELECT review_id FROM finding_review_rounds WHERE job_id IN ({job_ids}))", (project_id,)))
+            table_rows["finding_review_members"] = self._rows(query(f"SELECT * FROM finding_review_members WHERE review_id IN (SELECT review_id FROM finding_review_rounds WHERE job_id IN ({job_ids}))", (project_id,)))
             table_rows["memory_patches"] = self._rows(query(f"SELECT * FROM memory_patches WHERE chapter_id IN ({chapter_ids}) AND (job_id IS NULL OR job_id IN ({job_ids}))", (project_id, project_id)))
             table_rows["revision_patches"] = self._rows(query(f"SELECT * FROM revision_patches WHERE chapter_id IN ({chapter_ids}) AND (job_id IS NULL OR job_id IN ({job_ids}))", (project_id, project_id)))
             table_rows["canon_change_decisions"] = self._rows(query(f"SELECT * FROM canon_change_decisions WHERE project_id = ?", (project_id,)))
@@ -384,6 +404,8 @@ class ProjectArchiveService:
     def _validate_members(self, infos: list[zipfile.ZipInfo]) -> None:
         if not infos or len(infos) > MAX_ENTRIES:
             raise ArchiveSecurityError("导入包文件数量不合法。")
+        if sum(info.file_size for info in infos) > MAX_ARCHIVE_BYTES:
+            raise ArchiveSecurityError("导入包解压后的总大小超过允许范围。")
         names: set[str] = set()
         for info in infos:
             name = info.filename
@@ -398,6 +420,8 @@ class ProjectArchiveService:
                 raise ArchiveSecurityError("导入包包含不安全的文件路径。")
             if info.is_dir() or ((info.external_attr >> 16) & 0o170000) == 0o120000:
                 raise ArchiveSecurityError("导入包不能包含目录或符号链接。")
+            if info.flag_bits & 1:
+                raise ArchiveValidationError("暂不支持加密 ZIP，请选择 Novel OS 直接导出的归档文件。")
             if info.file_size > MAX_MEMBER_BYTES or info.file_size > MAX_ARCHIVE_BYTES:
                 raise ArchiveSecurityError("导入包包含过大的数据文件。")
             if info.compress_size and info.file_size / info.compress_size > MAX_EXPANSION_RATIO:
@@ -416,7 +440,7 @@ class ProjectArchiveService:
         projects = tables.get("projects", [])
         if len(projects) != 1 or projects[0].get("project_id") != manifest.project_id:
             raise ArchiveValidationError("导入包必须恰好包含一个与 manifest 一致的项目。")
-        if set(tables) != set(TABLE_ORDER):
+        if not (set(TABLE_ORDER) - OPTIONAL_ARCHIVE_TABLES <= set(tables) <= set(TABLE_ORDER)):
             raise ArchiveValidationError("导入包缺少必要项目数据表。")
         ids: set[str] = set()
         for table, rows in tables.items():
@@ -437,3 +461,21 @@ class ProjectArchiveService:
         # manifest 是输出时的权威统计；逐表检查能在写库前发现截断。
         if {name: len(rows) for name, rows in tables.items()} != manifest.table_counts:
             raise ArchiveValidationError("导入包统计值与实际数据不一致。")
+        # 审校历史只能引用同一归档中的记录，不能借本机已有外键通过导入。
+        # 旧归档可缺少新增旁表；空审校轮也不要求存在任何意见。
+        for table, column, target_table in (
+            ("finding_supersessions", "finding_id", "findings"),
+            ("finding_review_rounds", "job_id", "jobs"),
+            ("finding_review_rounds", "chapter_id", "chapters"),
+            ("finding_review_provenance", "review_id", "finding_review_rounds"),
+            ("finding_review_members", "review_id", "finding_review_provenance"),
+            ("finding_review_members", "finding_id", "findings"),
+        ):
+            archived_ids = {
+                row[column] for row in tables.get(target_table, [])
+                if isinstance(row.get(column), str) and row[column]
+            }
+            for row in tables.get(table, []):
+                reference = row.get(column)
+                if not isinstance(reference, str) or not reference or reference not in archived_ids:
+                    raise ArchiveValidationError("导入包的审校历史引用了未归档的记录。")

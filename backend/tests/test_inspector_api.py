@@ -201,6 +201,26 @@ class TestEndpointsRequireToken:
 
 
 class TestChapterFindings:
+    @pytest.mark.parametrize("severities,expected", [
+        (["blocker", "major", "minor"], 6.5),
+        (["blocker"] * 5, 0.0),
+    ])
+    def test_review_score_matches_disclosed_counts_and_excludes_resolved(
+        self, client: TestClient, db: Database, project_id: str, chapter_id: str,
+        severities: list[str], expected: float,
+    ) -> None:
+        job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
+        for severity in severities:
+            add_finding(db, job_id=job_id, chapter_id=chapter_id, severity=severity)
+        add_finding(db, job_id=job_id, chapter_id=chapter_id, severity="blocker", resolved=1)
+        response = client.get(f"/api/chapters/{chapter_id}/review-report")
+        assert response.status_code == 200
+        report = response.json()
+        assert report["overall"] == expected
+        assert report["blocker_count"] == severities.count("blocker")
+        assert next(item for item in report["dimensions"] if item["category"] == "logic")["score"] == expected
+        assert "不是质量判断" in report["score_basis"]
+
     def test_unknown_chapter_returns_404_in_chinese(self, client: TestClient) -> None:
         response = client.get("/api/chapters/not-exist/findings")
         assert response.status_code == 404
@@ -218,14 +238,46 @@ class TestChapterFindings:
         before = client.get(f"/api/chapters/{chapter_id}/findings").json()
         assert before["has_any_run"] is False
         assert before["items"] == []
-        assert "还没有跑过审校" in before["message"]
+        assert "暂无完整审校记录" in before["message"]
 
         # 跑过一轮但没有意见：属于「跑过、没问题」。
-        make_job(db, project_id, chapter_id=chapter_id)
+        job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
+        pending = client.get(f"/api/chapters/{chapter_id}/findings").json()
+        assert pending["has_any_run"] is False
+        db.execute(
+            "INSERT INTO finding_review_rounds (review_id, job_id, chapter_id, completed_at) VALUES (?, ?, ?, ?)",
+            (new_id(), job_id, chapter_id, utcnow_iso()),
+        )
         after = client.get(f"/api/chapters/{chapter_id}/findings").json()
         assert after["has_any_run"] is True
         assert after["items"] == []
         assert "没有待处理意见" in after["message"]
+        report = client.get(f"/api/chapters/{chapter_id}/review-report").json()
+        assert report["has_any_run"] is True
+        assert report["overall"] == 10.0
+        assert "没有待处理意见" in report["message"]
+
+    @pytest.mark.parametrize("status,node_name", [
+        ("failed", "review_editorial"), ("completed", "quality_gate_blueprint"),
+    ])
+    def test_job_without_review_result_does_not_claim_a_clean_chapter(
+        self, client: TestClient, db: Database, project_id: str, chapter_id: str,
+        status: str, node_name: str,
+    ) -> None:
+        job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status=status)
+        db.execute("UPDATE jobs SET current_node = ? WHERE job_id = ?", (node_name, job_id))
+        if status == "failed":
+            add_agent_run(db, job_id=job_id, status="model_error", error_detail="测试审校失败")
+        for suffix in ("findings", "review-report", "finding-matrix"):
+            body = client.get(f"/api/chapters/{chapter_id}/{suffix}").json()
+            assert body["has_any_run"] is False
+            assert "暂无完整审校记录" in body["message"]
+            if suffix == "review-report":
+                assert body["overall"] is None and body["stars"] is None
+            if suffix == "finding-matrix":
+                assert all(not item["checked"] for item in body["category_status"])
+        perspectives = client.get(f"/api/chapters/{chapter_id}/review").json()
+        assert all(not item["has_run"] for item in perspectives["perspectives"])
 
     def test_aggregates_across_multiple_jobs(
         self, client: TestClient, db: Database, project_id: str, chapter_id: str
@@ -255,6 +307,7 @@ class TestChapterFindings:
 
         hidden = client.get(f"/api/chapters/{chapter_id}/findings").json()
         assert hidden["items"] == []
+        assert hidden["has_any_run"] is True
 
         shown = client.get(
             f"/api/chapters/{chapter_id}/findings", params={"include_resolved": True}
@@ -285,9 +338,9 @@ class TestThreePerspectiveReview:
             "reviewer_reader", "reviewer_professional", "reviewer_editor",
         ]
         assert all(item["has_run"] is False for item in body["perspectives"])
-        assert "都还没跑过" in body["message"]
+        assert "都还没完成" in body["message"]
 
-    def test_has_run_comes_from_agent_runs_not_findings(
+    def test_has_run_comes_from_current_review_provenance_not_findings(
         self, client: TestClient, db: Database, project_id: str, chapter_id: str
     ) -> None:
         """审校通过时意见为空，但「跑过」必须仍为真。
@@ -297,6 +350,17 @@ class TestThreePerspectiveReview:
         """
         job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
         add_agent_run(db, agent_id="reviewer_reader", job_id=job_id)
+        # 独立调用没有绑定稿件版本，不能冒充当前候选已完成。
+        before = client.get(f"/api/chapters/{chapter_id}/review").json()
+        assert all(not item["has_run"] for item in before["perspectives"])
+        from database.state_manager import StateManager
+        from services.workflow_finding_writer import WorkflowFindingWriter
+
+        WorkflowFindingWriter(StateManager(db)).record_review(
+            project_id=project_id, chapter_id=chapter_id, job_id=job_id,
+            review_batch_id="读者空轮", selected_candidate_id="候选 A", prose_draft="被检查的稿件",
+            revision_round=0, review_round=0, findings=[], checked_sources=["reviewer_reader"],
+        )
 
         body = client.get(f"/api/chapters/{chapter_id}/review").json()
         reader = next(p for p in body["perspectives"] if p["agent_id"] == "reviewer_reader")
@@ -319,6 +383,8 @@ class TestThreePerspectiveReview:
         by_agent = {p["agent_id"]: p for p in body["perspectives"]}
         assert len(by_agent["reviewer_editor"]["items"]) == 1
         assert by_agent["reviewer_reader"]["items"] == []
+        assert by_agent["reviewer_editor"]["has_run"] is False
+        assert "版本来源未记录" in body["message"]
 
 
 class TestAiStyleFindings:
@@ -339,7 +405,10 @@ class TestAiStyleFindings:
         self, client: TestClient, db: Database, project_id: str, chapter_id: str
     ) -> None:
         bind_slot(db, "ai_style_detection")
-        make_job(db, project_id, chapter_id=chapter_id)
+        job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
+        before = client.get(f"/api/chapters/{chapter_id}/ai-style").json()
+        assert "尚无已完成" in before["message"]
+        add_agent_run(db, job_id=job_id, agent_id="ai_style_detector", capability_slot="ai_style_detection")
 
         body = client.get(f"/api/chapters/{chapter_id}/ai-style").json()
         assert body["slot_bound"] is True
@@ -654,8 +723,14 @@ class TestChapterFindingMatrix:
         两者的计数都是 0，但要告诉用户的是相反的事。
         """
         job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
-        add_agent_run(db, job_id=job_id, agent_id="redline_checker",
-                      capability_slot="continuity_check")
+        from database.state_manager import StateManager
+        from services.workflow_finding_writer import WorkflowFindingWriter
+
+        WorkflowFindingWriter(StateManager(db)).record_review(
+            project_id=project_id, chapter_id=chapter_id, job_id=job_id,
+            review_batch_id="红线空轮", selected_candidate_id="候选 A", prose_draft="被检查的稿件",
+            revision_round=0, review_round=0, findings=[], checked_sources=["redline_checker"],
+        )
 
         body = client.get(self.URL.format(chapter_id)).json()
         status = {s["category"]: s for s in body["category_status"]}
@@ -665,18 +740,26 @@ class TestChapterFindingMatrix:
 
         assert status["logic"]["checked"] is False
         assert status["logic"]["reason"], "没查过必须给出原因"
+        assert body["has_any_run"] is True
+        assert "已查 1 类" in body["message"]
 
     def test_checked_is_not_inferred_from_having_findings(
         self, client: TestClient, db: Database, project_id: str, chapter_id: str
     ) -> None:
-        """判据是 agent_runs，不是「有没有意见」。
+        """判据是当前稿的成功来源记录，不是「有没有意见」。
 
         审校通过时意见为空，那时两种判据的答案相反。
         """
         job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
-        add_agent_run(db, job_id=job_id, agent_id="continuity_checker",
-                      capability_slot="continuity_check")
-        # 没有任何 fact 类 finding，但 continuity_checker 跑过了。
+        from database.state_manager import StateManager
+        from services.workflow_finding_writer import WorkflowFindingWriter
+
+        WorkflowFindingWriter(StateManager(db)).record_review(
+            project_id=project_id, chapter_id=chapter_id, job_id=job_id,
+            review_batch_id="事实空轮", selected_candidate_id="候选 A", prose_draft="被检查的稿件",
+            revision_round=0, review_round=0, findings=[], checked_sources=["continuity_checker"],
+        )
+        # 没有任何 fact 类 finding，但该稿的 continuity_checker 确实完成了。
         body = client.get(self.URL.format(chapter_id)).json()
         status = {s["category"]: s for s in body["category_status"]}
         assert status["fact"]["checked"] is True
@@ -757,7 +840,7 @@ class TestChapterFindingMatrix:
         body = client.get(self.URL.format(chapter_id)).json()
         assert body["has_any_run"] is False
         assert body["cells"] == []
-        assert "还没跑过" in body["message"]
+        assert "暂无完整审校记录" in body["message"]
         assert all(s["checked"] is False for s in body["category_status"])
 
     def test_category_sources_match_the_enum(self) -> None:

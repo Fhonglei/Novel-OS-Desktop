@@ -285,6 +285,8 @@ class ChapterWorkflowState(BaseModel):
     selected_draft_hash: str | None = None
     #: 修订轮次。0 为初稿，apply_revision 成功应用一轮后 +1。
     revision_round: int = 0
+    #: 一次显式审校批次的标识。普通续跑复用，换稿重审另建；旧检查点兼容空值。
+    review_batch_id: str = ""
     #: 事实级连续性 Agent 在草稿阶段提取的 candidate 事件摘要。
     truth_events: list[dict[str, Any]] = Field(default_factory=list)
     #: 本轮事实冲突摘要；不放 Database/Repository 句柄。
@@ -299,6 +301,8 @@ class ChapterWorkflowState(BaseModel):
     )
     #: 已完成审校轮的可追溯快照；当前轮 Findings 被下一轮替换时保留到这里。
     findings_history: list[list[dict[str, Any]]] = Field(default_factory=list)
+    #: 本轮成功完成检查的来源；空意见仍有记录，失败或跳过不登记。
+    reviewed_sources: Annotated[list[str], _merge_completed_nodes] = Field(default_factory=list)
     #: 修订补丁（revise_draft 的输出，规格 8.1 第 14 步）。
     revision_patch: dict[str, Any] | None = None
     #: 当前补丁基于的正文哈希，用于拒绝候选切换后的错位应用。
@@ -311,6 +315,8 @@ class ChapterWorkflowState(BaseModel):
     termination_reason: str | None = None
     #: 人审恢复的用户决定；只接受 approved / revise / abort。
     human_review_decision: str | None = None
+    #: 作者本轮要求修订的文字，必须传到修订 Agent，不能仅留在 HTTP 请求里。
+    human_review_feedback: str | None = None
     #: approved 后已准备好等待 Phase 9 显式 Canon 提交的数据标记。
     awaiting_explicit_commit: bool = False
     #: 由生成图形成、但尚未由用户在 Canon 确认界面勾选的变更提案。

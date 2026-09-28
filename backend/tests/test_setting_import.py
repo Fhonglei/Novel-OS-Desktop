@@ -164,6 +164,24 @@ class TestRunningChunks:
         # 抽出的一律是 candidate，即使提案项自称别的（最高原则 12）。
         assert all(asset["status"] == "candidate" for asset in body["created"])
 
+    def test_created_asset_ids_survive_reloading_and_confirmation(
+        self, client: TestClient, project_id: str
+    ) -> None:
+        """本批候选定位使用持久化编号；确认后来源关联仍保留。"""
+        session = _create(client, project_id)
+        body = client.post(f"/api/setting-imports/{session['session_id']}/run").json()
+        ids = [asset["asset_id"] for asset in body["created"]]
+        assert ids
+        assert body["chunk"]["created_asset_ids"] == ids
+        first = body["created"][0]
+        confirmed = client.post(f"/api/proposals/{first['asset_id']}/accept", json={"target_status": "plan"})
+        assert confirmed.status_code == 200, confirmed.text
+        reloaded = client.get(f"/api/setting-imports/{session['session_id']}").json()
+        assert reloaded["chunks"][0]["created_asset_ids"] == ids
+        pending = client.get(f"/api/projects/{project_id}/proposals").json()
+        remaining = {asset["asset_id"] for asset in pending} & set(ids)
+        assert first["asset_id"] not in remaining
+
     def test_run_sends_the_breadcrumb_to_the_model(
         self, client: TestClient, project_id: str, factory: FakeStructurerFactory
     ) -> None:

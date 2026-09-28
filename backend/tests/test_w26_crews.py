@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+from crewai.tasks.task_output import TaskOutput
+
 from workflows.crews.editorial_review_crew import (
     EDITORIAL_REVIEW_MAX_ROUNDS,
     EDITORIAL_REVIEW_MEMBERS,
@@ -19,10 +21,19 @@ from services.roundtable_service import RoundtableService
 
 
 class _Result:
-    raw = json.dumps([{
-        "source_agent": "reviewer_reader", "category": "style", "severity": "minor",
-        "finding_kind": "flat", "description": "节奏可更紧凑。", "auto_fixable": False,
-    }], ensure_ascii=False)
+    def __init__(self):
+        reader_raw = json.dumps([{
+            "source_agent": "reviewer_reader", "category": "style", "severity": "minor",
+            "finding_kind": "flat", "description": "节奏可更紧凑。", "auto_fixable": False,
+        }], ensure_ascii=False)
+        self.tasks_output = [
+            TaskOutput(
+                name=member.agent_id, agent=member.role, description=member.goal,
+                raw=reader_raw if index == 0 else "[]",
+            )
+            for index, member in enumerate(EDITORIAL_REVIEW_MEMBERS)
+        ]
+        self.raw = self.tasks_output[-1].raw
 
 
 class _Crew:

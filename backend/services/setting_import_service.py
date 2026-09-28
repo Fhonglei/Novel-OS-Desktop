@@ -544,6 +544,7 @@ class SettingImportService:
             was_force_split=bool(row["was_force_split"]),
             status=SettingImportChunkStatus(row["status"]),
             created_count=int(row["created_count"]),
+            created_asset_ids=_load_json_list(row["created_asset_ids"]),
             skipped_count=int(row["skipped_count"]),
             error=row["error"],
             open_questions=_load_json_list(row["open_questions"]),

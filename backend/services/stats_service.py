@@ -276,6 +276,7 @@ class StatsService:
               FROM findings f
               JOIN chapters c ON c.chapter_id = f.chapter_id
              WHERE c.project_id = ?
+               AND NOT EXISTS (SELECT 1 FROM finding_supersessions s WHERE s.finding_id = f.finding_id)
             """,
             (project_id,),
         )
@@ -315,7 +316,7 @@ class StatsService:
             max_revision_round=max(rounds) if rounds else 0,
             avg_revision_round=(sum(rounds) / len(rounds)) if rounds else None,
             note=(
-                "审校意见按章累计，含已解决的。修订轮次是同一章反复审校的次数，"
+                "审校意见按章累计，含已解决的，排除换稿后失效的历史意见。修订轮次是同一章反复审校的次数，"
                 "轮次高说明那一章改了很多遍，不代表质量差。"
             ),
         )
@@ -337,6 +338,10 @@ class StatsService:
               FROM revision_patches rp
               JOIN chapters c ON c.chapter_id = rp.chapter_id
              WHERE c.project_id = ?
+               AND NOT (rp.user_decision = 'pending' AND EXISTS (
+                   SELECT 1 FROM json_each(rp.based_on_findings) linked
+                   JOIN finding_supersessions s ON s.finding_id = linked.value
+               ))
              GROUP BY rp.user_decision
             """,
             (project_id,),
@@ -359,7 +364,7 @@ class StatsService:
             decided_count=decided,
             note=(
                 "接受率 =（全部接受 + 部分接受）÷ 已处置的改写数，"
-                "还没处置的不进分母。这是 AI 改写唯一算得准的贡献指标。"
+                "还没处置的不进分母，换稿后失效的待应用补丁不计入当前待办。"
             ),
         )
 

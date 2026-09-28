@@ -49,6 +49,8 @@ class RevisionPatchService:
         job_id: str | None = None,
     ) -> RevisionPatch:
         """保存一个 pending 补丁；创建前验证正文版本和重叠区间。"""
+        if self._superseded_reason(target_finding_id) is not None:
+            raise RevisionPatchConflictError("该审校意见因切换候选已失效，请根据当前稿的新意见生成修订。")
         current = self._chapter_text(chapter_id)
         if self.draft_hash(current) != base_draft_hash:
             # 同 CommitService：浏览器模式的多标签页是最常见成因，要点名，
@@ -175,6 +177,8 @@ class RevisionPatchService:
             if row["patch_id"] == patch.patch_id:
                 continue
             other = self._from_row(row)
+            if other.status is RevisionPatchStatus.STALE:
+                continue
             if max(patch.start_offset, other.start_offset) < min(patch.end_offset, other.end_offset):
                 raise RevisionPatchConflictError("补丁与已有 pending 补丁的 offset 区间重叠。")
 
@@ -204,8 +208,14 @@ class RevisionPatchService:
                 (utcnow_iso(), patch_id),
             )
 
-    @staticmethod
-    def _from_row(row: Any) -> RevisionPatch:
+    def _superseded_reason(self, finding_id: str) -> str | None:
+        row = self._db.query_one(
+            "SELECT superseded_reason FROM finding_supersessions WHERE finding_id = ?",
+            (finding_id,),
+        )
+        return (str(row["superseded_reason"] or "来源意见已因换稿失效。") if row is not None else None)
+
+    def _from_row(self, row: Any) -> RevisionPatch:
         raw = json.loads(row["edits"] or "[]")
         if not raw:
             raise RevisionPatchError("数据库中的 RevisionPatch 缺少 edits 数据。")
@@ -216,6 +226,13 @@ class RevisionPatchService:
             "accepted": RevisionPatchStatus.APPLIED.value,
             "rejected": RevisionPatchStatus.REJECTED.value,
         }.get(decision, RevisionPatchStatus.STALE.value)
+        if decision == "pending":
+            superseded_reason = self._superseded_reason(str(payload.get("target_finding_id", "")))
+            if superseded_reason is not None:
+                # 失效来自换稿，不伪造用户拒绝；列表和确认接口读到同一种状态。
+                payload["status"] = RevisionPatchStatus.STALE.value
+                payload["stale_reason"] = superseded_reason
+                payload["reject_reason"] = None
         if decision == "rejected" and not payload.get("reject_reason"):
             # 不能用 setdefault：入库的 edits JSON **带着** `reject_reason: null`
             # 这个键，所以 setdefault 认为它已有值，不会填。

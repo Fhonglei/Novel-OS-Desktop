@@ -35,7 +35,7 @@ from typing import Any, Generic, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from agents.envelope import AgentEnvelope, AgentRunStatus
-from agents.prompt_loader import load_prompt
+from agents.prompt_loader import load_prompt, current_prompt_version
 from providers.base import ProviderError, ProviderErrorType, TokenUsage
 
 # 子类的输出类型（必须是 Pydantic BaseModel）。
@@ -116,7 +116,7 @@ class BaseAgent(ABC, Generic[OutputT]):
         model_config_id: str | None = None,
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
-        prompt_version: str = "v1",
+        prompt_version: str | None = None,
         max_cost: float | None = None,
         model_max_output_tokens: int | None = None,
         max_attempts: int = 3,
@@ -140,7 +140,7 @@ class BaseAgent(ABC, Generic[OutputT]):
         self.model_config_id = model_config_id
         self.price_input_per_1m = price_input_per_1m
         self.price_output_per_1m = price_output_per_1m
-        self.prompt_version = prompt_version
+        self.prompt_version = prompt_version if prompt_version is not None else current_prompt_version(agent_id)
         self.max_cost = max_cost
         self.model_max_output_tokens = model_max_output_tokens
         # 至少 1：0 或负数意味着「一次都不许调」，那不是重试策略而是禁用，

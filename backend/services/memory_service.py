@@ -40,6 +40,7 @@ from schemas.memory import (
     EmbeddingModelView,
     KnowledgeCategory,
     MemorySystemStatus,
+    ProjectMemoryStatus,
     VectorIndexStatus,
 )
 from schemas.model_config import CapabilitySlot
@@ -77,7 +78,7 @@ class MemoryService:
     # 状态
     # ------------------------------------------------------------------
 
-    def status(self) -> MemorySystemStatus:
+    def status(self, project_id: str | None = None) -> MemorySystemStatus:
         bound = self._bound_model()
         index = self._index_status(bound)
         available = self._available_models()
@@ -95,7 +96,20 @@ class MemoryService:
             rebuild_required=rebuild,
             knowledge=knowledge,
             available_models=available,
+            project=self._project_status(project_id) if project_id else None,
             message=self._message(bound, enabled, degraded, available),
+        )
+
+    def _project_status(self, project_id: str) -> ProjectMemoryStatus:
+        project = self._db.query_one("SELECT title FROM projects WHERE project_id = ?", (project_id,))
+        if project is None:
+            raise MemoryConfigError("作品不存在，请重新选择作品。")
+        outbox = self._outbox_counts(project_id)
+        return ProjectMemoryStatus(
+            project_id=project_id, project_title=project["title"],
+            indexed_count=self._count_index_entries(self._chroma_dir() / "chroma.sqlite3", project_id),
+            pending_count=outbox["pending"], failed_count=outbox["failed"],
+            knowledge=self._knowledge_counts(project_id),
         )
 
     def _judge(
@@ -374,7 +388,7 @@ class MemoryService:
         )
 
     @staticmethod
-    def _count_index_entries(sqlite_path: Path) -> int | None:
+    def _count_index_entries(sqlite_path: Path, project_id: str | None = None) -> int | None:
         """从 Chroma 自己的 sqlite 里读条目数。
 
         只读、独立连接、失败即返回 None：这是别人的数据库文件，schema 可能随
@@ -396,19 +410,28 @@ class MemoryService:
         try:
             uri = f"file:{sqlite_path.as_posix()}?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
-                row = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()
+                # 向量 ID 由 VectorIndex._doc_id 按作品前缀构造；只读失败仍返回未知。
+                if project_id is None:
+                    row = conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()
+                else:
+                    prefix = f"{project_id}:"
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM embeddings WHERE substr(embedding_id, 1, ?) = ?",
+                        (len(prefix), prefix),
+                    ).fetchone()
                 return int(row[0]) if row else None
         except sqlite3.Error as exc:
             logger.debug("读取向量索引条目数失败：%s", exc)
             return None
 
-    def _outbox_counts(self) -> dict[str, int]:
+    def _outbox_counts(self, project_id: str | None = None) -> dict[str, int]:
         row = self._db.query_one(
             """
             SELECT SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
               FROM vector_outbox
-            """
+             WHERE (? IS NULL OR project_id = ?)
+            """, (project_id, project_id),
         )
         if row is None:
             return {"pending": 0, "failed": 0}
@@ -417,7 +440,7 @@ class MemoryService:
             "failed": int(row["failed"] or 0),
         }
 
-    def _knowledge_counts(self) -> list[KnowledgeCategory]:
+    def _knowledge_counts(self, project_id: str | None = None) -> list[KnowledgeCategory]:
         """知识库分类计数。
 
         数的是 **Canon**（`status='canon'`）：候选提案还没被确认，不算记忆
@@ -428,8 +451,9 @@ class MemoryService:
             SELECT asset_type, COUNT(*) AS n
               FROM bible_assets
              WHERE status = 'canon'
+               AND (? IS NULL OR project_id = ?)
              GROUP BY asset_type
-            """
+            """, (project_id, project_id),
         )
         counts = {row["asset_type"]: int(row["n"] or 0) for row in rows}
 
@@ -441,6 +465,7 @@ class MemoryService:
         # 章节摘要单独算：它不在 bible_assets 里，但是检索时最常命中的一类。
         summary_count = self._db.query_scalar(
             "SELECT COUNT(*) FROM active_chapters WHERE summary IS NOT NULL AND summary != ''"
+            " AND (? IS NULL OR project_id = ?)", (project_id, project_id),
         )
         categories.append(
             KnowledgeCategory(

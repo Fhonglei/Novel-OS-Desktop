@@ -380,6 +380,21 @@ class TestCrud:
 
 
 class TestScopedSearch:
+    def test_search_hit_opens_the_correct_original(self, bound_client: TestClient) -> None:
+        """命中可追溯到真实标题、库名和原文，不用内部编号代替资料名称。"""
+        project_id = _project(bound_client)
+        original = "> 来源：https://example.com/moon\n\n血月下的渡口只接渡一人。"
+        document = _upload(bound_client, project_id, filename="渡口.md", category="novel", content=original.encode()).json()["document"]
+        hit = _search(bound_client, project_id)["hits"][0]
+        assert hit["document_id"] == document["document_id"]
+        assert hit["title"] == "渡口.md"
+        assert hit["library_name"] == "小说资料"
+        assert isinstance(hit["chunk_seq"], int)
+        assert hit["source_url"] == "https://example.com/moon"
+        opened = bound_client.get(f"/api/knowledge/{project_id}/documents/{hit['document_id']}/content")
+        assert opened.status_code == 200
+        assert hit["snippet"] in opened.json()["text"]
+
     def test_search_reports_which_libraries_it_covered(self, bound_client: TestClient) -> None:
         """检索要如实回报范围。
 

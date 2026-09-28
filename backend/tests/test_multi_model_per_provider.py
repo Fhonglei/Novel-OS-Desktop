@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from pathlib import Path
 
 import httpx
@@ -24,7 +23,7 @@ import pytest
 
 from database.connection import Database
 from database.migrations.runner import migrate
-from database.model_config_store import ModelConfigStore
+from database.model_config_store import ModelConfigError, ModelConfigStore
 from models.resolver import ModelResolver
 from providers.litellm_provider import LiteLLMProvider
 from schemas.model_config import CapabilitySlot, DiscoveredFrom, ProviderType
@@ -153,8 +152,11 @@ class TestOneKeyManyModels:
         provider_id = _provider(store)
         _model(store, provider_id, "model-a")
 
-        with pytest.raises(sqlite3.IntegrityError):
+        with pytest.raises(ModelConfigError, match="已配置模型"):
             _model(store, provider_id, "model-a")
+        models = store.list_model_configs(provider_id=provider_id)
+        assert len(models) == 1
+        assert models[0].wire_model_id == "model-a"
 
 
 # ============================================================================

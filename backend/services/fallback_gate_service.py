@@ -123,6 +123,17 @@ class FallbackGateService:
                 failure=failure,
                 candidates=candidates,
             )
+        if job_status != "failed":
+            return self._nothing(
+                job_id,
+                f"任务当前状态是 {job_status}，只有失败任务可以换用备用模型。",
+                failure=failure,
+                candidates=candidates,
+            )
+        job = self._db.query_one('SELECT current_node FROM jobs WHERE job_id = ?', (job_id,))
+        if job is not None and job['current_node'] and failure.get('node_name') != job['current_node']:
+            return self._nothing(job_id, '最近的模型错误不属于当前失败节点，请查看任务日志。',
+                                 failure=failure, candidates=candidates)
 
         return {
             "job_id": job_id,
@@ -156,7 +167,7 @@ class FallbackGateService:
     # 执行
     # ------------------------------------------------------------------
 
-    def prepare_retry(self, job_id: str, fallback_id: str) -> dict[str, Any]:
+    def prepare_retry(self, job_id: str, fallback_id: str, *, validate_only: bool = False) -> dict[str, Any]:
         """写下任务级模型覆盖，返回这次要用的模型信息。
 
         **只写覆盖，不跑图。** 续跑由调用方接着调 executor 完成——
@@ -166,6 +177,9 @@ class FallbackGateService:
         覆盖按 (job_id, agent_id) 唯一（`INSERT OR REPLACE`），所以连续换两次
         候选不会叠加，最后一次生效。
         """
+        job = self._db.query_one('SELECT status, current_node FROM jobs WHERE job_id = ?', (job_id,))
+        if job is None or job['status'] != 'failed':
+            raise FallbackGateError('只有失败任务可以换用备用模型，请先读取任务的最新状态。')
         failure = self.last_failure(job_id)
         if failure is None:
             raise FallbackGateError("这个任务没有失败的模型调用记录，无从重试。")
@@ -174,6 +188,8 @@ class FallbackGateService:
                 "上次失败不是「调用失败」，换模型未必有用。"
                 "换模型只对调不通上游这一种有意义。"
             )
+        if job['current_node'] and failure.get('node_name') != job['current_node']:
+            raise FallbackGateError('最近的模型错误不属于当前失败节点，不能借历史错误替换模型。')
 
         candidate = self._store.get_fallback(fallback_id)
         if candidate is None:
@@ -197,18 +213,20 @@ class FallbackGateService:
             )
 
         try:
-            self._store.set_run_override(
-                job_id=job_id,
-                agent_id=str(failure["agent_id"]),
-                model_config_id=model.model_config_id,
-            )
+            if not validate_only:
+                self._store.set_run_override(
+                    job_id=job_id,
+                    agent_id=str(failure["agent_id"]),
+                    model_config_id=model.model_config_id,
+                )
         except ModelConfigError as exc:
             raise FallbackGateError(str(exc)) from exc
 
-        logger.info(
-            "[fallback] job=%s agent=%s 用户选择改用 %s 重试",
-            job_id, failure["agent_id"], model.wire_model_id,
-        )
+        if not validate_only:
+            logger.info(
+                "[fallback] job=%s agent=%s 用户选择改用 %s 重试",
+                job_id, failure["agent_id"], model.wire_model_id,
+            )
         return {
             "job_id": job_id,
             "agent_id": str(failure["agent_id"]),

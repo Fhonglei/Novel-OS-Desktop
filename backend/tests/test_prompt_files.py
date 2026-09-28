@@ -36,6 +36,7 @@ from schemas.outline import OutlinePatch
 from schemas.writing import (
     AiStyleReport,
     ChapterSummary,
+    ChapterBlueprint,
     ConstraintPlan,
     ForeshadowPlan,
     PacingPlan,
@@ -47,6 +48,8 @@ from tests.conftest_db import make_test_db
 
 #: agent_id → 该 Agent 的输出契约。正例 JSON 用它校验。
 OUTPUT_CONTRACTS = {
+    "plot_planner": ChapterBlueprint,
+    "narrative_line_keeper": ChapterBlueprint,
     "intent_dispatcher": IntentResult,
     #: 对话回复 Agent（迁移 019）。承载规格 3.1 `conversation_reasoning`
     #: 槽位四项职责里的前三项（对话、问设定、剧情讨论）——

@@ -55,6 +55,10 @@ class JobView(BaseModel):
     job_id: str
     project_id: str
     chapter_id: str | None = None
+    # 列表只读补充名称；单条任务、控制响应和历史记录可不带这些字段。
+    project_title: str | None = None
+    chapter_title: str | None = None
+    chapter_number: int | None = None
     job_type: JobType
     status: JobStatus
     current_node: str | None = None
@@ -121,6 +125,31 @@ class BlueprintResponse(BaseModel):
 
     blueprint: dict[str, Any] | None = None
     message: str | None = None
+
+
+class JobWorkflowSnapshot(BaseModel):
+    """只读工作流产物，让向导按真实结果恢复步骤，不暴露原始上下文。"""
+
+    model_config = _DTO
+
+    job_id: str
+    operation: str | None = None
+    instruction: str | None = None
+    blueprint: dict[str, Any] | None = None
+    blueprint_hash: str | None = None
+    blueprint_source_job_id: str | None = None
+    pacing_plan: dict[str, Any] | None = None
+    foreshadow_plan: dict[str, Any] | None = None
+    generation_params: dict[str, Any] = Field(default_factory=dict)
+    completed_nodes: list[str] = Field(default_factory=list)
+    prose_draft: str | None = None
+    draft_hash: str | None = None
+    #: 本任务稿件与已确认且未被新草稿替换的保存正文一致；仅用于展示。
+    prose_committed: bool = False
+    selected_candidate_id: str | None = None
+    revision_round: int = 0
+    human_review_decision: str | None = None
+    awaiting_explicit_commit: bool = False
 
 
 class JobEventType(str, Enum):

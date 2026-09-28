@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-from typing import Any
+from typing import Any, Callable
 
 import hashlib
 
@@ -17,6 +15,7 @@ from database.job_store import (
 from database.repositories import ContextPacketRepository, JobRepository
 from schemas.jobs import JobStatus, JobView
 from services.job_execution import CancellationRegistry, CancellableExecutor
+from services.workflow_artifacts import blueprint_fingerprint
 from workflows.checkpointer import NovelOSCheckpointer
 
 
@@ -80,6 +79,10 @@ class JobsService:
 
     def resume(self, job_id: str) -> JobView:
         self.get(job_id)
+        submit = getattr(self.executor, 'submit_resume_from_checkpoint', None)
+        if callable(submit):
+            submit(job_id, None)
+            return self.view(self.job_store.get_required(job_id))
         result = self.job_store.transition(job_id, JobStatus.RUNNING)
         self.cancellation.clear_pause(job_id)
         if self.executor is not None:
@@ -119,9 +122,20 @@ class JobsService:
         self.require_executor().resolve_interrupt(job_id, decision, payload)
         return self.view(self.job_store.get_required(job_id))
 
-    def resume_checkpoint(self, job_id: str, checkpoint_id: str | None) -> JobView:
+    def resume_checkpoint(
+        self, job_id: str, checkpoint_id: str | None,
+        *, before_resume: Callable[[], None] | None = None,
+    ) -> JobView:
         self.get(job_id)
-        self.require_executor().resume_from_checkpoint(job_id, checkpoint_id)
+        executor = self.require_executor()
+        submit = getattr(executor, 'submit_resume_from_checkpoint', None)
+        if callable(submit):
+            submit(job_id, checkpoint_id, before_resume=before_resume)
+        elif before_resume is None:
+            # 兼容旧执行器端口；带备用覆盖的路径必须支持事务内异步登记。
+            executor.resume_from_checkpoint(job_id, checkpoint_id)
+        else:
+            raise WorkflowExecutorUnavailableError()
         return self.view(self.job_store.get_required(job_id))
 
     def chapter_summary(self, job_id: str) -> dict[str, Any] | None:
@@ -191,7 +205,7 @@ class JobsService:
             updated = dict(item)
             updated["status"] = "selected" if index == selected_index else "available"
             updated_candidates.append(updated)
-        values.update({
+        updates = {
             "draft_candidates": updated_candidates,
             "selected_draft_index": selected_index,
             "selected_candidate_id": candidate_id,
@@ -203,8 +217,14 @@ class JobsService:
             "quality_assessment": None,
             "termination_reason": None,
             "human_review_decision": None,
+            "human_review_feedback": None,
             "awaiting_explicit_commit": False,
             "canon_change_proposals": [],
+            "fact_conflicts": [],
+            "fact_validation_skips": [],
+            "truth_events": [],
+            "revision_round": int(candidate.get("revision_round", 0)),
+            "defect_blocker_history": [],
             "completed_nodes": [
                 "__replace_completed__",
                 *[
@@ -216,19 +236,62 @@ class JobsService:
                     }
                 ],
             ],
-        })
-        checkpointer = NovelOSCheckpointer(self.job_store._db, job_id=job_id)
-        graph = self.require_executor()._compile(job_id)
-        graph.update_state(
-            {"configurable": {"thread_id": row["thread_id"]}},
-            values,
-        )
-        self.job_store.update_progress(
-            job_id,
-            current_node="review_editorial",
-            progress_note="已切换草稿候选，旧审校结果和修订补丁已失效",
-        )
+        }
+        # 旧接口只更新进度，实际没有任何节点运行；调度与状态失效必须一起完成。
+        self.require_executor().restart_review(job_id, updates)
         return self.candidates(job_id)
+
+    def workflow_snapshot(self, job_id: str) -> dict[str, Any]:
+        row = self.get(job_id)
+        values = self._checkpoint_values(row)
+        intent = values.get("intent_request") or {}
+        params = {key: value for key, value in intent.items() if key != "payload"}
+        if isinstance(intent.get("payload"), dict):
+            params.update(intent["payload"])
+        blueprint = values.get("chapter_blueprint")
+        prose = values.get("prose_draft")
+        draft_hash = hashlib.sha256(prose.encode("utf-8")).hexdigest() if prose else None
+        prose_committed = self._prose_is_committed(row, draft_hash)
+        return {
+            "job_id": job_id,
+            "operation": intent.get("operation"),
+            "instruction": params.get("instruction"),
+            "blueprint": blueprint,
+            "blueprint_hash": blueprint_fingerprint(blueprint) if blueprint else None,
+            "blueprint_source_job_id": params.get("blueprint_job_id"),
+            "pacing_plan": values.get("pacing_plan"),
+            "foreshadow_plan": values.get("foreshadow_plan"),
+            "generation_params": {key: params[key] for key in (
+                "candidate_count", "revision_max_rounds", "chapter_target_words",
+                "chapter_word_tolerance", "chapter_token_budget",
+            ) if key in params},
+            "completed_nodes": values.get("completed_nodes", []),
+            "prose_draft": prose,
+            "draft_hash": draft_hash,
+            "prose_committed": prose_committed,
+            "selected_candidate_id": values.get("selected_candidate_id"),
+            "revision_round": values.get("revision_round", 0),
+            "human_review_decision": values.get("human_review_decision"),
+            "awaiting_explicit_commit": bool(values.get("awaiting_explicit_commit")) and not prose_committed,
+        }
+
+    def _prose_is_committed(self, job: dict[str, Any], draft_hash: str | None) -> bool:
+        """以本任务稿件与已保存正文核对确认结果，不改后续设定确认使用的闸门。"""
+        if not draft_hash or not job.get("chapter_id"):
+            return False
+        chapter = self.job_store._db.query_one(
+            """SELECT status, content, draft_content FROM chapters
+               WHERE chapter_id = ? AND project_id = ?""",
+            (job["chapter_id"], job["project_id"]),
+        )
+        if chapter is None or chapter["status"] != "committed":
+            return False
+        saved = chapter["content"] or ""
+        if hashlib.sha256(saved.encode("utf-8")).hexdigest() != draft_hash:
+            return False
+        # 已确认章节仍可保存新草稿，不能让保留的章节状态掩盖未确认的修改。
+        pending = chapter["draft_content"]
+        return pending is None or pending == saved
 
     def _checkpoint_values(self, row: dict[str, Any]) -> dict[str, Any]:
         checkpointer = NovelOSCheckpointer(self.job_store._db, job_id=row["job_id"])
@@ -263,8 +326,18 @@ class JobsService:
         return blueprint, None
 
     def findings(self, job_id: str, severity: str | None = None) -> list[dict[str, Any]]:
-        self.get(job_id)
-        return self.job_repo.list_findings(job_id, severity=severity)
+        row = self.get(job_id)
+        values = self._checkpoint_values(row)
+        persisted = self.job_repo.list_findings(job_id, severity=severity)
+        if "findings" not in values:
+            return persisted
+        # 当前候选页只取检查点中的本轮标识；作者处理决定和失效状态以数据库为准。
+        by_id = {item.get("finding_id"): item for item in persisted if item.get("finding_id")}
+        return [
+            {**item, **by_id.get(item.get("finding_id"), {})}
+            for item in values["findings"]
+            if not item.get("__replace_findings__") and (severity is None or item.get("severity") == severity)
+        ]
 
     def context_packet(self, job_id: str) -> dict[str, Any] | None:
         self.get(job_id)

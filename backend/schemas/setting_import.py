@@ -111,6 +111,8 @@ class SettingImportChunkView(BaseModel):
     was_force_split: bool = False
     status: SettingImportChunkStatus = SettingImportChunkStatus.PENDING
     created_count: int = 0
+    #: 已落库的设定编号。用于从导入历史准确定位本批候选，处理后仍保留来源。
+    created_asset_ids: list[str] = Field(default_factory=list)
     skipped_count: int = 0
     error: str | None = None
     open_questions: list[str] = Field(default_factory=list)

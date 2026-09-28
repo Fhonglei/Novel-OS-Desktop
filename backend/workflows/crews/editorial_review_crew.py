@@ -8,7 +8,7 @@ from typing import Any
 
 from crewai import Agent, Crew, Process, Task
 
-from schemas.writing import Finding
+from schemas.writing import Finding, ReviewReport
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,28 @@ EDITORIAL_REVIEW_MEMBERS = (
     EditorialMemberSpec("reviewer_editor", "编辑视角审校", "检查表达、节奏与风格统一。", "只依据注入的正文和 ContextPacket。"),
 )
 EDITORIAL_REVIEW_MAX_ROUNDS = 2
+
+
+def _accept_output(llm: Any, member: EditorialMemberSpec):
+    def accept(output: Any) -> None:
+        # 已校验成员可独立留账；未通过时交给适配器给出一致的领域错误。
+        try:
+            if output.name != member.agent_id or output.agent != member.role or getattr(output, 'tool_failures', None):
+                return
+            payload = json.loads(output.raw)
+            if isinstance(payload, dict) and 'findings' in payload:
+                payload = payload['findings']
+            if not isinstance(payload, list):
+                return
+            report = ReviewReport(perspective=member.agent_id, findings=[
+                Finding.model_validate({**item, 'source_agent': member.agent_id}) for item in payload
+            ], summary='')
+        except (TypeError, ValueError):
+            return
+        callback = getattr(llm, 'accept_task_output', None)
+        if callable(callback):
+            callback(report)
+    return accept
 
 
 def build_editorial_review_crew(*, llms: dict[str, Any], context: dict[str, Any]) -> Crew:
@@ -56,8 +78,11 @@ def build_editorial_review_crew(*, llms: dict[str, Any], context: dict[str, Any]
             verbose=False,
         )
         agents.append(agent)
+        configured_prompt = getattr(llms[member.agent_id], 'prompt_text_value', None)
         tasks.append(Task(
-            description=(
+            # SDK 把 name 与实际执行者 role 写入 TaskOutput，来源绑定不依赖模型自报。
+            name=member.agent_id,
+            description=configured_prompt if isinstance(configured_prompt, str) and configured_prompt else (
                 f"{member.backstory}\n请审校以下只读输入：\n{rendered}{packet_block}"
             ),
             # 必须说清要的是**数组**。
@@ -76,6 +101,7 @@ def build_editorial_review_crew(*, llms: dict[str, Any], context: dict[str, Any]
                 "。没有发现问题就返回空数组 []。除数组外不要输出其他内容。"
             ),
             agent=agent,
+            callback=_accept_output(llms[member.agent_id], member),
         ))
     return Crew(
         agents=agents,

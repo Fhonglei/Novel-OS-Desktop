@@ -119,7 +119,7 @@ class AgentEnvelope(BaseModel, Generic[PayloadT]):
             "capability_slot": self.capability_slot,
             "input_packet_hash": self.input_packet_hash,
             "output_payload": (
-                json.dumps(self.output.model_dump(), ensure_ascii=False)
+                json.dumps(self.output.model_dump(mode="json"), ensure_ascii=False)
                 if self.output
                 else None
             ),

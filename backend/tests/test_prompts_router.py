@@ -1,4 +1,7 @@
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import shutil
+import yaml
 
 import pytest
 from fastapi.testclient import TestClient
@@ -81,3 +84,60 @@ def test_list_skips_directory_without_meta(prompt_client: TestClient, tmp_path: 
 def test_prompt_agent_path_traversal_is_rejected(prompt_client: TestClient) -> None:
     response = prompt_client.get("/api/prompts/..%2Fdemo_agent")
     assert response.status_code in {400, 404}
+
+
+@pytest.mark.parametrize(('agent', 'source', 'usage'), [
+    ('conversation_responder', 'v2', 'tool'),
+    ('prose_writer', 'v1_continue', 'continue'),
+    ('character_keeper', 'v2', 'planning'),
+    ('reviewer_reader', 'v2', 'editorial'),
+])
+def test_versions_inherit_usage_and_activation_preserves_default(prompt_client, agent, source, usage):
+    from prompt_versions import current_prompt_version
+    root = prompts_router._PROMPTS_DIR
+    shutil.copytree(Path(__file__).parents[1] / 'prompts' / agent, root / agent)
+    old = prompt_client.get(f'/api/prompts/{agent}/versions/{source}').json()['content']
+    response = prompt_client.post(f'/api/prompts/{agent}/versions', json={
+        'version': 'v99', 'content': old + '\nQA_PROMPT_USAGE', 'based_on': source,
+    })
+    assert response.status_code == 201, response.text
+    assert current_prompt_version(agent, usage, root=root) == source
+    result = prompt_client.put(f'/api/prompts/{agent}/current-version', json={'version': 'v99'})
+    assert result.status_code == 200
+    assert result.json()['current_version'] == 'v1'
+    assert current_prompt_version(agent, usage, root=root) == 'v99'
+    assert current_prompt_version(agent, root=root) == 'v1'
+    meta = prompt_client.get(f'/api/prompts/{agent}').json()
+    assert meta['version_usages']['v99'] == usage
+    assert prompt_client.get(f'/api/prompts/{agent}/versions/{source}').json()['content'] == old
+
+
+def test_metadata_replace_failure_removes_only_new_version(prompt_client, monkeypatch):
+    directory = prompts_router._PROMPTS_DIR / 'demo_agent'
+    original = (directory / 'meta.yaml').read_bytes()
+    def fail(*args):
+        raise OSError('模拟磁盘写入失败')
+    monkeypatch.setattr(prompts_router.os, 'replace', fail)
+    result = prompt_client.post('/api/prompts/demo_agent/versions', json={'version': 'v2', 'content': valid_prompt()})
+    assert result.status_code == 500
+    assert not (directory / 'v2.md').exists()
+    assert (directory / 'meta.yaml').read_bytes() == original
+    assert (directory / 'v1.md').read_text(encoding='utf-8') == valid_prompt()
+    assert list(directory.glob('.meta-*.tmp')) == []
+
+
+def test_concurrent_versions_do_not_lose_metadata(prompt_client):
+    def create(version):
+        return prompt_client.post('/api/prompts/demo_agent/versions', json={'version': version, 'content': valid_prompt()})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(create, ['v2', 'v3']))
+    assert [r.status_code for r in responses] == [201, 201]
+    meta = yaml.safe_load((prompts_router._PROMPTS_DIR / 'demo_agent/meta.yaml').read_text(encoding='utf-8'))
+    assert {v['version'] for v in meta['versions']} == {'v2', 'v3'}
+
+
+@pytest.mark.parametrize('extra', ['api_key: value', 'sk-' + 'x' * 20, 'endpoint: https://example.invalid', '{{unknown_variable}}'])
+def test_invalid_template_is_not_persisted(prompt_client, extra):
+    result = prompt_client.post('/api/prompts/demo_agent/versions', json={'version': 'v2', 'content': valid_prompt() + '\n' + extra})
+    assert result.status_code == 400
+    assert not (prompts_router._PROMPTS_DIR / 'demo_agent/v2.md').exists()

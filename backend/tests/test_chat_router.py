@@ -473,7 +473,7 @@ def test_confirm_and_execute_action(client: TestClient, project_id: str, db: Dat
         project_id=project_id,
         action_type="create_plan_proposal",
         summary="创建测试大纲",
-        payload={"title": "测试大纲"},
+        payload={"suggested_name": "测试大纲", "content": "主角在渡口发现一封被退回的信。"},
     )
 
     # 确认
@@ -481,13 +481,35 @@ def test_confirm_and_execute_action(client: TestClient, project_id: str, db: Dat
     assert confirm_resp.status_code == 200
     assert confirm_resp.json()["status"] == "confirmed"
 
-    # 执行（W7 骨架实现，返回占位结果）
+    # 执行真实可落库的 Plan 提案，确认回执与保存内容一致。
     exec_resp = client.post(
         "/api/chat/actions/execute", json={"request_id": request_id}
     )
     assert exec_resp.status_code == 200
     data = exec_resp.json()
     assert data["status"] == "completed"
+    saved = db.query_one("SELECT name, status, payload FROM bible_assets WHERE asset_id = ?", (data["result"]["result_ref"],))
+    assert saved["name"] == "测试大纲"
+    assert saved["status"] == "plan"
+    assert json.loads(saved["payload"])["content"] == "主角在渡口发现一封被退回的信。"
+
+
+def test_execute_invalid_plan_reports_failure(client: TestClient, project_id: str, db: Database):
+    """已确认仍可能因内容不完整而执行失败，接口必须如实回报。"""
+    from database.state_manager import StateManager
+
+    sm = StateManager(db)
+    request_id = sm.create_action_request(
+        project_id=project_id, action_type="create_plan_proposal",
+        summary="缺少正文的大纲", payload={"suggested_name": "空提案"},
+    )
+    assert client.post(f"/api/chat/actions/{request_id}/confirm").status_code == 200
+    response = client.post("/api/chat/actions/execute", json={"request_id": request_id})
+    assert response.status_code == 200
+    assert response.json()["status"] == "failed"
+    assert "内容不能为空" in response.json()["error"]
+    assert db.query_scalar("SELECT COUNT(*) FROM bible_assets WHERE name = '空提案'") == 0
+    assert db.query_scalar("SELECT status FROM chat_action_requests WHERE request_id = ?", (request_id,)) == "confirmed"
 
 
 def test_execute_action_not_confirmed(client: TestClient, project_id: str, db: Database):

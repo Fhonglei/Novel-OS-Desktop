@@ -31,6 +31,25 @@ from dataclasses import dataclass
 from typing import Any
 
 from crewai import Agent, Crew, Process, Task
+from pydantic import BaseModel, Field
+
+
+class PlanningContribution(BaseModel):
+    """中间成员的分析文本，最终蓝图另按完整契约校验。"""
+    text: str = Field(min_length=1)
+
+
+def _accept_output(llm: Any, final: bool):
+    def accept(output: Any) -> None:
+        if final:
+            # 收敛蓝图由适配器校验，不能把非空文本直接算作蓝图成功。
+            return
+        raw = getattr(output, 'raw', '')
+        parsed = PlanningContribution(text=raw.strip())
+        callback = getattr(llm, 'accept_task_output', None)
+        if callable(callback):
+            callback(parsed)
+    return accept
 
 #: Planning Crew 的最大讨论轮数（规格 9.7 表格：3）。
 #: CrewAI 没有「轮数」概念，用 Agent 的 max_iter 表达单个 Agent 的
@@ -173,11 +192,13 @@ def build_planning_crew(
         is_last = index == len(members) - 1
         tasks.append(
             Task(
+                name=member.agent_id,
                 description=task_descriptions[member.agent_id],
                 expected_output=(
                     expected_output if is_last else f"{member.role}视角的分析要点。"
                 ),
                 agent=agent,
+                callback=_accept_output(llms[member.agent_id], is_last),
             )
         )
 

@@ -60,11 +60,13 @@ from schemas.inspector import (
     ChapterReviewReportResponse,
     FindingCategoryStatus,
     FindingMatrixCell,
+    FindingReviewRoundView,
     FindingsByChapterResponse,
     FindingView,
     ForeshadowReminder,
     ForeshadowRemindersResponse,
     JobNodeEventsResponse,
+    ReviewDimension,
     ReviewPerspective,
     StoryHealthReport,
     ThreePerspectiveReviewResponse,
@@ -74,6 +76,7 @@ from schemas.inspector import (
     UsageSummaryResponse,
     as_bool,
 )
+from services.finding_review_scope import completed_sources_by_version, select_review_rounds
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,13 @@ REVIEW_PERSPECTIVES: tuple[tuple[str, str], ...] = (
 #: findings 的严重度档位。响应里恒定返回这三档（含 0），
 #: 否则前端得判断「键在不在」而不是读数值。
 SEVERITIES: tuple[str, ...] = ("blocker", "major", "minor")
+
+# 与审核报告 DTO 公布的计数公式一致，分数不参与提交门禁。
+_PENALTY = {"blocker": 25, "major": 8, "minor": 2}
+
+
+def _score_of(items: list[FindingView]) -> float:
+    return round(max(0, 100 - sum(_PENALTY.get(item.severity, 0) for item in items)) / 10, 1)
 
 #: 类别 → 负责产出它的 Agent。矩阵靠它判断「这一列查过吗」。
 #:
@@ -220,40 +230,47 @@ def _to_finding(row: dict[str, Any]) -> FindingView:
         suggestion=row.get("suggestion"),
         auto_fixable=as_bool(row.get("auto_fixable")),
         resolved=as_bool(row.get("resolved")),
+        superseded_at=row.get("superseded_at"),
+        superseded_reason=row.get("superseded_reason"),
         revision_round=int(row.get("revision_round") or 0),
+        review_id=row.get("review_id"),
+        review_batch_id=row.get("review_batch_id"),
+        source_candidate_id=row.get("source_candidate_id"),
+        source_draft_hash=row.get("source_draft_hash"),
         created_at=str(row["created_at"]),
     )
 
 
 def _chapter_has_run(db: Database, chapter_id: str) -> bool:
-    """这一章是否有过工作流运行记录。
+    """这一章是否有可验证的审校结果。
 
-    用来区分「审校过、没问题」与「还没审校过」。查 jobs 而不是 findings：
-    跑完一轮且确实没发现问题时 findings 是空的，但 job 一定存在。
+    完整空轮有独立记录；旧数据中的持久化意见也能证明审校曾有结果。
+    仅创建任务、仅完成蓝图或中途失败，都不能据此宣称本章已审校。
     """
-    return (
+    return bool(
         db.query_scalar(
-            "SELECT 1 FROM jobs WHERE chapter_id = ? LIMIT 1", (chapter_id,)
+            "SELECT EXISTS (SELECT 1 FROM finding_review_rounds WHERE chapter_id = ?) "
+            "OR EXISTS (SELECT 1 FROM findings WHERE chapter_id = ?)",
+            (chapter_id, chapter_id),
         )
-        is not None
     )
 
 
 def _agent_ran_for_chapter(db: Database, chapter_id: str, agent_id: str) -> bool:
-    """这一章有没有某个 Agent 的运行记录。
+    """这一章某个 Agent 是否成功完成过检查。
 
-    「跑过」的判据不能是「有意见」：审校通过时意见为空，那时两者的答案相反。
-    所以查 `agent_runs`——它记的是「调用发生过」，与结论无关。
+    完成检查时可以没有意见，但失败调用不能被当作检查通过。
+    因此查 `agent_runs` 的成功结果，与全章是否完成整轮审校分别判断。
 
-    三视角面板与状态矩阵共用这一条判据。此前它内联在三视角那个端点里，
-    矩阵需要同样的判断，抄第二份会让两处对「跑过」的定义各自漂移。
+    旧式审核报告与 AI 味面板仍使用调用记录；三视角和矩阵已经改用
+    审校轮的来源记录，避免把其他候选的成功沿用到当前稿件。
     """
     return (
         db.query_scalar(
             """
             SELECT 1 FROM agent_runs AS r
             JOIN jobs AS j ON j.job_id = r.job_id
-            WHERE j.chapter_id = ? AND r.agent_id = ?
+            WHERE j.chapter_id = ? AND r.agent_id = ? AND r.status = 'ok'
             LIMIT 1
             """,
             (chapter_id, agent_id),
@@ -333,6 +350,11 @@ def build_inspector_router() -> APIRouter:
         chapter_id: str,
         category: str | None = None,
         include_resolved: bool = False,
+        source_agent: str | None = None,
+        revision_round: int | None = Query(default=None, ge=0),
+        source_candidate_id: str | None = None,
+        source_draft_hash: str | None = None,
+        unrecorded_version: bool = False,
     ) -> FindingsByChapterResponse:
         """某章的审校意见（右栏 Findings 面板）。
 
@@ -341,8 +363,12 @@ def build_inspector_router() -> APIRouter:
         """
         _require_chapter(request, chapter_id)
         db = _db(request)
-        rows = JobRepository(db).list_findings_by_chapter(
-            chapter_id, category=category, include_resolved=include_resolved
+        repo = JobRepository(db)
+        rows = repo.list_findings_by_chapter(
+            chapter_id, category=category, include_resolved=include_resolved,
+            source_agent=source_agent, revision_round=revision_round,
+            source_candidate_id=source_candidate_id, source_draft_hash=source_draft_hash,
+            unrecorded_version=unrecorded_version,
         )
         items = [_to_finding(row) for row in rows]
 
@@ -352,23 +378,33 @@ def build_inspector_router() -> APIRouter:
             by_severity[item.severity] = by_severity.get(item.severity, 0) + 1
             by_category[item.category] = by_category.get(item.category, 0) + 1
 
-        has_any_run = _chapter_has_run(db, chapter_id)
+        rounds = repo.list_finding_review_rounds(chapter_id, include_history=include_resolved)
+        selected_rounds = select_review_rounds(
+            rounds, revision_round=revision_round, source_candidate_id=source_candidate_id,
+            source_draft_hash=source_draft_hash, unrecorded_version=unrecorded_version,
+        )
+        has_any_run = bool(rows or any(
+            source_agent is None or source_agent in row["checked_sources"] for row in selected_rounds
+        ))
+        if source_agent is None and revision_round is None and source_candidate_id is None and source_draft_hash is None and not unrecorded_version:
+            has_any_run = _chapter_has_run(db, chapter_id)
         if items:
             blockers = by_severity.get("blocker", 0)
-            message = (
+            message = f"共 {len(items)} 条审校记录（含历史，只读回看）。" if include_resolved else (
                 f"共 {len(items)} 条待处理意见"
                 + (f"，其中 {blockers} 条是必须处理的阻塞项。" if blockers else "。")
             )
         elif has_any_run:
-            message = "这一章审校过，当前没有待处理意见。"
+            message = "所选范围有审校记录，没有可显示的意见。" if include_resolved else "这一章审校过，当前没有待处理意见。"
         else:
-            message = "这一章还没有跑过审校，因此没有意见可显示。"
+            message = "这一章暂无完整审校记录，因此没有意见可显示。"
 
         return FindingsByChapterResponse(
             chapter_id=chapter_id,
             items=items,
             by_severity=by_severity,
             by_category=by_category,
+            review_rounds=[FindingReviewRoundView.model_validate(row) for row in rounds],
             has_any_run=has_any_run,
             message=message,
         )
@@ -429,7 +465,7 @@ def build_inspector_router() -> APIRouter:
                 "它是计数公式，不是质量判断——门禁只看阻塞项数量与你的确认。"
             ),
             message=(
-                "这一章还没跑过审校，所以没有报告。" if not has_any_run
+                "这一章暂无完整审校记录，所以还没有报告。" if not has_any_run
                 else "这一章审校过，没有待处理意见。" if not items
                 else f"共 {len(items)} 条待处理意见。"
             ),
@@ -440,7 +476,13 @@ def build_inspector_router() -> APIRouter:
         response_model=ChapterFindingMatrixResponse,
     )
     def get_finding_matrix(
-        request: Request, chapter_id: str
+        request: Request, chapter_id: str,
+        include_resolved: bool = False,
+        source_agent: str | None = None,
+        revision_round: int | None = Query(default=None, ge=0),
+        source_candidate_id: str | None = None,
+        source_draft_hash: str | None = None,
+        unrecorded_version: bool = False,
     ) -> ChapterFindingMatrixResponse:
         """章节维度状态矩阵：严重度 × 类别。
 
@@ -456,13 +498,23 @@ def build_inspector_router() -> APIRouter:
         ## 每格三态，不是两态
 
         计数 0 有两种含义：「查过没问题」与「根本没查」。后者显示成前者就是凭空
-        捏造结论。所以 `category_status` 逐类给出 `checked`，判据与三视角面板的
-        `has_run` 同一条：查这一章有没有该 Agent 的 run 记录，而不是「有没有
-        意见」——审校通过时意见本来就是空的。
+        捏造结论。所以 `category_status` 逐类给出 `checked`，只读所选稿件和轮次
+        的成功来源。不能把其他候选或历史调用的成功沿用到当前稿件。
         """
         _require_chapter(request, chapter_id)
         db = _db(request)
-        rows = JobRepository(db).list_findings_by_chapter(chapter_id)
+        repo = JobRepository(db)
+        rows = repo.list_findings_by_chapter(
+            chapter_id, include_resolved=include_resolved, source_agent=source_agent,
+            revision_round=revision_round, source_candidate_id=source_candidate_id,
+            source_draft_hash=source_draft_hash, unrecorded_version=unrecorded_version,
+        )
+        rounds = select_review_rounds(
+            repo.list_finding_review_rounds(chapter_id, include_history=include_resolved),
+            revision_round=revision_round, source_candidate_id=source_candidate_id,
+            source_draft_hash=source_draft_hash, unrecorded_version=unrecorded_version,
+        )
+        version_sources = completed_sources_by_version(rounds, rows)
         items = [_to_finding(row) for row in rows]
 
         # 按 (严重度, 类别) 归格。只收非空格子，空格子由前端补。
@@ -492,24 +544,39 @@ def build_inspector_router() -> APIRouter:
                     reason="还没有命名归一化这一步，所以这一类无法检查。",
                 ))
                 continue
-            checked = any(_agent_ran_for_chapter(db, chapter_id, a) for a in agent_ids)
+            requested_agents = {source_agent} & set(agent_ids) if source_agent else set(agent_ids)
+            checked = bool(version_sources) and all(sources & requested_agents for sources in version_sources)
             if checked:
-                status.append(FindingCategoryStatus(category=category, checked=True))
+                status.append(FindingCategoryStatus(
+                    category=category, checked=True,
+                    scope_note="仅完成规则与统计层，未执行模型层检测。" if category == "ai_style" else None,
+                ))
                 continue
             # 没查过：可选槽位未绑定与「这一步没跑」是两种原因，要分开说。
             # 规格 3.1：可选槽位未绑定时降级运行并在 UI 明示，不得静默跳过。
-            if category == "ai_style" and not _slot_is_bound(db, "ai_style_detection"):
-                reason = "AI 味检测的能力槽位还没绑定模型，这一项被降级跳过了。"
+            if not requested_agents:
+                reason = "所选来源不负责这一类检查。"
+            elif any(not row.get("source_draft_hash") for row in rounds) or any(not row.get("source_draft_hash") for row in rows):
+                reason = "所选记录的版本来源未记录，无法确认这一类已检查。"
+            elif category == "ai_style" and not _slot_is_bound(db, "ai_style_detection"):
+                reason = "所选稿件尚未完成规则与统计检查；模型层检测的能力槽位也未绑定。"
             else:
-                reason = "负责这一类的审校这一章还没跑过。"
+                reason = "所选稿件中有尚未成功完成这一类检查的版本。"
             status.append(FindingCategoryStatus(
                 category=category, checked=False, reason=reason,
             ))
 
-        has_any_run = _chapter_has_run(db, chapter_id)
+        has_any_run = bool(rows or any(
+            source_agent is None or source_agent in row["checked_sources"] for row in rounds
+        ))
+        if source_agent is None and revision_round is None and source_candidate_id is None and source_draft_hash is None and not unrecorded_version:
+            has_any_run = _chapter_has_run(db, chapter_id)
         checked_count = sum(1 for s in status if s.checked)
         if not has_any_run:
-            message = "这一章还没跑过任何审校，所以每一格都是「没查过」。"
+            message = (
+                f"已完成 {checked_count} 类检查，本章暂无完整审校记录。" if checked_count
+                else "这一章暂无完整审校记录，各项检查尚未完成。"
+            )
         elif not items:
             message = (
                 f"已查 {checked_count} 类，都没有待处理意见。"
@@ -521,6 +588,8 @@ def build_inspector_router() -> APIRouter:
                 f"共 {len(items)} 条待处理意见，已查 {checked_count} 类"
                 + (f"，其中 {blockers} 条是必须处理的阻塞项。" if blockers else "。")
             )
+        if include_resolved:
+            message = f"历史回看：所选范围共 {len(items)} 条记录，已确认 {checked_count} 类检查覆盖；仅供回看。"
 
         return ChapterFindingMatrixResponse(
             chapter_id=chapter_id,
@@ -546,14 +615,17 @@ def build_inspector_router() -> APIRouter:
         _require_chapter(request, chapter_id)
         db = _db(request)
         repo = JobRepository(db)
+        current_rows = repo.list_findings_by_chapter(chapter_id)
+        rounds = repo.list_finding_review_rounds(chapter_id)
+        version_sources = completed_sources_by_version(rounds, current_rows)
 
         perspectives: list[ReviewPerspective] = []
         ran_count = 0
         total_items = 0
         for agent_id, label in REVIEW_PERSPECTIVES:
-            rows = repo.list_findings_by_chapter(chapter_id, source_agent=agent_id)
-            # 「跑过」的判据不能是「有意见」：审校通过时意见为空。见该函数说明。
-            has_run = _agent_ran_for_chapter(db, chapter_id, agent_id)
+            rows = [row for row in current_rows if row["source_agent"] == agent_id]
+            # Crew 的空意见也有成功来源；旧调用和其他候选都不能替当前稿盖章。
+            has_run = bool(version_sources) and all(agent_id in sources for sources in version_sources)
             if has_run:
                 ran_count += 1
             items = [_to_finding(row) for row in rows]
@@ -564,8 +636,10 @@ def build_inspector_router() -> APIRouter:
                 )
             )
 
-        if ran_count == 0:
-            message = "三个审校视角都还没跑过。可以在章节生成向导里发起审校。"
+        if any(not row.get("source_draft_hash") for row in [*rounds, *current_rows]):
+            message = "现有审校记录的版本来源未记录，暂不能确认各视角完成状态；已有意见仍可回看。"
+        elif ran_count == 0:
+            message = "三个审校视角都还没完成。可以在章节生成向导里发起审校。"
         elif total_items == 0:
             message = f"已跑过 {ran_count} 个视角，都没有提出待处理意见。"
         else:
@@ -605,10 +679,10 @@ def build_inspector_router() -> APIRouter:
                 f"共 {len(items)} 条 AI 味整改项"
                 + (f"，其中 {auto_fixable} 条可自动修复。" if auto_fixable else "。")
             )
-        elif _chapter_has_run(db, chapter_id):
+        elif _agent_ran_for_chapter(db, chapter_id, "ai_style_detector"):
             message = "这一章检测过，没有发现 AI 味问题。"
         else:
-            message = "这一章还没有跑过 AI 味检测。"
+            message = "这一章尚无已完成的 AI 味检测记录。"
 
         return AiStyleFindingsResponse(
             chapter_id=chapter_id,

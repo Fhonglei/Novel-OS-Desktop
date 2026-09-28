@@ -205,6 +205,20 @@ def test_audit_failure_does_not_break_generation() -> None:
     assert text == "一段正文。"
 
 
+def test_audit_serializes_datetime_in_validated_output() -> None:
+    from datetime import datetime, timezone
+    from pydantic import BaseModel
+    class TimedOutput(BaseModel):
+        created_at: datetime
+    from agents.envelope import AgentEnvelope, AgentRunStatus
+    envelope = AgentEnvelope(
+        agent_id='reviser', capability_slot='rewrite_polish', prompt_version='v1',
+        model_id='fake/test-wire', input_packet_hash='0' * 64, status=AgentRunStatus.OK,
+        output=TimedOutput(created_at=datetime(2026, 9, 12, tzinfo=timezone.utc)),
+    )
+    assert '2026-09-12' in envelope.to_agent_run_dict()['output_payload']
+
+
 #: 生产装配里必须带审计入口的适配器。漏一个的症状是「统计偏低」，不报错。
 MUST_BE_AUDITED = (
     "ProseWriterAdapter",

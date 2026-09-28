@@ -31,8 +31,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from crewai.tasks.task_output import TaskOutput
 
-from workflows.crews.editorial_review_crew import build_editorial_review_crew
+from workflows.crews.editorial_review_crew import EDITORIAL_REVIEW_MEMBERS, build_editorial_review_crew
 from workflows.editorial_adapter import EditorialReviewCrewAdapter
 
 #: 只要出现在任务描述里就说明这条设定到了模型手上。
@@ -62,6 +63,10 @@ class _Bridge:
 
 class _Result:
     raw = json.dumps([], ensure_ascii=False)
+    tasks_output = [
+        TaskOutput(name=member.agent_id, agent=member.role, description=member.goal, raw="[]")
+        for member in EDITORIAL_REVIEW_MEMBERS
+    ]
 
 
 class _CapturingCrew:

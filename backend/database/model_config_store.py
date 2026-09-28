@@ -345,6 +345,7 @@ class ModelConfigStore:
         # 两张表必须在同一个事务里写：只写了 model_configs 而 identity 缺行，
         # 会让这条配置的 wire_model_id 悄悄回落到 model_name。
         with self._db.transaction():
+            self._require_unique_model_name(provider_id, wire)
             self._db.execute(
                 """
                 INSERT INTO model_configs
@@ -378,6 +379,21 @@ class ModelConfigStore:
             model_config_id, provider_id, context_window,
         )
         return stored
+
+    def _require_unique_model_name(
+        self, provider_id: str, wire_model_id: str, excluding_id: str = ""
+    ) -> None:
+        """在写事务内校验同站模型唯一性，避免重复录入变成未处理的 500。"""
+        duplicate = self._db.query_one(
+            "SELECT model_config_id FROM model_configs "
+            "WHERE provider_id = ? AND model_name = ? AND model_config_id != ?",
+            (provider_id, wire_model_id, excluding_id),
+        )
+        if duplicate is not None:
+            raise ModelConfigError(
+                f"这个服务商已配置模型「{wire_model_id}」。"
+                "请编辑已有配置，或填写不同的模型 ID；显示名不能代替模型 ID。"
+            )
 
     def update_model_config(
         self, model_config_id: str, **changes: Any
@@ -448,6 +464,10 @@ class ModelConfigStore:
 
         with self._db.transaction():
             if len(updates) > 1:  # 除 updated_at 之外还有真实变更
+                if "model_name" in updates:
+                    self._require_unique_model_name(
+                        existing.provider_id, str(updates["model_name"]), model_config_id
+                    )
                 assignments = ", ".join(f"{column} = ?" for column in updates)
                 self._db.execute(
                     f"UPDATE model_configs SET {assignments} WHERE model_config_id = ?",

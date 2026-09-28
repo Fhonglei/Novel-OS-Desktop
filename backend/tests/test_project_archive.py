@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from pathlib import Path
@@ -7,11 +8,11 @@ from pathlib import Path
 import pytest
 
 from database.connection import Database
-from database.state_manager import StateManager
+from database.state_manager import CanonWriteError, StateManager
 from services.backup_service import BackupService
 from services.project_archive_service import ProjectArchiveService
 from schemas.project_archive import ArchiveSecurityError, ArchiveValidationError
-from tests.conftest_db import make_asset, make_chapter, make_project, make_test_db, make_volume
+from tests.conftest_db import make_asset, make_chapter, make_job, make_project, make_test_db, make_volume
 
 
 @pytest.fixture
@@ -80,6 +81,274 @@ def test_dismissed_jobs_stay_dismissed_after_round_trip(db):
     assert db.query_scalar(
         "SELECT COUNT(*) FROM job_dismissals WHERE job_id = ?", (new_job_id,)
     ) == 1
+
+
+def test_superseded_findings_survive_migration_replay_and_archive_round_trip(db):
+    from database.finding_store import FindingStore
+    from database.migrations.runner import discover_migrations
+    from database.repositories import JobRepository
+
+    project_id, chapter_id = _project(db)
+    job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="completed")
+    db.execute(
+        "INSERT INTO findings (finding_id, job_id, chapter_id, source_agent, category, severity, "
+        "description, resolved, created_at) VALUES ('finding-history', ?, ?, 'reviewer_editor', 'logic', "
+        "'blocker', '旧稿的逻辑意见', 0, '2026-09-10T00:00:00+00:00')",
+        (job_id, chapter_id),
+    )
+    FindingStore(db).supersede_for_job(job_id, reason="切换候选后保留为历史")
+    before = dict(db.query_one("SELECT * FROM finding_supersessions WHERE finding_id = 'finding-history'"))
+    migration = next(item for item in discover_migrations() if item.version == 24)
+    db.execute_script(migration.sql)
+    db.execute_script(migration.sql)
+    assert dict(db.query_one("SELECT * FROM finding_supersessions WHERE finding_id = 'finding-history'")) == before
+    assert db.query_scalar("SELECT resolved FROM findings WHERE finding_id = 'finding-history'") == 0
+
+    service = ProjectArchiveService(db)
+    exported = service.export_project(project_id, db.path.parent / "exports")
+    imported = service.import_archive(Path(exported.path))
+    new_chapter = db.query_scalar("SELECT chapter_id FROM chapters WHERE project_id = ?", (imported.project_id,))
+    history = JobRepository(db).list_findings_by_chapter(new_chapter, include_resolved=True)
+    assert len(history) == 1 and history[0]["finding_id"] != "finding-history"
+    assert history[0]["superseded_at"] == before["superseded_at"]
+    assert history[0]["superseded_reason"] == before["superseded_reason"]
+    assert history[0]["resolved"] == 0
+    assert JobRepository(db).list_findings_by_chapter(new_chapter) == []
+
+
+def test_empty_review_round_survives_migration_replay_and_archive_round_trip(db):
+    from database.migrations.runner import discover_migrations
+    from services.workflow_finding_writer import WorkflowFindingWriter
+
+    project_id, chapter_id = _project(db)
+    job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="completed")
+    WorkflowFindingWriter(StateManager(db)).record_review(
+        project_id=project_id, chapter_id=chapter_id, job_id=job_id,
+        review_batch_id="空轮", selected_candidate_id="候选 A", prose_draft="没有审校意见的正文。",
+        revision_round=0, review_round=0, findings=[], checked_sources=["reviewer_reader", "redline_checker"],
+    )
+    before = dict(db.query_one("SELECT * FROM finding_review_rounds WHERE job_id = ?", (job_id,)))
+    provenance = dict(db.query_one("SELECT * FROM finding_review_provenance WHERE review_id = ?", (before["review_id"],)))
+    for version in (24, 25):
+        migration = next(item for item in discover_migrations() if item.version == version)
+        db.execute_script(migration.sql)
+        db.execute_script(migration.sql)
+    assert dict(db.query_one("SELECT * FROM finding_review_rounds WHERE job_id = ?", (job_id,))) == before
+    assert dict(db.query_one("SELECT * FROM finding_review_provenance WHERE review_id = ?", (before["review_id"],))) == provenance
+
+    service = ProjectArchiveService(db)
+    exported = service.export_project(project_id, db.path.parent / "exports")
+    bundle = service.inspect_archive(Path(exported.path))
+    assert bundle.manifest.table_counts["finding_review_rounds"] == 1
+    assert bundle.manifest.table_counts["finding_review_provenance"] == 1
+    imported = service.import_archive(Path(exported.path))
+    row = db.query_one(
+        "SELECT r.* FROM finding_review_rounds r JOIN jobs j ON j.job_id = r.job_id WHERE j.project_id = ?",
+        (imported.project_id,),
+    )
+    assert row["review_id"] != before["review_id"]
+    assert row["job_id"] != job_id and row["chapter_id"] != chapter_id
+    assert row["completed_at"] == before["completed_at"]
+    assert db.query_scalar("SELECT project_id FROM chapters WHERE chapter_id = ?", (row["chapter_id"],)) == imported.project_id
+    copied = dict(db.query_one("SELECT * FROM finding_review_provenance WHERE review_id = ?", (row["review_id"],)))
+    assert copied == {**provenance, "review_id": row["review_id"]}
+
+
+def test_review_provenance_and_membership_remap_together_without_reviving_history(db):
+    from database.repositories import JobRepository
+    from services.workflow_finding_writer import WorkflowFindingWriter
+
+    project_id, chapter_id = _project(db)
+    job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="completed")
+    writer = WorkflowFindingWriter(StateManager(db))
+    args = dict(
+        project_id=project_id, chapter_id=chapter_id, job_id=job_id,
+        review_batch_id="首轮", selected_candidate_id="候选 A", prose_draft="第一稿正文",
+        revision_round=0, review_round=0, checked_sources=["reviewer_professional"],
+    )
+    old = writer.record_review(**args, findings=[{
+        "source_agent": "reviewer_professional", "category": "logic", "severity": "blocker",
+        "finding_kind": "defect", "description": "检查因果", "auto_fixable": False,
+    }])[0]
+    db.execute("UPDATE findings SET resolved = 1 WHERE finding_id = ?", (old["finding_id"],))
+    writer.record_review(**{**args, "review_batch_id": "换稿", "selected_candidate_id": "候选 B", "prose_draft": "第二稿正文"}, findings=[])
+    service = ProjectArchiveService(db)
+    exported = service.export_project(project_id, db.path.parent / "exports")
+    bundle = service.inspect_archive(Path(exported.path))
+    assert bundle.manifest.table_counts["finding_review_members"] == 1
+    imported = service.import_archive(Path(exported.path))
+    chapter = db.query_scalar("SELECT chapter_id FROM chapters WHERE project_id = ?", (imported.project_id,))
+    history = JobRepository(db).list_findings_by_chapter(chapter, include_resolved=True)
+    assert len(history) == 1
+    copied = history[0]
+    assert copied["finding_id"] != old["finding_id"] and copied["review_id"] != old["review_id"]
+    assert copied["source_candidate_id"] == old["source_candidate_id"]
+    assert copied["source_draft_hash"] == old["source_draft_hash"]
+    assert copied["resolved"] == 1 and copied["superseded_at"]
+    assert JobRepository(db).list_findings_by_chapter(chapter) == []
+    original_member = db.query_one("SELECT review_id FROM finding_review_members WHERE finding_id = ?", (old["finding_id"],))
+    assert original_member["review_id"] == old["review_id"]
+
+
+def test_pre_supersession_archive_remains_importable_with_original_digest_validation(db):
+    project_id, _ = _project(db)
+    service = ProjectArchiveService(db)
+    exported = service.export_project(project_id, db.path.parent / "exports")
+    with zipfile.ZipFile(exported.path) as source:
+        members = {name: source.read(name) for name in source.namelist()}
+    optional = ("finding_supersessions", "finding_review_rounds", "finding_review_provenance", "finding_review_members")
+    for table in optional:
+        members.pop(f"data/{table}.json")
+    manifest = json.loads(members["manifest.json"])
+    manifest["files"] = [entry for entry in manifest["files"] if entry["path"] not in {
+        f"data/{table}.json" for table in optional
+    }]
+    for table in optional:
+        manifest["table_counts"].pop(table)
+    manifest["content_digest"] = hashlib.sha256("\n".join(
+        f"{entry['path']}:{entry['sha256']}" for entry in manifest["files"]
+    ).encode("utf-8")).hexdigest()
+    members["manifest.json"] = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    legacy_path = db.path.parent / "legacy-project.novelos"
+    with zipfile.ZipFile(legacy_path, "w") as target:
+        for name, content in members.items():
+            target.writestr(name, content)
+    bundle = service.inspect_archive(legacy_path)
+    assert bundle.tables["finding_supersessions"] == []
+    assert "finding_supersessions" not in bundle.manifest.table_counts
+    assert bundle.tables["finding_review_rounds"] == []
+    assert "finding_review_rounds" not in bundle.manifest.table_counts
+    assert bundle.tables["finding_review_provenance"] == []
+    assert bundle.tables["finding_review_members"] == []
+    imported = service.import_archive(legacy_path, expected_digest=manifest["content_digest"])
+    assert imported.project_id != project_id
+
+
+@pytest.mark.parametrize("entrypoint", ["inspect", "import", "state_manager"])
+@pytest.mark.parametrize("foreign_column", ["finding_id", "job_id", "chapter_id"])
+def test_review_history_rejects_existing_local_references_outside_archive(db, entrypoint, foreign_column):
+    """摘要正确的异常包也不能通过本机外键，把历史标记写入原项目。"""
+    existing_project, existing_chapter = _project(db)
+    existing_job, _ = make_job(db, existing_project, chapter_id=existing_chapter, status="completed")
+    db.execute(
+        "INSERT INTO findings (finding_id, job_id, chapter_id, source_agent, category, severity, "
+        "description, resolved, created_at) VALUES ('local-finding', ?, ?, 'reviewer_editor', "
+        "'logic', 'blocker', '原项目仍待处理的意见', 0, '2026-09-10T00:00:00+00:00')",
+        (existing_job, existing_chapter),
+    )
+    original_finding = dict(db.query_one("SELECT * FROM findings WHERE finding_id = 'local-finding'"))
+    project_id, chapter_id = _project(db)
+    job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="completed")
+    service = ProjectArchiveService(db)
+    exported = service.export_project(project_id, db.path.parent / "exports")
+    bundle = service.inspect_archive(Path(exported.path))
+    if foreign_column == "finding_id":
+        table = "finding_supersessions"
+        forged_row = {
+            "finding_id": "local-finding", "superseded_at": "2026-09-11T00:00:00+00:00",
+            "superseded_reason": "不属于本归档的失效标记",
+        }
+    else:
+        table = "finding_review_rounds"
+        forged_row = {
+            "review_id": "foreign-review", "job_id": job_id, "chapter_id": chapter_id,
+            "completed_at": "2026-09-11T00:00:00+00:00",
+        }
+        forged_row[foreign_column] = existing_job if foreign_column == "job_id" else existing_chapter
+    bundle.tables[table] = [forged_row]
+
+    # 重算成员和归档摘要，保证拒绝来自引用闭包，而不是文件损坏检查。
+    with zipfile.ZipFile(exported.path) as source:
+        members = {name: source.read(name) for name in source.namelist()}
+    member_path = f"data/{table}.json"
+    members[member_path] = json.dumps([forged_row], ensure_ascii=False).encode("utf-8")
+    manifest = json.loads(members["manifest.json"])
+    entry = next(item for item in manifest["files"] if item["path"] == member_path)
+    entry.update(sha256=hashlib.sha256(members[member_path]).hexdigest(), bytes=len(members[member_path]), records=1)
+    manifest["table_counts"][table] = 1
+    manifest["content_digest"] = hashlib.sha256("\n".join(
+        f"{item['path']}:{item['sha256']}" for item in manifest["files"]
+    ).encode("utf-8")).hexdigest()
+    members["manifest.json"] = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    invalid_path = db.path.parent / "invalid-review-reference.zip"
+    with zipfile.ZipFile(invalid_path, "w") as target:
+        for name, content in members.items():
+            target.writestr(name, content)
+
+    before_counts = {name: db.query_scalar(f"SELECT COUNT(*) FROM {name}") for name in bundle.tables}
+    if entrypoint == "state_manager":
+        # 写入层独立兜底，不能把安全性只托付给归档预览调用方。
+        with pytest.raises(CanonWriteError, match="无法安全映射的外键"):
+            StateManager(db).import_project_archive(bundle.tables)
+    else:
+        with pytest.raises(ArchiveValidationError, match="审校历史引用了未归档"):
+            if entrypoint == "inspect":
+                service.inspect_archive(invalid_path)
+            else:
+                service.import_archive(invalid_path)
+
+    assert {name: db.query_scalar(f"SELECT COUNT(*) FROM {name}") for name in bundle.tables} == before_counts
+    assert dict(db.query_one("SELECT * FROM findings WHERE finding_id = 'local-finding'")) == original_finding
+    assert db.query_scalar("SELECT COUNT(*) FROM finding_supersessions WHERE finding_id = 'local-finding'") == 0
+    assert db.query_scalar("SELECT COUNT(*) FROM finding_review_rounds") == 0
+
+
+@pytest.mark.parametrize("entrypoint", ["inspect", "import", "state_manager"])
+@pytest.mark.parametrize("table,column", [
+    ("finding_review_provenance", "review_id"),
+    ("finding_review_members", "review_id"),
+    ("finding_review_members", "finding_id"),
+])
+def test_review_provenance_rejects_existing_local_references(db, entrypoint, table, column):
+    from services.workflow_finding_writer import WorkflowFindingWriter
+
+    writer = WorkflowFindingWriter(StateManager(db))
+
+    def make_review():
+        project_id, chapter_id = _project(db)
+        job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="completed")
+        item = writer.record_review(
+            project_id=project_id, chapter_id=chapter_id, job_id=job_id, review_batch_id="审校",
+            selected_candidate_id="候选", prose_draft="审校用正文", revision_round=0, review_round=0,
+            checked_sources=["reviewer_professional"], findings=[{
+                "source_agent": "reviewer_professional", "category": "logic", "severity": "major",
+                "finding_kind": "defect", "description": "因果意见", "auto_fixable": False,
+            }],
+        )[0]
+        return project_id, item
+
+    _, local = make_review()
+    project_id, _ = make_review()
+    service = ProjectArchiveService(db)
+    exported = service.export_project(project_id, db.path.parent / "exports")
+    bundle = service.inspect_archive(Path(exported.path))
+    bundle.tables[table][0][column] = local[column]
+    with zipfile.ZipFile(exported.path) as source:
+        members = {name: source.read(name) for name in source.namelist()}
+    member_path = f"data/{table}.json"
+    members[member_path] = json.dumps(bundle.tables[table], ensure_ascii=False).encode("utf-8")
+    manifest = json.loads(members["manifest.json"])
+    entry = next(item for item in manifest["files"] if item["path"] == member_path)
+    entry.update(sha256=hashlib.sha256(members[member_path]).hexdigest(), bytes=len(members[member_path]))
+    manifest["content_digest"] = hashlib.sha256("\n".join(
+        f"{item['path']}:{item['sha256']}" for item in manifest["files"]
+    ).encode("utf-8")).hexdigest()
+    members["manifest.json"] = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+    forged = db.path.parent / "foreign-provenance.zip"
+    with zipfile.ZipFile(forged, "w") as target:
+        for name, content in members.items():
+            target.writestr(name, content)
+    before = {name: db.query_scalar(f"SELECT COUNT(*) FROM {name}") for name in bundle.tables}
+    if entrypoint == "state_manager":
+        with pytest.raises(CanonWriteError, match="无法安全映射的外键"):
+            StateManager(db).import_project_archive(bundle.tables)
+    else:
+        with pytest.raises(ArchiveValidationError, match="审校历史引用了未归档"):
+            if entrypoint == "inspect":
+                service.inspect_archive(forged)
+            else:
+                service.import_archive(forged)
+    assert {name: db.query_scalar(f"SELECT COUNT(*) FROM {name}") for name in bundle.tables} == before
 
 
 def test_export_and_import_table_sets_are_identical(db):

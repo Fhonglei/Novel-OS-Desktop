@@ -25,6 +25,24 @@ class StyleProfileService:
         self._repo = BibleRepository(db)
         self._projects = ProjectRepository(db)
 
+    def preview(
+        self,
+        project_id: str,
+        sample_text: str,
+        *,
+        tolerance: dict[str, float] | None = None,
+        source_note: str | None = None,
+    ) -> StyleProfile:
+        """只统计本人样章，不写资产、不调用模型。"""
+        if not self._projects.exists(project_id):
+            raise ProjectMissingError(f"项目 {project_id} 不存在。")
+        return distill_style_profile(
+            sample_text,
+            source_type=StyleSourceType.SELF_WRITTEN,
+            tolerance=tolerance,
+            source_note=source_note,
+        )
+
     def distill_and_save(
         self,
         project_id: str,
@@ -33,11 +51,8 @@ class StyleProfileService:
         tolerance: dict[str, float] | None = None,
         source_note: str | None = None,
     ) -> StyleProfile:
-        if not self._projects.exists(project_id):
-            raise ProjectMissingError(f"项目 {project_id} 不存在。")
-        profile = distill_style_profile(
-            sample_text,
-            source_type=StyleSourceType.SELF_WRITTEN,
+        profile = self.preview(
+            project_id, sample_text,
             tolerance=tolerance,
             source_note=source_note,
         )
@@ -76,3 +91,25 @@ class StyleProfileService:
             and value is not None
         }
         return StyleProfile.model_validate(payload)
+
+    def versions(self, project_id: str) -> list[tuple[str, StyleProfile]]:
+        """返回实际保存的版本，顺序与当前版本的选择规则一致。"""
+        if not self._projects.exists(project_id):
+            raise ProjectMissingError(f"项目 {project_id} 不存在。")
+        records = self._repo.list_by_type(
+            project_id, AssetType.STYLE_PROFILE.value, status=AssetStatus.CANON.value
+        )
+        records.sort(
+            key=lambda item: (int(item.payload.get("version", 0)), item.asset_id),
+            reverse=True,
+        )
+        return [
+            (
+                record.asset_id,
+                StyleProfile.model_validate({
+                    key: value for key, value in record.payload.items()
+                    if key in StyleProfile.model_fields and value is not None
+                }),
+            )
+            for record in records
+        ]

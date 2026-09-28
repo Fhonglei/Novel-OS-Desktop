@@ -31,6 +31,7 @@ from agents.draft_revisor import DraftRevisorAgent
 from agents.prose_writer import ProseWriterAgent
 from agents.reviewers import ReviewerEditorAgent, ReviewerProfessionalAgent, ReviewerReaderAgent
 from agents.outline_director import OutlineDirectorAgent
+from workflows.crew_prompts import prepare_prompt, flush_audits
 from agents.workflow_planners import _WorkflowPlannerAgent
 from database.agent_run_audit import AgentRunAuditStore
 from schemas.bible import AssetType
@@ -274,7 +275,11 @@ class AgentReviewerAdapter:
         self._audit.record(envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(f"审校 Agent 未能产出合规结果：{envelope.error_detail or '未提供失败详情。'}")
-        return [item.model_dump(mode="json") for item in envelope.output.findings]
+        # 来源取执行信封中的固定 Agent 标识，模型自报名称不能决定意见归属。
+        return [
+            {**item.model_dump(mode="json"), "source_agent": envelope.agent_id}
+            for item in envelope.output.findings
+        ]
 
 
 class AgentCheckerAdapter:
@@ -296,7 +301,12 @@ class AgentCheckerAdapter:
         self._audit.record(envelope)
         if envelope.status is not AgentRunStatus.OK or envelope.output is None:
             raise WorkflowDomainError(f"检测 Agent 未能产出合规结果：{envelope.error_detail or '未提供失败详情。'}")
-        return envelope.output.model_dump(mode="json")
+        report = envelope.output.model_dump(mode="json")
+        # 只纠正来源身份，正文证据、事实事件和其他报告字段保持原样。
+        report["findings"] = [
+            {**item, "source_agent": envelope.agent_id} for item in report["findings"]
+        ]
+        return report
 
     def check(self, *, context: dict[str, Any], job_id: str, node_name: str) -> list[dict[str, Any]]:
         return self.check_structured(context=context, job_id=job_id, node_name=node_name)["findings"]
@@ -382,9 +392,16 @@ class DraftRevisorAdapter:
         self._audit = audit_store
 
     def revise(self, *, context: dict[str, Any], job_id: str, node_name: str) -> dict[str, Any]:
+        findings = list(context.get("findings") or [])
+        if context.get("user_instruction"):
+            # 现有修订 Prompt 以 Findings 为输入，作者意见必须进入同一条真实调用链。
+            findings.append({
+                "finding_id": "author-feedback", "severity": "major", "source": "author",
+                "description": context["user_instruction"], "suggestion": context["user_instruction"],
+            })
         envelope = self._factory(job_id).revise_draft(
             prose_draft=context["prose_draft"],
-            findings=context.get("findings") or [],
+            findings=findings,
             chapter_blueprint=context.get("chapter_blueprint") or {},
             job_id=job_id,
             node_name=node_name,
@@ -897,18 +914,8 @@ class PlanningCrewAdapter:
     解析 LLM 要用 ModelResolver / SecretStore / build_provider，
     那三个名字在 crews 层被架构守卫禁止——所以这一步必须留在这一层。
 
-    ## 已知缺口：这条链不进 `agent_runs`
-
-    实测一次整章生成，上游 23 次调用里有 11 次来自两个 Crew（本 Crew 6 个成员 +
-    Editorial 3 个成员），它们**全都不在 `agent_runs` 里**，所以首页成本统计、
-    估算器校准、降级建议都看不见这部分花费。
-
-    这不是漏了一行 `_record`：Crew 走 `crew.kickoff()`，拿不到 `AgentEnvelope`。
-    `crew.usage_metrics` 确实有，但只是**聚合** token（无 per-member 拆分、无
-    cost），而 `agent_runs.agent_id` 是 `agents` 表外键、provider / model_name /
-    capability_slot 三列非空。也就是说要记必须先定「一个聚合数怎么归属到 6 个
-    成员」的规则——那是产品决定，不是接线，所以留在这里写明而不是随手编一条
-    分摊规则（编出来的数会被当成真花费看）。
+    成员 LLM 每次调用记录真实用量与模板版本；成员输出通过契约后独立记账。
+    不使用 Crew 聚合用量分摊，也不把后续成员失败归到已完成的成员。
 
     ## 为什么这里要解析 ContextPacket
 
@@ -995,17 +1002,41 @@ class PlanningCrewAdapter:
             for member in PLANNING_CREW_MEMBERS
         }
 
+        expected_output = (
+            "只输出一个符合以下 Schema 的 ChapterBlueprint JSON 对象，包含完整 reader_pull；"
+            "不要输出 Markdown 围栏或额外说明：\n"
+            + json.dumps(ChapterBlueprint.model_json_schema(), ensure_ascii=False)
+        )
+        for member in PLANNING_CREW_MEMBERS:
+            usage = 'default' if member.agent_id in {'plot_planner', 'narrative_line_keeper'} else 'planning'
+            prompt = prepare_prompt(llms[member.agent_id], {
+                'chapter_goal': rendered, 'context_packet': packet_text, 'output_schema': expected_output,
+            }, usage, node_name)
+            if isinstance(prompt, str) and prompt:
+                task_descriptions[member.agent_id] = prompt
+
         crew = build_planning_crew(
             llms=llms,
             task_descriptions=task_descriptions,
-            expected_output=(
-                "一个 JSON 对象，至少包含 scene_list（场景数组）、"
-                "key_beats（关键情节点数组）、chapter_goal（本章目标）。"
-            ),
+            expected_output=expected_output,
         )
 
-        result = crew.kickoff()
-        return self._validate_blueprint(result)
+        accepted = False
+        error = None
+        try:
+            result = crew.kickoff()
+            parsed = self._validate_blueprint(result)
+            final_llm = llms[PLANNING_CREW_MEMBERS[-1].agent_id]
+            accept = getattr(final_llm, 'accept_task_output', None)
+            if callable(accept):
+                accept(ChapterBlueprint.model_validate(parsed))
+            accepted = True
+            return parsed
+        except Exception as caught:
+            error = str(caught)
+            raise
+        finally:
+            flush_audits(llms, accepted=accepted, error=error)
 
     @staticmethod
     def _validate_blueprint(result: Any) -> dict[str, Any]:
@@ -1036,4 +1067,7 @@ class PlanningCrewAdapter:
                 f"缺少必填字段：{', '.join(missing)}"
             )
 
-        return parsed
+        try:
+            return ChapterBlueprint.model_validate(parsed).model_dump(mode="json")
+        except ValueError as exc:
+            raise PlanningCrewBlueprintError(f"Crew 蓝图不符合契约：{exc}") from exc

@@ -21,7 +21,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from agents.intent_dispatcher import IntentDispatcherAgent
 from agents.setting_structurer import SettingStructurerAgent
@@ -36,7 +36,7 @@ from database.repositories import (
     ProjectRepository,
 )
 from models.resolver import ModelResolutionError
-from schemas.bible import AssetType
+from schemas.bible import ASSET_TYPE_LABELS, AssetType
 from schemas.chat import (
     INTENT_LABELS,
     ActionType,
@@ -74,6 +74,10 @@ class ChatServiceError(RuntimeError):
     `message` 直接面向用户（规格 23.1：说明发生了什么、可以怎么做），
     所以文案在抛出处就写成完整中文句子，router 原样透出。
     """
+
+
+class ChatRequestError(ChatServiceError):
+    """本条消息的引用范围无效，应修改输入，不应重试模型。"""
 
 
 @dataclass
@@ -157,6 +161,12 @@ class ChatService:
         session_id: str,
         project_id: str,
         user_input: str,
+        tags: list[str] | None = None,
+        requested_action: Literal["answer", "prose"] | None = None,
+        chapter_id: str | None = None,
+        span: tuple[int, int] | None = None,
+        selection_text: str | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """让模型自己用工具查、问、提交（规格 4.2、4.3）。
 
@@ -189,6 +199,14 @@ class ChatService:
                 "请到「模型设置」里给 conversation_reasoning 槽位绑定一个模型。"
             )
 
+        cancelled = is_cancelled or (lambda: False)
+        focus_text = self._render_message_focus(
+            project_id, chapter_id=chapter_id, span=span,
+            selection_text=selection_text, tags=tags or [],
+        )
+        if cancelled():
+            return self._cancelled_tool_response()
+
         user_msg_id = self._state.append_chat_message(
             session_id=session_id, role="user", content=user_input,
         )
@@ -200,7 +218,9 @@ class ChatService:
         #
         # persist=True 的理由与另一条路相同：消息行的 packet_id 有外键。
         packet = self._context_builder.build_for_chat(
-            project_id=project_id, tags=[], persist=True,
+            project_id=project_id,
+            tags=[tag for tag in (tags or []) if not tag.startswith(("chapter_id:", "asset_id:", "outline_id:")) and tag != "selection"],
+            persist=True,
         )
 
         agent = self._agent_factory.build_tool_conversation()
@@ -208,6 +228,8 @@ class ChatService:
             agent=agent,
             executor=self._tool_executor(),
             record_run=self._agent_factory.record,
+            allow_write_tools=requested_action != "answer",
+            is_cancelled=cancelled,
         )
 
         recent_turns = self._render_recent_turns(session_id)
@@ -218,6 +240,13 @@ class ChatService:
                 "context_packet": packet.render(),
             }
         )
+        behavior = (
+            "作者为本条消息选择了只回答：可读取资料和提问，不得提出操作卡、创建提案或派发任务。"
+            if requested_action == "answer" else
+            "作者允许准备操作提案，但所有写入和工作流必须经过明确确认；不得改正文或正式设定。"
+        )
+        # 作用范围是服务层验证后的用户选择，不能由可编辑的角色 Prompt 覆盖。
+        system_prompt += f"\n\n本轮行为约束：{behavior}\n本轮明确引用（仅供此次讨论）：\n{focus_text}"
 
         outcome = loop.run(
             project_id=project_id,
@@ -229,12 +258,23 @@ class ChatService:
             outcome.stop.value, outcome.rounds, outcome.tools_used or "无工具",
         )
 
+        if outcome.stop is ToolLoopStop.CANCELLED or cancelled():
+            return self._cancelled_tool_response(outcome)
+
         if outcome.stop is ToolLoopStop.FAILED:
             # 不落 assistant 消息：这一轮没有产出，落一条空消息会让历史里
             # 出现一段没有内容的 AI 发言。
             raise ChatServiceError(outcome.error or "工具对话失败。")
 
         content = self._compose_tool_reply(outcome)
+        for card in outcome.cards:
+            payload = card.setdefault("payload", {})
+            if card.get("note"):
+                payload["note"] = card["note"]
+            payload["source_text"] = payload.get("source_text") or user_input
+            payload["source_message_id"] = user_msg_id
+            if chapter_id:
+                payload["source_chapter_id"] = chapter_id
         assistant_msg_id = self._state.append_chat_message(
             session_id=session_id,
             role="assistant",
@@ -258,6 +298,84 @@ class ChatService:
             "tools_used": outcome.tools_used,
         }
 
+    @staticmethod
+    def _cancelled_tool_response(outcome: Any = None) -> dict[str, Any]:
+        return {
+            "message_id": "", "content": "", "cards": [], "stop_reason": "cancelled",
+            "pending_question": None, "pending_options": [],
+            "rounds": outcome.rounds if outcome else 0,
+            "tools_used": outcome.tools_used if outcome else [],
+        }
+
+    def _render_message_focus(
+        self, project_id: str, *, chapter_id: str | None,
+        span: tuple[int, int] | None, selection_text: str | None, tags: list[str],
+    ) -> str:
+        """将已验证的章节、选区与 @ 引用交给模型，不把草稿混进正式事实。"""
+        references: list[dict[str, Any]] = []
+        bible = BibleRepository(self._db)
+
+        def chapter_ref(target_id: str, selected: bool = False) -> dict[str, Any]:
+            record = self._chapter_repo.get_active(target_id)
+            if record is None or record["project_id"] != project_id:
+                raise ChatRequestError("引用的章节不属于当前作品或已被移除，请重新选择章节后发送。")
+            draft = record.get("draft_content")
+            body = str(draft if draft is not None else record.get("content") or "")
+            result: dict[str, Any] = {
+                "chapter_id": target_id, "chapter_number": record["chapter_number"],
+                "title": record["title"],
+                "content_status": "草稿，仅供讨论，未经正式确认" if draft is not None else record["status"],
+            }
+            if selected and span is not None:
+                if selection_text is not None:
+                    selected_body = selection_text
+                else:
+                    # 浏览器的偏移以 UTF-16 计数，不能用 Python 字符下标切非 BMP 字符。
+                    encoded = body.encode("utf-16-le")
+                    if span[1] * 2 > len(encoded):
+                        raise ChatRequestError("选区已超出已保存正文，请重新选中文字后发送。")
+                    try:
+                        selected_body = encoded[span[0] * 2:span[1] * 2].decode("utf-16-le")
+                    except UnicodeDecodeError as exc:
+                        raise ChatRequestError("选区位置不完整，请重新选中文字后发送。") from exc
+                result.update({
+                    "span_start": span[0], "span_end": span[1],
+                    "selected_text": selected_body,
+                    "selection_status": "作者本轮明确引用的文字，可能尚未保存；不是正式事实",
+                })
+            else:
+                result["content"] = body[:20000]
+                if len(body) > 20000:
+                    result["truncated"] = "此处只附前 20000 字符，需要后续内容时使用读取工具。"
+            return result
+
+        if (span is not None or selection_text is not None) and not chapter_id:
+            raise ChatRequestError("引用选区时必须选择所属章节，请回到正文重新选择。")
+        if selection_text is not None and span is None:
+            raise ChatRequestError("选区文字缺少位置，请回到正文重新选择。")
+        if chapter_id:
+            references.append(chapter_ref(chapter_id, selected=True))
+        for tag in dict.fromkeys(tags):
+            if tag.startswith("chapter_id:"):
+                target = tag.partition(":")[2]
+                if target != chapter_id:
+                    references.append(chapter_ref(target))
+            elif tag.startswith("asset_id:"):
+                record = bible.get(tag.partition(":")[2])
+                if record is None or record.project_id != project_id:
+                    raise ChatRequestError("引用的设定已不可用，请移除该引用或重新选择。")
+                references.append({
+                    "asset_id": record.asset_id, "name": record.name,
+                    "status": record.status, "summary": record.summary, "content": record.payload,
+                    "notice": "只有 canon 是正式事实，plan 和 candidate 仅供讨论。",
+                })
+            elif tag.startswith("outline_id:"):
+                record = bible.get_outline_projection_by_outline_id(tag.partition(":")[2])
+                if record is None or record["project_id"] != project_id:
+                    raise ChatRequestError("引用的大纲已不可用，请重新选择大纲后发送。")
+                references.append({"outline": record, "notice": "大纲是创作计划，不是已发生的事实。"})
+        return json.dumps(references, ensure_ascii=False, default=str) if references else "未附加章节或选区，按作品范围讨论。"
+
     def _tool_executor(self) -> ChatToolExecutor:
         """造工具执行器。
 
@@ -269,6 +387,48 @@ class ChatService:
             bible_repo=BibleRepository(self._db),
             chapter_repo=self._chapter_repo,
         )
+
+    def edit_pending_action(self, request_id: str, changes: dict[str, Any]) -> None:
+        """只修改尚未批准的可编辑内容，操作类型和作用对象保持原值。"""
+        from schemas.chat_tools import ProposedSettingItem
+
+        request = self._chat_repo.get_action_request(request_id)
+        if request is None:
+            raise ChatServiceError("这条操作已不存在，请刷新会话。")
+        if request["status"] != "pending":
+            raise ChatServiceError("这条操作已经批准或处理，不能再改动批准内容。请新建提案。")
+        payload = json.loads(request["payload"])
+        permitted = {"content", "suggested_name", "name", "source_text", "instruction", "topic", "items", "proposed_fields", "summary"}
+        if not changes or set(changes) - permitted:
+            raise ChatServiceError("只能编辑提案内容、名称或修改要求，不能更换操作类型和目标。")
+        for key, value in changes.items():
+            if key not in payload:
+                raise ChatServiceError("提案不包含这个可编辑字段，请刷新后重试。")
+            if key == "items":
+                old_items = payload.get("items")
+                if not isinstance(value, list) or not isinstance(old_items, list) or len(value) != len(old_items):
+                    raise ChatServiceError("请逐条编辑本批提案，不能在此增删或替换条目。")
+                validated = []
+                for original, updated in zip(old_items, value):
+                    if not isinstance(updated, dict) or updated.get("asset_type") != original.get("asset_type"):
+                        raise ChatServiceError("编辑提案时不能更换设定类型，请重新提出相应类型的提案。")
+                    try:
+                        validated.append(ProposedSettingItem.model_validate(updated).model_dump(mode="json"))
+                    except ValueError as exc:
+                        raise ChatServiceError("提案名称和内容不能为空，请补充后保存。") from exc
+                payload[key] = validated
+            elif key == "proposed_fields":
+                if not isinstance(value, dict) or not isinstance(payload[key], dict):
+                    raise ChatServiceError("结构化设定格式不正确，请刷新提案后重试。")
+                # 保留既有字段集合，避免从编辑表单偷偷塞入新的控制字段。
+                if set(value) != set(payload[key]):
+                    raise ChatServiceError("请编辑现有设定字段，新增字段请在设定详情中处理。")
+                payload[key] = value
+            else:
+                if not isinstance(value, str) or not value.strip():
+                    raise ChatServiceError("提案内容不能为空，请补充后保存。")
+                payload[key] = value.strip()
+        self._state.update_pending_chat_action(request_id, payload=payload)
 
     @staticmethod
     def _compose_tool_reply(outcome: Any) -> str:
@@ -467,6 +627,16 @@ class ChatService:
                 context=context_text,
                 chapter_id=chapter_id,
             )
+        elif requested_action == "answer":
+            # 即使意图分类偏向写作，界面“只回答”的权限也不能被模型推翻。
+            response = {
+                "content": self._compose_reply(
+                    IntentType.BRAINSTORM_PLOT, {}, user_input,
+                    recent_turns=recent_turns,
+                    context=context_text + "\n作者本轮选择只回答，仅讨论可行方案，不创建操作、不宣称已执行。",
+                ),
+                "cards": [],
+            }
         else:
             # 写操作
             response = self._handle_write_action(
@@ -745,6 +915,17 @@ class ChatService:
                 },
             )
 
+        if requested_action == "answer":
+            return _PreparedTurn(
+                intent_result=intent_result, packet_id=packet_id, cards=[],
+                stream_plan={
+                    "user_message": user_input,
+                    "reply_task": "作者本轮选择只回答。就原话给出讨论或建议，不创建提案、不派活、不宣称已执行操作。",
+                    "retrieved_data": "", "recent_turns": recent_turns,
+                    "context_packet": context_text,
+                },
+            )
+
         #: 写操作。卡片文案是确定性的，而且必须过确认闸门（规格 4.3）——
         #: 这一轮的产物是一张待批准的卡，不是一段正文，没有可流的东西。
         response = self._handle_write_action(
@@ -1018,8 +1199,8 @@ class ChatService:
             )
         if requested_action == "answer":
             return (
-                "用户在界面上选了「回答」档位：他要的是回答或讨论，不是正文。"
-                "不要落到生成正文的意图上，除非这句话明确要求写正文。"
+                "用户在界面上选了「只回答」：只允许查询与讨论，不允许生成操作卡或派发任务。"
+                "即使原话包含写作动词，也只解释或讨论，不自动转为操作请求。"
             )
         return ""
 
@@ -1381,11 +1562,18 @@ class ChatService:
         cards = [
             {
                 "card_type": self._entry_card_for_asset_type(item.asset_type).value,
-                "title": f"整理为{item.asset_type.value}：{item.name}",
+                "title": f"整理为{ASSET_TYPE_LABELS[item.asset_type]}：{item.name}",
                 "payload": {
                     "source_text": proposal.source_text,
                     "target_asset_type": item.asset_type.value,
                     "suggested_name": item.name,
+                    "asset_type": item.asset_type.value,
+                    "name": item.name,
+                    "proposed_fields": item.payload,
+                    "summary": item.summary,
+                    "tags": item.tags,
+                    "evidence": item.evidence,
+                    "note": item.note,
                 },
                 "requires_confirmation": True,
             }

@@ -84,6 +84,18 @@ class KnowledgeCategory(BaseModel):
     count: int = 0
 
 
+class ProjectMemoryStatus(BaseModel):
+    """当前作品的记忆来源与索引队列，避免把全工作台计数当成本书状态。"""
+
+    model_config = _DTO
+    project_id: str
+    project_title: str
+    indexed_count: int | None = None
+    pending_count: int = 0
+    failed_count: int = 0
+    knowledge: list[KnowledgeCategory] = Field(default_factory=list)
+
+
 class MemorySystemStatus(BaseModel):
     """记忆系统一页所需的全部状态。"""
 
@@ -106,6 +118,7 @@ class MemorySystemStatus(BaseModel):
     #: 可选为 embedding 用的模型配置。UI 的下拉框用它，而不是全部模型——
     #: 把聊天模型混进来会让用户绑错。
     available_models: list[EmbeddingModelView] = Field(default_factory=list)
+    project: ProjectMemoryStatus | None = None
     message: str
 
 

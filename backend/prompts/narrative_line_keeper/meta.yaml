@@ -1,0 +1,8 @@
+agent_id: narrative_line_keeper
+current_version: v1
+versions:
+- version: v1
+  note: 协作规划模板
+  created_at: '2026-09-12'
+requires_json_output: true
+temperature_hint: 0.4

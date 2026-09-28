@@ -37,6 +37,9 @@ class CancellableExecutor(Protocol):
     def resolve_interrupt(self, job_id: str, decision: str, payload: dict) -> None:
         """W23 接线点：恢复人审中断。"""
 
+    def restart_review(self, job_id: str, updates: dict) -> None:
+        """切换候选后失效旧审校，并实际调度全部审校角色。"""
+
     def resume_from_checkpoint(self, job_id: str, checkpoint_id: str | None) -> None:
         """W23 接线点：从最后成功检查点恢复。"""
 

@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from schemas.project_archive import ProjectArchiveBundle
 
 from database.connection import Database
+from database.finding_store import FindingStore
 from database.postcommit_store import PostcommitStore
 from schemas.bible import (
     ALLOWED_TRANSITIONS,
@@ -204,6 +205,26 @@ class StateManager:
     def __init__(self, db: Database) -> None:
         self._db = db
 
+    def record_review_findings(
+        self,
+        *,
+        project_id: str,
+        chapter_id: str | None,
+        job_id: str,
+        review_id: str,
+        findings: list[dict[str, Any]],
+        review_provenance: dict[str, Any] | None = None,
+    ) -> None:
+        """持久化完整审校轮，保留历次意见与作者决定，不写正文或 Canon。"""
+        FindingStore(self._db).record_review(
+            project_id=project_id,
+            chapter_id=chapter_id,
+            job_id=job_id,
+            review_id=review_id,
+            findings=findings,
+            review_provenance=review_provenance,
+        )
+
     def import_project_archive(
         self,
         tables: dict[str, list[dict[str, Any]]],
@@ -236,7 +257,8 @@ class StateManager:
             # 待办里划掉的标记（迁移 023）。必须导入：不导的话导入端那些早就看过
             # 的失败会重新爬回首页待办，用户得把同一批任务再划一遍。
             "job_dismissals",
-            "findings", "memory_patches",
+            "findings", "finding_supersessions", "finding_review_rounds",
+            "finding_review_provenance", "finding_review_members", "memory_patches",
             "revision_patches", "canon_change_decisions", "chat_sessions", "chat_messages",
             "chat_action_cards", "chat_action_requests",
             # 知识库文档（迁移 016）。切块刻意不在这里：它是派生数据，
@@ -245,6 +267,11 @@ class StateManager:
             # 命名知识库（迁移 021）。必须导入：不导的话导入端只能懒补出五个
             # 内置库，用户自建库下的资料会变成「名字就是一串随机 id」的孤儿分组。
             "knowledge_libraries",
+        }
+        # 兼容新增旁表之前的归档；不要修改调用方用于核验 manifest 的原始数据。
+        tables = {
+            "finding_supersessions": [], "finding_review_rounds": [],
+            "finding_review_provenance": [], "finding_review_members": [], **tables,
         }
         if set(tables) != required or len(tables["projects"]) != 1:
             raise CanonWriteError("导入数据不完整，拒绝写入数据库。")
@@ -258,6 +285,7 @@ class StateManager:
             "outline_patch_proposals": "patch_id", "truth_events": "event_id",
             "fact_assertions": "assertion_id", "fact_conflicts": "conflict_id",
             "jobs": "job_id", "findings": "finding_id", "memory_patches": "patch_id",
+            "finding_review_rounds": "review_id",
             "revision_patches": "patch_id", "canon_change_decisions": "decision_id",
             "chat_sessions": "session_id", "chat_messages": "message_id",
             "chat_action_cards": "card_id", "chat_action_requests": "request_id",
@@ -285,7 +313,7 @@ class StateManager:
             "card_id", "request_id", "caused_by_id", "subject_id", "object_id", "entity_id",
             "new_event_id", "existing_assertion_id", "source_asset_id", "line_asset_id",
             "committed_chapter_id", "confirmed_request_id", "task_id", "packet_id", "run_id",
-            "item_id",
+            "item_id", "review_id",
         }
         id_table_by_column = {
             "project_id": "projects", "volume_id": "volumes", "chapter_id": "chapters",
@@ -296,6 +324,7 @@ class StateManager:
             "job_id": "jobs", "finding_id": "findings", "decision_id": "canon_change_decisions",
             "session_id": "chat_sessions", "message_id": "chat_messages", "card_id": "chat_action_cards",
             "request_id": "chat_action_requests", "task_id": "postcommit_tasks",
+            "review_id": "finding_review_rounds",
         }
         order = (
             "projects", "volumes", "chapters",
@@ -316,7 +345,9 @@ class StateManager:
             # 那一套重映射。与 chapter_lifecycle 同一形态。
             # 排在 jobs 之后：外键指向它。
             "job_dismissals",
-            "findings", "memory_patches", "revision_patches", "canon_change_decisions",
+            "findings", "finding_supersessions", "finding_review_rounds",
+            "finding_review_provenance", "finding_review_members",
+            "memory_patches", "revision_patches", "canon_change_decisions",
             "chat_sessions", "chat_messages", "chat_action_cards", "chat_action_requests",
             "outline_patch_proposals", "outline_asset_projections",
             # 知识库文档只外键到 projects，所以插在哪都行，放最后。
@@ -355,7 +386,8 @@ class StateManager:
                             # 运行态 Job 不属于可迁移闭包；保留聊天正文，但解除对
                             # pending/running/paused/awaiting_user 任务的陈旧引用。
                             row[column] = None
-                        elif column in {"project_id", "volume_id", "chapter_id", "asset_id", "line_id", "outline_id", "event_id", "assertion_id", "conflict_id", "job_id", "session_id", "message_id", "card_id", "request_id"}:
+                        elif column in {"project_id", "volume_id", "chapter_id", "asset_id", "line_id", "outline_id", "event_id", "assertion_id", "conflict_id", "job_id", "finding_id", "review_id", "session_id", "message_id", "card_id", "request_id"}:
+                            # 不得沿用本机已有 ID，否则旁表可能改变原项目记录的状态。
                             raise CanonWriteError("导入数据包含无法安全映射的外键。")
                     primary_key = table_primary_keys.get(table)
                     if primary_key is not None:
@@ -2295,7 +2327,7 @@ class StateManager:
     def update_project(self, project_id: str, **params: Any) -> None:
         """修改项目与创作参数（规格 26.2 `PUT /api/projects/{id}`）。
 
-        只更新显式传入且非 None 的字段。
+        只更新显式传入字段；两个可空上限允许 None，其余字段保持旧语义。
         """
         unknown = set(params) - set(self.PROJECT_UPDATABLE_FIELDS)
         if unknown:
@@ -2303,7 +2335,12 @@ class StateManager:
                 f"不认识这些项目字段：{'、'.join(sorted(unknown))}。可用字段见规格 29.2。"
             )
 
-        changes = {k: v for k, v in params.items() if v is not None}
+        # API 与持久化层必须同时支持清空，否则前端会收到“成功”却仍读回旧值。
+        nullable_fields = {"target_total_words", "chapter_token_budget"}
+        changes = {
+            key: value for key, value in params.items()
+            if value is not None or key in nullable_fields
+        }
         if not changes:
             return
 
@@ -3287,6 +3324,23 @@ class StateManager:
             "已提出操作请求 %s（%s），等待用户确认", request_id, action_type
         )
         return request_id
+
+    def update_pending_chat_action(self, request_id: str, *, payload: dict[str, Any]) -> None:
+        """编辑未批准提案时同步卡片与执行单据，避免卡面与实际批准内容不一致。"""
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT status, card_id FROM chat_action_requests WHERE request_id = ?", (request_id,),
+            )
+            if row is None or row["status"] != "pending":
+                raise CanonWriteError("这条提案已被处理，不能修改已批准内容。请刷新后查看最新状态。")
+            encoded = json.dumps(payload, ensure_ascii=False)
+            self._db.execute(
+                "UPDATE chat_action_requests SET payload = ? WHERE request_id = ?", (encoded, request_id),
+            )
+            if row["card_id"] is not None:
+                self._db.execute(
+                    "UPDATE chat_action_cards SET payload = ? WHERE card_id = ?", (encoded, row["card_id"]),
+                )
 
     def confirm_action_request(self, request_id: str, *, confirmed_by: ConfirmedBy = "user") -> None:
         """用户确认一条操作请求：pending -> confirmed。

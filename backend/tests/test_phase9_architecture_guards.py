@@ -354,6 +354,8 @@ class TestPostcommitTaskContract:
             "021_knowledge_libraries.sql",
             "022_library_embeddings.sql",
             "023_job_dismissal.sql",
+            "024_finding_supersession.sql",
+            "025_finding_review_provenance.sql",
         ]
 
     @pytest.mark.parametrize(
@@ -370,6 +372,8 @@ class TestPostcommitTaskContract:
             # （SQLite 没有 ADD COLUMN IF NOT EXISTS），重跑会抛
             # duplicate column name 让后端起不来。改成侧表之后才是这个形状。
             "023_job_dismissal.sql",
+            "024_finding_supersession.sql",
+            "025_finding_review_provenance.sql",
         ],
     )
     def test_new_migration_is_idempotent(self, filename: str) -> None:

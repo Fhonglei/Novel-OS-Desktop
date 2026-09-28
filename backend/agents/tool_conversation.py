@@ -32,10 +32,12 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from agents.envelope import AgentEnvelope, AgentRunStatus
-from agents.prompt_loader import load_prompt
+from agents.prompt_loader import load_prompt, current_prompt_version
 from providers.base import (
     CompletionRequest,
     ModelProvider,
@@ -81,6 +83,17 @@ class RoundResult:
         return bool(self.tool_calls)
 
 
+class ToolConversationRoundAudit(BaseModel):
+    """已完成模型调用的最小审计载荷，不保存输入、回复或工具内容。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["tool_conversation_round"] = "tool_conversation_round"
+    response_kind: Literal["tool_calls", "answer"]
+    tool_call_count: int = Field(ge=0)
+    text_length: int = Field(ge=0)
+
+
 class ToolConversationAgent:
     """驱动一轮带工具的对话调用。"""
 
@@ -95,14 +108,14 @@ class ToolConversationAgent:
         max_cost: float | None = None,
         model_max_output_tokens: int | None = None,
         max_attempts: int = 3,
-        prompt_version: str = "v1",
+        prompt_version: str | None = None,
     ) -> None:
         self._provider = provider
         self.model_id = model_id
         self.model_config_id = model_config_id
         self.agent_id = AGENT_ID
         self.capability_slot = CAPABILITY_SLOT
-        self.prompt_version = prompt_version
+        self.prompt_version = prompt_version if prompt_version is not None else current_prompt_version(AGENT_ID, "tool")
         self._price_in = price_input_per_1m
         self._price_out = price_output_per_1m
         self._model_max_output = model_max_output_tokens
@@ -218,13 +231,14 @@ class ToolConversationAgent:
         *,
         usage: TokenUsage,
         latency_ms: int,
+        round_result: RoundResult | None = None,
         status: AgentRunStatus = AgentRunStatus.OK,
         input_packet_hash: str = "",
         error_type: str | None = None,
         error_detail: str | None = None,
         job_id: str | None = None,
         node_name: str | None = None,
-    ) -> AgentEnvelope[None]:
+    ) -> AgentEnvelope[ToolConversationRoundAudit]:
         """造一条运行审计信封（规格 3.6）。
 
         ## 为什么每轮都要记一条
@@ -234,11 +248,21 @@ class ToolConversationAgent:
         最后一轮的话，成本统计会低到只有实际的五分之一，而那个数字看起来
         完全正常（就是一次对话的价钱）。
 
-        `output` 恒为 None：这个 Agent 没有结构化输出。信封的 `output` 字段
-        是给「已通过校验的业务输出」用的，工具调用不属于那一类，塞进去会让
-        审计里出现一批形状各异的 output。
+        成功信封使用这一轮真实结果的类型与数量作为结构化输出，满足统一信封
+        的校验约束。审计不保存完整 prompt、对话正文、工具参数或工具结果。
+        失败时没有轮次结果，`output` 保持 None，并记录错误分类与详情。
         """
-        return AgentEnvelope(
+        output: ToolConversationRoundAudit | None = None
+        if status == AgentRunStatus.OK:
+            if round_result is None:
+                raise ValueError("成功的工具对话审计必须提供这一轮的真实结果。")
+            output = ToolConversationRoundAudit(
+                response_kind="tool_calls" if round_result.wants_tools else "answer",
+                tool_call_count=len(round_result.tool_calls),
+                text_length=len(round_result.text),
+            )
+
+        return AgentEnvelope[ToolConversationRoundAudit](
             job_id=job_id,
             node_name=node_name,
             capability_slot=self.capability_slot,
@@ -247,7 +271,7 @@ class ToolConversationAgent:
             model_id=self.model_id,
             model_config_id=self.model_config_id,
             input_packet_hash=input_packet_hash,
-            output=None,
+            output=output,
             tokens_in=usage.input_tokens,
             tokens_out=usage.output_tokens,
             cached_tokens=usage.cached_tokens,

@@ -1,6 +1,10 @@
 agent_id: pacing_controller
 current_version: v1
 versions:
+  - version: v2
+    created_at: "2026-09-12"
+    note: "协作节点的独立用途模板"
+    usage: planning
   - version: v1
     created_at: "2026-08-16"
     note: 章节节奏计划。

@@ -305,6 +305,27 @@ def test_knowledge_includes_chapter_summaries(client: TestClient) -> None:
     assert "chapter_summary" in keys
 
 
+def test_project_memory_keeps_counts_separate_and_rejects_missing_project(client: TestClient) -> None:
+    projects = [client.post("/api/projects", json={"title": title}).json()["project_id"]
+                for title in ("雾河", "雪城")]
+    for index, project_id in enumerate(projects):
+        for number in range(index + 1):
+            response = client.post(f"/api/projects/{project_id}/bible/character", json={
+                "name": f"角色{number}", "status": "canon", "canon_since_chapter": 1,
+                "payload": {"identity": "渡口旅人"},
+            })
+            assert response.status_code == 201, response.text
+    response = client.get("/api/memory/status", params={"project_id": projects[0]})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["project"]["project_title"] == "雾河"
+    assert next(item["count"] for item in body["project"]["knowledge"] if item["key"] == "character") == 1
+    assert next(item["count"] for item in body["knowledge"] if item["key"] == "character") == 3
+    assert body["project"]["indexed_count"] is None
+    assert client.get("/api/memory/status").json()["project"] is None
+    assert client.get("/api/memory/status", params={"project_id": "missing"}).status_code == 404
+
+
 # ============================================================================
 # 向量写入：未绑定时必须报错而不是静默跳过
 # ============================================================================

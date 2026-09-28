@@ -78,7 +78,7 @@ class OutlineDirectorAgent(BaseAgent[OutlinePatch]):
         max_cost: float | None = None,
         model_max_output_tokens: int | None = None,
         max_attempts: int = 3,
-        prompt_version: str = "v1",
+        prompt_version: str | None = None,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     ) -> None:
         """初始化。

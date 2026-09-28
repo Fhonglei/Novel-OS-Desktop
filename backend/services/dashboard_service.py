@@ -222,7 +222,7 @@ class DashboardService:
                     pending_foreshadow_count=pending,
                     pending_proposal_count=proposals.get(project_id, 0),
                     unapplied_memory_patch_count=unapplied_patches.get(project_id, 0),
-                    unresolved_findings=findings.get(project_id, {}),
+                    unresolved_findings=findings.get(project_id, {"blocker": 0, "major": 0, "minor": 0}),
                     last_activity_at=last_chapter_at,
                     updated_at=row["updated_at"],
                 )
@@ -354,6 +354,7 @@ class DashboardService:
               FROM findings f
               JOIN chapters c ON c.chapter_id = f.chapter_id
              WHERE f.resolved = 0
+               AND NOT EXISTS (SELECT 1 FROM finding_supersessions s WHERE s.finding_id = f.finding_id)
              GROUP BY c.project_id, f.severity
             """
         )

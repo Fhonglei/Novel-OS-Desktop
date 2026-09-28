@@ -77,7 +77,9 @@ def env(client: TestClient, db: Database) -> dict[str, Any]:
     project_id = make_project(db, title="黑焰纪")
     volume_id = make_volume(db, project_id)
     chapter_id = make_chapter(db, project_id, volume_id, number=1, content="正文")
-    job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
+    # 备用模型只允许对明确失败的任务写入任务级覆盖；运行中、完成或取消
+    # 的任务必须在写入口被拒绝，避免跨任务残留配置。
+    job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="failed")
     return {
         "models": ids, "fallback_id": fallback["fallback_id"],
         "job_id": job_id, "project_id": project_id, "chapter_id": chapter_id,
@@ -252,6 +254,21 @@ class TestFailureDetailIsSurfaced:
 
 
 class TestPrepareRetry:
+    @pytest.mark.parametrize('status', ['running', 'completed', 'cancelled', 'paused', 'awaiting_user'])
+    def test_only_failed_job_can_modify_override(self, db, env, status):
+        add_run(db, env['job_id'], status='model_error')
+        db.execute('UPDATE jobs SET status = ? WHERE job_id = ?', (status, env['job_id']))
+        with pytest.raises(FallbackGateError, match='只有失败任务'):
+            FallbackGateService(db).prepare_retry(env['job_id'], env['fallback_id'])
+        assert override_count(db, env['job_id']) == 0
+
+    def test_history_failure_cannot_replace_current_node_model(self, db, env):
+        add_run(db, env['job_id'], status='model_error', node='plan_chapter')
+        db.execute('UPDATE jobs SET current_node = ? WHERE job_id = ?', ('write_prose', env['job_id']))
+        with pytest.raises(FallbackGateError, match='当前失败节点'):
+            FallbackGateService(db).prepare_retry(env['job_id'], env['fallback_id'])
+        assert override_count(db, env['job_id']) == 0
+
     def test_writes_a_job_level_override(
         self, db: Database, env: dict
     ) -> None:
@@ -380,6 +397,21 @@ class TestPrepareRetry:
 
 
 class TestRetryEndpoint:
+    def test_registration_failure_rolls_back_override_and_status(self, client, db, env, monkeypatch):
+        from tests.test_w23_executor import make_executor
+        from database.job_store import JobStore
+        executor = make_executor(db, JobStore(db))
+        client.app.state.job_executor = executor
+        monkeypatch.setattr(executor, '_load_state', lambda *args, **kwargs: {'thread_id': 'thread'})
+        def fail(*args, **kwargs):
+            raise RuntimeError('模拟线程池登记失败')
+        monkeypatch.setattr(executor._pool, 'submit', fail)
+        add_run(db, env['job_id'], status='model_error')
+        response = client.post(f"/api/jobs/{env['job_id']}/retry-with-fallback", json={'fallback_id': env['fallback_id']})
+        assert response.status_code >= 400
+        assert override_count(db, env['job_id']) == 0
+        assert db.query_scalar('SELECT status FROM jobs WHERE job_id = ?', (env['job_id'],)) == 'failed'
+
     def test_rejects_when_not_applicable_and_writes_nothing(
         self, client: TestClient, db: Database, env: dict
     ) -> None:
@@ -399,17 +431,10 @@ class TestRetryEndpoint:
         )
         assert response.status_code == 404
 
-    def test_without_executor_the_override_is_still_not_left_behind(
+    def test_without_executor_rolls_back_the_override(
         self, client: TestClient, db: Database, env: dict
     ) -> None:
-        """执行器没接线时续跑会失败。
-
-        此刻覆盖已经写下了——这是有意的：覆盖是「用户的选择」，它该留着，
-        用户按一下重试就能用上。**不能**因为续跑失败就把选择丢掉，
-        那会让用户重新选一遍且不知道为什么。
-
-        这条用例把这个取舍钉住，免得将来有人「顺手」加个回滚。
-        """
+        """续跑登记失败时，模型覆盖与登记一起回滚，避免半成品配置残留。"""
         add_run(db, env["job_id"], status="model_error")
         response = client.post(
             f"/api/jobs/{env['job_id']}/retry-with-fallback",
@@ -417,7 +442,7 @@ class TestRetryEndpoint:
         )
         # 测试环境没接执行器，续跑必然失败。
         assert response.status_code >= 400
-        assert override_count(db, env["job_id"]) == 1
+        assert override_count(db, env["job_id"]) == 0
 
 
 class TestAuth:

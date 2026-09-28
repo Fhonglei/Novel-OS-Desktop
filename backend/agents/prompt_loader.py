@@ -20,8 +20,9 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from prompt_versions import PROMPTS_ROOT, current_prompt_version as _current_prompt_version
 
-_PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
+_PROMPTS_DIR = PROMPTS_ROOT
 _SHARED_DIR = _PROMPTS_DIR / "shared"
 
 # 占位符正则：{{name}}，name 可含字母、数字、下划线
@@ -126,3 +127,8 @@ def _replace_context_variables(template: str, context: dict[str, Any]) -> str:
         return match.group(0)
 
     return _PLACEHOLDER_PATTERN.sub(replacer, template)
+
+
+def current_prompt_version(agent_id: str, usage: str = "default") -> str:
+    """按本进程配置的模板根目录选择用途版本。"""
+    return _current_prompt_version(agent_id, usage, root=_PROMPTS_DIR)

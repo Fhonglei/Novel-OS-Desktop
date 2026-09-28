@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, TypedDict, TypedDict
+from typing import Any, TypedDict
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,7 +15,7 @@ from database.job_store import JobStore
 from main import create_app, generate_launch_token
 from schemas.jobs import JobStatus
 from services.sse_bridge import stream_job_events
-from tests.conftest_db import make_project
+from tests.conftest_db import make_chapter, make_job, make_project, make_volume
 from utils.auth import TOKEN_HEADER
 from utils.paths import RuntimePaths
 from workflows.checkpointer import NovelOSCheckpointer
@@ -95,6 +97,56 @@ def test_jobs_list_filters_paginates_and_unfinished_is_not_captured_by_id(client
     assert unfinished.status_code == 200
     assert isinstance(unfinished.json(), list)
     assert any(item["job_id"] == running for item in unfinished.json())
+
+
+def test_jobs_list_includes_current_project_chapter_names_and_dismissal(client: TestClient, project_id: str) -> None:
+    """展示名在列表一次读齐，已划掉的历史任务仍可排查。"""
+    db = client.app.state.db
+    volume_id = make_volume(db, project_id)
+    chapter_id = make_chapter(db, project_id, volume_id, number=3, title="雨夜来客")
+    job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="completed")
+    JobStore(db).dismiss(job_id)
+
+    response = client.get("/api/jobs", params={"project_id": project_id, "status": "completed"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    item = body["items"][0]
+    assert item["job_id"] == job_id
+    assert item["project_title"] == "测试小说"
+    assert item["chapter_title"] == "雨夜来客"
+    assert item["chapter_number"] == 3
+    assert item["dismissed_at"] is not None
+
+    db.execute("UPDATE projects SET title = ? WHERE project_id = ?", ("星海来信", project_id))
+    db.execute("UPDATE chapters SET title = ? WHERE chapter_id = ?", ("迟来的信", chapter_id))
+    renamed = client.get("/api/jobs", params={"project_id": project_id}).json()["items"][0]
+    assert renamed["project_title"] == "星海来信"
+    assert renamed["chapter_title"] == "迟来的信"
+
+
+def test_jobs_list_keeps_unlinked_jobs_without_exposing_other_projects_chapter_title(client: TestClient, project_id: str) -> None:
+    """章节未关联或归属异常时，任务保留，但不借用别的作品的章节名称。"""
+    db = client.app.state.db
+    unlinked = _create_job(client, project_id)
+    other_project = make_project(db, title="另一部作品")
+    other_volume = make_volume(db, other_project)
+    other_chapter = make_chapter(db, other_project, other_volume, title="不应出现在本作品的标题")
+    mismatched, _ = make_job(db, project_id, chapter_id=other_chapter)
+    make_job(db, other_project, chapter_id=other_chapter)
+
+    response = client.get("/api/jobs", params={"project_id": project_id, "status": "running"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 2
+    items = {item["job_id"]: item for item in body["items"]}
+    assert set(items) == {unlinked, mismatched}
+    for item in items.values():
+        assert item["project_title"] == "测试小说"
+        assert item["chapter_title"] is None
+        assert item["chapter_number"] is None
+    assert items[unlinked]["chapter_id"] is None
+    assert items[mismatched]["chapter_id"] == other_chapter
 
 
 def test_all_jobs_success_paths_with_executor(client: TestClient, project_id: str) -> None:
@@ -236,6 +288,11 @@ def _seed_candidate_checkpoint(client: TestClient, project_id: str) -> tuple[str
     graph.add_edge("__start__", "seed")
     graph.add_edge("seed", END)
     graph.compile(checkpointer=NovelOSCheckpointer(client.app.state.db, job_id=job_id)).invoke({}, {"configurable": {"thread_id": row["thread_id"]}})
+    # 此组只验 HTTP 投影与立即失效，后台真实重审由 test_ui_workflow_repair 覆盖。
+    # 不让不带模型依赖的种子状态误启动应用的真实审校端口。
+    scheduled = Future()
+    scheduled.set_result(None)
+    client.app.state.job_executor._pool.submit = Mock(return_value=scheduled)
     return job_id, row["thread_id"]
 
 
@@ -246,6 +303,7 @@ def test_candidate_selection_endpoint_switches_selected_candidate(client: TestCl
     assert response.json()["message"] == "已切换候选，正在重新审校。"
     selected = {item["candidate_id"]: item["selected"] for item in response.json()["items"]}
     assert selected == {"candidate-a": False, "candidate-b": True}
+    assert client.app.state.job_executor._pool.submit.call_args.kwargs["resume_pending"] is True
 
 
 def test_candidate_selection_invalidates_all_derived_state_and_never_writes_canon(client: TestClient, project_id: str) -> None:

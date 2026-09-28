@@ -26,9 +26,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from prompt_versions import PROMPTS_ROOT
 
 #: prompt 文件根目录（规格 28.1 的目录结构）。
-PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+PROMPTS_DIR = PROMPTS_ROOT
 
 #: shared 片段目录。
 SHARED_DIR = PROMPTS_DIR / "shared"
