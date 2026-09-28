@@ -120,6 +120,36 @@ class TestRollingNearTermGuards:
         assert db.query_scalar("SELECT COUNT(*) FROM outline_patch_proposals WHERE patch_id='bad-create'") == 0
         assert asset_id
 
+    def test_create_is_allowed_when_no_near_term_exists_in_window(self, db) -> None:
+        """范围内一条近纲都没有：只能 create。
+
+        2026-09-29 真实整章实测：前端从未调用「生成前 5 章近纲」，正常使用时近纲
+        不存在，于是提交后闭环第 9 项每次都以「只允许 update」失败。
+        """
+        project_id = make_project(db)
+        committed_chapters(db, project_id, [1])
+        patch = create_outline_patch(project_id, patch_id="fresh-create", covers=(2, 6))
+        service = make_director_service(db, FakeDirectorAgent(patch))
+
+        service.propose_rolling_near_term_update(project_id)
+
+        assert db.query_scalar(
+            "SELECT COUNT(*) FROM outline_patch_proposals WHERE patch_id='fresh-create'"
+        ) == 1
+
+    def test_non_overlapping_old_near_term_does_not_block_create(self, db) -> None:
+        project_id = make_project(db)
+        existing_near_term(db, project_id, covers=(1, 5))
+        committed_chapters(db, project_id, [1, 2, 3, 4, 5])
+        patch = create_outline_patch(project_id, patch_id="next-window", covers=(6, 10))
+        service = make_director_service(db, FakeDirectorAgent(patch))
+
+        service.propose_rolling_near_term_update(project_id)
+
+        assert db.query_scalar(
+            "SELECT COUNT(*) FROM outline_patch_proposals WHERE patch_id='next-window'"
+        ) == 1
+
     def test_out_of_window_range_is_rejected(self, db) -> None:
         project_id = make_project(db)
         committed_chapters(db, project_id, [1, 2])

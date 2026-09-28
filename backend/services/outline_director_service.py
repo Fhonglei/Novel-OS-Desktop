@@ -184,11 +184,25 @@ class OutlineDirectorService:
         completed = self._completed_chapters(project_id)
         start = (max(completed) if completed else 0) + 1
         end = start + NEAR_TERM_CHAPTER_COUNT - 1
+        # 范围内一条近纲都没有时允许 create。
+        #
+        # 只许 update 的理由是防覆盖：必须带 expected_revision，才不会盖掉较新的版本。
+        # 范围内没有近纲就没有可覆盖的版本，而「更新一条不存在的近纲」是做不到的事——
+        # 2026-09-29 真实整章实测：前端从未调用过「生成前 5 章近纲」，正常使用时
+        # 近纲根本不存在，于是提交后闭环第 9 项每次提交都失败，模型老老实实给了
+        # create 也被拒。已提交章节的保护不受这个开关影响。
+        has_existing = any(
+            OutlineLevel(item.level) is OutlineLevel.NEAR_TERM
+            and item.covers_from is not None and item.covers_to is not None
+            and item.covers_from <= end and item.covers_to >= start
+            for item in self._existing_outlines(project_id)
+        )
+        verb = "滚动更新" if has_existing else "新建"
         task = self._build_task(
             project_id,
             required_level=OutlineLevel.NEAR_TERM,
             objective=(
-                f"根据已提交内容滚动更新第 {start} 到第 {end} 章的未写近纲。"
+                f"根据已提交内容{verb}第 {start} 到第 {end} 章的未写近纲。"
                 "必须推进所有停滞叙事线；不得改写任何已提交章节对应的大纲。"
             ),
             covers_from=start,
@@ -197,6 +211,7 @@ class OutlineDirectorService:
         return self._run_and_propose(
             task, job_id=job_id, step=f"滚动近纲更新（第 {start} 到第 {end} 章）",
             require_update=True, protected_chapters=completed,
+            allow_create=not has_existing,
         )
 
     def propose_volume_outline_revision(
@@ -380,6 +395,7 @@ class OutlineDirectorService:
         step: str,
         require_update: bool = False,
         protected_chapters: list[int] | None = None,
+        allow_create: bool = False,
     ) -> OutlinePatchProposal:
         packet = self._build_context_packet(task.project_id, job_id=job_id)
         alerts = self._stall_alerts(task.project_id)
@@ -396,6 +412,7 @@ class OutlineDirectorService:
             patch, task, step=step,
             require_update=require_update,
             protected_chapters=protected_chapters or [],
+            allow_create=allow_create,
         )
 
         proposal = self._outlines.create_proposal(patch)
@@ -443,6 +460,7 @@ class OutlineDirectorService:
         step: str,
         require_update: bool = False,
         protected_chapters: list[int] | None = None,
+        allow_create: bool = False,
     ) -> None:
         """逐项复核 Agent 是否守住了服务层给定的范围。
 
@@ -501,7 +519,10 @@ class OutlineDirectorService:
                     )
 
             if require_update:
-                if item.operation is not OutlinePatchOperation.UPDATE:
+                allowed = {OutlinePatchOperation.UPDATE}
+                if allow_create:
+                    allowed.add(OutlinePatchOperation.CREATE)
+                if item.operation not in allowed:
                     raise OutlineDirectorError(
                         f"{position}是「{item.operation.value}」操作，"
                         "但滚动近纲更新只允许 update：它修改的是既有近纲，"

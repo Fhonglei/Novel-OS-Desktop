@@ -36,6 +36,19 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install --upgrade pip
       - run: pip install -r backend/requirements.txt
+      # litellm 的 win_amd64 wheel 把 BPE 文件打成了 CRLF，哈希对不上时 tiktoken 会
+      # 删文件再联网下载（脚本头部有完整说明）。本机装完依赖都要跑，CI 同样。
+      - run: python scripts/normalize-litellm-tokenizers.py
+      # 网页模式测试（test_web_mode.py）要读前端构建产物 frontend/dist。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
       - name: Run backend tests
         working-directory: backend
         # 命令行的 --basetemp 排在 ini 的 addopts 之后，覆盖本机那条 D 盘路径
@@ -52,6 +65,17 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install --upgrade pip
       - run: pip install -r backend/requirements.txt
+      - run: python scripts/normalize-litellm-tokenizers.py
+      # 驱动脚本起的是浏览器模式真实入口（web_main），同样要前端构建产物。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
       - name: Run local stub end-to-end acceptance
         env:
           NOVEL_OS_E2E_LIVE: '0'
