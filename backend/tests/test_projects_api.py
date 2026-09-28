@@ -754,3 +754,64 @@ class TestChapterOptimisticLock:
             )
             assert response.status_code == 200, response.json()
             base = response.json()["updated_at"]
+
+    def test_concurrent_saves_with_same_base_only_one_wins(
+        self, client: TestClient, chapter: dict, monkeypatch
+    ) -> None:
+        """两个标签页带同一个 base 同时保存：恰好一个成功，另一个 409。
+
+        比对曾在事务外：第一个请求过了比对、还没写完时，第二个请求也能过比对，
+        然后后写者静默覆盖前写者。这里让第一个请求在写入中途停住，
+        把那个窗口撑开——修好之前第二个请求会在窗口里通过比对，得到 200。
+        """
+        import threading
+        import time
+
+        chapter_id = chapter["chapter_id"]
+        base = chapter["updated_at"]
+        original = StateManager.save_chapter_draft
+        entered = threading.Event()
+
+        def slow_save(self, cid: str, content: str) -> None:
+            if content == "甲页。":
+                entered.set()
+                time.sleep(0.3)
+            original(self, cid, content)
+
+        monkeypatch.setattr(StateManager, "save_chapter_draft", slow_save)
+        results: dict[str, int] = {}
+
+        def save(text: str) -> None:
+            response = client.put(
+                f"/api/chapters/{chapter_id}",
+                json={"draft_content": text, "expected_updated_at": base},
+            )
+            results[text] = response.status_code
+
+        first = threading.Thread(target=save, args=("甲页。",))
+        first.start()
+        assert entered.wait(5)
+        second = threading.Thread(target=save, args=("乙页。",))
+        second.start()
+        first.join(10)
+        second.join(10)
+
+        assert results == {"甲页。": 200, "乙页。": 409}
+        assert client.get(f"/api/chapters/{chapter_id}").json()["draft_content"] == "甲页。"
+
+    def test_failure_midway_writes_no_field(
+        self, client: TestClient, chapter: dict, monkeypatch
+    ) -> None:
+        """标题与正文一起保存，正文那一步失败：标题也不能留下（一个字段都不写）。"""
+        chapter_id = chapter["chapter_id"]
+
+        def broken(self, cid: str, content: str) -> None:
+            raise RuntimeError("模拟写入中途失败")
+
+        monkeypatch.setattr(StateManager, "save_chapter_draft", broken)
+        with pytest.raises(RuntimeError):
+            client.put(
+                f"/api/chapters/{chapter_id}",
+                json={"title": "改过的标题", "draft_content": "新正文。"},
+            )
+        assert client.get(f"/api/chapters/{chapter_id}").json()["title"] == chapter["title"]

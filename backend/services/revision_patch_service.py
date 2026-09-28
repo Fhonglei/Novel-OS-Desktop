@@ -91,16 +91,32 @@ class RevisionPatchService:
             raise RevisionPatchConflictError(
                 f"补丁当前状态为 {patch.status.value}，不能重复确认。"
             )
-        current = self._chapter_text_for_patch(patch_id)
-        try:
-            self._validate_against_text(patch, current)
-            self._validate_no_overlap(chapter_id=None, patch_id=patch_id, patch=patch)
-        except RevisionPatchConflictError:
+        # 读正文、校验 hash、整章覆写 draft_content 必须在同一个事务里：
+        # 事务持有连接锁，否则读完到写入之间用户的一次自动保存会被这里
+        # 用「旧正文 + 补丁」整段盖掉——hash 校验在读的那一刻是对的，
+        # 写的那一刻已经过期。标记失效要在事务外做，否则随回滚一起丢掉。
+        conflict: RevisionPatchConflictError | None = None
+        with self._db.transaction():
+            current = self._chapter_text_for_patch(patch_id)
+            try:
+                self._validate_against_text(patch, current)
+                self._validate_no_overlap(chapter_id=None, patch_id=patch_id, patch=patch)
+            except RevisionPatchConflictError as exc:
+                conflict = exc
+            else:
+                updated = (
+                    current[:patch.start_offset] + patch.replacement_text
+                    + current[patch.end_offset:]
+                )
+                new_hash = self.draft_hash(updated)
+                self._write_confirmed(patch_id, updated)
+        if conflict is not None:
             self._mark_stale(patch_id)
-            raise
+            raise conflict
+        patch.status = RevisionPatchStatus.APPLIED
+        return patch, new_hash
 
-        updated = current[:patch.start_offset] + patch.replacement_text + current[patch.end_offset:]
-        new_hash = self.draft_hash(updated)
+    def _write_confirmed(self, patch_id: str, updated: str) -> None:
         with self._db.transaction():
             self._db.execute(
                 "UPDATE chapters SET draft_content = ?, updated_at = ? WHERE chapter_id = "
@@ -112,8 +128,6 @@ class RevisionPatchService:
                 "WHERE patch_id = ? AND user_decision = 'pending'",
                 (utcnow_iso(), patch_id),
             )
-        patch.status = RevisionPatchStatus.APPLIED
-        return patch, new_hash
 
     def reject(self, patch_id: str, reason: str) -> RevisionPatch:
         if not reason.strip():

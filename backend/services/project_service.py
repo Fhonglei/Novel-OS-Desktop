@@ -120,6 +120,7 @@ class ProjectService:
     """项目、卷、章节的读写门面。"""
 
     def __init__(self, db: Any) -> None:
+        self._db = db
         self._state = StateManager(db)
         self._projects = ProjectRepository(db)
         self._chapters = ChapterRepository(db)
@@ -336,42 +337,49 @@ class ProjectService:
         # 防的是浏览器模式的互踩：两个标签页开同一章、修订确认或 AI 生成
         # 改了草稿，此后「最后写入赢」会静默吃掉正文。前端的在场警告是预防，
         # 这里是兜底——预防靠广播，广播可以错过，落库前的这道必须过。
-        if request.expected_updated_at is not None:
-            current = self.get_chapter(chapter_id)
-            if current.updated_at != request.expected_updated_at:
-                raise ChapterConflictError(
-                    "这一章在你读取之后已被改动（另一个标签页、修订确认或 AI 生成"
-                    "都会改它）。为避免互相覆盖，本次保存没有写入：请重新载入最新"
-                    "内容；若当前编辑器里有要保留的文字，先复制一份再重新载入。"
-                )
+        #
+        # 比对与三路写入包在同一个事务里：事务持有连接锁（`Database._lock`，
+        # 且 BEGIN IMMEDIATE 立刻取写锁），比对通过到写完之间别的写入进不来。
+        # 此前比对在事务外、三路写入各自一个事务——两个带同一 base 的请求
+        # （FastAPI 同步路由跑在线程池里，是真并发）能同时通过比对再先后写入，
+        # 后写者静默覆盖前写者；写到一半失败还会留下「标题改了、正文没改」。
+        with self._db.transaction():
+            if request.expected_updated_at is not None:
+                current = self.get_chapter(chapter_id)
+                if current.updated_at != request.expected_updated_at:
+                    raise ChapterConflictError(
+                        "这一章在你读取之后已被改动（另一个标签页、修订确认或 AI 生成"
+                        "都会改它）。为避免互相覆盖，本次保存没有写入：请重新载入最新"
+                        "内容；若当前编辑器里有要保留的文字，先复制一份再重新载入。"
+                    )
 
-        try:
-            if (
-                request.title is not None
-                or request.chapter_goal is not None
-                or request.summary is not None
-                or request.status is not None
-            ):
-                self._state.update_chapter_meta(
-                    chapter_id,
-                    title=request.title,
-                    chapter_goal=request.chapter_goal,
-                    summary=request.summary,
-                    status=request.status.value if request.status else None,
-                )
+            try:
+                if (
+                    request.title is not None
+                    or request.chapter_goal is not None
+                    or request.summary is not None
+                    or request.status is not None
+                ):
+                    self._state.update_chapter_meta(
+                        chapter_id,
+                        title=request.title,
+                        chapter_goal=request.chapter_goal,
+                        summary=request.summary,
+                        status=request.status.value if request.status else None,
+                    )
 
-            if request.draft_content is not None:
-                self._state.save_chapter_draft(chapter_id, request.draft_content)
+                if request.draft_content is not None:
+                    self._state.save_chapter_draft(chapter_id, request.draft_content)
 
-            if request.content is not None:
-                self._state.save_chapter_content(
-                    chapter_id,
-                    request.content,
-                    source="user",
-                    source_detail="用户在编辑器中手动保存",
-                )
-        except CanonWriteError as exc:
-            raise ProjectServiceError(str(exc)) from exc
+                if request.content is not None:
+                    self._state.save_chapter_content(
+                        chapter_id,
+                        request.content,
+                        source="user",
+                        source_detail="用户在编辑器中手动保存",
+                    )
+            except CanonWriteError as exc:
+                raise ProjectServiceError(str(exc)) from exc
 
         return self.get_chapter(chapter_id)
 
