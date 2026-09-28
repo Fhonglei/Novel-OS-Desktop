@@ -7,6 +7,12 @@ on:
 permissions:
   contents: read
 
+# Windows runner 的控制台是 cp1252，脚本与测试一打印中文就 UnicodeEncodeError。
+# 本机同一个坑的写法是 `python -X utf8`，这里对整个工作流生效。
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
 jobs:
   frontend:
     runs-on: ubuntu-latest
