@@ -49,3 +49,45 @@ def test_bad_events_are_dropped_one_by_one() -> None:
     ]
     events = _usable_truth_events(raw, chapter_id="c", prose=PROSE, job_id="j")
     assert [event.predicate for event in events] == ["位置", "修为"]
+
+
+class TestReferenceResolution:
+    """主语/宾语用名字写回来：换成 asset_id；库里没有的丢弃并留痕，不再外键失败。"""
+
+    def _service(self, tmp_path):
+        from database.repositories import FactRepository
+        from services.fact_validation_service import FactValidationService
+        from tests.conftest_db import make_asset, make_chapter, make_project, make_test_db, make_volume
+
+        db = make_test_db(tmp_path, "fact_refs.db")
+        project_id = make_project(db)
+        chapter_id = make_chapter(db, project_id, make_volume(db, project_id), number=1)
+        hero = make_asset(db, project_id, name="沈砚", status="canon")
+        return db, FactValidationService(FactRepository(db)), project_id, chapter_id, hero
+
+    def _events(self, chapter_id: str, *raw: dict):
+        from schemas.facts import TruthEvent
+
+        return [TruthEvent.model_validate({**_event(), "chapter_id": chapter_id, **item}) for item in raw]
+
+    def test_names_become_ids_and_unknowns_are_dropped(self, tmp_path) -> None:
+        db, service, project_id, chapter_id, hero = self._service(tmp_path)
+        try:
+            events = self._events(
+                chapter_id,
+                {"subject_id": "沈砚", "object_id": "铜印", "predicate": "取出铜印"},
+                {"subject_id": "交货人", "predicate": "现身"},
+                {"subject_id": hero, "predicate": "上岸", "caused_by": ["编出来的事件id"]},
+            )
+            rows, _ = service.persist_and_check(
+                project_id=project_id, chapter_id=chapter_id, chapter_number=1,
+                prose_draft=PROSE, events=events,
+            )
+            stored = db.query_all("SELECT subject_id, object_id, predicate FROM truth_events ORDER BY predicate")
+            assert [(r["subject_id"], r["object_id"]) for r in stored] == [(hero, None), (hero, None)]
+            assert db.query_scalar("SELECT COUNT(*) FROM truth_event_causes") == 0
+            skips = service.get_last_skips()
+            assert [s["conflict_type"] for s in skips] == ["unresolved_subject"]
+            assert "交货人" in skips[0]["reason"]
+        finally:
+            db.close()

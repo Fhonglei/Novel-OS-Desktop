@@ -10,6 +10,7 @@ from schemas.writing import Finding, ReviewReport
 from workflows.crew_prompts import prepare_prompt, flush_audits
 from workflows.crews.editorial_review_crew import EDITORIAL_REVIEW_MEMBERS, build_editorial_review_crew
 from workflows.ports import ContextPacketBridgePort, WorkflowDomainError
+from utils.json_text import strip_json_fence
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ class EditorialReviewCrewAdapter:
 
                 raw = getattr(output, "raw", None)
                 try:
-                    payload = json.loads(raw) if isinstance(raw, str) else raw
+                    payload = json.loads(strip_json_fence(raw)) if isinstance(raw, str) else raw
                 except (TypeError, ValueError) as exc:
                     raise WorkflowDomainError(f"{member.role}输出不是合法 JSON：{exc}") from exc
                 if isinstance(payload, dict) and "findings" in payload:

@@ -19,10 +19,13 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from collections.abc import Sequence
 from typing import Any
+
+from pydantic import ValidationError
 
 from agents.envelope import AgentRunStatus
 from agents.ai_style_detector import AiStyleDetectorAgent
@@ -48,8 +51,34 @@ from workflows.ports import (
     ContextPacketUnavailableError,
     WorkflowDomainError,
 )
+from utils.json_text import strip_json_fence
 
 logger = logging.getLogger("novel_os.workflows.adapters")
+
+
+def _drop_extra_fields(payload: dict[str, Any], error: ValidationError) -> dict[str, Any] | None:
+    """全部错误都是「多了契约外字段」时，返回删掉这些字段后的副本；否则 None。
+
+    2026-09-29 真实整章实测：规划 Crew 在 `reader_pull` 里多写了一个
+    `expectation_management_note`，`extra="forbid"` 让整章失败——而那个字段契约里
+    没有任何含义，下游也不读。缺必填、类型不对仍然拒绝：那是真正的契约违例，
+    本函数只放过「多说了一句」这一种。删掉的路径记进日志，不静默。
+    """
+    errors = error.errors()
+    if not errors or any(item.get("type") != "extra_forbidden" for item in errors):
+        return None
+    pruned = copy.deepcopy(payload)
+    dropped: list[str] = []
+    for item in errors:
+        *parents, leaf = item["loc"]
+        node: Any = pruned
+        for key in parents:
+            node = node[key]
+        if isinstance(node, dict) and leaf in node:
+            del node[leaf]
+            dropped.append(".".join(str(part) for part in item["loc"]))
+    logger.warning("章节蓝图含契约外字段，已丢弃后校验：%s", "、".join(dropped))
+    return pruned
 
 
 def _record(audit_store: AgentRunAuditStore | None, envelope: Any) -> None:
@@ -1050,7 +1079,7 @@ class PlanningCrewAdapter:
             raw = str(result)
 
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(strip_json_fence(raw) if isinstance(raw, str) else raw)
         except (TypeError, ValueError) as exc:
             raise PlanningCrewBlueprintError(
                 f"Crew 输出不是合法 JSON：{exc}"
@@ -1069,5 +1098,11 @@ class PlanningCrewAdapter:
 
         try:
             return ChapterBlueprint.model_validate(parsed).model_dump(mode="json")
-        except ValueError as exc:
-            raise PlanningCrewBlueprintError(f"Crew 蓝图不符合契约：{exc}") from exc
+        except ValidationError as exc:
+            pruned = _drop_extra_fields(parsed, exc)
+            if pruned is None:
+                raise PlanningCrewBlueprintError(f"Crew 蓝图不符合契约：{exc}") from exc
+            try:
+                return ChapterBlueprint.model_validate(pruned).model_dump(mode="json")
+            except ValidationError as again:
+                raise PlanningCrewBlueprintError(f"Crew 蓝图不符合契约：{again}") from again

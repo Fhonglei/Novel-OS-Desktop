@@ -902,7 +902,36 @@ def main() -> int:
     else:
         agentic_sid = agentic_session.json()["session_id"]
 
-    if agentic_sid:
+    if agentic_sid and LIVE:
+        # 真实模式：上游是真模型，没有剧本可对。「几个选项」「第几轮提交设定」
+        # 都是模型自己的决定，按桩剧本判失败只会制造误报（2026-09-29 实测：
+        # 真模型给了 4 个选项，被判成「选项数不对」）。这里只验两件与模型无关的事：
+        # 请求链路通、工具调用被解析执行；以及确认之前提案一条都不许多出来。
+        proposals_before = client.get(f"/api/projects/{project_id}/proposals")
+        count_before = len(proposals_before.json()) if proposals_before.status_code < 400 else None
+        live_turn = client.post(
+            f"/api/chat/sessions/{agentic_sid}/agentic",
+            json={"content": "帮我开一本新书，东方玄幻，宗门与灵气那一套。"},
+            timeout=180,
+        )
+        if live_turn.status_code >= 400:
+            print(f"      [x] 工具对话请求失败 {live_turn.status_code}：{live_turn.text[:200]}")
+            tools_ok = False
+        else:
+            said = live_turn.json()
+            print(f"      [..] 真实模型：stop_reason={said.get('stop_reason')!r} "
+                  f"tools_used={said.get('tools_used')} 选项 {len(said.get('pending_options') or [])} 个 "
+                  f"卡片 {len(said.get('cards') or [])} 张（{said.get('rounds')} 轮）")
+            if not said.get("tools_used") and not said.get("pending_options") and not said.get("cards"):
+                print("      [x] 一次工具都没用、也没有反问或卡片：工具可能没进请求体（AI 光说不做）")
+                tools_ok = False
+            after = client.get(f"/api/projects/{project_id}/proposals")
+            if count_before is not None and after.status_code < 400 and len(after.json()) > count_before:
+                print("      [x] 用户还没确认，提案已经多出来了（违反最高原则 13、17）")
+                tools_ok = False
+            elif tools_ok:
+                print("      [ok] 工具调用链路通，确认之前没有任何设定落库")
+    elif agentic_sid:
         first = client.post(
             f"/api/chat/sessions/{agentic_sid}/agentic",
             json={"content": "帮我开一本新书"},
@@ -945,7 +974,7 @@ def main() -> int:
                 print(f"      [ok] tools 真的进了请求体（{with_tools[0]['tool_count']} 个）")
 
     # 点选项 → 回填话术当成下一句话发出去 → 桩剧本走到 propose_settings。
-    if agentic_sid and tools_ok:
+    if agentic_sid and tools_ok and not LIVE:
         second = client.post(
             f"/api/chat/sessions/{agentic_sid}/agentic",
             json={"content": "我想写东方玄幻，宗门与灵气那一套，主角一路突破境界。"},

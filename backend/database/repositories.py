@@ -1156,6 +1156,37 @@ class FactRepository:
             (project_id,),
         )
         return [dict(row) for row in rows]
+    def asset_refs(self, project_id: str) -> tuple[set[str], dict[str, str]]:
+        """本项目有效设定的 (全部 asset_id, 唯一名字 → asset_id)。
+
+        走 active_bible_assets 视图：事实不该挂到回收站里或已拒绝的设定上。
+
+        重名的名字不进映射：两个「青岚宗」对应哪一个没有唯一答案，
+        猜错会把事实挂到另一个实体上，比丢掉这条更难发现。
+        """
+        rows = self._db.query_all(
+            "SELECT asset_id, name FROM active_bible_assets WHERE project_id = ?", (project_id,)
+        )
+        ids = {row["asset_id"] for row in rows}
+        seen: dict[str, list[str]] = {}
+        for row in rows:
+            name = (row["name"] or "").strip()
+            if name:
+                seen.setdefault(name, []).append(row["asset_id"])
+        return ids, {name: found[0] for name, found in seen.items() if len(found) == 1}
+
+    def existing_event_ids(self, event_ids: list[str]) -> set[str]:
+        if not event_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in event_ids)
+        return {
+            row["event_id"]
+            for row in self._db.query_all(
+                f"SELECT event_id FROM truth_events WHERE event_id IN ({placeholders})",
+                list(event_ids),
+            )
+        }
+
     def insert_candidate_events(
         self, *, events: list[dict[str, Any]], causes: list[tuple[str, str]]
     ) -> None:

@@ -44,6 +44,43 @@ class FactValidationService:
     def get_last_skips(self) -> list[dict[str, Any]]:
         return list(self._last_skips)
 
+    def _resolve_references(self, project_id: str, events: list[TruthEvent]) -> list[TruthEvent]:
+        """把模型写的主语/宾语换成设定库的 asset_id；主语对不上的事件丢弃并留痕。
+
+        `truth_events.subject_id` 外键指向 `bible_assets`，`object_id` 可空。模型
+        读到的设定是名字（「沈砚」），写回来的自然也是名字；它也会提到库里根本
+        没有的人和物（「交货人」「铜印」）。原先原样写库，第一条就外键失败，
+        异常冒到工作流顶层，已写好的正文随任务一起丢掉——2026-09-29 真实整章
+        实测死在这里。桩造的是合法 id，所以测试一直绿。
+
+        主语对不上只能丢：外键必填，没有可挂的实体。宾语对不上置空：它本来就可选。
+        丢掉的写进 `fact_validation_skips`，不静默。
+        """
+        ids, by_name = self._repository.asset_refs(project_id)
+
+        def resolve(ref: str | None) -> str | None:
+            if ref is None:
+                return None
+            if ref in ids:
+                return ref
+            return by_name.get(ref.strip())
+
+        usable: list[TruthEvent] = []
+        for event in events:
+            subject = resolve(event.subject_id)
+            if subject is None:
+                self._last_skips.append({
+                    "conflict_type": "unresolved_subject",
+                    "reason": f"事件主语「{event.subject_id}」不是设定库里的实体（或有重名），"
+                              "这条候选事实没有写入。",
+                    "new_event_id": None, "existing_assertion_id": None,
+                })
+                continue
+            usable.append(event.model_copy(update={
+                "subject_id": subject, "object_id": resolve(event.object_id),
+            }))
+        return usable
+
     def _skip(self, conflict_type: str, reason: str, event_id: str, assertion_id: str | None) -> None:
         self._last_skips.append({
             "conflict_type": conflict_type, "reason": reason,
@@ -58,6 +95,7 @@ class FactValidationService:
         now = self._now()
         rows: list[dict[str, Any]] = []
         causes: list[tuple[str, str]] = []
+        events = self._resolve_references(project_id, events)
         for index, event in enumerate(events):
             event.validate_against(prose_draft)
             if event.chapter_id != chapter_id:
@@ -65,6 +103,9 @@ class FactValidationService:
             event_id = self._event_id(project_id, event, index)
             rows.append(event.as_row(event_id, project_id, now))
             causes.extend((event_id, cause_id) for cause_id in event.caused_by)
+        known = self._repository.existing_event_ids([cause for _, cause in causes])
+        known |= {row["event_id"] for row in rows}
+        causes = [(event_id, cause) for event_id, cause in causes if cause in known]
         self._repository.insert_candidate_events(events=rows, causes=causes)
         assertions = self._repository.list_effective_assertions(project_id, chapter_number)
         findings: list[dict[str, Any]] = []
