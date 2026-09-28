@@ -6,6 +6,7 @@
 
 import { callSidecar } from '@/services/sidecarClient';
 import type {
+  ApplyMemoryUpdatesResponse,
   CommitChapterResponse,
   ConflictView,
   PostcommitRetryResponse,
@@ -39,6 +40,28 @@ export function commitChapter(
       method: 'POST',
       body: JSON.stringify({
         base_draft_hash: baseDraftHash,
+        selected_proposal_ids: selectedProposalIds,
+        explicit_confirmation: true,
+      }),
+    },
+  );
+}
+
+/**
+ * 已提交章节：把勾选的记忆更新写入 Canon。
+ *
+ * 补丁由提交后闭环产出、挂在已提交的章上，所以不能走 `commitChapter`
+ * ——那对已提交章节只返回幂等结果，什么都不写。
+ */
+export function applyMemoryUpdates(
+  chapterId: string,
+  selectedProposalIds: string[],
+): Promise<ApplyMemoryUpdatesResponse> {
+  return callSidecar<ApplyMemoryUpdatesResponse>(
+    `/api/chapters/${encodeURIComponent(chapterId)}/memory-updates/apply`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
         selected_proposal_ids: selectedProposalIds,
         explicit_confirmation: true,
       }),

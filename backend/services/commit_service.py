@@ -240,6 +240,15 @@ class CommitService:
     ) -> str | None:
         """空集合必须能与「功能没做」区分开（规格 23.1 不静默失败）。"""
         if chapter["status"] == "committed":
+            pending = sum(
+                1 for item in proposals
+                if item.kind == "memory_patch" and item.status == "candidate"
+            )
+            if pending:
+                return (
+                    f"本章已提交。还有 {pending} 笔记忆更新（提交后闭环提取）待你确认，"
+                    "勾选后点「应用记忆更新」写入。"
+                )
             return "本章已提交。重复提交会返回幂等结果，不会重复写入 Canon。"
         if not text:
             return "本章还没有草稿正文，无法提交。请先生成或手工填写正文。"
@@ -499,12 +508,12 @@ class CommitService:
 
         ## 为什么不做「跨章批量应用」
 
-        Canon 写入绑在章提交的原子事务上（`StateManager.commit_chapter`），
-        提交前还要过人审闸门与冲突检查。一个跨章批量写入接口等于绕开那道闸门，
-        与最高原则 12、13 直接冲突。
+        一个跨章批量写入接口等于跳过逐章确认，与最高原则 12、13 直接冲突。
+        所以这里只**呈现**：告诉用户有哪些笔、涉及谁、在哪一章，让他逐章去处理。
 
-        所以这里只**呈现**：告诉用户有哪些笔、涉及谁、在哪一章，让他能逐章去处理。
-        决定权与写入路径都不变。
+        补丁由提交后闭环产出，挂在已提交的章上，所以「去那一章处理」走的是
+        `apply_memory_updates`（按章、逐项确认），而不是章提交——后者对已提交
+        章节只返回幂等结果，曾让这里指向一条走不通的路。
 
         按实体聚合而不是按章：用户关心的是「林烬的修为到底是哪个值」，
         而那笔更新可能散在第 12、40、97 章。按章列会让同一个实体的三笔更新
@@ -531,10 +540,27 @@ class CommitService:
             (project_id,),
         )
 
+        # 已应用或已拒绝的单笔不再算积压：一份补丁里拒了一笔、另一笔还没处理时，
+        # 补丁整体仍是 applied=0，但被拒的那笔不该继续催用户。
+        settled = {
+            (row["chapter_id"], row["source_id"])
+            for row in self._db.query_all(
+                """
+                SELECT d.chapter_id, d.source_id FROM canon_change_decisions d
+                WHERE d.project_id = ? AND d.kind = 'memory_patch'
+                  AND d.decision IN ('applied', 'rejected')
+                """,
+                (project_id,),
+            )
+        }
+
         by_entity: dict[str, list[UnappliedMemoryUpdate]] = {}
         for row in rows:
             for item in json.loads(row["updates"] or "[]"):
                 update = MemoryPatchUpdate.model_validate(item)
+                source_id = f"{row['patch_id']}|{update.entity_id}|{update.field}"
+                if (row["chapter_id"], source_id) in settled:
+                    continue
                 by_entity.setdefault(update.entity_id, []).append(
                     UnappliedMemoryUpdate(
                         patch_id=row["patch_id"],
@@ -612,7 +638,58 @@ class CommitService:
                     utcnow_iso(),
                 ),
             )
+        if target.kind == "memory_patch" and decision == "rejected":
+            # 拒绝不写 Canon，但那一笔已有去向；整份补丁都有去向时要离开积压。
+            self._state.sync_memory_patch_applied(chapter_id)
         return target.model_copy(update={"status": decision, "selected_by_default": False})
+
+    def apply_memory_updates(
+        self, chapter_id: str, *, selected_proposal_ids: list[str]
+    ) -> tuple[int, int]:
+        """已提交章节的记忆更新：用户勾选后写入 Canon（见 StateManager 同名方法）。
+
+        与 `commit_chapter` 共用确认与反查逻辑（`_ensure_confirmed`、
+        `_to_write_inputs`），差别只在不重写正文、不排闭环：那一章已经提交过了。
+        """
+        chapter = self._chapter(chapter_id)
+        if chapter["status"] != "committed":
+            raise CommitBlockedError(
+                "本章还没提交。记忆更新请在提交本章时一并勾选。"
+            )
+        if not selected_proposal_ids:
+            raise CommitBlockedError("没有勾选任何记忆更新。")
+
+        prepared = self.prepare_commit(chapter_id)
+        by_id = {item.proposal_id: item for item in prepared.proposals}
+        unknown = [pid for pid in selected_proposal_ids if pid not in by_id]
+        if unknown:
+            raise CommitNotFoundError(
+                f"以下提案不在本章清单里：{'、'.join(unknown)}。请重新读取确认清单。"
+            )
+        selected = [by_id[pid] for pid in selected_proposal_ids]
+        for item in selected:
+            if item.kind != "memory_patch":
+                raise CommitBlockedError(
+                    "已提交章节只能补应用记忆更新；资产与事实事件只能随章提交写入。"
+                )
+            if item.conflict_id is not None:
+                raise CommitBlockedError(
+                    f"「{item.entity_label or item.source_id}」是冲突项，"
+                    "必须先处理冲突才能写入。"
+                )
+            if item.status == "rejected":
+                raise CommitConflictError("已拒绝的更新不能写入 Canon。")
+            if item.status == "applied":
+                raise CommitConflictError("该更新已写入 Canon，不能重复应用。")
+
+        decision_ids = self._ensure_confirmed(chapter, selected)
+        _, _, assertions = self._to_write_inputs(chapter, selected)
+        try:
+            return self._state.apply_memory_updates(
+                chapter_id, fact_assertions=assertions, proposal_decision_ids=decision_ids
+            )
+        except CanonWriteError as exc:
+            raise CommitBlockedError(str(exc)) from exc
 
     # ------------------------------------------------------------------
     # commit

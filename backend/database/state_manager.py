@@ -2089,45 +2089,7 @@ class StateManager:
             # 6 FactAssertion，并关闭被取代的旧断言
             assertions_closed = 0
             for assertion in fact_assertions:
-                # 同一实体同一属性的上一条 canon 断言在本章失效。
-                # 这是时间旅行查询能正确工作的前提：
-                # 任一时刻每个 (entity, attribute) 只有一条有效断言。
-                closed = self._db.execute(
-                    """
-                    UPDATE fact_assertions
-                    SET valid_to_chapter = ?
-                    WHERE project_id = ?
-                      AND entity_id = ?
-                      AND attribute = ?
-                      AND status = 'canon'
-                      AND valid_to_chapter IS NULL
-                      AND valid_from_chapter < ?
-                    """,
-                    (assertion.valid_from_chapter, project_id, assertion.entity_id,
-                     assertion.attribute, assertion.valid_from_chapter),
-                )
-                assertions_closed += closed
-
-                assertion_id = new_id()
-                self._db.execute(
-                    """
-                    INSERT INTO fact_assertions
-                        (assertion_id, project_id, entity_id, attribute, value,
-                         valid_from_chapter, valid_to_chapter, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, NULL, 'canon', ?)
-                    """,
-                    (assertion_id, project_id, assertion.entity_id, assertion.attribute,
-                     assertion.value, assertion.valid_from_chapter, now),
-                )
-
-                if assertion.derived_from_events:
-                    self._db.execute_many(
-                        """
-                        INSERT OR IGNORE INTO fact_assertion_sources (assertion_id, event_id)
-                        VALUES (?, ?)
-                        """,
-                        [(assertion_id, eid) for eid in assertion.derived_from_events],
-                    )
+                assertions_closed += self._insert_fact_assertion(project_id, assertion, now)
 
             # 7 排入提交后闭环任务（规格第 16 章的 10 项）
             scheduled = 0
@@ -2184,6 +2146,9 @@ class StateManager:
                 now=now,
             )
 
+            # 10 本章补丁里每一笔都有了去向（应用或拒绝）的，整份标为已处理。
+            self._sync_memory_patch_applied(chapter_id)
+
         logger.info(
             "章节 %s 已提交：正文 %s 字，版本 %s，资产变更 %s 项，"
             "事实事件 %s 条，事实断言 %s 条（关闭旧断言 %s 条）",
@@ -2201,6 +2166,201 @@ class StateManager:
             assertions_closed=assertions_closed,
             postcommit_tasks_scheduled=scheduled,
         )
+
+    def _insert_fact_assertion(
+        self, project_id: str, assertion: FactAssertionInput, now: str
+    ) -> int:
+        """按区间插入一条 canon 断言，返回被截断的旧断言数。
+
+        断言区间是左闭右开 `[valid_from, valid_to)`，`valid_to IS NULL` 表示至今有效
+        （读取侧见 `repositories.py` 的 `valid_to_chapter > ?`）。时间旅行查询成立的
+        前提是：任一章里每个 (entity, attribute) 只有一条有效断言。
+
+        ## 为什么不能只「关掉上一条开着的」
+
+        写入不保证按章号顺序到达：章节可以乱序提交，记忆补丁更是在章提交**之后**
+        才补写（`apply_memory_updates`）。第 12 章的值在第 40 章已有新值之后才落库时，
+        只关 `valid_to IS NULL` 的那条会漏掉两件事——
+        一是第 5 章那条已被第 40 章截到 40，它仍盖着 12~40，与新值重叠；
+        二是新值自己不能开到「至今」，否则与第 40 章那条同时有效。
+        所以这里做通用的区间插入：盖住 N 的都截到 N，新值截到下一条的起点。
+        """
+        n = assertion.valid_from_chapter
+        closed = self._db.execute(
+            """
+            UPDATE fact_assertions
+            SET valid_to_chapter = ?
+            WHERE project_id = ?
+              AND entity_id = ?
+              AND attribute = ?
+              AND status = 'canon'
+              AND valid_from_chapter <= ?
+              AND (valid_to_chapter IS NULL OR valid_to_chapter > ?)
+            """,
+            (n, project_id, assertion.entity_id, assertion.attribute, n, n),
+        )
+        next_from = self._db.query_scalar(
+            """
+            SELECT MIN(valid_from_chapter) FROM fact_assertions
+            WHERE project_id = ? AND entity_id = ? AND attribute = ?
+              AND status = 'canon' AND valid_from_chapter > ?
+            """,
+            (project_id, assertion.entity_id, assertion.attribute, n),
+        )
+
+        assertion_id = new_id()
+        self._db.execute(
+            """
+            INSERT INTO fact_assertions
+                (assertion_id, project_id, entity_id, attribute, value,
+                 valid_from_chapter, valid_to_chapter, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'canon', ?)
+            """,
+            (assertion_id, project_id, assertion.entity_id, assertion.attribute,
+             assertion.value, n, next_from, now),
+        )
+
+        if assertion.derived_from_events:
+            self._db.execute_many(
+                """
+                INSERT OR IGNORE INTO fact_assertion_sources (assertion_id, event_id)
+                VALUES (?, ?)
+                """,
+                [(assertion_id, eid) for eid in assertion.derived_from_events],
+            )
+        return closed
+
+    def _sync_memory_patch_applied(self, chapter_id: str) -> int:
+        """把「每一笔更新都已应用或已拒绝」的补丁标为 applied，返回标记数。
+
+        此前全库没有任何地方把 `memory_patches.applied` 置 1：应用过的补丁
+        会永远留在「历史遗留」积压里，用户以为没生效又去点一次。
+
+        按决策表的 (kind, source_id) 匹配，而不是算 proposal_id：数据库层
+        不该反向依赖 service 层的哈希约定。source_id 的形状
+        `patch_id|entity_id|field` 由 CommitService 定义并写进决策表。
+
+        没有字段更新的补丁（只有 adds/removes）不动：那两类目前没有任何
+        应用路径，标成已处理等于替用户宣布「已处理」。
+        """
+        rows = self._db.query_all(
+            "SELECT patch_id, updates FROM memory_patches WHERE chapter_id = ? AND applied = 0",
+            (chapter_id,),
+        )
+        if not rows:
+            return 0
+        settled = {
+            row["source_id"]
+            for row in self._db.query_all(
+                """
+                SELECT source_id FROM canon_change_decisions
+                WHERE chapter_id = ? AND kind = 'memory_patch'
+                  AND decision IN ('applied', 'rejected')
+                """,
+                (chapter_id,),
+            )
+        }
+        marked = 0
+        for row in rows:
+            updates = json.loads(row["updates"] or "[]")
+            keys = {
+                f"{row['patch_id']}|{item.get('entity_id')}|{item.get('field')}"
+                for item in updates
+                if isinstance(item, dict)
+            }
+            if keys and keys <= settled:
+                self._db.execute(
+                    "UPDATE memory_patches SET applied = 1 WHERE patch_id = ?",
+                    (row["patch_id"],),
+                )
+                marked += 1
+        return marked
+
+    def sync_memory_patch_applied(self, chapter_id: str) -> int:
+        """拒绝一笔更新后调用：拒绝不写 Canon，但同样让那份补丁有了去向。"""
+        with self._db.transaction():
+            return self._sync_memory_patch_applied(chapter_id)
+
+    def apply_memory_updates(
+        self,
+        chapter_id: str,
+        *,
+        fact_assertions: list[FactAssertionInput],
+        proposal_decision_ids: list[str],
+    ) -> tuple[int, int]:
+        """把已提交章节里用户勾选的记忆更新写成 Canon，返回 (写入数, 截断数)。
+
+        ## 为什么需要这个入口
+
+        MemoryPatch 由提交后闭环产出，挂在**刚提交的那一章**上；而此前它进 Canon
+        的唯一入口是「提交那一章」——那一章已是 committed，再提交只会返回幂等结果。
+        于是角色状态、关系、知识状态的更新永远停在候选表里，写到几十章后表现为
+        「这个角色的状态怎么一直没变」。
+
+        ## 为什么这不是绕开闸门
+
+        原先拒绝的是**跨章批量**写入（最高原则 12、13）。这里仍然：
+        - 按章：只收属于本章的决策与补丁；
+        - 用户逐项确认：决策必须已是 confirmed（CommitService 从用户勾选落成）；
+        - 只收已提交章节：该章正文已过人审闸门成为 Canon，补丁是对它的派生；
+        - 走 State Manager、同一事务：断言、决策 applied、补丁标记同生同死。
+        """
+        now = utcnow_iso()
+        with self._db.transaction():
+            chapter = self._db.query_one(
+                "SELECT project_id, status FROM chapters WHERE chapter_id = ?",
+                (chapter_id,),
+            )
+            if chapter is None:
+                raise CanonWriteError(f"章节 {chapter_id} 不存在，无法应用记忆更新。")
+            if chapter["status"] != "committed":
+                raise CanonWriteError(
+                    "只有已提交的章节才能单独应用记忆更新；未提交的章节请在提交时一并勾选。"
+                )
+            if not proposal_decision_ids:
+                raise CanonWriteError("没有勾选任何记忆更新。")
+
+            placeholders = ", ".join("?" for _ in proposal_decision_ids)
+            found = {
+                row["decision_id"]: dict(row)
+                for row in self._db.query_all(
+                    f"""
+                    SELECT decision_id, chapter_id, kind, decision
+                    FROM canon_change_decisions WHERE decision_id IN ({placeholders})
+                    """,
+                    proposal_decision_ids,
+                )
+            }
+            if len(found) != len(set(proposal_decision_ids)):
+                raise CanonWriteError("待应用的决策记录不存在，本次没有写入任何东西。")
+            if any(row["chapter_id"] != chapter_id for row in found.values()):
+                raise CanonWriteError("待应用的决策不属于本章，本次没有写入任何东西。")
+            if any(row["kind"] != "memory_patch" for row in found.values()):
+                raise CanonWriteError(
+                    "这个入口只应用记忆更新；资产与事实事件只能随章提交写入。"
+                )
+            if any(row["decision"] != "confirmed" for row in found.values()):
+                raise CanonWriteError("只有用户已确认的更新才能写入，本次没有写入任何东西。")
+
+            closed = 0
+            for assertion in fact_assertions:
+                closed += self._insert_fact_assertion(chapter["project_id"], assertion, now)
+
+            self._db.execute(
+                f"""
+                UPDATE canon_change_decisions
+                SET decision = 'applied', committed_chapter_id = ?, decided_at = ?
+                WHERE decision_id IN ({placeholders}) AND decision = 'confirmed'
+                """,
+                [chapter_id, now, *proposal_decision_ids],
+            )
+            self._sync_memory_patch_applied(chapter_id)
+
+        logger.info(
+            "章节 %s 应用记忆更新 %s 条（截断旧断言 %s 条）",
+            chapter_id, len(fact_assertions), closed,
+        )
+        return len(fact_assertions), closed
 
     #: 规格第 16 章的 10 项后处理。顺序即执行优先级。
     POSTCOMMIT_TASK_TYPES: tuple[str, ...] = (

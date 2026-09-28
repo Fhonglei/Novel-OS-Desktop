@@ -52,6 +52,14 @@ export interface CommitChapterRequest {
   explicit_confirmation: boolean;
 }
 
+/** 已提交章节补应用记忆更新的结果（`POST /chapters/{id}/memory-updates/apply`）。 */
+export interface ApplyMemoryUpdatesResponse {
+  chapter_id: string;
+  fact_assertions_written: number;
+  assertions_closed: number;
+  message: string;
+}
+
 export interface CommitChapterResponse {
   chapter_id: string;
   word_count: number;

@@ -224,6 +224,33 @@ class UnappliedEntityUpdates(BaseModel):
     earliest_chapter: int
 
 
+class ApplyMemoryUpdatesRequest(BaseModel):
+    """已提交章节补应用记忆更新（见 `StateManager.apply_memory_updates`）。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    selected_proposal_ids: list[str] = Field(min_length=1, max_length=2_000)
+    #: 与章提交一致：必须由界面上的显式确认发起，不接受静默调用。
+    explicit_confirmation: bool
+
+    @model_validator(mode="after")
+    def require_confirmation(self) -> "ApplyMemoryUpdatesRequest":
+        if not self.explicit_confirmation:
+            raise ValueError("必须明确确认后才能写入 Canon。")
+        if len(set(self.selected_proposal_ids)) != len(self.selected_proposal_ids):
+            raise ValueError("不能重复应用同一笔记忆更新。")
+        return self
+
+
+class ApplyMemoryUpdatesResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chapter_id: str
+    fact_assertions_written: int = Field(ge=0)
+    assertions_closed: int = Field(ge=0)
+    message: str
+
+
 class UnappliedMemoryUpdatesResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

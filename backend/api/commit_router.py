@@ -18,6 +18,8 @@ from database.postcommit_store import (
 )
 from database.postcommit_audit_store import PostcommitAuditStore
 from schemas.commit import (
+    ApplyMemoryUpdatesRequest,
+    ApplyMemoryUpdatesResponse,
     CommitChapterRequest,
     CommitChapterResponse,
     ConflictView,
@@ -199,6 +201,27 @@ def build_commit_router() -> APIRouter:
 
         return result.model_copy(update={"postcommit": to_run_response(batch)})
 
+    @router.post(
+        "/chapters/{chapter_id}/memory-updates/apply",
+        response_model=ApplyMemoryUpdatesResponse,
+    )
+    def apply_memory_updates(
+        chapter_id: str, payload: ApplyMemoryUpdatesRequest, request: Request
+    ) -> ApplyMemoryUpdatesResponse:
+        """已提交章节：把用户勾选的记忆更新写入 Canon。"""
+        try:
+            written, closed = service(request).apply_memory_updates(
+                chapter_id, selected_proposal_ids=payload.selected_proposal_ids
+            )
+        except Exception as exc:
+            raise map_error(exc) from exc
+        return ApplyMemoryUpdatesResponse(
+            chapter_id=chapter_id,
+            fact_assertions_written=written,
+            assertions_closed=closed,
+            message=f"已写入 {written} 笔记忆更新。后续章节生成会按新值组装设定。",
+        )
+
     @router.get(
         "/projects/{project_id}/unapplied-memory-updates",
         response_model=UnappliedMemoryUpdatesResponse,
@@ -208,7 +231,7 @@ def build_commit_router() -> APIRouter:
     ) -> UnappliedMemoryUpdatesResponse:
         """全项目未应用的 MemoryPatch 更新，按实体聚合。
 
-        只读。应用路径仍然只有章提交那一条（见服务层同名方法的说明）。
+        只读。应用走逐章的 `/chapters/{id}/memory-updates/apply`（见服务层同名方法的说明）。
         """
         try:
             items = service(request).list_unapplied_memory_updates(project_id)
@@ -218,7 +241,7 @@ def build_commit_router() -> APIRouter:
         if total:
             message = (
                 f"有 {total} 笔记忆更新尚未应用，涉及 {len(items)} 个实体。"
-                "它们要在对应章节的确认面板里勾选后才会写入 Canon。"
+                "到对应章节的确认面板里勾选并应用后才会写入 Canon。"
             )
         else:
             message = "没有未应用的记忆更新。"

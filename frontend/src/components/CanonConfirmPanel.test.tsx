@@ -29,11 +29,13 @@ const fetchPostcommitTasks = vi.fn();
 const commitChapter = vi.fn();
 const markConflictIntentional = vi.fn();
 const fetchUnappliedMemoryUpdates = vi.fn();
+const applyMemoryUpdates = vi.fn();
 
 vi.mock('@/services/phase9Client', () => ({
   prepareCommit: (...args: unknown[]) => prepareCommit(...args),
   fetchPostcommitTasks: (...args: unknown[]) => fetchPostcommitTasks(...args),
   commitChapter: (...args: unknown[]) => commitChapter(...args),
+  applyMemoryUpdates: (...args: unknown[]) => applyMemoryUpdates(...args),
   markConflictIntentional: (...args: unknown[]) => markConflictIntentional(...args),
   fetchUnappliedMemoryUpdates: (...args: unknown[]) => fetchUnappliedMemoryUpdates(...args),
   retryPostcommitTask: vi.fn(),
@@ -46,6 +48,7 @@ beforeEach(() => {
   commitChapter.mockReset();
   markConflictIntentional.mockReset();
   fetchUnappliedMemoryUpdates.mockReset();
+  applyMemoryUpdates.mockReset();
   fetchPostcommitTasks.mockResolvedValue({ items: [], pending_count: 0, message: null });
   fetchUnappliedMemoryUpdates.mockResolvedValue({
     items: [], total_updates: 0, message: '没有未应用的记忆更新。',
@@ -271,6 +274,67 @@ describe('未处理不能提交', () => {
     expect(ids).toEqual(['normal-default']);
     expect(ids).not.toContain('conflict-default');
     confirmSpy.mockRestore();
+  });
+});
+
+/**
+ * 已提交章节的记忆更新。
+ *
+ * 补丁由提交后闭环产出、挂在已提交的章上。此前这一屏对已提交章节仍只给
+ * 「确认正文」——走章提交，而后端对已提交章节只返回幂等结果，勾了也白勾。
+ */
+describe('已提交章节补应用记忆更新', () => {
+  function committedResponse(): PrepareCommitResponse {
+    return response({
+      chapter_status: 'committed',
+      awaiting_explicit_commit: false,
+      message: '本章已提交。还有 1 笔记忆更新（提交后闭环提取）待你确认。',
+      proposals: [
+        proposalStub({ proposal_id: 'mem-1', kind: 'memory_patch', attribute: '修为' }),
+        proposalStub({
+          proposal_id: 'mem-conflict', kind: 'memory_patch', entity_label: '苏挽',
+          conflict_id: 'conflict-1', conflict_status: 'open',
+        }),
+        // 资产提案在已提交章节上不能单独写：它只能随章提交。
+        proposalStub({ proposal_id: 'asset-late', kind: 'asset', entity_label: '青岚城' }),
+      ],
+    });
+  }
+
+  it('按钮变成「应用记忆更新」，不再出现走章提交的「确认正文」', async () => {
+    await load(committedResponse());
+    expect(screen.getByRole('button', { name: /应用 1 笔记忆更新/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /确认正文/ })).toBeNull();
+  });
+
+  it('只有无冲突的记忆更新可勾，资产与冲突项都勾不上', async () => {
+    await load(committedResponse());
+    expect((screen.getByRole('checkbox', { name: /林烬/ }) as HTMLInputElement).disabled).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /青岚城/ }) as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /苏挽/ }) as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it('确认后走 applyMemoryUpdates 且只带勾选的记忆更新，不调用章提交', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    applyMemoryUpdates.mockResolvedValue({
+      chapter_id: 'chapter-1', fact_assertions_written: 1, assertions_closed: 0,
+      message: '已写入 1 笔记忆更新。',
+    });
+    const user = await load(committedResponse());
+
+    await user.click(screen.getByRole('button', { name: /应用 1 笔记忆更新/ }));
+
+    await waitFor(() => expect(applyMemoryUpdates).toHaveBeenCalledWith('chapter-1', ['mem-1']));
+    expect(commitChapter).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
+  });
+
+  it('一笔都不勾时不能应用，并说明原因', async () => {
+    const user = await load(committedResponse());
+    await user.click(screen.getByRole('button', { name: '取消全选' }));
+    const apply = screen.getByRole('button', { name: /应用 0 笔记忆更新/ }) as HTMLButtonElement;
+    expect(apply.disabled).toBe(true);
+    expect(apply.title).toContain('勾选要应用的记忆更新');
   });
 });
 
@@ -510,8 +574,8 @@ describe('历史遗留的记忆更新', () => {
     await screen.findByText('林烬');
     const labels = screen.getAllByRole('button').map(node => node.textContent ?? '');
     expect(labels.some(text => /全部应用|批量应用|一键应用/.test(text))).toBe(false);
-    // 措辞也要说清写入路径仍然只有章提交那一条。
-    expect(screen.getByText(/回到对应章节的确认清单里勾选/)).toBeTruthy();
+    // 措辞要说清写入是逐章的：到那一章勾选并应用，而不是在这里一次写完。
+    expect(screen.getByText(/到对应章节的确认清单里勾选/)).toBeTruthy();
   });
 
   it('积压拉不到只在那一节里说，不挡住当前章的提交', async () => {

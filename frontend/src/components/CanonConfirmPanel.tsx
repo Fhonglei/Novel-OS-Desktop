@@ -34,6 +34,7 @@ import { useEffect, useMemo, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
 import {
+  applyMemoryUpdates,
   commitChapter,
   fetchPostcommitTasks,
   fetchUnappliedMemoryUpdates,
@@ -202,17 +203,19 @@ export function CanonConfirmPanel({
   const [backlogTotal, setBacklogTotal] = useState(0);
   const [backlogError, setBacklogError] = useState<string | null>(null);
 
-  /**
-   * 可勾选的提案。
-   *
-   * 两个条件都不能少：`status === 'candidate'` 排掉已确认与已拒绝的，
-   * `!conflict_id` 排掉冲突项。后端**也可能**把冲突项标成
-   * `selected_by_default: true`——那时以这里为准，不跟着错。
-   */
+  /** 可勾选的提案，判据见 `isSelectable`。 */
   const selectable = useMemo(
-    () => (prepared?.proposals ?? []).filter(item => item.status === 'candidate' && !item.conflict_id),
+    () => (prepared?.proposals ?? []).filter(item => isSelectable(item, prepared)),
     [prepared],
   );
+
+  /**
+   * 本章已提交：这一屏从「提交本章」变成「补应用记忆更新」。
+   *
+   * 记忆补丁由提交后闭环产出，挂在已提交的章上。此时再走章提交只会返回
+   * 幂等结果、什么都不写——曾经勾了也白勾，界面还报成功。
+   */
+  const committed = prepared?.chapter_status === 'committed';
 
   /** blocker 级冲突是硬闸门：后端 `commit_service` 直接拒绝提交。 */
   const blockerCount = prepared?.blocker_count ?? 0;
@@ -267,7 +270,7 @@ export function CanonConfirmPanel({
       setPendingCount(taskResponse.pending_count);
       setLoadedChapterId(chapterId);
       setSelected(new Set(next.proposals
-        .filter(item => item.selected_by_default && item.status === 'candidate' && !item.conflict_id)
+        .filter(item => item.selected_by_default && isSelectable(item, next))
         .map(item => item.proposal_id)));
       onNotice(next.message ?? 'Canon 变更清单已加载。');
     });
@@ -275,7 +278,7 @@ export function CanonConfirmPanel({
   }
 
   function toggle(proposal: CanonChangeProposal) {
-    if (proposal.status !== 'candidate' || proposal.conflict_id) return;
+    if (!isSelectable(proposal, prepared)) return;
     setSelected(current => {
       const next = new Set(current);
       if (next.has(proposal.proposal_id)) next.delete(proposal.proposal_id);
@@ -304,6 +307,22 @@ export function CanonConfirmPanel({
       // 刚应用的补丁要从积压清单里消失，否则用户会以为没生效又点一次。
       if (projectId?.trim()) await loadBacklog(projectId);
       onNotice(commitNotice(result));
+    });
+  }
+
+  async function applyMemory() {
+    if (!prepared || loadedChapterId !== chapterId) {
+      onError('请先重新读取当前章节的确认清单。');
+      return;
+    }
+    if (!window.confirm(
+      `把勾选的 ${selected.size} 笔记忆更新写入已确认设定？后续章节会按新值组装设定。`,
+    )) return;
+    await run(async () => {
+      const result = await applyMemoryUpdates(chapterId, [...selected]);
+      await load();
+      if (projectId?.trim()) await loadBacklog(projectId);
+      onNotice(result.message);
     });
   }
 
@@ -343,6 +362,9 @@ export function CanonConfirmPanel({
   const blockedReason = ((): string | null => {
     if (prepared === null) return '还没有读取确认清单。';
     if (loadedChapterId !== chapterId) return '清单是别的章节的，请重新读取。';
+    if (prepared.chapter_status === 'committed') {
+      return selected.size === 0 ? '本章已提交。勾选要应用的记忆更新后才能写入。' : null;
+    }
     if (!prepared.awaiting_explicit_commit) {
       return '本章还没通过人审闸门，不能提交 Canon。请先在生成流程里完成人审。';
     }
@@ -425,6 +447,7 @@ export function CanonConfirmPanel({
                     conflict={prepared.conflicts.find(
                       item => item.conflict_id === proposal.conflict_id) ?? null}
                     checked={selected.has(proposal.proposal_id)}
+                    selectable={isSelectable(proposal, prepared)}
                     onToggle={() => toggle(proposal)}
                     onIntentional={conflict => void intentional(conflict)}
                     onEditDraft={onEditDraft}
@@ -460,15 +483,25 @@ export function CanonConfirmPanel({
               {blockedReason !== null && <span className="canon-foot-blocked">{blockedReason}</span>}
               {/* `.btn primary` 34px：稿 2065 的这个底栏就是这一档
                   （稿那行写的也是「确认写入 Canon（3 项）」，结构一一对应）。 */}
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => void submit()}
-                disabled={disabled || blockedReason !== null}
-                title={blockedReason ?? undefined}
-              >
-                {selected.size === 0 ? '只确认正文' : `确认正文与 ${selected.size} 项设定变化`}
-              </button>
+              {committed
+                ? <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => void applyMemory()}
+                    disabled={disabled || blockedReason !== null}
+                    title={blockedReason ?? undefined}
+                  >
+                    {`应用 ${selected.size} 笔记忆更新`}
+                  </button>
+                : <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => void submit()}
+                    disabled={disabled || blockedReason !== null}
+                    title={blockedReason ?? undefined}
+                  >
+                    {selected.size === 0 ? '只确认正文' : `确认正文与 ${selected.size} 项设定变化`}
+                  </button>}
             </div>
 
             <section className="canon-tasks">
@@ -516,10 +549,10 @@ export function CanonConfirmPanel({
  *
  * ## 为什么这里没有「全部应用」
  *
- * Canon 写入绑在章提交的原子事务上，提交前要过人审闸门与冲突检查。
- * 一个跨章批量写入按钮等于绕开那道闸门，与最高原则 12、13 直接冲突。
+ * 一个跨章批量写入按钮等于跳过逐章确认，与最高原则 12、13 直接冲突。
  * 所以这一节只**呈现并导航**：告诉你有哪些笔、涉及谁、在哪一章，
- * 点过去在那一章的清单里正常勾选。
+ * 点过去在那一章的清单里勾选并「应用记忆更新」（已提交章节走
+ * `applyMemoryUpdates`，不是章提交）。
  *
  * 全为零时整节不渲染：没有积压时它只是噪音。
  */
@@ -544,9 +577,9 @@ function MemoryBacklog({
   return <section className="canon-backlog">
     <h3>历史遗留的记忆更新（{total} 笔 · {items.length} 个实体）</h3>
     <p className="hint">
-      这些是以前提交章节时没有勾选的更新。没应用就等于那个属性还停在旧值，
-      后面的章节会照旧值继续写。要应用得回到对应章节的确认清单里勾选
-      ——写入路径只有那一条。
+      这些是提交后闭环从已提交章节里提取、还没确认的更新。没应用就等于那个
+      属性还停在旧值，后面的章节会照旧值继续写。到对应章节的确认清单里勾选，
+      再点「应用记忆更新」。
     </p>
     {items.map(entity => <article className="canon-backlog-row" key={entity.entity_id}>
       <div className="canon-backlog-h">
@@ -581,11 +614,12 @@ function MemoryBacklog({
  * 就分不清哪个是旧的。
  */
 function CanonChangeCard({
-  proposal, conflict, checked, onToggle, onIntentional, onEditDraft, disabled,
+  proposal, conflict, checked, selectable, onToggle, onIntentional, onEditDraft, disabled,
 }: {
   proposal: CanonChangeProposal;
   conflict: ConflictView | null;
   checked: boolean;
+  selectable: boolean;
   onToggle: () => void;
   onIntentional: (conflict: ConflictView) => void;
   onEditDraft?: (() => void) | undefined;
@@ -601,7 +635,7 @@ function CanonChangeCard({
           type="checkbox"
           checked={checked}
           /* 冲突项与已决项都不可勾。禁用而非隐藏——见文件头说明。 */
-          disabled={disabled || conflicted || proposal.status !== 'candidate'}
+          disabled={disabled || !selectable}
           onChange={onToggle}
         />
         <span className="canon-who">{label}</span>
@@ -688,6 +722,19 @@ function ConflictCard({
       </button>}
     </div>}
   </article>;
+}
+
+/**
+ * 这一条现在能不能勾。
+ *
+ * `status === 'candidate'` 排掉已决项，`!conflict_id` 排掉冲突项（后端**也可能**把
+ * 冲突项标成 `selected_by_default: true`——以这里为准，不跟着错）。
+ * 本章已提交时只剩记忆更新可勾：资产与事实事件只能随章提交写入。
+ */
+function isSelectable(item: CanonChangeProposal, prepared: PrepareCommitResponse | null): boolean {
+  if (item.status !== 'candidate' || item.conflict_id) return false;
+  if (prepared?.chapter_status === 'committed') return item.kind === 'memory_patch';
+  return true;
 }
 
 function messageOf(error: unknown): string {
