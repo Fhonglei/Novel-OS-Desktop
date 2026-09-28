@@ -17,10 +17,14 @@
  * 只是从常驻改成一次点击可达。反过来说，浮层里取不到这些控件同样会红。
  */
 
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useEffect } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 
+import {
+  ChapterContextProvider, useChapterContext,
+} from '@/features/chapter/ChapterContextProvider';
 import type { NovelTreeController } from '@/hooks/useNovelTree';
 import type { TopBarStats } from '@/hooks/useTopBarStats';
 import { TopBar } from '@/layouts/TopBar';
@@ -29,6 +33,16 @@ import { topBarStatsStub } from '@/test/topBarStatsFixture';
 import type { ReadinessReport } from '@/types/models';
 import type { OperationState, Theme } from '@/types/ui';
 import type { SidecarStatus } from '@/stores/sidecarStore';
+
+/*
+ * 只有「包 Provider」那几条用例会挂上 ChapterContextProvider，而它一挂载就会
+ * 去拉一次章节上下文。不 mock 会走真实 callSidecar，测试环境里必失败，
+ * 于是每条用例多一条未处理的拒绝——那种噪声会盖住真正的失败。
+ * 上下文本身的行为由 ChapterContextProvider.test.tsx 覆盖。
+ */
+vi.mock('@/services/chapterContextClient', () => ({
+  fetchChapterContext: vi.fn(async () => { throw new Error('测试里不取上下文。'); }),
+}));
 
 const operation: OperationState = {
   status: 'idle',
@@ -70,6 +84,13 @@ function renderTopBar(options: {
    * 没有 sidecar 连接信息，请求必失败，三个值永远是 null，写不出有内容的断言。
    */
   stats?: Partial<TopBarStats>;
+  /**
+   * 包一层 ChapterContextProvider，并注册这个 flush 回调。
+   *
+   * 工作区那份顶栏挂在 Provider 内，切章要经它 flush 掉手稿区待保存的字；
+   * 首页那份挂在外面。两种接法的行为都要有用例，所以这里是可选的。
+   */
+  flush?: () => Promise<boolean>;
 } = {}) {
   const {
     readiness = null,
@@ -84,10 +105,11 @@ function renderTopBar(options: {
     operation: operationState = operation,
   } = options;
   const onNavigate = vi.fn();
+  const onGoHome = vi.fn();
   // 齿轮进的是「设置」而不是「模型与设置」，所以这两个入口要能分开断言。
   const onOpenPrefs = vi.fn();
   const novelTree = novelTreeStub(options.novelTree);
-  const rendered = render(<TopBar
+  const bar = <TopBar
     projectId={projectId}
     chapterId={chapterId}
     onProjectIdChange={onProjectIdChange}
@@ -107,16 +129,50 @@ function renderTopBar(options: {
     activeModelName={activeModelName}
     stats={topBarStatsStub(options.stats)}
     novelTree={novelTree}
-    onGoHome={vi.fn()}
+    onGoHome={onGoHome}
     navCurrent="write"
     onNavigate={onNavigate}
     onOpenPalette={vi.fn()}
     onOpenCanon={vi.fn()}
-  />);
+  />;
+  const rendered = render(options.flush !== undefined
+    ? <ChapterContextProvider chapterId={chapterId} onChapterIdChange={onChapterIdChange}>
+        <FlushRegistrar flush={options.flush} />
+        {bar}
+      </ChapterContextProvider>
+    : bar);
   return {
-    ...rendered, novelTree, onProjectIdChange, onChapterIdChange, onNavigate, onOpenPrefs,
+    ...rendered, novelTree, onProjectIdChange, onChapterIdChange, onNavigate, onGoHome, onOpenPrefs,
   };
 }
+
+/** 手稿区注册 flush 的那一步，测试里由它代劳。 */
+function FlushRegistrar({ flush }: { flush: () => Promise<boolean> }) {
+  const chapter = useChapterContext();
+  useEffect(() => chapter.registerFlush(flush), [chapter, flush]);
+  return null;
+}
+
+describe('离开工作区前保存正文', () => {
+  it.each(['回首页', '首页'])('保存失败时阻止从 %s 离开', async label => {
+    const flush = vi.fn(async () => false);
+    const { onGoHome, onNavigate, onChapterIdChange } = renderTopBar({ chapterId: 'c1', flush });
+    await userEvent.setup().click(screen.getByRole('button', { name: label }));
+    await waitFor(() => expect(flush).toHaveBeenCalledTimes(1));
+    expect(onGoHome).not.toHaveBeenCalled();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(onChapterIdChange).not.toHaveBeenCalled();
+  });
+
+  it('保存成功后允许回首页，保留当前章节供继续写作', async () => {
+    const flush = vi.fn(async () => true);
+    const { onGoHome, onChapterIdChange } = renderTopBar({ chapterId: 'c1', flush });
+    await userEvent.setup().click(screen.getByRole('button', { name: '回首页' }));
+    await waitFor(() => expect(onGoHome).toHaveBeenCalledTimes(1));
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(onChapterIdChange).not.toHaveBeenCalled();
+  });
+});
 
 /**
  * 后端状态胶囊的文本。它常驻可见，是用户不点任何东西就能看到的那一句。
@@ -427,6 +483,7 @@ describe('顶栏项目选择器', () => {
     expect(onChapterIdChange).toHaveBeenCalledWith('');
   });
 
+
   it('新建项目：输入标题后提交，成功则收起输入框', async () => {
     const user = userEvent.setup();
     const { novelTree } = renderTopBar({ novelTree: { projects: [] } });
@@ -533,6 +590,48 @@ describe('顶栏卷/章切换器', () => {
     renderTopBar({ projectId: 'p1', novelTree: { tree: [] } });
     await openPicker(user);
     expect(screen.getByRole('option', { name: '本项目还没有卷' })).toBeTruthy();
+  });
+
+  /*
+   * 这两个选择器曾经直接改选中态，绕过手稿区的 flush。于是「敲几个字、
+   * 从顶栏换一章」会丢掉那几个字：自动保存要空闲 1.2 秒才动，而换章会让
+   * 手稿区的读章 effect 清掉缓冲与定时器。与单击预览那个缺陷是同一条缝，
+   * 只是入口不同。
+   */
+  it('换章要先让手稿区落盘，不能绕过 flush', async () => {
+    const user = userEvent.setup();
+    const flush = vi.fn(async () => true);
+    const { onChapterIdChange } = renderTopBar({
+      projectId: 'p1', chapterId: 'c1', novelTree: { tree }, flush,
+    });
+
+    await openPicker(user);
+    await user.selectOptions(screen.getByLabelText('选择章节'), 'c3');
+
+    await waitFor(() => expect(onChapterIdChange).toHaveBeenCalledWith('c3'));
+    expect(flush).toHaveBeenCalled();
+  });
+
+  it('落盘失败时换项目与清章节都不发生，不把人留在半切换状态', async () => {
+    /*
+     * 项目换过去而章节留在旧项目，正是「手稿拿别的项目的正文当这一章」那个
+     * 状态。所以失败时两件事都不做——而不是只拦住其中一件。
+     */
+    const user = userEvent.setup();
+    const flush = vi.fn(async () => false);
+    const { onProjectIdChange, onChapterIdChange } = renderTopBar({
+      projectId: 'p1',
+      chapterId: 'c1',
+      novelTree: { tree, projects: [projectStub({ project_id: 'p9', title: '新项目' })] },
+      flush,
+    });
+
+    await openPicker(user);
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'p9');
+
+    await waitFor(() => expect(flush).toHaveBeenCalled());
+    expect(onChapterIdChange).not.toHaveBeenCalled();
+    expect(onProjectIdChange).not.toHaveBeenCalled();
   });
 });
 

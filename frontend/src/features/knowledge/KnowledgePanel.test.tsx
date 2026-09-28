@@ -11,7 +11,7 @@
  *    按错误的类型解析 multipart 正文，报一个与真实原因无关的 422。
  */
 
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,6 +21,7 @@ import {
   deleteKnowledgeDocument,
   deleteKnowledgeLibrary,
   fetchKnowledgeChunks,
+  fetchKnowledgeDocumentContent,
   fetchKnowledgeOverview,
   importKnowledgeDocument,
   importKnowledgeFromUrl,
@@ -28,6 +29,7 @@ import {
   updateKnowledgeLibrary,
 } from '@/services/knowledgeClient';
 import type {
+  KnowledgeChunk,
   KnowledgeDocument,
   KnowledgeLibrary,
   KnowledgeOverview,
@@ -41,6 +43,7 @@ vi.mock('@/services/knowledgeClient', () => ({
   importKnowledgeDocument: vi.fn(),
   importKnowledgeFromUrl: vi.fn(),
   fetchKnowledgeChunks: vi.fn(async () => []),
+  fetchKnowledgeDocumentContent: vi.fn(),
   reindexKnowledgeDocument: vi.fn(),
   deleteKnowledgeDocument: vi.fn(),
   fetchKnowledgeLibraries: vi.fn(async () => []),
@@ -55,6 +58,7 @@ const mocked = {
   overview: vi.mocked(fetchKnowledgeOverview),
   import: vi.mocked(importKnowledgeDocument),
   chunks: vi.mocked(fetchKnowledgeChunks),
+  content: vi.mocked(fetchKnowledgeDocumentContent),
   reindex: vi.mocked(reindexKnowledgeDocument),
   remove: vi.mocked(deleteKnowledgeDocument),
   createLibrary: vi.mocked(createKnowledgeLibrary),
@@ -62,6 +66,13 @@ const mocked = {
   deleteLibrary: vi.mocked(deleteKnowledgeLibrary),
   fromUrl: vi.mocked(importKnowledgeFromUrl),
 };
+
+function pendingResult<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((done, failed) => { resolve = done; reject = failed; });
+  return { promise, resolve, reject };
+}
 
 function documentStub(overrides: Partial<KnowledgeDocument> = {}): KnowledgeDocument {
   return {
@@ -134,12 +145,95 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocked.overview.mockResolvedValue(overviewStub());
   mocked.chunks.mockResolvedValue([]);
+  mocked.content.mockResolvedValue({ document_id: 'doc-1', project_id: 'p1', title: '参考小说.txt', text: '资料的完整正文。', source_url: null });
+});
+
+describe('知识库异步请求按作品与资料隔离', () => {
+  it('旧作品概览迟到时不能覆盖新作品', async () => {
+    const oldOverview = pendingResult<KnowledgeOverview>();
+    mocked.overview.mockReturnValueOnce(oldOverview.promise);
+    const view = render(<KnowledgePanel projectId="p1" />);
+    await waitFor(() => expect(mocked.overview).toHaveBeenCalledWith('p1'));
+    mocked.overview.mockResolvedValue(overviewStub({
+      project_id: 'p2', documents: [documentStub({ project_id: 'p2', title: '新作品资料.txt' })],
+    }));
+    view.rerender(<KnowledgePanel projectId="p2" />);
+    await screen.findByText('新作品资料.txt');
+    await act(async () => { oldOverview.resolve(overviewStub()); });
+    expect(screen.queryByText('参考小说.txt')).toBeNull();
+    expect(screen.getByText('新作品资料.txt')).not.toBeNull();
+  });
+
+  it('换作品首帧清除旧列表，旧请求错误不覆盖新作品状态', async () => {
+    const oldOverview = pendingResult<KnowledgeOverview>();
+    mocked.overview.mockReturnValueOnce(oldOverview.promise);
+    const view = render(<KnowledgePanel projectId="p1" />);
+    view.rerender(<KnowledgePanel projectId="" />);
+    await act(async () => { oldOverview.reject(new Error('旧作品请求失败')); });
+    expect(screen.queryByText('旧作品请求失败')).toBeNull();
+    expect(screen.queryByText('参考小说.txt')).toBeNull();
+    expect(screen.getByText(/按项目隔离/)).not.toBeNull();
+  });
+
+  it('已加载作品切换后，等待期间也不显示旧资料', async () => {
+    const view = render(<KnowledgePanel projectId="p1" />);
+    await screen.findByText('参考小说.txt');
+    const nextOverview = pendingResult<KnowledgeOverview>();
+    mocked.overview.mockReturnValueOnce(nextOverview.promise);
+    view.rerender(<KnowledgePanel projectId="p2" />);
+    expect(screen.queryByText('参考小说.txt')).toBeNull();
+    await act(async () => { nextOverview.resolve(overviewStub({ project_id: 'p2', documents: [] })); });
+    expect(screen.queryByText('参考小说.txt')).toBeNull();
+  });
+
+  it('快速切换资料时，旧切块响应不能替换新详情', async () => {
+    const oldChunks = pendingResult<KnowledgeChunk[]>();
+    mocked.overview.mockResolvedValue(overviewStub({ documents: [
+      documentStub({ document_id: 'doc-a', title: '甲资料.txt', chunk_count: 1 }),
+      documentStub({ document_id: 'doc-b', title: '乙资料.txt', chunk_count: 1 }),
+    ] }));
+    mocked.chunks.mockReturnValueOnce(oldChunks.promise).mockResolvedValueOnce([{
+      chunk_id: 'new-chunk', seq: 2, char_count: 25, estimated_tokens: 30,
+      index_status: 'failed', index_error: '乙资料当前错误',
+    }]);
+    render(<KnowledgePanel projectId="p1" />);
+    await userEvent.click(await screen.findByText('甲资料.txt'));
+    await userEvent.click(screen.getByRole('button', { name: '预览 1 个切片' }));
+    await userEvent.click(screen.getByText('乙资料.txt'));
+    await userEvent.click(screen.getByRole('button', { name: '预览 1 个切片' }));
+    await screen.findByText('乙资料当前错误');
+    await act(async () => { oldChunks.resolve([{
+      chunk_id: 'old-chunk', seq: 1, char_count: 20, estimated_tokens: 24,
+      index_status: 'failed', index_error: '甲资料过期错误',
+    }]); });
+    expect(screen.queryByText('甲资料过期错误')).toBeNull();
+    expect(screen.getByText('乙资料当前错误')).not.toBeNull();
+    expect(mocked.chunks).toHaveBeenNthCalledWith(1, 'doc-a');
+    expect(mocked.chunks).toHaveBeenNthCalledWith(2, 'doc-b');
+  });
+
+  it('收起后重开同一份资料，旧请求失败也不能污染新结果', async () => {
+    const oldChunks = pendingResult<KnowledgeChunk[]>();
+    mocked.chunks.mockReturnValueOnce(oldChunks.promise).mockResolvedValueOnce([{
+      chunk_id: 'fresh', seq: 3, char_count: 30, estimated_tokens: 40,
+      index_status: 'failed', index_error: '本次切块状态',
+    }]);
+    render(<KnowledgePanel projectId="p1" />);
+    await userEvent.click(await screen.findByText('参考小说.txt'));
+    await userEvent.click(screen.getByRole('button', { name: '预览 8 个切片' }));
+    await userEvent.click(screen.getByRole('button', { name: '收起切片' }));
+    await userEvent.click(screen.getByRole('button', { name: '预览 8 个切片' }));
+    await screen.findByText('本次切块状态');
+    await act(async () => { oldChunks.reject(new Error('已失效的请求错误')); });
+    expect(screen.queryByText('已失效的请求错误')).toBeNull();
+    expect(screen.getByText('本次切块状态')).not.toBeNull();
+  });
 });
 
 describe('知识库不是设定（最高原则 17）', () => {
   it('边界说明常驻在屏幕上，不只写在文档里', async () => {
     const { container } = render(<KnowledgePanel projectId="p1" />);
-    await waitFor(() => expect(screen.getByText(/参考小说、别人的设定集/)).toBeTruthy());
+    await screen.findByText('语义检索已启用');
 
     /*
      * 断言限定在那一段里，不用 getByText('外部资料')。
@@ -265,7 +359,7 @@ describe('导入', () => {
     await screen.findByText('语义检索已启用');
     const input = screen.getByLabelText('选择要导入的文件');
     expect(input.getAttribute('accept')).toBe('.txt,.md');
-    expect(screen.getByText(/docx 与 pdf 需要新增解析依赖/)).toBeTruthy();
+    expect(screen.getByText(/请将 docx 与 pdf 转为 TXT 或 MD 后导入/)).toBeTruthy();
   });
 });
 
@@ -447,10 +541,10 @@ describe('切块与删除', () => {
 
     const nav = await screen.findByLabelText('资料分类');
     // 标签检索永远可用，这一点要明说。
-    expect(nav.textContent).toContain('标签 / 条件检索');
+    expect(nav.textContent).toContain('分类 / 标题浏览');
     expect(nav.textContent).toContain('语义检索不可用');
     // 底部状态条同时说明降级后还剩什么能力。
-    expect(screen.getByText('· 当前仅标签检索')).toBeTruthy();
+    expect(screen.getByText('· 仍可浏览资料原文')).toBeTruthy();
   });
 });
 
@@ -574,6 +668,7 @@ describe('库操作在面板里的接线', () => {
     render(<KnowledgePanel projectId="p1" />);
     await screen.findByText('参考小说.txt');
 
+    await user.click(screen.getByLabelText('「小说资料」库设置'));
     await user.click(screen.getByRole('checkbox', { name: '「小说资料」参与检索' }));
 
     // 只发 retrieval_enabled。带上 name 的话一个「翻开关」的动作会顺手覆盖
@@ -610,6 +705,7 @@ describe('库操作在面板里的接线', () => {
     await user.click(screen.getByRole('button', { name: /^别人的小说/ }));
     await user.selectOptions(screen.getByLabelText('导入分类'), 'lib-x');
 
+    await user.click(screen.getByLabelText('「别人的小说」库设置'));
     await user.click(screen.getByRole('button', { name: '删除「别人的小说」' }));
     await user.click(screen.getByRole('button', { name: '确认' }));
 
@@ -677,7 +773,7 @@ describe('中栏表格', () => {
     const rows = screen.getAllByRole('row');
     // 第一行是表头。
     const body = rows[1];
-    expect(body?.textContent).toContain('novel');
+    expect(body?.textContent).toContain('小说资料');
     expect(body?.textContent).toContain('全部 8 块可检索');
   });
 });
@@ -815,6 +911,7 @@ describe('数据源接线', () => {
     // 后端的地址校验消息是可以照着改的（说了是哪一类地址）。吞掉它换成
     // 一句「导入失败」，用户就只能猜。
     expect(await screen.findByText(/指向内网地址/)).toBeTruthy();
+    expect((screen.getByLabelText('要导入的网址') as HTMLInputElement).value).toBe('http://10.0.0.5/x');
   });
 
   it('导入按当前选的分类归库', async () => {

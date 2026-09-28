@@ -24,6 +24,7 @@ import { useEffect, useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { StateBlock } from '@/components/StateBlock';
+import { contextTruncation } from '@/features/context/contextTruncation';
 import { BUDGET_SOURCE_TEXT, EXCLUDED_REASON_TEXT } from '@/features/context/contextTypes';
 import { fetchLatestContextPacket, type ContextPacketBundle } from '@/services/contextClient';
 
@@ -41,18 +42,20 @@ function n(value: number): string {
 
 export function ContextDock({ chapterId, onOpenReport, onOpenModels }: Props) {
   const [bundle, setBundle] = useState<ContextPacketBundle | null>(null);
+  const [bundleChapterId, setBundleChapterId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [neverBuilt, setNeverBuilt] = useState(false);
 
   useEffect(() => {
-    if (!chapterId) { setBundle(null); setNeverBuilt(false); return; }
+    if (!chapterId) { setBundle(null); setNeverBuilt(false); setLoading(false); setError(null); return; }
     const controller = new AbortController();
     setLoading(true);
     setError(null);
     void fetchLatestContextPacket(chapterId, controller.signal).then(loaded => {
       if (controller.signal.aborted) return;
       setBundle(loaded);
+      setBundleChapterId(chapterId);
       setNeverBuilt(loaded === null);
     }).catch(caught => {
       if (controller.signal.aborted) return;
@@ -74,7 +77,7 @@ export function ContextDock({ chapterId, onOpenReport, onOpenModels }: Props) {
       />
     </div>;
   }
-  if (loading && bundle === null) {
+  if ((loading && bundle === null) || bundleChapterId !== chapterId && error === null) {
     return <div className="dock-body">
       <div className="load-hint"><i className="spin" />正在读取上下文……</div>
     </div>;
@@ -110,14 +113,15 @@ export function ContextDock({ chapterId, onOpenReport, onOpenModels }: Props) {
   const { packet, breakdown } = bundle;
   const hit = breakdown.filter(item => item.entry_count > 0);
   const truncatedSections = packet.sections.filter(item => item.truncated);
-  const truncationHappened = packet.truncated_sources.length > 0 || truncatedSections.length > 0;
-  const droppedTokens = packet.truncated_sources.reduce(
-    (total, item) => total + item.dropped_tokens, 0);
+  const truncation = contextTruncation(packet);
+  const truncationHappened = truncation.count > 0;
+  const { droppedTokens } = truncation;
   const ratio = packet.budget_limit !== null && packet.budget_limit > 0
     ? Math.min(1, packet.total_tokens / packet.budget_limit)
     : null;
 
   return <div className="dock-body">
+    <p className="hint" title={packet.built_at}>本章最近一次任务 · {new Date(packet.built_at).toLocaleString('zh-CN', { hour12: false })}</p>
     <div className="ctx-grp">
       <h4>预算</h4>
       <div className="kv">
@@ -149,7 +153,7 @@ export function ContextDock({ chapterId, onOpenReport, onOpenModels }: Props) {
       排在后面的话用户扫完六行来源就以为没问题了。
     */}
     {truncationHappened && <div className="ctx-grp">
-      <h4>被裁剪 {packet.truncated_sources.length + truncatedSections.length}</h4>
+      <h4>被裁剪 {truncation.count}</h4>
       {packet.truncated_sources.map((item, index) => <div
         className="trunc"
         key={`${item.source_type}-${item.source_id ?? index}`}

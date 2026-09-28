@@ -101,6 +101,10 @@ export const ENUM_LABELS: Record<string, string> = {
  * 混在一列里，用户扫不出「哪些是当前值」。
  */
 export const STATE_FIELDS: Record<string, AssetField[]> = {
+  character_relation: [
+    { key: 'relation_type', label: '关系类型' }, { key: 'current_state', label: '关系现状' },
+    { key: 'established_in_chapter', label: '建立关系章节' }, { key: 'last_changed_in_chapter', label: '最近变化章节' },
+  ],
   character: [
     { key: 'power_level', label: '修为' },
     { key: 'vital_status', label: '生死' },
@@ -140,6 +144,10 @@ export const STATE_FIELDS: Record<string, AssetField[]> = {
 
 /** 「设定」组：基本不变的设定内容。 */
 export const PROFILE_FIELDS: Record<string, AssetField[]> = {
+  character_relation: [
+    { key: 'description', label: '关系与变化原因' }, { key: 'is_mutual', label: '双向关系' },
+    { key: 'known_to_from', label: '起点人物知情' }, { key: 'known_to_to', label: '终点人物知情' },
+  ],
   character: [
     { key: 'appearance', label: '外貌' },
     { key: 'personality', label: '性格' },

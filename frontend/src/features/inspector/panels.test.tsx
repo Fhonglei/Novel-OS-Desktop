@@ -10,7 +10,7 @@
  * 所以每个面板都有一条断言对应它自己的那组混淆。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -72,6 +72,93 @@ function finding(overrides: Partial<Finding> = {}): Finding {
 }
 
 describe('Findings 面板', () => {
+  it('阻塞优先，筛选后定位与修订仍传递对应意见', async () => {
+    const minor = finding({ finding_id: 'minor', severity: 'minor', description: '次要措辞', revision_round: 2 });
+    const blocker = finding({ finding_id: 'blocker', severity: 'blocker', source_agent: 'continuity_checker',
+      description: '人物位置矛盾', revision_round: 1, evidence: '站在渡口' });
+    mocks.findings.mockResolvedValue({ chapter_id: 'c1', items: [minor, blocker],
+      by_severity: { blocker: 1, minor: 1 }, by_category: { logic: 2 }, has_any_run: true, message: '2 条待处理意见。' });
+    const onLocate = vi.fn();
+    const onRevise = vi.fn();
+    const onSummary = vi.fn();
+    render(<FindingsPanel chapterId="c1" onLocate={onLocate} onRevise={onRevise} onSummary={onSummary} />);
+    await waitFor(() => expect(screen.getAllByRole('listitem')).toHaveLength(2));
+    expect(screen.getAllByRole('listitem')[0]?.textContent).toContain('人物位置矛盾');
+    // 计数通过 effect 回报，列表完成渲染不代表该回调已在同一时刻执行。
+    await waitFor(() => expect(onSummary).toHaveBeenLastCalledWith({ total: 2, blockers: 1, checked: true }));
+    fireEvent.change(screen.getByLabelText('筛选审阅来源'), { target: { value: 'continuity_checker' } });
+    const row = screen.getByRole('listitem');
+    fireEvent.click(within(row).getByRole('button', { name: '定位原文' }));
+    fireEvent.click(within(row).getByRole('button', { name: '查看修订' }));
+    expect(onLocate).toHaveBeenCalledWith(blocker);
+    expect(onRevise).toHaveBeenCalledWith(blocker);
+    fireEvent.change(screen.getByLabelText('筛选审阅轮次'), { target: { value: '2' } });
+    expect(screen.queryByRole('listitem')).toBeNull();
+    expect(screen.getByText('没有符合筛选条件的意见。')).toBeTruthy();
+  });
+
+  it('修订处理后重新读取待处理意见并更新计数', async () => {
+    mocks.findings.mockResolvedValueOnce({ chapter_id: 'c1', items: [finding({ severity: 'blocker' })],
+      by_severity: { blocker: 1 }, by_category: { logic: 1 }, has_any_run: true, message: '还有阻塞。' });
+    const onSummary = vi.fn();
+    const view = render(<FindingsPanel chapterId="c1" refreshKey={0} onSummary={onSummary} />);
+    await waitFor(() => expect(onSummary).toHaveBeenLastCalledWith({ total: 1, blockers: 1, checked: true }));
+    mocks.findings.mockResolvedValueOnce({ chapter_id: 'c1', items: [], by_severity: {}, by_category: {},
+      has_any_run: true, message: '当前意见已处理。' });
+    view.rerender(<FindingsPanel chapterId="c1" refreshKey={1} onSummary={onSummary} />);
+    await waitFor(() => expect(onSummary).toHaveBeenLastCalledWith({ total: 0, blockers: 0, checked: true }));
+    expect(screen.queryByText('这里的动机没有交代')).toBeNull();
+  });
+
+  it('历史与候选筛选不改变当前待办计数，失效意见只能定位和回看', async () => {
+    const current = finding({ finding_id: 'current', description: '当前稿意见', source_candidate_id: '候选 B', source_draft_hash: 'b'.repeat(64) });
+    const old = finding({ finding_id: 'old', description: '旧稿阻塞', severity: 'blocker', revision_round: 1,
+      source_candidate_id: '候选 A', source_draft_hash: 'a'.repeat(64),
+      superseded_at: '2026-09-11T00:00:00Z', evidence: '原文片段', auto_fixable: true });
+    mocks.findings.mockImplementation(async (_chapterId, options) => ({
+      chapter_id: 'c1', items: options?.includeResolved ? [old, current] : [current],
+      by_severity: { blocker: options?.includeResolved ? 1 : 0, major: 1 },
+      by_category: { logic: options?.includeResolved ? 2 : 1 }, has_any_run: true,
+      message: options?.includeResolved ? '含历史的审校记录。' : '当前一条待办。',
+    }));
+    const onSummary = vi.fn();
+    const onLocate = vi.fn();
+    const onRevise = vi.fn();
+    render(<FindingsPanel chapterId="c1" onSummary={onSummary} onLocate={onLocate} onRevise={onRevise} />);
+    await waitFor(() => expect(screen.getByText('当前稿意见')).toBeTruthy());
+    expect(screen.queryByText('旧稿阻塞')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '查看历史意见' }));
+    await waitFor(() => expect(screen.getByText('旧稿阻塞')).toBeTruthy());
+    fireEvent.change(screen.getByLabelText('筛选候选版本'), {
+      target: { value: JSON.stringify(['候选 A', 'a'.repeat(64)]) },
+    });
+    expect(screen.queryByText('当前稿意见')).toBeNull();
+    expect(screen.getByText('已失效 · 历史')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '查看修订' })).toBeNull();
+    expect(screen.queryByText('可自动修复')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '定位原文' }));
+    expect(onLocate).toHaveBeenCalledWith(old);
+    expect(onRevise).not.toHaveBeenCalled();
+    expect(onSummary).toHaveBeenLastCalledWith({ total: 1, blockers: 0, checked: true });
+    fireEvent.click(screen.getByRole('button', { name: '返回当前待办' }));
+    await waitFor(() => expect(screen.getByText('当前稿意见')).toBeTruthy());
+    expect(screen.queryByText('旧稿阻塞')).toBeNull();
+    expect(screen.getByRole('button', { name: '查看修订' })).toBeTruthy();
+  });
+
+  it('历史读取失败后仍可返回当前待办', async () => {
+    mocks.findings.mockImplementation(async (_chapterId, options) => {
+      if (options?.includeResolved) throw new Error('历史读取失败');
+      return { chapter_id: 'c1', items: [], by_severity: {}, by_category: {}, has_any_run: false, message: '尚未完成审校。' };
+    });
+    render(<FindingsPanel chapterId="c1" />);
+    await waitFor(() => expect(screen.getByText('尚未完成审校。')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '查看历史意见' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('历史读取失败'));
+    fireEvent.click(screen.getByRole('button', { name: '返回当前待办' }));
+    await waitFor(() => expect(screen.getByText('尚未完成审校。')).toBeTruthy());
+  });
+
   it('未选章节时不发请求，并说明要先选章节', () => {
     render(<FindingsPanel chapterId="" />);
     expect(mocks.findings).not.toHaveBeenCalled();

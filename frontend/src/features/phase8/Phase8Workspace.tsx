@@ -10,21 +10,19 @@ import { useEffect, useRef, useState } from 'react';
 
 import { CraftPanel } from '@/features/phase8/CraftPanel';
 import { RevisionPatchPanel } from '@/features/phase8/RevisionPatchPanel';
-import { StyleProfilePanel } from '@/features/phase8/StyleProfilePanel';
+import { StyleProfileWorkspace } from '@/features/phase8/StyleProfileWorkspace';
 import { fetchChapterVersions } from '@/services/chapterVersionClient';
 import { fetchChapterFindings } from '@/services/inspectorClient';
 import {
   confirmRevisionPatch,
-  distillStyleProfile,
   fetchCraftReference,
   fetchRevisionPatches,
-  fetchStyleProfile,
   rejectRevisionPatch,
   saveCraftReference,
 } from '@/services/phase8Client';
 import type { ChapterVersion } from '@/types/chapterVersion';
 import type { Finding } from '@/types/inspector';
-import type { CraftReference, RevisionPatch, StyleProfile } from '@/types/phase8';
+import type { CraftReference, RevisionPatch } from '@/types/phase8';
 import type { ReadinessReport } from '@/types/models';
 import type { SettingsFocus } from '@/types/ui';
 import type { OperationController } from '@/hooks/useOperation';
@@ -54,6 +52,7 @@ interface Phase8WorkspaceProps {
   projectId: string;
   /** 章节 ID 由顶栏统一维护，和 Canon 确认视图共用同一个值。 */
   chapterId: string;
+  initialFindingId?: string | null;
   operation: OperationController;
   readiness: ReadinessReport | null;
   consentedToCloudTransmission: boolean;
@@ -81,12 +80,8 @@ interface Phase8WorkspaceProps {
   onOpenManuscript?: (() => void) | undefined;
 }
 
-export function Phase8Workspace({ view, projectId, chapterId, operation, readiness, consentedToCloudTransmission, onOpenSettings, onPatchesChanged, onOpenCanon, onOpenKnowledge, onOpenManuscript }: Phase8WorkspaceProps) {
+export function Phase8Workspace({ view, projectId, chapterId, operation, initialFindingId = null, onPatchesChanged, onOpenCanon, onOpenKnowledge, onOpenManuscript }: Phase8WorkspaceProps) {
   const [craft, setCraft] = useState<CraftReference>(EMPTY_CRAFT);
-  const [style, setStyle] = useState<StyleProfile | null>(null);
-  /* 与补丁同一个理由：「读过但没有档案」与「还没读」是两件事。 */
-  const [styleLoaded, setStyleLoaded] = useState(false);
-  const [sample, setSample] = useState('');
   const [patches, setPatches] = useState<RevisionPatch[]>([]);
   /*
    * 「读过但没有补丁」与「还没读」必须分开（规格 23.1 不静默失败）。
@@ -108,38 +103,18 @@ export function Phase8Workspace({ view, projectId, chapterId, operation, readine
 
   async function loadCraft() {
     if (!projectId) { reportError('请先在顶栏选择一个项目。'); return; }
-    await run('读取 CraftReference', async signal => {
+    await run('读取创作基线', async signal => {
       const result = await fetchCraftReference(projectId, signal);
       setCraft(result?.craft_reference ?? EMPTY_CRAFT);
-      reportNotice(result ? 'CraftReference 已加载。' : '当前项目尚未配置 CraftReference。');
+      reportNotice(result ? '创作基线已加载。' : '当前作品尚未配置创作基线。');
     });
   }
 
   async function saveCraft() {
     if (!projectId) { reportError('请先在顶栏选择一个项目。'); return; }
-    await run('保存 CraftReference', async signal => {
+    await run('保存创作基线', async signal => {
       await saveCraftReference(projectId, craft, signal);
-      reportNotice('CraftReference 保存成功。');
-    });
-  }
-
-  async function loadStyle() {
-    if (!projectId) { reportError('请先在顶栏选择一个项目。'); return; }
-    await run('读取 StyleProfile', async signal => {
-      const result = await fetchStyleProfile(projectId, signal);
-      setStyle(result.profile);
-      setStyleLoaded(true);
-      reportNotice(result.profile ? '文风档案已加载。' : '当前项目还没有文风档案。');
-    });
-  }
-
-  async function distill() {
-    if (!projectId) { reportError('请先在顶栏选择一个项目。'); return; }
-    await run('蒸馏 StyleProfile', async signal => {
-      const result = await distillStyleProfile(projectId, sample, signal);
-      setStyle(result.profile);
-      setStyleLoaded(true);
-      reportNotice('文风档案已蒸馏出新版本。旧版本不会被覆盖。');
+      reportNotice('创作基线保存成功。');
     });
   }
 
@@ -253,12 +228,12 @@ export function Phase8Workspace({ view, projectId, chapterId, operation, readine
     craft: null, style: null, patches: null,
   });
   useEffect(() => {
+    if (view === 'style') return;
     const key = view === 'patches' ? chapterId.trim() : projectId;
     if (key === '') return;
     if (autoLoaded.current[view] === key) return;
     autoLoaded.current[view] = key;
     if (view === 'craft') void loadCraft();
-    else if (view === 'style') void loadStyle();
     else void loadPatches();
     // loadX 每次渲染都是新函数，列进依赖会每渲染都重跑；去重靠上面那个 ref。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -275,38 +250,8 @@ export function Phase8Workspace({ view, projectId, chapterId, operation, readine
     />;
   }
   if (view === 'style') {
-    /*
-      两道闸门分开算，各自给出自己的原因（规格 18.5：置灰要说明去哪配）。
-      合成一个布尔量的话，用户看到按钮灰着但不知道是缺授权还是缺绑定。
-    */
-    /*
-      落点跟着成因走：缺授权去同意区段，缺绑定去模型路由页。
-      两者都在设置面板里，但不在同一处——只把设置打开会把用户丢在
-      模型管理页，而同意钮在整屏最底部（缺陷 B2）。
-    */
-    const intercept: { reason: string; focus: SettingsFocus } | null =
-      !consentedToCloudTransmission
-        ? {
-          reason: '蒸馏要把样章发给模型，需要先在设置里同意云端传输告知。',
-          focus: 'consent',
-        }
-        : readiness?.unbound_required_slots.includes('setting_structuring') === true
-          ? {
-            reason: '「结构化提取」槽位还没绑定模型，蒸馏用的就是它。',
-            focus: 'assignment',
-          }
-          : null;
-    return <StyleProfilePanel
-      profile={style}
-      loaded={styleLoaded}
-      sample={sample}
-      onSampleChange={setSample}
-      onLoad={() => void loadStyle()}
-      onDistill={() => void distill()}
-      disabled={busy}
-      intercept={intercept}
-      onOpenSettings={onOpenSettings}
-    />;
+    // 文风统计由本机算法完成，不依赖模型绑定或云端传输授权。
+    return <StyleProfileWorkspace projectId={projectId} operation={operation} />;
   }
   if (view === 'patches') {
     return <RevisionPatchPanel
@@ -322,6 +267,7 @@ export function Phase8Workspace({ view, projectId, chapterId, operation, readine
       disabled={busy}
       onOpenCanon={onOpenCanon}
       onOpenManuscript={onOpenManuscript}
+      initialFindingId={initialFindingId}
     />;
   }
   /*

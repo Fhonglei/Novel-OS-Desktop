@@ -1,6 +1,6 @@
 import { callSidecar, callSidecarStream } from '@/services/sidecarClient';
 import { consumeSse } from '@/services/sseClient';
-import type { AgenticMessageResponse, ChatMessage, ChatMode, ChatSession, MessageSendResponse, MessageStructureResponse } from '@/types/chat';
+import type { AgenticMessageOptions, AgenticMessageResponse, ChatMessage, ChatMode, ChatSession, MessageSendResponse, MessageStructureResponse } from '@/types/chat';
 
 export function listSessions(projectId: string, mode: ChatMode): Promise<ChatSession[]> {
   return callSidecar(`/api/chat/sessions?project_id=${encodeURIComponent(projectId)}&mode=${mode}`);
@@ -81,10 +81,24 @@ export function sendMessage(
 export function sendMessageAgentic(
   sessionId: string,
   content: string,
+  options: AgenticMessageOptions = {},
 ): Promise<AgenticMessageResponse> {
+  const { signal, ...context } = options;
   return callSidecar(`/api/chat/sessions/${encodeURIComponent(sessionId)}/agentic`, {
     method: 'POST',
-    body: JSON.stringify({ content }),
+    body: JSON.stringify({ content, ...context }),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+/** 服务端协作停止：收到 cancelling 时，仍须等待本轮响应确认 cancelled。 */
+export function cancelAgenticMessage(sessionId: string, turnId: string): Promise<{ status: 'cancelling' | 'completed' }> {
+  return callSidecar(`/api/chat/sessions/${encodeURIComponent(sessionId)}/agentic/${encodeURIComponent(turnId)}/cancel`, { method: 'POST' });
+}
+
+export function editAction(requestId: string, changes: Record<string, unknown>): Promise<{ ok: boolean; status: string }> {
+  return callSidecar(`/api/chat/actions/${encodeURIComponent(requestId)}`, {
+    method: 'PATCH', body: JSON.stringify({ changes }),
   });
 }
 

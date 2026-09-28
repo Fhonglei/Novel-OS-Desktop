@@ -133,7 +133,7 @@ export function LibraryNav({
         type="button"
         className="btn small"
         style={{ height: 20, padding: '0 6px', fontSize: 10, marginLeft: 'auto' }}
-        disabled={busy === 'create-library'}
+        disabled={busy !== ''}
         onClick={() => setCreating('')}
       >新建</button>
     </h4>
@@ -162,7 +162,6 @@ export function LibraryNav({
     {libraries.map(library => {
       const picked = activeLibraryId === library.library_id;
       const isRenaming = renaming?.id === library.library_id;
-      const toggleKey = `toggle-${library.library_id}`;
 
       if (isRenaming) {
         return <div key={library.library_id} style={{ padding: '0 8px 8px' }}>
@@ -202,9 +201,12 @@ export function LibraryNav({
             className="tag"
             style={{ marginLeft: 5, fontSize: 9 }}
           >不检索</span>}
+          {library.embedding_stale && <span className="tag">待重建</span>}
           <span className="count">{library.document_count}</span>
         </button>
 
+        <details className="kb-lib-settings">
+          <summary aria-label={`「${library.name}」库设置`}>库设置</summary>
         <div className="kb-lib-ops">
           {/*
             开关用 checkbox 而不是按钮：读屏会读出「已选中 / 未选中」，
@@ -218,7 +220,7 @@ export function LibraryNav({
             <input
               type="checkbox"
               checked={library.retrieval_enabled}
-              disabled={busy === toggleKey}
+              disabled={busy !== ''}
               aria-label={`「${library.name}」参与检索`}
               onChange={() => onToggleRetrieval(library)}
             />
@@ -232,6 +234,7 @@ export function LibraryNav({
             className="kb-lib-op"
             aria-label={`重命名「${library.name}」`}
             title="重命名"
+            disabled={busy !== ''}
             onClick={() => setRenaming({ id: library.library_id, draft: library.name })}
           >改名</button>
 
@@ -240,7 +243,7 @@ export function LibraryNav({
             ? <button
                 type="button"
                 className="kb-lib-op is-danger"
-                disabled={busy === `delete-${library.library_id}`}
+                disabled={busy !== ''}
                 onClick={() => { onDelete(library); setConfirming(null); }}
               >确认</button>
             : <button
@@ -248,6 +251,7 @@ export function LibraryNav({
                 className="kb-lib-op"
                 aria-label={`删除「${library.name}」`}
                 title="删除这个库（里面的资料会移到「外部资料」，不会被删）"
+                disabled={busy !== ''}
                 onClick={() => setConfirming(library.library_id)}
               ><Icon name="trash" small /></button>)}
         </div>
@@ -262,9 +266,10 @@ export function LibraryNav({
         <LibraryEmbeddingPicker
           library={library}
           options={embeddingOptions}
-          busy={busy === `embedding-${library.library_id}`}
+          busy={busy !== ''}
           onPick={onSetEmbedding}
         />
+        </details>
       </div>;
     })}
 

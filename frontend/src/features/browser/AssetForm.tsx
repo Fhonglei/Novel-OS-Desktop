@@ -1,17 +1,7 @@
 /**
  * 设定录入表单：新建与编辑七类设定。
  *
- * ## 为什么开在右栏，而不是弹窗
- *
- * 右栏本来显示选中设定的详情。录入时把它换成表单，用户的空间坐标不变——
- * 左栏还在那一类上，中栏列表还在，填完关掉就看见新建的那条出现在列表里。
- * 弹窗会盖住列表，用户填「首次出场章节」时想核对一下已有条目就得先关掉。
- *
- * ## 样式全部复用现成类
- *
- * `.field` / `.helper` / `.hint` 来自 `controls.css`，`.sec-h` / `.acts` / `.btn`
- * 来自设计稿 `mockup.css`。这一屏不新增任何 CSS——新写样式就会和设计稿产生
- * 第二套表单外观，而设计稿里本来就没画录入表单，两套并存只会互相漂移。
+ * 在主内容区录入，保存操作粘在底部，长表单无需滚到底才能保存。
  *
  * ## 三条不能省的约束
  *
@@ -38,7 +28,8 @@ import {
   visibleFields,
 } from '@/features/browser/assetFormFields';
 import type { FormErrors, FormField, FormValues } from '@/features/browser/assetFormFields';
-import { createAsset, updateAsset } from '@/services/inspectorClient';
+import { createAsset, updateAsset, fetchAssets } from '@/services/inspectorClient';
+import { usePanelData } from '@/hooks/usePanelData';
 import type { AssetStatus, AssetView } from '@/types/inspector';
 
 interface Props {
@@ -57,6 +48,8 @@ export function AssetForm({
   projectId, assetType, label, editing = null, onSaved, onCancel,
 }: Props) {
   const isEdit = editing !== null;
+  const characters = usePanelData(() => assetType === 'character_relation' ? fetchAssets(projectId, 'character') : Promise.resolve([]),
+    [projectId, assetType], '人物列表读取失败，请重试。');
 
   const [name, setName] = useState(editing?.name ?? '');
   const [summary, setSummary] = useState(editing?.summary ?? '');
@@ -110,6 +103,7 @@ export function AssetForm({
   }
 
   async function submit() {
+    if (saving) return;
     const found = validate(assetType, name, values);
     if (reasonRequired && reason.trim() === '') {
       found['__reason__'] = '这条设定已经是 Canon，改动必须写明原因，否则几十章后无法回溯。';
@@ -162,7 +156,7 @@ export function AssetForm({
    * 分层选择。只在新建时出现。
    *
    * 编辑时不给改分层：candidate → canon 是「确认提案」，有独立的确认流程
-   * （`CanonConfirmPanel`）会记录确认人与原因。在编辑表单里顺手改掉分层，
+   * （`AssetProposalsPanel`）会记录确认人与原因。在编辑表单里顺手改掉分层，
    * 等于绕过那条闸门，而闸门本身就是最高原则 11、12 的落点。
    */
   function statusBlock() {
@@ -170,11 +164,11 @@ export function AssetForm({
       return <p className="hint" style={{ marginTop: 10 }}>
         当前分层：{editing.status === 'canon' ? '正式设定（Canon）'
           : editing.status === 'plan' ? '计划' : '待确认提案'}。
-        改分层要走 Canon 确认，不在这个表单里做。
+        {editing.status === 'candidate' ? '保存后可到待确认设定里选择正式或计划。' : '保存字段改动会保留当前分层。'}
       </p>;
     }
     return <fieldset className="field" style={{ marginTop: 10, border: 'none', padding: 0 }}>
-      <legend style={{ color: 'var(--ink-3)', fontSize: '11.5px', padding: 0 }}>存成哪一层</legend>
+      <legend style={{ color: 'var(--ink-3)', fontSize: 'var(--fs-1)', padding: 0 }}>存成哪一层</legend>
       <label className="inline-field">
         <input
           type="radio"
@@ -182,7 +176,11 @@ export function AssetForm({
           checked={status === 'candidate'}
           onChange={() => setStatus('candidate' as AssetStatus)}
         />
-        <span>待确认提案 —— 不参与生成，之后在 Canon 确认里再拍板</span>
+        <span>待确认提案 —— 不参与生成，之后在待确认设定里再拍板</span>
+      </label>
+      <label className="inline-field">
+        <input type="radio" name="asset-status" checked={status === 'plan'} onChange={() => setStatus('plan')} />
+        <span>计划 —— 作为可调整的剧情计划参与写作</span>
       </label>
       <label className="inline-field">
         <input
@@ -194,7 +192,7 @@ export function AssetForm({
         <span>正式设定（Canon）—— 立刻生效，写作时会注入上下文</span>
       </label>
       <span className="helper">
-        自己录入的设定通常选「正式设定」。选了待确认，生成时不会用到它。
+        确定的事实选正式设定；尚在构思的内容可选计划或待确认。
       </span>
     </fieldset>;
   }
@@ -209,6 +207,7 @@ export function AssetForm({
         id="asset-reason"
         aria-describedby="asset-reason-help"
         value={reason}
+        maxLength={1000}
         rows={2}
         onChange={event => {
           setReason(event.target.value);
@@ -232,19 +231,15 @@ export function AssetForm({
     </div>;
   }
 
-  /*
-   * 不给这个 form 加类名：字段间距由各字段自己的 marginTop 给，容器不需要样式。
-   * 加一个没有 CSS 定义的类名会被样式覆盖守卫判成「无样式类名」——那条守卫
-   * 存在的意义正是拦下「以为加了类名就有样式」这类错觉。
-   */
   return <form
+    className="asset-form"
     aria-label={isEdit ? `编辑${label}` : `新建${label}`}
     onSubmit={event => { event.preventDefault(); void submit(); }}
   >
     <div className="sec-h">
       {isEdit ? `编辑${label}` : `新建${label}`}
     </div>
-
+    <fieldset className="asset-form-fields" disabled={saving}>
     <div className="field">
       <label htmlFor="asset-name">名称</label>
       <input
@@ -282,7 +277,17 @@ export function AssetForm({
       />
     </div>
 
-    {fields.map(field => <FieldControl
+    {fields.map(field => assetType === 'character_relation' && ['from_asset_id', 'to_asset_id'].includes(field.key)
+      ? <div className="field" key={field.key}>
+          <label htmlFor={`asset-${field.key}`}>{field.label}</label>
+          <select id={`asset-${field.key}`} value={String(values[field.key] ?? '')} onChange={event => setField(field.key, event.target.value)}>
+            <option value="">选择人物</option>
+            {characters.data?.map(item => <option key={item.asset_id} value={item.asset_id}>{item.name}</option>)}
+          </select>
+          {errors[field.key] && <span className="error-note" role="alert">{errors[field.key]}</span>}
+          {characters.error && <div role="alert">{characters.error}<button type="button" onClick={() => void characters.reload()}>重试</button></div>}
+        </div>
+      : <FieldControl
       key={field.key}
       field={field}
       value={values[field.key] ?? ''}
@@ -309,8 +314,9 @@ export function AssetForm({
     {failure !== null && <p className="error-note" role="alert">
       保存没有成功。下面是后端返回的原文，如果里面提到某个字段名，就是那一栏的值不合要求：{failure}
     </p>}
-
-    <div className="acts" style={{ marginTop: 14 }}>
+    </fieldset>
+    <div className="acts asset-form-actions">
+      <span className="hint">{isEdit ? '保存字段改动，保留原分层与变更历史。' : status === 'candidate' ? '保存为待确认，确认后才生效。' : status === 'plan' ? '保存为可调整的计划。' : '保存即确认正式设定。'}</span>
       <button type="submit" className="btn primary small" disabled={saving}>
         {saving ? '正在保存……' : isEdit ? '保存修改' : `新建${label}`}
       </button>

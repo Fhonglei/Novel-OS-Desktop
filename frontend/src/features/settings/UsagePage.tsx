@@ -19,12 +19,16 @@
  */
 
 import type { UsageSummary } from '@/types/inspector';
+import type { ModelConfig, ProviderView } from '@/types/models';
 
 interface Props {
   usage: UsageSummary | null;
   loading: boolean;
   error: string | null;
   onReload: () => void;
+  onConfigurePrices?: (modelConfigId?: string) => void;
+  unpricedModels?: ModelConfig[];
+  providers?: ProviderView[];
 }
 
 function formatCost(value: number): string {
@@ -42,7 +46,7 @@ function formatCost(value: number): string {
 const AGENT_COLS = 'minmax(0,1.4fr) minmax(0,1fr) minmax(0,1.2fr) 90px 76px 60px 56px 84px';
 const DAY_COLS = 'minmax(0,1fr) 90px 76px 60px';
 
-export function UsagePage({ usage, loading, error, onReload }: Props) {
+export function UsagePage({ usage, loading, error, onReload, onConfigurePrices, unpricedModels = [], providers = [] }: Props) {
   /*
     不再写一遍「调用统计」这个标题：它是这一页的名字，外层 `.ov-hd h1`
     已经写着了。同一个词上下叠两遍，用户会以为下面是另一块内容。
@@ -107,13 +111,15 @@ export function UsagePage({ usage, loading, error, onReload }: Props) {
           </div>
           <div className="metric">
             <div className="metric-label">费用合计</div>
-            <div className="metric-value">{formatCost(usage.cost)}</div>
+            <div className={`metric-value${usage.cost_is_partial ? ' is-text' : ''}`}>
+              {usage.cost_is_partial ? '费用未完整计价' : formatCost(usage.cost)}
+            </div>
             {/*
               金额不完整时这条必须是警示色而不是中性色：卡片里的数字最显眼，
               而它偏低——用中性色等于默认它是准的。
             */}
             <div className={`metric-note ${usage.cost_is_partial ? 'warn' : 'neutral'}`}>
-              {usage.cost_is_partial ? '缺价格配置，金额被低估' : '无预算上限'}
+              {usage.cost_is_partial ? `已知费用 $${formatCost(usage.cost)} · ${usage.runs_without_cost} 次未计价` : '按已配置价格统计'}
             </div>
           </div>
           <div className="metric">
@@ -138,10 +144,23 @@ export function UsagePage({ usage, loading, error, onReload }: Props) {
           </div>}
         </dl>
 
-        {usage.cost_is_partial && <p className="warning">
-          有 {usage.runs_without_cost} 次调用没有价格配置，上面的金额被低估了。
-          在「模型管理」里给对应模型填写价格后金额才完整。
-        </p>}
+        {usage.cost_is_partial && <div className="warning model-missing-prices">
+          <p>
+          有 {usage.runs_without_cost} 次调用未计价，已知费用不代表总花费。
+          {onConfigurePrices && <button type="button" className="btn small" onClick={() => onConfigurePrices()}>补充模型价格</button>}
+          </p>
+          {unpricedModels.length > 0 && <p>当前缺少价格的模型：</p>}
+          {unpricedModels.length > 0 && <ul>
+            {unpricedModels.map(model => <li key={model.model_config_id}>
+              <span>{providers.find(provider => provider.provider_id === model.provider_id)?.display_name ?? '服务商'} · {model.display_name ?? model.wire_model_id}</span>
+              <span>{model.price_input_per_1m === null ? '缺输入价格' : ''}{model.price_input_per_1m === null && model.price_output_per_1m === null ? '、' : ''}{model.price_output_per_1m === null ? '缺输出价格' : ''}</span>
+              {onConfigurePrices && <button type="button" className="btn small" onClick={() => onConfigurePrices(model.model_config_id)}>
+                配置 {model.display_name ?? model.wire_model_id} 的价格
+              </button>}
+            </li>)}
+          </ul>}
+          <p className="hint">价格保存后用于后续调用计价；已有未计价记录仍会保留。</p>
+        </div>}
 
         {usage.by_agent.length > 0 && <>
           {/*

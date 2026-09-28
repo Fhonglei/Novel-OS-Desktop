@@ -16,6 +16,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { InterceptBar } from '@/components/InterceptBar';
+import { ReferencePreview } from '@/features/dock/ReferencePreview';
 import {
   buildMentionCandidates, filterMentions, findMentionQuery, type MentionCandidate,
 } from '@/features/dock/mentions';
@@ -23,13 +24,16 @@ import type { ChapterContextResponse } from '@/features/chapter/chapterContextTy
 import type { SettingsFocus } from '@/types/ui';
 
 /** 这一条消息想要什么。 */
-export type SendIntent = 'answer' | 'prose';
+export type SendIntent = 'answer' | 'prose' | 'workflow';
 
 interface Props {
+  draftKey?: string;
   context: ChapterContextResponse | null;
   hasSelection: boolean;
+  selectionText?: string | undefined;
   /** 运行中：按钮变停止。 */
   running: boolean;
+  stopping?: boolean;
   /**
    * 被什么挡住了，以及去哪解决。`null` = 没被挡。
    *
@@ -66,16 +70,25 @@ interface Props {
 }
 
 export function Composer({
-  context, hasSelection, running, intercept, onSend, onStop, seed, onSeedConsumed,
-  onOpenSettings,
+  context, hasSelection, running, stopping = false, intercept, onSend, onStop, seed, onSeedConsumed,
+  onOpenSettings, draftKey, selectionText,
 }: Props) {
   const blockedReason = intercept?.reason ?? '';
-  const [content, setContent] = useState('');
-  const [tags, setTags] = useState<string[]>([]);
-  const [intent, setIntent] = useState<SendIntent>('answer');
+  const initialDraft = useRef(readDraft(draftKey));
+  const [content, setContent] = useState(initialDraft.current.content);
+  const [tags, setTags] = useState<string[]>(initialDraft.current.tags);
+  const [intent, setIntent] = useState<SendIntent>(initialDraft.current.intent);
   const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string } | null>(null);
   const [cursor, setCursor] = useState(0);
+  const [previewTag, setPreviewTag] = useState<string | null>(null);
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editVersion = useRef(0);
+
+  useEffect(() => {
+    if (!draftKey) return;
+    try { sessionStorage.setItem(draftKey, JSON.stringify({ content, tags, intent })); }
+    catch { /* 存储受限时仍保留当前输入，不影响发送。 */ }
+  }, [draftKey, content, tags, intent]);
 
   /**
    * 选中即问塞进来的内容：直接进输入框与标签，用户还能改一改再发。
@@ -85,8 +98,9 @@ export function Composer({
    */
   useEffect(() => {
     if (seed === null) return;
-    setContent(seed.content);
-    setTags(seed.tags);
+    setContent(current => current.trim() ? `${current}\n\n${seed.content}` : seed.content);
+    setTags(current => [...new Set([...current, ...seed.tags])]);
+    editVersion.current += 1;
     onSeedConsumed();
     areaRef.current?.focus();
   }, [seed, onSeedConsumed]);
@@ -108,6 +122,7 @@ export function Composer({
   }
 
   function handleChange(value: string, caret: number) {
+    editVersion.current += 1;
     setContent(value);
     setMentionQuery(findMentionQuery(value, caret));
     setCursor(0);
@@ -115,17 +130,23 @@ export function Composer({
 
   async function submit() {
     const trimmed = content.trim();
-    if (trimmed === '' || blockedReason !== '') return;
+    if (trimmed === '' || blockedReason !== '' || running) return;
     // 提及面板收掉可以立刻做，它和「送没送到」无关。
     setMentionQuery(null);
+    const submittedVersion = editVersion.current;
     const sent = await onSend(trimmed, tags, intent);
     // 只有真送出去了才清空。失败时原内容留着，用户改一改就能重发。
-    if (!sent) return;
+    if (!sent || editVersion.current !== submittedVersion) return;
     setContent('');
     setTags([]);
   }
 
   return <div className="composer" style={{ position: 'relative' }}>
+    <p className="composer-hint" aria-live="polite" style={{ marginBottom: 8 }}>
+      {context ? `作用范围：第 ${context.identity.chapter_number} 章` : '作用范围：当前作品'}
+      {hasSelection ? ' · 已附选中段落' : ''}
+      {tags.length > 0 ? ` · ${tags.length} 项引用` : ''}
+    </p>
     {mentionQuery !== null && matched.length > 0 && <div className="mention-picker" role="listbox">
       {matched.map((item, index) => <button
         key={`${item.kind}-${item.tag}`}
@@ -145,7 +166,9 @@ export function Composer({
       {tags.map(tag => {
         const found = candidates.find(item => item.tag === tag);
         return <span className="mention-chip" key={tag}>
-          {found?.label ?? tag}
+          <button type="button" aria-label={`查看引用 ${found?.label ?? tag}`}
+            style={{ width: 'auto', height: 'auto', maxWidth: '100%', whiteSpace: 'normal', lineHeight: 1.5, textAlign: 'left' }}
+            onClick={() => setPreviewTag(previewTag === tag ? null : tag)}>{found?.label ?? tag}</button>
           <button
             type="button"
             aria-label={`移除引用 ${found?.label ?? tag}`}
@@ -154,6 +177,10 @@ export function Composer({
         </span>;
       })}
     </div>}
+
+    {previewTag !== null && tags.includes(previewTag) && <ReferencePreview
+      tag={previewTag} label={candidates.find(item => item.tag === previewTag)?.label ?? previewTag}
+      context={context} selectionText={selectionText} onClose={() => setPreviewTag(null)} />}
 
     <textarea
       ref={areaRef}
@@ -205,14 +232,17 @@ export function Composer({
       <select
         className="intent-select"
         aria-label="这条消息想要什么"
-        title={intent === 'prose'
-          ? '派活：倾向把这句话理解成写作请求，产出一张待确认的任务卡（不会当场给正文）。仍以你这句话本身为准。'
-          : '回答：倾向给出回答或讨论，不动笔。仍以你这句话本身为准。'}
+        title={intent === 'workflow'
+          ? '准备生成、审校或选区修改操作，确认后才执行。'
+          : intent === 'prose' ? 'AI 可多步查资料、追问并整理设定提案，批准后才创建候选。'
+            : '只回答：可查询资料或讨论，不生成操作卡、不派发任务。'}
         value={intent}
+        disabled={running}
         onChange={event => setIntent(event.target.value as SendIntent)}
       >
-        <option value="answer">回答</option>
-        <option value="prose">派活</option>
+        <option value="answer">只回答</option>
+        <option value="prose">协作提案</option>
+        <option value="workflow">写作操作</option>
       </select>
 
       {/* 空闲是发送，运行中变停止。同一个位置，同一个按钮。 */}
@@ -225,7 +255,7 @@ export function Composer({
         纯图标对读屏不友好，且停止/发送两态用文字更不容易误触。
       */}
       {running
-        ? <button type="button" className="btn danger small send-button" onClick={onStop}>停止</button>
+        ? <button type="button" className="btn danger small send-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : '停止'}</button>
         : <button
             type="button"
             className="btn primary small send-button"
@@ -240,9 +270,10 @@ export function Composer({
       期待的却是一段正文，这个误解要在他按发送之前就消掉。
     */}
     <p className="composer-hint">
-      {intent === 'prose'
-        ? '派活会产出一张待确认的任务卡，正文在向导里生成。Ctrl+Enter 发送。'
-        : '输入 @ 引用角色、章节或选区。Ctrl+Enter 发送。'}
+      {intent === 'workflow'
+        ? '准备生成、审校或选区修改，确认后才执行。'
+        : intent === 'prose' ? 'AI 可查询、追问并整理设定提案，批准后才创建候选。'
+        : '仅回答与讨论。输入 @ 附加引用，Ctrl+Enter 发送。'}
     </p>
     {/*
       整个右坞只有这一条拦截提示：它紧贴发送钮，也就是用户真正被挡住的
@@ -254,4 +285,19 @@ export function Composer({
       onOpenSettings={onOpenSettings}
     />}
   </div>;
+}
+
+function readDraft(key?: string): { content: string; tags: string[]; intent: SendIntent } {
+  const empty = { content: '', tags: [], intent: 'answer' as const };
+  if (!key) return empty;
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    if (!value || typeof value !== 'object') return empty;
+    const draft = value as Record<string, unknown>;
+    return {
+      content: typeof draft.content === 'string' ? draft.content : '',
+      tags: Array.isArray(draft.tags) ? draft.tags.filter((tag): tag is string => typeof tag === 'string') : [],
+      intent: draft.intent === 'prose' || draft.intent === 'workflow' ? draft.intent : 'answer',
+    };
+  } catch { return empty; }
 }

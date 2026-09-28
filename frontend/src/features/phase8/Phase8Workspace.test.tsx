@@ -1,232 +1,162 @@
-/**
- * 文风档案的两道门禁（阶段 7 改版后）。
- *
- * ## 两道闸门要分开报原因
- *
- * 缺云端传输授权、缺 `setting_structuring` 绑定，是两件不同的事，
- * 各自要说出自己的原因与去哪配（规格 18.5）。合成一个布尔量的话，
- * 用户看到按钮灰着但不知道该去哪一处。
- *
- * ## 置灰的按钮绝不能真的发请求
- *
- * 这一组每条都在点一下之后断言 `distillStyleProfile` 没被调用——
- * 「按钮看起来灰的但点了照样发」是最难发现的一种门禁失效。
- */
-
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+/** 文风统计在本机完成；预览与保存分开，来源与旧版本都必须保留。 */
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Phase8Workspace } from '@/features/phase8/Phase8Workspace';
-import { distillStyleProfile } from '@/services/phase8Client';
-import type { OperationController } from '@/hooks/useOperation';
-import type { ReadinessReport } from '@/types/models';
+import { useOperation } from '@/hooks/useOperation';
+import { getChapter } from '@/services/chapterClient';
+import { loadVolumeTree } from '@/services/novelClient';
+import { distillStyleProfile, fetchRevisionPatches, fetchStyleProfile, fetchStyleProfileVersions, previewStyleProfile } from '@/services/phase8Client';
+import type { StyleProfile, StyleProfileResponse } from '@/types/phase8';
 
-/*
- * 三个 fetch 都给默认返回值，不用裸 `vi.fn()`。
- *
- * 三屏现在是进屏即读（不再等用户点「读取 X」），所以每次 render 都会真的调到
- * 这几个桩。裸 `vi.fn()` resolve 出 `undefined`，而它们的类型是
- * `Promise<XxxResponse>`——读 `result.profile` 会抛，表现为一堆
- * unhandled rejection：测试仍然「通过」，但组件的取数路径其实在报错。
- */
 vi.mock('@/services/phase8Client', () => ({
-  confirmRevisionPatch: vi.fn(),
-  distillStyleProfile: vi.fn(),
-  fetchCraftReference: vi.fn(async () => null),
-  fetchRevisionPatches: vi.fn(async () => ({ items: [], message: null })),
-  fetchStyleProfile: vi.fn(async () => ({ profile: null })),
-  rejectRevisionPatch: vi.fn(),
-  saveCraftReference: vi.fn(),
+  confirmRevisionPatch: vi.fn(), distillStyleProfile: vi.fn(), fetchCraftReference: vi.fn(async () => null),
+  fetchRevisionPatches: vi.fn(async () => ({ items: [], message: null })), fetchStyleProfile: vi.fn(),
+  fetchStyleProfileVersions: vi.fn(), previewStyleProfile: vi.fn(), rejectRevisionPatch: vi.fn(), saveCraftReference: vi.fn(),
 }));
+vi.mock('@/services/chapterClient', () => ({ getChapter: vi.fn() }));
+vi.mock('@/services/novelClient', () => ({ loadVolumeTree: vi.fn() }));
+vi.mock('@/services/inspectorClient', () => ({ fetchChapterFindings: vi.fn(async () => ({ items: [] })) }));
+vi.mock('@/services/chapterVersionClient', () => ({ fetchChapterVersions: vi.fn(async () => []) }));
+vi.mock('@/features/phase8/RevisionPatchPanel', () => ({ RevisionPatchPanel: (props: { initialFindingId?: string | null }) => <div data-testid="finding-target">{props.initialFindingId}</div> }));
 
-const operation = {
-  busy: false,
-  run: vi.fn(async (
-    _label: string, action: (signal: AbortSignal) => Promise<void>,
-  ) => action(new AbortController().signal)),
-  reportError: vi.fn(),
-  reportNotice: vi.fn(),
-  operation: { status: 'idle', label: null, error: null, notice: null, cancellable: false },
-  entries: [],
-  cancel: vi.fn(),
-  beginBusy: vi.fn(),
-  endBusy: vi.fn(),
-  clearConsole: vi.fn(),
-} as unknown as OperationController;
-
-const bound: ReadinessReport = {
-  ready: true, unbound_required_slots: [], unbound_optional_slots: [],
-  blocked_features: [], degraded_features: [], provider_issues: [],
-};
-const unbound: ReadinessReport = {
-  ...bound, ready: false, unbound_required_slots: ['setting_structuring'],
+const SAMPLE = '沈砚走进庭院，雪光落在青石台阶上。他看见门边的旧铜印，伸手拾起，听见院外有人唤他的名字。';
+const PROFILE: StyleProfile = {
+  source_type: 'self_written', sample_word_count: 43,
+  sentence_length: { mean: 21.5, variance: 2.25, p10: 20, p50: 20, p90: 23 },
+  paragraph_length: { mean: 43, variance: 0 }, vocabulary: { richness: 0.72, idiom_density: 0.3, modifier_density: 0.01 },
+  syntax: { dialogue_ratio: 0.2, parallel_freq: 0.2, summary_sentence_freq: 0, rhetorical_freq: 0 },
+  emotion: { direct_naming_ratio: 0.01, show_vs_tell: 0.3 }, tolerance: { 'sentence_length.mean': 0.35 },
+  distilled_at: '2026-09-10T08:00:00Z', version: 1, algorithm_version: 'w28-v1', source_note: '本人旧作样本',
 };
 
-function renderWorkspace(readiness: ReadinessReport, consented: boolean, onOpenSettings = vi.fn()) {
-  const result = render(<Phase8Workspace
-    view="style"
-    projectId="project-1"
-    chapterId="chapter-1"
-    operation={operation}
-    readiness={readiness}
-    consentedToCloudTransmission={consented}
-    onOpenSettings={onOpenSettings}
-  />);
-  return { ...result, onOpenSettings };
+function Workspace({ projectId = 'p1', consented = false, view = 'style', chapterId = 'c1', initialFindingId = null }: {
+  projectId?: string; consented?: boolean; view?: 'style' | 'patches'; chapterId?: string; initialFindingId?: string | null;
+}) {
+  return <Phase8Workspace view={view} projectId={projectId} chapterId={chapterId} initialFindingId={initialFindingId}
+    operation={useOperation()} readiness={{ ready: false, unbound_required_slots: ['setting_structuring'], unbound_optional_slots: [], blocked_features: [], degraded_features: [], provider_issues: [] }}
+    consentedToCloudTransmission={consented} onOpenSettings={vi.fn()} />;
+}
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(fetchStyleProfile).mockResolvedValue({ profile: null, message: null });
+  vi.mocked(fetchStyleProfileVersions).mockResolvedValue({ items: [], current_asset_id: null });
+  vi.mocked(previewStyleProfile).mockResolvedValue({ profile: PROFILE, message: null });
+  vi.mocked(distillStyleProfile).mockResolvedValue({ profile: PROFILE, message: null });
+});
+async function enterSample() {
+  fireEvent.change(await screen.findByLabelText('本人样章'), { target: { value: SAMPLE } });
+  fireEvent.click(screen.getByLabelText('我确认这段样本由本人创作'));
+}
+async function makePreview() {
+  fireEvent.click(screen.getByRole('button', { name: '预览本地统计' }));
+  await screen.findByRole('region', { name: '尚未保存的文风预览' });
 }
 
-function fillSample() {
-  fireEvent.change(screen.getByLabelText('本人样章'), { target: { value: '样章内容' } });
-}
-
-const DISTILL = '蒸馏新版本';
-
-describe('文风档案的门禁', () => {
-  it('未绑定 setting_structuring 时置灰，说明是哪个槽位并给去处', () => {
-    const { onOpenSettings } = renderWorkspace(unbound, true);
-    fillSample();
-
-    const button = screen.getByRole('button', { name: DISTILL });
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(button);
+describe('文风预览与保存闭环', () => {
+  it('未配置模型、未同意云端也能预览本地统计，预览不会保存', async () => {
+    render(<Workspace />); await enterSample(); await makePreview();
+    expect(previewStyleProfile).toHaveBeenCalledWith('p1', SAMPLE, '手动提供的本人样章', expect.anything());
     expect(distillStyleProfile).not.toHaveBeenCalled();
-
-    expect(screen.getByText(/「结构化提取」槽位还没绑定模型/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '打开模型设置' }));
-    expect(onOpenSettings).toHaveBeenCalledWith('assignment');
+    expect(screen.queryByRole('button', { name: '打开模型设置' })).toBeNull();
   });
 
-  it('已绑定但未同意云端传输时置灰，原因是授权不是绑定', () => {
-    const { onOpenSettings } = renderWorkspace(bound, false);
-    fillSample();
+  it('空样章、样本过短或未确认本人来源时不能预览', async () => {
+    render(<Workspace />); const input = await screen.findByLabelText('本人样章');
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: '预览本地统计' });
+    expect(button.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: SAMPLE } }); expect(button.disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText('我确认这段样本由本人创作')); expect(button.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: '字数不足' } }); expect(button.disabled).toBe(true);
+    fireEvent.click(button); expect(previewStyleProfile).not.toHaveBeenCalled();
+  });
 
-    const button = screen.getByRole('button', { name: DISTILL });
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(button);
+  it('明确保存后才写新版本，并保留来源说明', async () => {
+    render(<Workspace />); await enterSample();
+    fireEvent.change(screen.getByLabelText('来源补充（选填）'), { target: { value: '旧作第三章' } });
+    await makePreview();
+    fireEvent.click(screen.getByRole('button', { name: '保存为新版本' }));
+    await waitFor(() => expect(distillStyleProfile).toHaveBeenCalledWith('p1', SAMPLE, expect.anything(), '手动提供的本人样章；旧作第三章'));
+    await screen.findByText(/v1 已保存为当前文风档案/);
+    expect(screen.queryByRole('region', { name: '尚未保存的文风预览' })).toBeNull();
+  });
+
+  it('修改样本或来源后旧预览立即失效，不能保存不对应的统计', async () => {
+    render(<Workspace />); await enterSample(); await makePreview();
+    fireEvent.change(screen.getByLabelText('本人样章'), { target: { value: SAMPLE + '院中寂静。' } });
+    expect(screen.queryByRole('button', { name: '保存为新版本' })).toBeNull();
     expect(distillStyleProfile).not.toHaveBeenCalled();
-
-    expect(screen.getByText(/需要先在设置里同意云端传输告知/)).toBeTruthy();
-    // 两道闸门不能互相冒充：这一条不该报成缺绑定。
-    expect(screen.queryByText(/槽位还没绑定模型/)).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: '打开模型设置' }));
-    expect(onOpenSettings).toHaveBeenCalledWith('consent');
   });
 
-  it('已绑定、已同意且样章非空时启用', () => {
-    renderWorkspace(bound, true);
-    fillSample();
-    expect((screen.getByRole('button', { name: DISTILL }) as HTMLButtonElement).disabled).toBe(false);
+  it('统计失败保留样本，重试仍可得到预览', async () => {
+    vi.mocked(previewStyleProfile).mockRejectedValueOnce(new Error('统计服务暂不可用'));
+    render(<Workspace />); await enterSample();
+    fireEvent.click(screen.getByRole('button', { name: '预览本地统计' }));
+    await screen.findByText('统计服务暂不可用');
+    expect(screen.getByLabelText<HTMLTextAreaElement>('本人样章').value).toBe(SAMPLE);
+    await makePreview(); expect(previewStyleProfile).toHaveBeenCalledTimes(2);
   });
 
-  it('样章为空时也不能蒸馏——没有样本蒸不出基线', () => {
-    renderWorkspace(bound, true);
-    expect((screen.getByRole('button', { name: DISTILL }) as HTMLButtonElement).disabled).toBe(true);
+  it('从章节读取后仍需确认本人来源，并记录章节与稿件来源', async () => {
+    vi.mocked(loadVolumeTree).mockResolvedValue([{ volume: { volume_id: 'v1', project_id: 'p1', title: '雪夜', volume_number: 1, chapter_count: 1 }, chapters: [
+      { chapter_id: 'c1', volume_id: 'v1', chapter_number: 3, title: '铜印', status: 'drafting', word_count: 43, has_draft: true },
+    ] }]);
+    vi.mocked(getChapter).mockResolvedValue({ chapter_id: 'c1', project_id: 'p1', title: '铜印', content: '旧稿', draft_content: SAMPLE, status: 'drafting', word_count: 43, updated_at: '2026-09-10T08:00:00Z' });
+    render(<Workspace />); await screen.findByLabelText('本人样章');
+    fireEvent.click(screen.getByText('从本书章节读取样本'));
+    await screen.findByRole('option', { name: '第3章 铜印' });
+    fireEvent.change(screen.getByLabelText('样本章节'), { target: { value: 'c1' } });
+    fireEvent.click(screen.getByRole('button', { name: '读取所选章节' }));
+    await screen.findByDisplayValue(SAMPLE);
+    expect(screen.getByLabelText<HTMLInputElement>('我确认这段样本由本人创作').checked).toBe(false);
+    fireEvent.click(screen.getByLabelText('我确认这段样本由本人创作'));
+    await makePreview();
+    expect(previewStyleProfile).toHaveBeenCalledWith('p1', SAMPLE, expect.stringContaining('章节 c1'), expect.anything());
+    expect(previewStyleProfile).toHaveBeenCalledWith('p1', SAMPLE, expect.stringContaining('已保存草稿'), expect.anything());
   });
 
-  it('撤回同意后重新置灰，且不会发请求', () => {
-    const { rerender } = renderWorkspace(bound, true);
-    fillSample();
-    rerender(<Phase8Workspace
-      view="style"
-      projectId="project-1"
-      chapterId="chapter-1"
-      operation={operation}
-      readiness={bound}
-      consentedToCloudTransmission={false}
-      onOpenSettings={vi.fn()}
-    />);
-
-    const button = screen.getByRole('button', { name: DISTILL });
-    expect((button as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(button);
+  it('浏览历史版本只读，不改变当前档案', async () => {
+    vi.mocked(fetchStyleProfile).mockResolvedValue({ profile: { ...PROFILE, version: 2 }, message: null });
+    vi.mocked(fetchStyleProfileVersions).mockResolvedValue({ current_asset_id: 'a2', items: [
+      { asset_id: 'a2', profile: { ...PROFILE, version: 2 } }, { asset_id: 'a1', profile: PROFILE },
+    ] });
+    render(<Workspace />);
+    fireEvent.click(await screen.findByRole('button', { name: /v1 · 43 字/ }));
+    expect(screen.getByText('历史版本')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '当前档案 v2' }));
+    expect(screen.getByText('当前版本')).toBeTruthy();
     expect(distillStyleProfile).not.toHaveBeenCalled();
+  });
+
+  it('作品切换后迟到的旧预览不能显示到新作品', async () => {
+    let resolve!: (value: StyleProfileResponse) => void;
+    vi.mocked(previewStyleProfile).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    const view = render(<Workspace />); await enterSample();
+    fireEvent.click(screen.getByRole('button', { name: '预览本地统计' }));
+    view.rerender(<Workspace projectId="p2" />);
+    await screen.findByLabelText('本人样章');
+    await act(async () => resolve({ profile: PROFILE, message: null }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>('本人样章').value).toBe('');
+    expect(screen.queryByRole('region', { name: '尚未保存的文风预览' })).toBeNull();
   });
 });
 
-describe('样本来源规矩（阶段 7）', () => {
-  it('常驻说明「AI 生成的章节默认不进样本」与它的后果', () => {
-    renderWorkspace(bound, true);
-    expect(screen.getByText(/样本只收你自己写的正文/)).toBeTruthy();
-    // 后果要写出来：不写的话下一个人会「顺手」加一个用已生成章节蒸馏的按钮。
-    expect(screen.getByText(/越写越像 AI/)).toBeTruthy();
+describe('工作区自动读取与修订定位', () => {
+  it('文风进屏读取，切换云端同意不重复读取', async () => {
+    const view = render(<Workspace />); await screen.findByLabelText('本人样章');
+    expect(fetchStyleProfile).toHaveBeenCalledWith('p1', expect.anything());
+    view.rerender(<Workspace consented />);
+    expect(fetchStyleProfile).toHaveBeenCalledOnce();
   });
 
-  it('界面上没有「用已生成章节蒸馏」这类入口', () => {
-    renderWorkspace(bound, true);
-    for (const name of [/用已生成章节/, /从正文蒸馏/, /用本章蒸馏/]) {
-      expect(screen.queryByRole('button', { name })).toBeNull();
-    }
-  });
-});
-
-/*
- * 三屏此前是「打开 → 空态 + 一个『读取 X』按钮 → 点了才有内容」。
- * 三个请求都是 GET，先点一次纯属白等一步；而那个空态和「这个项目确实没有档案」
- * 长得几乎一样，看到的人分不清是没数据还是没读。设计稿三屏都是打开就有内容。
- */
-describe('进屏即读，不用先点一下', () => {
-  it('文风档案：渲染就发请求', async () => {
-    const { fetchStyleProfile } = await import('@/services/phase8Client');
-    vi.mocked(fetchStyleProfile).mockClear();
-    renderWorkspace(bound, true);
-    await waitFor(() => expect(fetchStyleProfile)
-      .toHaveBeenCalledWith('project-1', expect.anything()));
+  it('修订记录按章节读取，并转交对应意见标识', async () => {
+    render(<Workspace view="patches" initialFindingId="f2" />);
+    await waitFor(() => expect(fetchRevisionPatches).toHaveBeenCalledWith('c1', expect.anything()));
+    expect(screen.getByTestId('finding-target').textContent).toBe('f2');
   });
 
-  it('修订记录：渲染就发请求，且用的是章节 id', async () => {
-    const { fetchRevisionPatches } = await import('@/services/phase8Client');
-    vi.mocked(fetchRevisionPatches).mockClear();
-    render(<Phase8Workspace
-      view="patches"
-      projectId="project-1"
-      chapterId="chapter-1"
-      operation={operation}
-      readiness={bound}
-      consentedToCloudTransmission
-      onOpenSettings={vi.fn()}
-    />);
-    await waitFor(() => expect(fetchRevisionPatches)
-      .toHaveBeenCalledWith('chapter-1', expect.anything()));
-  });
-
-  it('重渲染不重复发请求——键没变就不再读', async () => {
-    const { fetchStyleProfile } = await import('@/services/phase8Client');
-    vi.mocked(fetchStyleProfile).mockClear();
-    const { rerender } = renderWorkspace(bound, true);
-    await waitFor(() => expect(fetchStyleProfile).toHaveBeenCalledTimes(1));
-
-    rerender(<Phase8Workspace
-      view="style"
-      projectId="project-1"
-      chapterId="chapter-1"
-      operation={operation}
-      readiness={bound}
-      consentedToCloudTransmission={false}
-      onOpenSettings={vi.fn()}
-    />);
-    expect(fetchStyleProfile).toHaveBeenCalledTimes(1);
-  });
-
-  it('没有章节 id 时不读修订记录，也不报错', async () => {
-    const { fetchRevisionPatches } = await import('@/services/phase8Client');
-    vi.mocked(fetchRevisionPatches).mockClear();
-    vi.mocked(operation.reportError).mockClear();
-    render(<Phase8Workspace
-      view="patches"
-      projectId="project-1"
-      chapterId=""
-      operation={operation}
-      readiness={bound}
-      consentedToCloudTransmission
-      onOpenSettings={vi.fn()}
-    />);
-
+  it('缺少章节时不读取修订', () => {
+    render(<Workspace view="patches" chapterId="" />);
     expect(fetchRevisionPatches).not.toHaveBeenCalled();
-    /*
-     * 用户什么都还没做，不该先看到一条错误。
-     * 「先选一章」由面板自己的空态说——那是说明，不是故障。
-     */
-    expect(operation.reportError).not.toHaveBeenCalled();
   });
 });

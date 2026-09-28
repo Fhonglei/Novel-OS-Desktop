@@ -1,3 +1,4 @@
+import { displayTime } from '@/utils/displayTime';
 /**
  * 修订记录（交接文档阶段 4a，mockup `#scrPatches`）。
  *
@@ -52,7 +53,7 @@
  * 所以这里显示版本时间线（只读，纯 GET），把两个写操作指回手稿区。
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
@@ -114,6 +115,7 @@ const PATCH_STATUS: Record<string, { label: string; dot: string }> = {
 };
 
 interface Props {
+  initialFindingId?: string | null;
   patches: RevisionPatch[];
   /** null 表示还没读过；空数组表示读过但这一章没有补丁。两者不能混。 */
   loaded: boolean;
@@ -141,9 +143,10 @@ interface Props {
 
 export function RevisionPatchPanel({
   patches, loaded, loading, error, onLoad, onConfirm, onReject, disabled, onOpenCanon,
-  findings = [], versions = [], onOpenManuscript,
+  findings = [], versions = [], onOpenManuscript, initialFindingId = null,
 }: Props) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  useEffect(() => { setSelectedId(null); }, [initialFindingId]);
 
   /** finding_id → 那条意见。补丁只带 id，展示要的字段都在意见上。 */
   const findingIndex = useMemo(
@@ -158,7 +161,9 @@ export function RevisionPatchPanel({
     return byRank !== 0 ? byRank : b.created_at.localeCompare(a.created_at);
   }), [patches]);
 
-  const selected = ordered.find(item => item.patch_id === selectedId) ?? ordered[0] ?? null;
+  const targeted = initialFindingId ? ordered.find(item => item.target_finding_id === initialFindingId) : null;
+  const selected = ordered.find(item => item.patch_id === selectedId)
+    ?? (initialFindingId ? targeted : ordered[0]) ?? null;
   const pendingCount = patches.filter(item => item.status === 'pending').length;
 
   if (loading && !loaded) {
@@ -185,10 +190,10 @@ export function RevisionPatchPanel({
   if (patches.length === 0) {
     return <StateBlock
       type="empty"
-      title="这一章还没有修订"
+      title={initialFindingId ? '这条意见还没有对应修订' : '这一章还没有修订'}
       /* 「审校跑过但没检出问题」与「审校没跑过」是两件事，不能混成一句。 */
-      description="审校可能跑过了但没检出需要修订的问题——所以没有补丁生成。这与「审校没跑过」是两件事。"
-      nextStep="修订记录只收 RevisionPatch。AI 在助手里说过的话不算修订，也不产生版本。"
+      description="审校发现需要修改的内容，或你在正文里发起写作操作后，修订建议会出现在这里。"
+      nextStep="可返回正文继续写作，或在生成任务的人审阶段提出修改意见。"
       action={<button type="button" className="btn primary small" onClick={onLoad} disabled={disabled}>重新读取</button>}
     />;
   }
@@ -213,6 +218,7 @@ export function RevisionPatchPanel({
           /* 未知状态原样显示并按「未定」画点：悄悄归到某一档会掩盖新增的状态值。 */
           const meta = PATCH_STATUS[patch.status]
             ?? { label: patch.status, dot: 'off' };
+          const statusLabel = patch.status === 'stale' && patch.stale_reason ? '已失效' : meta.label;
           const active = selected?.patch_id === patch.patch_id;
           const finding = findingIndex.get(patch.target_finding_id) ?? null;
           return <button
@@ -227,7 +233,7 @@ export function RevisionPatchPanel({
               <i className={`dot ${meta.dot}`} />
             </span>
             <span className="tx">
-              <b>{meta.label}</b>
+              <b>{statusLabel}</b>
               {/*
                 这一行说「为什么改」，三种来路：
                 取到意见 → 「类别 · 说明」（稿 3105-3106 的形状）；
@@ -239,7 +245,7 @@ export function RevisionPatchPanel({
                 : inEditorOrigin(patch.target_finding_id) !== null
                   ? `${inEditorOrigin(patch.target_finding_id)} · 你在正文里发起`
                   : `意见 ${patch.target_finding_id}`}</span>
-              <time>{patch.created_at.slice(0, 19).replace('T', ' ')}</time>
+              <time>{displayTime(patch.created_at)}</time>
             </span>
           </button>;
         })}
@@ -262,7 +268,10 @@ export function RevisionPatchPanel({
     {/* 中：选中修订的 diff */}
     <div className="rv-mid">
       {selected === null
-        ? <StateBlock size="mini" type="empty" title="在左栏选一条修订" />
+        ? <StateBlock size="mini" type="empty"
+            title={initialFindingId ? '这条意见还没有对应修订' : '在左栏选一条修订'}
+            description={initialFindingId ? '可在生成任务的人审阶段提出修改意见，或回到正文手动修订后重新审阅。' : undefined}
+          />
         : <PatchDetail
             patch={selected}
             finding={findingIndex.get(selected.target_finding_id) ?? null}
@@ -338,7 +347,7 @@ function VersionTimeline({ versions }: { versions: ChapterVersion[] }) {
             {version.source_detail !== null && ` · ${version.source_detail}`}
             {' · '}{version.word_count.toLocaleString('zh-CN')} 字
           </span>
-          <time>{version.created_at.slice(0, 19).replace('T', ' ')}</time>
+          <time>{displayTime(version.created_at)}</time>
         </span>
       </li>)}
     </ol>
@@ -423,7 +432,8 @@ function PatchSummary({
     level,
     count: findings.filter(item => item.severity === level).length,
   })).filter(entry => entry.count > 0);
-  const resolved = findings.filter(item => item.resolved).length;
+  const resolved = findings.filter(item => item.resolved && !item.superseded_at).length;
+  const superseded = findings.filter(item => item.superseded_at).length;
   const resolvedRatio = findings.length > 0
     ? Math.round((resolved / findings.length) * 100)
     : 0;
@@ -510,6 +520,9 @@ function PatchSummary({
       <div className="kv">
         <span>已解决</span><strong>{resolved}</strong>
       </div>
+      {superseded > 0 && <div className="kv">
+        <span>因换稿或重审失效</span><strong>{superseded}</strong>
+      </div>}
       <div className="mini-bar" style={{ marginTop: 9 }}>
         <span style={{ width: `${resolvedRatio}%`, background: 'var(--green)' }} />
       </div>
@@ -519,6 +532,7 @@ function PatchSummary({
       */}
       <p className="hint" style={{ marginTop: 6 }}>
         本章全部 {findings.length} 条意见里已解决 {resolved} 条。
+        {superseded > 0 && ` 另有 ${superseded} 条已失效，仅保留历史。`}
         上面三档是全部意见的分布，不是「还剩多少」。
         {round > 0 && ` 审校到第 ${round} 轮。`}
       </p>
@@ -630,6 +644,7 @@ function PatchDetail({
 }) {
   const meta = PATCH_STATUS[patch.status]
     ?? { label: patch.status, dot: 'off' };
+  const statusLabel = patch.status === 'stale' && patch.stale_reason ? '已失效' : meta.label;
   const isPending = patch.status === 'pending';
   /** 非 null 表示这条是正文里发起的，`target_finding_id` 是合成的。 */
   const origin = inEditorOrigin(patch.target_finding_id);
@@ -643,10 +658,11 @@ function PatchDetail({
     <p className="sec-desc">{finding
       ? `来自「${findingCategoryLabel(finding.category)}」审校，${
         finding.revision_round > 0 ? `第 ${finding.revision_round} 轮` : '首轮'
-      }检出的一条${findingSeverityLabel(finding.severity)}问题。${meta.label}。`
+      }检出的一条${findingSeverityLabel(finding.severity)}问题。${statusLabel}。`
       : origin !== null
-        ? `${origin}——你在正文里选中一段发起的，不来自审校。${meta.label}。`
-        : `${meta.label}。这条挂在一条审校意见上，但那条意见没能取到。`}</p>
+        ? `${origin}，由你在正文里发起。${statusLabel}。`
+        : `${statusLabel}。这条修订的来源意见暂未读到。`}</p>
+    {patch.stale_reason && <p className="hint">{patch.stale_reason}</p>}
 
     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
       {/*
@@ -660,7 +676,7 @@ function PatchDetail({
         </span>
         <span className="tag">{findingCategoryLabel(finding.category)}</span>
       </>}
-      <span className={`tag ${meta.dot === 'wait' ? 'amber' : ''}`}>{meta.label}</span>
+      <span className={`tag ${meta.dot === 'wait' ? 'amber' : ''}`}>{statusLabel}</span>
       {/*
         「无 Canon 变更」是四种 Canon 措辞之一。补丁只改草稿，
         所以这里永远是这一种——写出来是为了让用户知道设定没跟着变。
@@ -726,7 +742,9 @@ function PatchDetail({
       */}
       {finding !== null && <div className="kv">
         <span>这条意见</span>
-        <strong>{finding.resolved
+        <strong>{finding.superseded_at
+          ? <span className="cn cn-none" title={finding.superseded_reason ?? undefined}>已失效，仅供追溯</span>
+          : finding.resolved
           ? <span className="cn cn-confirmed">已解决</span>
           : <span className="cn cn-pending">未解决</span>}</strong>
       </div>}
@@ -767,7 +785,9 @@ function PatchDetail({
             ? '应用后只改草稿，不写 Canon。草稿随时可以再改回来。'
             : patch.status === 'rejected'
               ? '这条已拒绝，草稿没有被改动。'
-              : '这条已应用到草稿。设定没有跟着变——Canon 变更要单独确认。'}
+              : patch.status === 'applied'
+                ? '这条已应用到草稿，设定变化仍需单独确认。'
+                : '这条修订已不能应用，保留在这里供你追溯。'}
         </span>
         <button
           type="button"

@@ -18,21 +18,28 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ArchivePanel } from '@/features/archive/ArchivePanel';
 import {
   createRestorePoint,
+  createWorkspaceRestorePoint,
   downloadExport,
   exportProject,
   importArchive,
+  importUploadedArchive,
   inspectArchive,
   listRestorePoints,
   restoreBackup,
+  uploadArchive,
   verifyRestorePoint,
 } from '@/services/inspectorClient';
+import type { UploadArchiveResult } from '@/types/inspector';
 
 vi.mock('@/services/inspectorClient', () => ({
   exportProject: vi.fn(),
   downloadExport: vi.fn(),
   inspectArchive: vi.fn(),
   importArchive: vi.fn(),
+  importUploadedArchive: vi.fn(),
+  uploadArchive: vi.fn(),
   createRestorePoint: vi.fn(),
+  createWorkspaceRestorePoint: vi.fn(),
   listRestorePoints: vi.fn(),
   verifyRestorePoint: vi.fn(),
   restoreBackup: vi.fn(),
@@ -43,7 +50,10 @@ const mocked = {
   downloadExport: vi.mocked(downloadExport),
   inspectArchive: vi.mocked(inspectArchive),
   importArchive: vi.mocked(importArchive),
+  importUploadedArchive: vi.mocked(importUploadedArchive),
+  uploadArchive: vi.mocked(uploadArchive),
   createRestorePoint: vi.mocked(createRestorePoint),
+  createWorkspaceRestorePoint: vi.mocked(createWorkspaceRestorePoint),
   listRestorePoints: vi.mocked(listRestorePoints),
   verifyRestorePoint: vi.mocked(verifyRestorePoint),
   restoreBackup: vi.mocked(restoreBackup),
@@ -65,10 +75,38 @@ function restorePoint(overrides = {}) {
 
 function renderPanel(projectId = 'p1') {
   const onProjectsChanged = vi.fn();
+  const onOpenProject = vi.fn();
   const rendered = render(
-    <ArchivePanel projectId={projectId} onProjectsChanged={onProjectsChanged} />,
+    <ArchivePanel projectId={projectId} onProjectsChanged={onProjectsChanged} onOpenProject={onOpenProject} />,
   );
-  return { onProjectsChanged, ...rendered };
+  return { onProjectsChanged, onOpenProject, ...rendered };
+}
+
+function pathInput() {
+  if (screen.queryByPlaceholderText('导出目录内的归档文件路径') === null) {
+    fireEvent.click(screen.getByRole('button', { name: '使用本机导出路径' }));
+  }
+  return screen.getByPlaceholderText('导出目录内的归档文件路径');
+}
+
+function uploadedArchive(): UploadArchiveResult {
+  return {
+    upload_id: '1234567890abcdef1234567890abcdef', bytes: 24,
+    expires_at: '2026-09-11T09:00:00+00:00', message: '归档校验通过，请核对预览。',
+    manifest: {
+      format: 'novel-os-project-archive', format_version: 2,
+      created_at: '2026-09-10T09:00:00+00:00', app_version: '0.1.0',
+      project_id: 'original', project_title: '浏览器归档', archive_id: 'a1',
+      table_counts: { chapters: 3, bible_assets: 2 }, content_digest: 'a'.repeat(64),
+      optional_entities: [], excluded_entities: {},
+    },
+  };
+}
+
+function chooseFile(name = '我的作品.zip') {
+  const file = new File(['归档文件内容'], name, { type: 'application/zip' });
+  fireEvent.change(screen.getByLabelText('选择归档文件'), { target: { files: [file] } });
+  return file;
 }
 
 describe('导出', () => {
@@ -200,7 +238,7 @@ describe('导入', () => {
     });
     renderPanel();
 
-    fireEvent.change(screen.getByPlaceholderText('导出目录内的归档文件路径'), {
+    fireEvent.change(pathInput(), {
       target: { value: 'D:/exports/x.zip' },
     });
     fireEvent.click(screen.getByRole('button', { name: '先校验' }));
@@ -227,11 +265,11 @@ describe('导入', () => {
     });
     const { onProjectsChanged } = renderPanel();
 
-    fireEvent.change(screen.getByPlaceholderText('导出目录内的归档文件路径'), {
+    fireEvent.change(pathInput(), {
       target: { value: 'D:/exports/x.zip' },
     });
     fireEvent.click(screen.getByRole('button', { name: '先校验' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: '导入' })).toBeTruthy());
+    await waitFor(() => expect((screen.getByRole('button', { name: '导入' }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole('button', { name: '导入' }));
 
     await waitFor(() => expect(onProjectsChanged).toHaveBeenCalled());
@@ -250,7 +288,7 @@ describe('导入', () => {
       message: '导入包校验通过。',
     });
     renderPanel();
-    const input = screen.getByPlaceholderText('导出目录内的归档文件路径');
+    const input = pathInput();
 
     fireEvent.change(input, { target: { value: 'D:/exports/x.zip' } });
     fireEvent.click(screen.getByRole('button', { name: '先校验' }));
@@ -267,7 +305,7 @@ describe('导入', () => {
       new Error('调用后端接口失败：导入文件必须位于本地导出目录。'),
     );
     renderPanel();
-    fireEvent.change(screen.getByPlaceholderText('导出目录内的归档文件路径'), {
+    fireEvent.change(pathInput(), {
       target: { value: 'C:/somewhere/x.zip' },
     });
     fireEvent.click(screen.getByRole('button', { name: '先校验' }));
@@ -280,6 +318,76 @@ describe('导入', () => {
     await waitFor(() => expect(
       screen.getAllByRole('alert').map(node => node.textContent).join(' '),
     ).toContain('必须位于本地导出目录'));
+  });
+});
+
+describe('浏览器文件导入', () => {
+  it('先上传校验并显示预览，确认后使用暂存编号导入并打开新作品', async () => {
+    const uploaded = uploadedArchive();
+    mocked.uploadArchive.mockResolvedValue(uploaded);
+    mocked.importUploadedArchive.mockResolvedValue({ project_id: 'new-book', title: '新作品', imported_counts: { chapters: 3 } });
+    const { onProjectsChanged, onOpenProject } = renderPanel();
+    const file = chooseFile();
+    fireEvent.change(screen.getByPlaceholderText('留空则用包里的原标题'), { target: { value: '新作品' } });
+
+    expect(mocked.importUploadedArchive).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+    await screen.findByText('《浏览器归档》');
+    expect(mocked.uploadArchive).toHaveBeenCalledWith(file);
+    expect(mocked.inspectArchive).not.toHaveBeenCalled();
+    expect(mocked.importUploadedArchive).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '导入' }));
+    await screen.findByText('已导入《新作品》。');
+    expect(mocked.importUploadedArchive).toHaveBeenCalledWith(uploaded.upload_id, '新作品', uploaded.manifest.content_digest);
+    expect(onProjectsChanged).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '打开《新作品》' }));
+    expect(onOpenProject).toHaveBeenCalledWith('new-book');
+  });
+
+  it('更换文件后旧预览失效，失败保留所选文件和新作品标题以便重试', async () => {
+    mocked.uploadArchive.mockResolvedValueOnce(uploadedArchive()).mockRejectedValueOnce(new Error('归档数据校验失败，请重新选择导出包。'));
+    renderPanel();
+    chooseFile('第一份.zip');
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+    await screen.findByText('《浏览器归档》');
+    chooseFile('第二份.zip');
+    fireEvent.change(screen.getByPlaceholderText('留空则用包里的原标题'), { target: { value: '保留我的标题' } });
+    expect((screen.getByRole('button', { name: '导入' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText('《浏览器归档》')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+    await screen.findByText('归档数据校验失败，请重新选择导出包。');
+    expect(screen.getByText(/第二份.zip/)).toBeTruthy();
+    expect((screen.getByPlaceholderText('留空则用包里的原标题') as HTMLInputElement).value).toBe('保留我的标题');
+    expect((screen.getByRole('button', { name: '先校验' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('导入失败保留预览和输入，不重复上传即可重试', async () => {
+    mocked.uploadArchive.mockResolvedValue(uploadedArchive());
+    mocked.importUploadedArchive.mockRejectedValueOnce(new Error('工作台暂时繁忙，请稍后重试。'))
+      .mockResolvedValueOnce({ project_id: 'retry-book', title: '重试副本', imported_counts: {} });
+    renderPanel();
+    chooseFile();
+    fireEvent.change(screen.getByPlaceholderText('留空则用包里的原标题'), { target: { value: '重试副本' } });
+    fireEvent.click(screen.getByRole('button', { name: '先校验' }));
+    await screen.findByText('《浏览器归档》');
+    fireEvent.click(screen.getByRole('button', { name: '导入' }));
+    await screen.findByText('工作台暂时繁忙，请稍后重试。');
+    expect(screen.getByText('《浏览器归档》')).toBeTruthy();
+    expect((screen.getByPlaceholderText('留空则用包里的原标题') as HTMLInputElement).value).toBe('重试副本');
+    fireEvent.click(screen.getByRole('button', { name: '导入' }));
+    await screen.findByText('已导入《重试副本》。');
+    expect(mocked.uploadArchive).toHaveBeenCalledTimes(1);
+  });
+
+  it('空文件不能触发上传', () => {
+    renderPanel();
+    fireEvent.change(screen.getByLabelText('选择归档文件'), {
+      target: { files: [new File([], '空归档.zip', { type: 'application/zip' })] },
+    });
+    expect(screen.getByText('所选文件为空，请选择有效归档。')).toBeTruthy();
+    expect((screen.getByRole('button', { name: '先校验' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mocked.uploadArchive).not.toHaveBeenCalled();
   });
 });
 
@@ -318,7 +426,7 @@ describe('还原点', () => {
     const head = container.querySelector('.cx-r.head');
     expect(head).toBeTruthy();
     expect([...head!.querySelectorAll('span')].map(n => n.textContent))
-      .toEqual(['还原点', '建立时间', '大小', '校验', '']);
+      .toEqual(['还原点', '建立时间', '大小', '校验', '操作']);
     // 列头与数据行必须同宽，否则表格错开一列。
     const row = container.querySelector('.cx-r:not(.head)') as HTMLElement;
     expect(row.style.gridTemplateColumns)
@@ -356,7 +464,8 @@ describe('还原点', () => {
 
     expect(mocked.restoreBackup).not.toHaveBeenCalled();
     // 确认区必须写清后果，而不只是问「确定吗」。
-    expect(screen.getByText(/此后的改动都会丢失/)).toBeTruthy();
+    expect(screen.getByText(/所有作品的正文、已确认设定/)).toBeTruthy();
+    expect(document.querySelector('.restore-confirm')?.textContent).toContain('数据库内的模型与路由');
     expect(screen.getByRole('button', { name: '确认恢复' })).toBeTruthy();
   });
 
@@ -406,7 +515,7 @@ describe('还原点', () => {
      */
     const confirm = document.querySelector('.restore-confirm');
     expect(confirm).not.toBeNull();
-    expect(confirm?.textContent).toContain('包括 Canon');
+    expect(confirm?.textContent).toContain('已确认设定（Canon）');
     fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
 
     await waitFor(() => expect(calls).toEqual(['createRestorePoint', 'restoreBackup']));
@@ -445,7 +554,36 @@ describe('还原点', () => {
       screen.getAllByRole('alert').map(node => node.textContent).join(' '),
     ).toContain('HTTP 503'));
     // 读不到列表时必须劝阻在这个状态下还原——无法确认要还原到哪一个。
-    expect(screen.getByText(/不要在这个状态下执行还原/)).toBeTruthy();
+    expect(screen.getByText(/恢复操作已停用/)).toBeTruthy();
     expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
+  });
+
+  it('恢复前备份失败时停止，不调用整库恢复', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    mocked.createRestorePoint.mockRejectedValue(new Error('空间不足，未能创建恢复前备份。'));
+    renderPanel();
+    fireEvent.click(await screen.findByRole('button', { name: '恢复' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
+    await screen.findByText('空间不足，未能创建恢复前备份。');
+    expect(mocked.restoreBackup).not.toHaveBeenCalled();
+  });
+
+  it('校验失败后不再显示已校验，恢复按钮停用', async () => {
+    mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+    mocked.verifyRestorePoint.mockRejectedValue(new Error('还原点校验失败。'));
+    renderPanel();
+    fireEvent.click(await screen.findByRole('button', { name: '校验' }));
+    await screen.findByText('还原点校验失败。');
+    expect(screen.queryByText('已校验')).toBeNull();
+    expect(screen.getByText('需重新校验')).toBeTruthy();
+    expect((screen.getByRole('button', { name: '恢复' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('没有当前作品仍可创建整个工作台的还原点', async () => {
+    mocked.createWorkspaceRestorePoint.mockResolvedValue(restorePoint());
+    renderPanel('');
+    fireEvent.click(screen.getByRole('button', { name: '新建还原点' }));
+    await waitFor(() => expect(mocked.createWorkspaceRestorePoint).toHaveBeenCalledWith('手动还原点'));
+    expect(mocked.createRestorePoint).not.toHaveBeenCalled();
   });
 });

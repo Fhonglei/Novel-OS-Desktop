@@ -103,6 +103,7 @@ export function GoalChecklist({ chapterId, readOnly = false }: Props) {
     >
       <span aria-hidden="true">{open ? '▾' : '▸'}</span>
       <span>章节目标</span>
+      {!open && goal?.goal_text && <span className="goal-summary">{goal.goal_text}</span>}
       {/*
         折叠态唯一的信息量。没有条目时不显示「0/0」——那读起来像
         「一条都没完成」，而实际是「还没有目标」。

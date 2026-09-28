@@ -59,11 +59,12 @@ const PAGE_ICONS: Record<ModelCenterPage, IconName> = {
   usage: 'chart',
   memory: 'db',
   redline: 'warn',
+  consent: 'cloud',
 };
 
 export function ModelCenterRail({ page, onPageChange, unboundRequiredCount }: Props) {
   return <nav className="ov-nav" aria-label="模型配置导航">
-    {MODEL_CENTER_PAGES.map(item => {
+    {MODEL_CENTER_PAGES.filter(item => item.pending === undefined).map(item => {
       /* 「模型路由」上的告警：有必需槽位没绑，AI 功能就是停着的。 */
       const warn = item.id === 'assignment' && unboundRequiredCount > 0;
       return <button
@@ -89,5 +90,9 @@ export function ModelCenterRail({ page, onPageChange, unboundRequiredCount }: Pr
         >⚠</span>}
       </button>;
     })}
+    <details className="model-center-pending">
+      <summary>尚未开放</summary>
+      <p>{MODEL_CENTER_PAGES.find(item => item.id === 'verify')?.pending}</p>
+    </details>
   </nav>;
 }

@@ -28,12 +28,13 @@ import { PaneDivider } from '@/components/PaneDivider';
 import { useEditorDisplay } from '@/hooks/useEditorDisplay';
 import { useNarrowViewport } from '@/hooks/useNarrowViewport';
 import { DEFAULT_PROSE, useProsePreferences } from '@/hooks/useProsePreferences';
-import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
+import { ChapterContextProvider, useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { AiDock } from '@/features/dock/AiDock';
 import { ContextDock } from '@/features/dock/ContextDock';
 import { EditorialDock } from '@/features/dock/EditorialDock';
 import { LogDock } from '@/features/dock/LogDock';
 import { ReviewDock } from '@/features/dock/ReviewDock';
+import type { FindingLocationRequest, PassageLocationRequest } from '@/features/inspector/findingLocation';
 import { ManuscriptPane, type ManuscriptSelection } from '@/features/manuscript/ManuscriptPane';
 import { OverlayRouter } from '@/layouts/OverlayRouter';
 import { CommandPalette, type Command } from '@/layouts/CommandPalette';
@@ -52,6 +53,12 @@ import type { DockMode } from '@/types/layout';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 import { OVERLAY_TITLES, type OverlayView, type SettingsFocus } from '@/types/ui';
+
+interface WorkflowTarget {
+  projectId: string;
+  chapterId: string;
+  jobId: string;
+}
 
 interface DesktopShellProps {
   projectId: string;
@@ -105,6 +112,9 @@ interface DesktopShellProps {
    */
   paletteRequested: boolean;
   onPaletteHandled: () => void;
+  initialSettingsFocus?: SettingsFocus | null;
+  /** 从首页进入时精确恢复所点任务，之后由壳内导航管理并清理。 */
+  initialWorkflowTarget?: WorkflowTarget | null;
 }
 
 /**
@@ -137,7 +147,26 @@ function aiBlockedReason(readiness: ReadinessReport | null): string | null {
   return `需要先在「模型配置」里绑定这些能力槽位：${slots.join('、')}。`;
 }
 
+/**
+ * 工作区的章节上下文边界。
+ *
+ * 外壳本身也要参与「离开前先保存」这条通路（例如归档还原后切到新项目），
+ * 所以不能只把 Provider 放在返回 JSX 的最底层：那样本组件执行 hooks 时还在
+ * Provider 外面。把边界提到一层包装组件，外壳内部就能和 OverlayRouter、右坞
+ * 使用同一个 `prepareToLeave()`。
+ */
 export function DesktopShell(props: DesktopShellProps) {
+  return <ChapterContextProvider
+    chapterId={props.chapterId}
+    projectId={props.projectId}
+    onChapterIdChange={props.onChapterIdChange}
+  >
+    <DesktopShellContent {...props} />
+  </ChapterContextProvider>;
+}
+
+function DesktopShellContent(props: DesktopShellProps) {
+  const chapter = useChapterContext();
   const { layout, theme, operation, novelTree } = props;
   const {
     leftCollapsed, rightCollapsed, leftWidth, rightWidth, dockMode, focusMode,
@@ -177,8 +206,12 @@ export function DesktopShell(props: DesktopShellProps) {
    * 在 App（`overlay`），落点在外壳。关覆盖层时清掉，避免下次从齿轮进来
    * 还带着上一次拦截的落点。
    */
-  const [settingsFocus, setSettingsFocus] = useState<SettingsFocus | null>(null);
+  const [settingsFocus, setSettingsFocus] = useState<SettingsFocus | null>(props.initialSettingsFocus ?? null);
   const [selection, setSelection] = useState<ManuscriptSelection | null>(null);
+  const [findingLocation, setFindingLocation] = useState<FindingLocationRequest | null>(null);
+  const [passageLocation, setPassageLocation] = useState<PassageLocationRequest | null>(null);
+  const [initialFindingId, setInitialFindingId] = useState<string | null>(null);
+  const [workflowTarget, setWorkflowTarget] = useState<WorkflowTarget | null>(props.initialWorkflowTarget ?? null);
   const [dockSeed, setDockSeed] = useState<{ content: string; tags: string[] } | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
   const [createVolumeRequested, setCreateVolumeRequested] = useState(false);
@@ -208,8 +241,16 @@ export function DesktopShell(props: DesktopShellProps) {
    * 同意」关掉之后再从齿轮进来，同意钮还会被自动聚焦。
    */
   function openOverlay(view: OverlayView | null, focus: SettingsFocus | null = null) {
+    if (view === null) setWorkflowTarget(null);
+    if (view !== 'patches') setInitialFindingId(null);
     setSettingsFocus(view === 'settings' ? focus : null);
     props.onOverlayChange(view);
+  }
+
+  function openWizard(jobId?: string) {
+    // 普通入口重新选择本章任务；从向导去配置再返回时仍保留原任务。
+    setWorkflowTarget(jobId ? { projectId: props.projectId, chapterId: props.chapterId, jobId } : null);
+    openOverlay('wizard');
   }
 
   /**
@@ -399,7 +440,7 @@ export function DesktopShell(props: DesktopShellProps) {
   }, [revealDock]);
 
   const commands = buildCommands({
-    openOverlay,
+    openOverlay: view => { if (view === 'wizard') openWizard(); else openOverlay(view); },
     toggleFocus: layout.toggleFocusMode,
     toggleDock,
     toggleSidebar: () => layout.toggleCollapsed('left'),
@@ -478,7 +519,7 @@ export function DesktopShell(props: DesktopShellProps) {
 
   /** 当前那一态的面板。跟标签行分开只是为了让上面那个函数读得完。 */
   function dockPanel() {
-    if (dockMode === 'assistant') return <AiDock
+    if (dockMode === 'assistant') return <AiDock key={props.projectId}
       projectId={props.projectId}
       readiness={props.readiness.readiness}
       consented={props.cloudTransmission.consented}
@@ -490,21 +531,27 @@ export function DesktopShell(props: DesktopShellProps) {
       onPendingCountChange={setPendingCount}
       onOpenSettings={focus => openOverlay('settings', focus)}
       onOpenContext={() => openOverlay('context')}
-      onOpenWizard={chapterId => {
-        // 先切章再开向导：向导用挂载时的 chapterId 去拉未完成任务
-        // （ChapterWizard 的那段 effect），顺序反了它会先按旧章拉一次。
-        props.onChapterIdChange(chapterId);
-        openOverlay('wizard');
-      }}
+      onOpenWizard={() => openWizard()}
       onOpenCharacters={assetId => {
         setBibleSection('characters');
         setBibleAssetId(assetId);
         openOverlay('bible');
       }}
+      onActionResult={result => {
+        if (result.card_type === 'open_canon_confirm_ui') openOverlay('canon');
+        else if (result.card_type === 'polish_selection' || result.card_type === 'rewrite_selection') openOverlay('patches');
+        else if (result.card_type === 'review_chapter') revealDock('inspector');
+      }}
     />;
     if (dockMode === 'inspector') return <ReviewDock
       projectId={props.projectId}
       onOpenCanon={() => openOverlay('canon')}
+      onOpenPatches={finding => { setInitialFindingId(finding?.finding_id ?? null); openOverlay('patches'); }}
+      refreshKey={patchesChangedAt}
+      onLocateFinding={finding => {
+        setFindingLocation(previous => ({ finding, sequence: (previous?.sequence ?? 0) + 1 }));
+        if (narrow) setDockDrawerOpen(false);
+      }}
     />;
     if (dockMode === 'editorial') return <EditorialDock
       projectId={props.projectId}
@@ -522,11 +569,7 @@ export function DesktopShell(props: DesktopShellProps) {
     return <LogDock chapterId={props.chapterId} refreshKey={patchesChangedAt} />;
   }
 
-  return <ChapterContextProvider
-    chapterId={props.chapterId}
-    onChapterIdChange={props.onChapterIdChange}
-  >
-    <div
+  return <div
       /*
        * `is-narrow` 与右坞抽屉同一个 `narrow`，因此阈值只有 useNarrowViewport
        * 那一处。顶栏在窄窗口要让出品牌名与两枚纯展示胶囊，理由见 shell.css
@@ -556,7 +599,9 @@ export function DesktopShell(props: DesktopShellProps) {
         readinessLoading={props.readiness.loading}
         readinessError={props.readiness.error}
         onOpenSettings={() => openOverlay('settings')}
+        onOpenUsage={() => openOverlay('settings', 'usage')}
         onOpenPrefs={() => openOverlay('prefs')}
+        onOpenProjectSettings={() => openOverlay('project-settings')}
         operation={operation.operation}
         theme={theme.theme}
         onToggleTheme={theme.toggleTheme}
@@ -635,6 +680,8 @@ export function DesktopShell(props: DesktopShellProps) {
 
         <section className="center-pane" aria-label="手稿" style={{ gridColumn: 3 }}>
           <ManuscriptPane
+            findingLocation={findingLocation}
+            passageLocation={passageLocation}
             projectId={props.projectId}
             prose={prose.preferences}
             onProseChange={prose.setPreferences}
@@ -675,6 +722,8 @@ export function DesktopShell(props: DesktopShellProps) {
             notReady={aiBlockedReason(props.readiness.readiness)}
             /* 「AI 检查」打开右坞审阅，那是已有的审校通路，不是新东西。 */
             onOpenReview={() => revealDock('inspector')}
+            onOpenWizard={() => openWizard()}
+            onOpenWorkflow={openWizard}
           />
         </section>
 
@@ -785,6 +834,20 @@ export function DesktopShell(props: DesktopShellProps) {
       />
 
       <OverlayRouter
+        initialFindingId={initialFindingId}
+        onLocatePassage={(chapterId, excerpt) => setPassageLocation(previous => ({ chapterId, excerpt, sequence: (previous?.sequence ?? 0) + 1 }))}
+        initialWizardJobId={workflowTarget?.projectId === props.projectId
+          && workflowTarget.chapterId === props.chapterId ? workflowTarget.jobId : null}
+        onKnowledgeReference={(reference, target, chapterId) => {
+          const citation = [
+            `参考资料：${reference.title}`,
+            reference.source_url ? `出处：${reference.source_url}` : '',
+            target === 'chapter' ? '用于当前章的讨论参考。' : '作为这次讨论的参考。',
+            reference.text,
+          ].filter(Boolean).join('\n\n');
+          setDockSeed({ content: citation, tags: target === 'chapter' && chapterId ? [`chapter_id:${chapterId}`] : [] });
+          revealDock('assistant');
+        }}
         display={editorDisplay.display}
         onDisplayChange={editorDisplay.toggle}
         view={props.overlay}
@@ -797,7 +860,10 @@ export function DesktopShell(props: DesktopShellProps) {
         cloudTransmission={props.cloudTransmission}
         onRefreshStudioProvider={props.onRefreshStudioProvider}
         onProjectsChanged={() => void novelTree.reloadProjects()}
-        onProjectCreated={projectId => {
+        onProjectCreated={async projectId => {
+          // 归档导入或冷启动建好项目后会切换当前项目；先把纸上的草稿落盘，
+          // 保存失败就停在原项目，不能让切项目动作把正在写的字带走。
+          if (!await chapter.prepareToLeave()) return;
           props.onProjectIdChange(projectId);
           /*
             切项目要清空章节，与顶栏那个选择器同一个理由：
@@ -805,7 +871,7 @@ export function DesktopShell(props: DesktopShellProps) {
           */
           props.onChapterIdChange('');
         }}
-        onPatchesChanged={() => setPatchesChangedAt(count => count + 1)}
+        onPatchesChanged={() => { setPatchesChangedAt(count => count + 1); void novelTree.reloadTree(); }}
         theme={theme}
         prose={prose.preferences}
         onProseChange={patch => prose.setPreferences({ ...prose.preferences, ...patch })}
@@ -824,6 +890,7 @@ export function DesktopShell(props: DesktopShellProps) {
             words: draftWords,
           }}
         onOpenView={openOverlay}
+        onOpenWizard={() => openWizard()}
         onOpenSettings={focus => openOverlay('settings', focus)}
         settingsFocus={settingsFocus}
         /*
@@ -840,8 +907,7 @@ export function DesktopShell(props: DesktopShellProps) {
         commands={commands}
         onClose={() => setPaletteOpen(false)}
       />
-    </div>
-  </ChapterContextProvider>;
+    </div>;
 }
 
 /**
@@ -887,6 +953,7 @@ function buildCommands(options: {
     needsProject('wizard', '写作', 'wizard'),
     needsProject('canon', '写作', 'canon'),
     needsProject('bible', '写作', 'bible'),
+    needsProject('project-settings', '作品', 'project-settings'),
     needsProject('craft', '参考', 'craft'),
     needsProject('style', '参考', 'style'),
     needsProject('patches', '参考', 'patches'),

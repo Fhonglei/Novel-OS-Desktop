@@ -39,10 +39,17 @@ import { DesktopShell } from '@/layouts/DesktopShell';
 import type { ThemeController } from '@/hooks/useTheme';
 import { chapterContextStub } from '@/test/chapterContextFixture';
 import { chapterStub, novelTreeStub, volumeStub } from '@/test/novelTreeFixture';
+import { proseReadOnly, setProse } from '@/test/proseSurface';
 import { topBarStatsStub } from '@/test/topBarStatsFixture';
+import type { OverlayView } from '@/types/ui';
 
 vi.mock('@/features/phase8/Phase8Workspace', () => ({ Phase8Workspace: () => <div>Phase 8 验证面板</div> }));
 vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: () => <div>Canon 验证面板</div> }));
+vi.mock('@/features/archive/ArchivePanel', () => ({
+  ArchivePanel: ({ onOpenProject }: { onOpenProject?: (projectId: string) => void }) => (
+    <button type="button" onClick={() => onOpenProject?.('project-imported')}>打开导入项目</button>
+  ),
+}));
 
 /**
  * jsdom 没有 matchMedia。宽屏是历史布局，也是本文件原有用例的默认；
@@ -92,6 +99,9 @@ const fetchChapterContext = vi.fn();
 vi.mock('@/services/chapterContextClient', () => ({
   fetchChapterContext: (...args: unknown[]) => fetchChapterContext(...args),
 }));
+vi.mock('@/services/chapterTaskClient', () => ({
+  findLatestChapterTask: vi.fn(async () => null),
+}));
 
 beforeEach(() => {
   getChapter.mockReset();
@@ -134,15 +144,22 @@ const theme: ThemeController = {
 const readiness: ReadinessController = { readiness: null, loading: false, error: null, refresh: vi.fn(async () => {}) };
 const cloudTransmission: CloudTransmissionConsentController = { consented: false, grant: vi.fn(), revoke: vi.fn() };
 
-function renderShell(layout = createLayout()) {
+function renderShell(
+  layout = createLayout(),
+  overlay: OverlayView | null = null,
+  handlers: {
+    onProjectIdChange?: (value: string) => void;
+    onChapterIdChange?: (value: string) => void;
+  } = {},
+) {
   const onOverlayChange = vi.fn();
   const rendered = render(<DesktopShell
     projectId="project-1"
     chapterId="chapter-1"
-    onProjectIdChange={vi.fn()}
-    onChapterIdChange={vi.fn()}
+    onProjectIdChange={handlers.onProjectIdChange ?? vi.fn()}
+    onChapterIdChange={handlers.onChapterIdChange ?? vi.fn()}
     novelTree={novelTreeStub()}
-    overlay={null}
+    overlay={overlay}
     onOverlayChange={onOverlayChange}
     sidecarStatus="ready"
     sidecarVersion="1.0.0"
@@ -277,19 +294,49 @@ describe('DesktopShell', () => {
     expect((main?.querySelector('.right-pane') as HTMLElement).style.gridColumn).toBe('5');
   });
 
-  it('右坞审阅模式的事实冲突入口打开 Canon 覆盖层', async () => {
+  it('右坞审阅模式的正文与设定确认入口打开 Canon 覆盖层', async () => {
     /*
      * 原断言：点「打开 Canon 变更确认」→ onViewChange('canon')，
      * 即「右栏的事实冲突入口要能把用户送到 Canon 确认界面」。
      * Canon 从中栏视图变成覆盖层，所以现在断言 onOverlayChange('canon')。
-     * 入口本身从常驻右栏移进「审阅」坞，先切模式再点。
+     * 入口位于「审阅」坞，统一承接本章正文与设定的确认流程。
      */
     const user = userEvent.setup();
     const { onOverlayChange } = renderShell(
       createLayout({ ...DEFAULT_LAYOUT, dockMode: 'inspector' }),
     );
-    await user.click(await screen.findByRole('button', { name: '打开 Canon 变更确认' }));
-    expect(onOverlayChange).toHaveBeenCalledWith('canon');
+    await user.click(await screen.findByRole('button', { name: '确认本章正文与设定' }));
+    await waitFor(() => expect(onOverlayChange).toHaveBeenCalledWith('canon'));
+  });
+
+  it('右坞审阅的同章入口先保存正文，保存失败时不打开覆盖层', async () => {
+    const user = userEvent.setup();
+    const { onOverlayChange } = renderShell(
+      createLayout({ ...DEFAULT_LAYOUT, dockMode: 'inspector' }),
+    );
+    await waitFor(() => expect(proseReadOnly()).toBe(false));
+    saveChapterDraft.mockRejectedValue(new Error('保存接口暂时不可用'));
+    setProse('刚写完、还没自动保存的一句');
+
+    await user.click(await screen.findByRole('button', { name: '确认本章正文与设定' }));
+
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalled());
+    expect(onOverlayChange).not.toHaveBeenCalledWith('canon');
+    expect(screen.getByText(/当前章节的草稿没保存成功/)).toBeTruthy();
+  });
+
+  it('归档导入后切换项目前先保存正文，保存失败时不切项目', async () => {
+    const user = userEvent.setup();
+    const onProjectIdChange = vi.fn();
+    renderShell(createLayout(), 'archive', { onProjectIdChange });
+    await waitFor(() => expect(proseReadOnly()).toBe(false));
+    saveChapterDraft.mockRejectedValue(new Error('保存接口暂时不可用'));
+    setProse('切项目之前必须保住的正文');
+
+    await user.click(await screen.findByRole('button', { name: '打开导入项目' }));
+
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalled());
+    expect(onProjectIdChange).not.toHaveBeenCalled();
   });
 
   it('坞模式按钮切到审阅并调用布局控制器', async () => {

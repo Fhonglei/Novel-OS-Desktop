@@ -50,6 +50,10 @@ export interface ActionCard {
   request_id?: string;
   target_id?: string;
   chapter_id?: string;
+  request_status?: 'pending' | 'confirmed' | 'executed' | 'rejected';
+  result_note?: string | null;
+  reject_reason?: string | null;
+  result_ref?: string | null;
   [key: string]: unknown;
 }
 export interface ChatMessage { message_id: string; role: MessageRole; content: string; tags?: string[]; cards: ActionCard[]; [key: string]: unknown; }
@@ -84,7 +88,21 @@ export interface ClarifyingOption {
  */
 export type ToolStopReason =
   | 'answered' | 'awaiting_confirmation' | 'awaiting_answer'
-  | 'max_rounds' | 'cost_limit' | 'failed';
+  | 'max_rounds' | 'cost_limit' | 'failed' | 'cancelled';
+
+export interface ChatMessageFocus {
+  chapter_id?: string;
+  span_start?: number;
+  span_end?: number;
+  selection_text?: string;
+}
+
+export interface AgenticMessageOptions extends ChatMessageFocus {
+  tags?: string[];
+  requested_action?: 'answer' | 'prose';
+  turn_id?: string;
+  signal?: AbortSignal;
+}
 
 /**
  * 工具对话的响应（`POST /api/chat/sessions/{id}/agentic`）。

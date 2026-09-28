@@ -19,8 +19,10 @@
 import { useEffect, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
-import { fetchAssets, updateAssetPayload } from '@/services/inspectorClient';
-import type { AssetStatus, AssetView } from '@/types/inspector';
+import {
+  fetchAssets, fetchForeshadowReminders, fetchNarrativeLineStatus, updateAssetPayload,
+} from '@/services/inspectorClient';
+import type { AssetStatus, AssetView, ForeshadowReminder, NarrativeLineStallAlert } from '@/types/inspector';
 
 /** 分层的中文标签。用户看到的是这个，不是英文枚举值。 */
 const STATUS_LABEL: Record<AssetStatus, string> = {
@@ -75,6 +77,60 @@ const PENDING_TIER = '@candidate';
 const ROLE_ORDER: string[] = [
   'protagonist', 'deuteragonist', 'antagonist', 'supporting', 'minor',
 ];
+
+/**
+ * 伏笔生命周期分组顺序（规格 7.1）。逾期单独一组，排最前——它是待办。
+ *
+ * 其余按 `ForeshadowState`：已规划 → 已埋设 → 已强化 → 已回收 → 已放弃。
+ * 逾期判定不在这里重算：后端 `foreshadow-reminders` 已经按当前进度章号算过，
+ * 前端再算一遍就会出现两个口径。
+ */
+const FORESHADOW_ORDER: string[] = [
+  '@overdue', 'planned', 'planted', 'reinforced', 'paid_off', 'abandoned',
+];
+const FORESHADOW_LABEL: Record<string, string> = {
+  '@overdue': '已过期',
+  planned: '已规划',
+  planted: '已埋设',
+  reinforced: '已强化',
+  paid_off: '已回收',
+  abandoned: '已放弃',
+};
+
+/** 叙事线状态分组。停滞单独一组排最前，判定走既有停滞接口，不复制阈值。 */
+const NARRATIVE_ORDER: string[] = [
+  '@stalled', 'active', 'not_started', 'paused', 'resolved', 'abandoned',
+];
+const NARRATIVE_LABEL: Record<string, string> = {
+  '@stalled': '停滞',
+  not_started: '未开始',
+  active: '推进中',
+  paused: '暂停',
+  resolved: '已收束',
+  abandoned: '已废弃',
+};
+
+function payloadString(item: AssetView, key: string): string | null {
+  const value = item.payload[key];
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+function payloadNumber(item: AssetView, key: string): number | null {
+  const value = item.payload[key];
+  return typeof value === 'number' && Number.isInteger(value) ? value : null;
+}
+
+function foreshadowStateOf(item: AssetView, overdueIds: Set<string>): string {
+  if (overdueIds.has(item.asset_id)) return '@overdue';
+  const state = payloadString(item, 'state');
+  return state !== null && state in FORESHADOW_LABEL ? state : 'planned';
+}
+
+function narrativeStateOf(item: AssetView, stalledIds: Set<string>): string {
+  if (stalledIds.has(item.asset_id)) return '@stalled';
+  const state = payloadString(item, 'state');
+  return state !== null && state in NARRATIVE_LABEL ? state : 'not_started';
+}
 
 /** 读一条资产的角色定位。缺失或不认识的值都按 supporting 算——与后端默认一致。 */
 function roleOf(item: AssetView): string {
@@ -138,6 +194,8 @@ export function AssetList({
    * 布尔量第二次的值没变，effect 不会再跑。
    */
   const [refreshAt, setRefreshAt] = useState(0);
+  const [overdueById, setOverdueById] = useState<Record<string, ForeshadowReminder>>({});
+  const [stallById, setStallById] = useState<Record<string, NarrativeLineStallAlert>>({});
   /**
    * 筛选胶囊选中的那一档。`null` = 全部。
    *
@@ -158,6 +216,8 @@ export function AssetList({
     if (!projectId) {
       setItems([]);
       setError(null);
+      setOverdueById({});
+      setStallById({});
       return;
     }
     let cancelled = false;
@@ -174,6 +234,35 @@ export function AssetList({
         setError(caught instanceof Error ? caught.message : `读取${label}失败。`);
       })
       .finally(() => { if (!cancelled) setLoading(false); });
+    if (assetType === 'foreshadow') {
+      fetchForeshadowReminders(projectId)
+        .then(extra => {
+          if (cancelled) return;
+          const map: Record<string, ForeshadowReminder> = {};
+          for (const item of extra.items) if (item.is_overdue) map[item.asset_id] = item;
+          setOverdueById(map);
+          setStallById({});
+        })
+        .catch(() => {
+          // 逾期判定失败时按生命周期分组仍可用，不能把整份列表变成错误页。
+          if (!cancelled) setOverdueById({});
+        });
+    } else if (assetType === 'narrative_line') {
+      fetchNarrativeLineStatus(projectId)
+        .then(extra => {
+          if (cancelled) return;
+          const map: Record<string, NarrativeLineStallAlert> = {};
+          for (const alert of extra.health.alerts) map[alert.line_asset_id] = alert;
+          setStallById(map);
+          setOverdueById({});
+        })
+        .catch(() => {
+          if (!cancelled) setStallById({});
+        });
+    } else {
+      setOverdueById({});
+      setStallById({});
+    }
     return () => { cancelled = true; };
   }, [projectId, assetType, label, refreshAt, reloadToken]);
 
@@ -231,6 +320,10 @@ export function AssetList({
     return byStatus !== 0 ? byStatus : a.name.localeCompare(b.name, 'zh-Hans-CN');
   });
   const pending = sorted.filter(item => item.status === 'candidate').length;
+  const overdueIds = new Set(Object.keys(overdueById));
+  const stalledIds = new Set(Object.keys(stallById));
+  const isForeshadow = assetType === 'foreshadow';
+  const isNarrative = assetType === 'narrative_line';
 
   /*
    * 胶囊上的数字从 `sorted` 数（也就是搜索之后），不是从 `items` 数。
@@ -244,10 +337,29 @@ export function AssetList({
             label: ROLE_LABEL[role] ?? role,
             count: sorted.filter(item => roleOf(item) === role).length,
           }))
-          // 空档不列。一部小说通常没有全部五档，列一排 0 是噪音。
           .filter(entry => entry.count > 0)
       : []),
-    ...(pending > 0 ? [{ key: PENDING_TIER, label: '待确认', count: pending }] : []),
+    ...(isForeshadow
+      ? FORESHADOW_ORDER
+          .map(state => ({
+            key: state,
+            label: FORESHADOW_LABEL[state] ?? state,
+            count: sorted.filter(item => foreshadowStateOf(item, overdueIds) === state).length,
+          }))
+          .filter(entry => entry.count > 0)
+      : []),
+    ...(isNarrative
+      ? NARRATIVE_ORDER
+          .map(state => ({
+            key: state,
+            label: NARRATIVE_LABEL[state] ?? state,
+            count: sorted.filter(item => narrativeStateOf(item, stalledIds) === state).length,
+          }))
+          .filter(entry => entry.count > 0)
+      : []),
+    ...(pending > 0 && !isForeshadow && !isNarrative
+      ? [{ key: PENDING_TIER, label: '待确认', count: pending }]
+      : []),
   ];
   /*
    * 只剩一档时整排不显示：唯一的胶囊等于「全部」，点了也筛不掉任何东西。
@@ -261,7 +373,11 @@ export function AssetList({
     ? sorted
     : activeTier === PENDING_TIER
       ? sorted.filter(item => item.status === 'candidate')
-      : sorted.filter(item => roleOf(item) === activeTier);
+      : isForeshadow
+        ? sorted.filter(item => foreshadowStateOf(item, overdueIds) === activeTier)
+        : isNarrative
+          ? sorted.filter(item => narrativeStateOf(item, stalledIds) === activeTier)
+          : sorted.filter(item => roleOf(item) === activeTier);
 
   /*
    * 搜索把结果过滤空了 ≠ 这一类是空的。分开说，否则用户以为设定丢了。
@@ -278,25 +394,35 @@ export function AssetList({
   }
 
   /*
-   * 人物按角色定位分组（K-1）。只对人物分组：其余七类没有 role_type。
-   *
-   * 组内保持上面那个排序（待确认在前、然后按名字），所以「有待确认的提案」
-   * 这件事在每一组里都仍然最先看到。
+   * 分组：人物按角色定位，伏笔按生命周期，叙事线按推进状态。
+   * 已经筛到某一档时不再分组，组标题会与胶囊说同一件事。
    */
   const isCharacter = assetType === 'character';
-  /*
-   * 已经筛到某一档时不再分组：组标题会与选中的胶囊说同一件事，
-   * 而且「主角」这一档下只可能有一个「主角」组，那个标题是纯噪音。
-   */
   const groups = isCharacter && activeTier === null
     ? ROLE_ORDER
         .map(role => ({
-          role,
+          key: role,
+          label: ROLE_LABEL[role] ?? role,
           items: shown.filter(item => roleOf(item) === role),
         }))
-        // 空组不显示：一部小说通常没有全部五类，列五个空标题是噪音。
         .filter(group => group.items.length > 0)
-    : [{ role: '', items: shown }];
+    : isForeshadow && activeTier === null
+      ? FORESHADOW_ORDER
+          .map(state => ({
+            key: state,
+            label: FORESHADOW_LABEL[state] ?? state,
+            items: shown.filter(item => foreshadowStateOf(item, overdueIds) === state),
+          }))
+          .filter(group => group.items.length > 0)
+      : isNarrative && activeTier === null
+        ? NARRATIVE_ORDER
+            .map(state => ({
+              key: state,
+              label: NARRATIVE_LABEL[state] ?? state,
+              items: shown.filter(item => narrativeStateOf(item, stalledIds) === state),
+            }))
+            .filter(group => group.items.length > 0)
+        : [{ key: '', label: '', items: shown }];
 
   const controlledMode = onSelect !== undefined;
 
@@ -337,14 +463,21 @@ export function AssetList({
         </span>
       </div>
 
-      {groups.map(group => <div key={group.role || 'all'}>
-        {group.role !== '' && <div className="bb-listhead">
-          <span>{ROLE_LABEL[group.role]}</span>
+      {groups.map(group => <div key={group.key || 'all'}>
+        {group.key !== '' && <div className="bb-listhead">
+          <span>{group.label}</span>
           <span className="n">{group.items.length}</span>
         </div>}
         <div className="bb-items">
           {group.items.map(item => {
             const picked = selectedId === item.asset_id;
+            const overdue = overdueById[item.asset_id];
+            const stall = stallById[item.asset_id];
+            const planted = payloadNumber(item, 'planted_in_chapter');
+            const expected = payloadNumber(item, 'expected_payoff_chapter');
+            const paid = payloadNumber(item, 'paid_off_in_chapter');
+            const lastActive = payloadNumber(item, 'last_active_chapter');
+            const stage = payloadString(item, 'current_stage');
             return <button
               key={item.asset_id}
               type="button"
@@ -363,10 +496,36 @@ export function AssetList({
                   {item.status === 'candidate'
                     && <span className="tag amber asset-status-candidate">待确认</span>}
                   {item.status === 'plan' && <span className="tag">计划</span>}
+                  {/* 逾期与停滞是待办，必须常驻可见而不是只在右栏详情里。 */}
+                  {overdue !== undefined && <span className="tag amber">
+                    已过期 {Math.abs(overdue.chapters_until_due ?? 0)} 章
+                  </span>}
+                  {stall !== undefined && <span className="tag amber">
+                    停滞 {stall.inactive_chapters} 章
+                  </span>}
                 </span>
                 <span className="bb-meta">
                   {item.summary !== null && item.summary !== ''
                     && <span>{item.summary.slice(0, 24)}</span>}
+                  {isForeshadow && planted !== null && <>
+                    <span className="sep">·</span>
+                    <span>埋于第 {planted} 章</span>
+                  </>}
+                  {isForeshadow && paid !== null ? <>
+                    <span className="sep">·</span>
+                    <span>已于第 {paid} 章回收</span>
+                  </> : isForeshadow && expected !== null ? <>
+                    <span className="sep">·</span>
+                    <span>预计第 {expected} 章回收</span>
+                  </> : null}
+                  {isNarrative && stage !== null && <>
+                    <span className="sep">·</span>
+                    <span>{stage}</span>
+                  </>}
+                  {isNarrative && lastActive !== null && <>
+                    <span className="sep">·</span>
+                    <span>最近推进第 {lastActive} 章</span>
+                  </>}
                   {item.canon_since_chapter !== null && <>
                     <span className="sep">·</span>
                     <span>自第 {item.canon_since_chapter} 章</span>
@@ -398,9 +557,9 @@ export function AssetList({
       {pending > 0 && <span className="tag tag-accent">{pending} 条待确认</span>}
     </p>
 
-    {groups.map(group => <div key={group.role || 'all'} className="asset-group">
-      {group.role !== '' && <p className="asset-group-head">
-        {ROLE_LABEL[group.role]}
+    {groups.map(group => <div key={group.key || 'all'} className="asset-group">
+      {group.key !== '' && <p className="asset-group-head">
+        {group.label}
         <span className="asset-group-count">{group.items.length}</span>
       </p>}
       <ul className="asset-items">
@@ -423,6 +582,16 @@ export function AssetList({
             {item.summary
               ? <p className="asset-summary">{item.summary}</p>
               : <p className="hint">这条设定还没有写摘要。</p>}
+
+            {/* 逾期与停滞的原文说明由后端给出，前端不另编一句。 */}
+            {overdueById[item.asset_id] !== undefined && <p className="op-error" role="alert">
+              已过预期回收章节。{overdueById[item.asset_id]!.payoff_description === null
+                ? '这条伏笔还没写怎么回收，容易变成填不上的坑。'
+                : `计划回收：${overdueById[item.asset_id]!.payoff_description}`}
+            </p>}
+            {stallById[item.asset_id] !== undefined && <p className="op-error" role="alert">
+              {stallById[item.asset_id]!.message}
+            </p>}
 
             {item.canon_since_chapter !== null
               && <p className="hint">自第 {item.canon_since_chapter} 章起生效</p>}

@@ -191,6 +191,66 @@ describe('三种格子互不混淆', () => {
 });
 
 describe('计数与点开', () => {
+  it('矩阵请求同时携带来源、轮次和真实候选稿件，切换范围收起旧格子', async () => {
+    const item = finding({ source_candidate_id: '候选 A', source_draft_hash: 'a'.repeat(64), revision_round: 2 });
+    findingsApi.mockResolvedValue({ chapter_id: 'c1', items: [item], by_severity: {}, by_category: {}, has_any_run: true, message: '' });
+    matrixApi.mockResolvedValue(matrix({
+      cells: [{ severity: 'blocker', category: 'pacing', count: 1, defect_count: 1, flat_count: 0, finding_ids: ['f1'] }],
+    }));
+    await renderPanel();
+    await userEvent.click(screen.getByRole('button', { name: /^1$/ }));
+    expect(screen.getByText('这一段节奏塌了')).toBeTruthy();
+    await userEvent.selectOptions(screen.getByLabelText('筛选审阅来源'), 'reviewer_editor');
+    await waitFor(() => expect(matrixApi).toHaveBeenLastCalledWith('c1', { sourceAgent: 'reviewer_editor' }));
+    expect(screen.queryByText('这一段节奏塌了')).toBeNull();
+    await userEvent.selectOptions(screen.getByLabelText('筛选审阅轮次'), '2');
+    await userEvent.selectOptions(screen.getByLabelText('筛选候选版本'), JSON.stringify(['候选 A', 'a'.repeat(64)]));
+    await waitFor(() => expect(matrixApi).toHaveBeenLastCalledWith('c1', {
+      sourceAgent: 'reviewer_editor', revisionRound: 2, sourceCandidateId: '候选 A', sourceDraftHash: 'a'.repeat(64),
+    }));
+    await userEvent.click(screen.getByRole('button', { name: '清除筛选' }));
+    await waitFor(() => expect(matrixApi).toHaveBeenLastCalledWith('c1', {}));
+  });
+
+  it('空意见轮仍可筛选候选和来源，历史矩阵里的旧意见不可修订', async () => {
+    const old = finding({ superseded_at: '2026-09-11T00:00:00Z', evidence: '原稿片段',
+      source_candidate_id: '候选 A', source_draft_hash: 'a'.repeat(64) });
+    findingsApi.mockImplementation(async (_chapterId, options) => ({
+      chapter_id: 'c1', items: options?.includeResolved ? [old] : [], by_severity: {}, by_category: {}, has_any_run: true, message: '',
+      review_rounds: [{ review_id: 'empty-review', job_id: 'j1', completed_at: '2026-09-11', review_batch_id: 'batch',
+        source_candidate_id: '候选 B', source_draft_hash: 'b'.repeat(64), revision_round: 1,
+        checked_sources: ['redline_checker'], superseded_at: null }],
+    }));
+    matrixApi.mockImplementation(async (_chapterId, options) => matrix({ cells: options?.includeResolved
+      ? [{ severity: 'blocker', category: 'pacing', count: 1, defect_count: 1, flat_count: 0, finding_ids: ['f1'] }] : [],
+    }));
+    const onRevise = vi.fn();
+    const onLocate = vi.fn();
+    render(<FindingMatrixPanel chapterId="c1" onRevise={onRevise} onLocate={onLocate} />);
+    await waitFor(() => expect(screen.getByRole('option', { name: '红线检查' })).toBeTruthy());
+    expect(screen.getByRole('option', { name: /候选 B/ })).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '查看历史意见' }));
+    await waitFor(() => expect(matrixApi).toHaveBeenLastCalledWith('c1', { includeResolved: true }));
+    await userEvent.click(await screen.findByRole('button', { name: /^1$/ }));
+    expect(screen.getByText('已失效 · 历史')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '查看修订' })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '定位原文' }));
+    expect(onLocate).toHaveBeenCalledWith(old);
+    expect(onRevise).not.toHaveBeenCalled();
+  });
+
+  it('旧记录覆盖未知时仍能点开已有意见，不把它们藏进未查状态', async () => {
+    findingsApi.mockResolvedValue({ chapter_id: 'c1', items: [finding()], by_severity: {}, by_category: {}, has_any_run: true, message: '' });
+    matrixApi.mockResolvedValue(matrix({
+      category_status: CATEGORIES.map(category => ({ category, checked: false, reason: '版本来源未记录' })),
+      cells: [{ severity: 'blocker', category: 'pacing', count: 1, defect_count: 1, flat_count: 0, finding_ids: ['f1'] }],
+    }));
+    await renderPanel();
+    await userEvent.click(screen.getByRole('button', { name: /^1$/ }));
+    expect(screen.getByText('这一段节奏塌了')).toBeTruthy();
+    expect(cellAt('minor', 'pacing').textContent).toContain('没查过');
+  });
+
   it('有意见的格子显示数量，点开只列这一格的意见', async () => {
     matrixApi.mockResolvedValue(matrix({
       cells: [

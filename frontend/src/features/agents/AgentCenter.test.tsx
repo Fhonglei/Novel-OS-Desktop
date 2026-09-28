@@ -44,6 +44,7 @@ import { updateAgentLimits } from '@/services/modelsClient';
 import { AgentCenter } from '@/features/agents/AgentCenter';
 import { EMPTY_WORKFLOW, type WorkflowState } from '@/features/agents/WorkflowTimeline';
 import type { AgentModelStatus, CapabilitySlot, ResolvedBy } from '@/types/models';
+import type { ActivityLogEntry, JobView } from '@/types/inspector';
 
 function agentStub(
   agentId: string,
@@ -114,9 +115,11 @@ function renderCenter(options: {
   loading?: boolean;
   error?: string | null;
   aiStyleSlotBound?: boolean;
-  onOpenPrompts?: () => void;
+  onOpenPrompts?: (agentId: string) => void;
   onOpenSettings?: () => void;
   workflow?: WorkflowState;
+  activeAgentIds?: string[] | null;
+  initialAgentId?: string | null;
 } = {}) {
   const onRetry = vi.fn();
   const onRetryWorkflow = vi.fn();
@@ -130,6 +133,8 @@ function renderCenter(options: {
     onOpenSettings={options.onOpenSettings}
     workflow={options.workflow ?? EMPTY_WORKFLOW}
     onRetryWorkflow={onRetryWorkflow}
+    activeAgentIds={options.activeAgentIds ?? null}
+    initialAgentId={options.initialAgentId ?? null}
   />);
   return { ...result, onRetry, onRetryWorkflow };
 }
@@ -320,8 +325,10 @@ describe('只读边界与无效按钮', () => {
     const user = userEvent.setup();
     renderCenter({ onOpenPrompts });
 
+    await user.click(within(screen.getByRole('navigation', { name: 'Agent 分组' }))
+      .getByRole('button', { name: '代号 prose_writer' }));
     await user.click(screen.getByRole('button', { name: '改 Prompt' }));
-    expect(onOpenPrompts).toHaveBeenCalled();
+    expect(onOpenPrompts).toHaveBeenCalledWith('prose_writer');
   });
 
   it('动作按钮只出现一次，不在每行重复', () => {
@@ -392,6 +399,117 @@ describe('解析状态', () => {
  * 详情的「当前模型」分组里，只在选中它时出现——不是常驻中栏的卡片。
  * 于是每条都得先把它选中。
  */
+describe('任务执行与模型配置分开', () => {
+  function workflow(
+    results: boolean[],
+    overrides: Partial<JobView> = {},
+  ): WorkflowState {
+    const job: JobView = {
+      job_id: 'job-1', project_id: 'p1', chapter_id: 'c1', job_type: 'chapter_generate',
+      status: 'completed', current_node: 'write_prose', thread_id: 'thread-1',
+      progress_note: null, error_type: null, error_detail: null,
+      tokens_used: 10, cost_used: 0, revision_round: 0,
+      created_at: '2026-09-10T00:00:00Z', updated_at: '2026-09-10T00:01:00Z',
+      finished_at: '2026-09-10T00:01:00Z', ...overrides,
+    };
+    const entries: ActivityLogEntry[] = results.map((succeeded, index) => ({
+      run_id: `run-${index}`, job_id: job.job_id, job_type: job.job_type,
+      agent_id: 'prose_writer', agent_name: '正文写手', agent_group: 'writing',
+      agent_group_label: '写作', node_name: 'write_prose', capability_slot: 'creative_longform',
+      model_name: 'wire-model', provider: 'openai_compatible',
+      status: succeeded ? 'ok' : 'model_error', status_label: succeeded ? '成功' : '调用失败',
+      succeeded, latency_ms: 100, input_tokens: 5, output_tokens: 5, cost: 0,
+      retry_count: index, error_type: succeeded ? null : 'upstream_5xx', error_detail: null,
+      created_at: `2026-09-10T00:00:0${index}Z`,
+    }));
+    return {
+      job,
+      events: {
+        job_id: job.job_id, job_type: job.job_type, job_status: job.status,
+        current_node: job.current_node, entries, total_count: entries.length,
+        truncated: false, message: '',
+      },
+      loading: false, error: null,
+    };
+  }
+
+  function detail() { return screen.getByRole('complementary', { name: 'Agent 详情' }); }
+
+  it('模型可运行但没有任务记录时，不显示成任务已完成', () => {
+    renderCenter({ agents: [agentStub('prose_writer', 'writing')] });
+    expect(within(detail()).getByText('配置：可运行')).toBeTruthy();
+    expect(within(detail()).getByText('本次任务：未参与')).toBeTruthy();
+    expect(within(detail()).queryByText(/本次任务：已完成/)).toBeNull();
+  });
+
+  it('配置后来缺失，不抹掉已有任务的真实成功记录', () => {
+    renderCenter({
+      agents: [agentStub('prose_writer', 'writing', { resolvedBy: null })],
+      workflow: workflow([true]),
+    });
+    expect(within(detail()).getByText('配置：需配置模型')).toBeTruthy();
+    expect(within(detail()).getByText('本次任务：已完成')).toBeTruthy();
+  });
+
+  it('用后端运行角色快照识别 write_prose，不把节点名当 Agent id', () => {
+    renderCenter({
+      agents: [agentStub('prose_writer', 'writing')],
+      workflow: workflow([], { status: 'running', current_node: 'write_prose' }),
+      activeAgentIds: ['prose_writer'],
+    });
+    expect(within(detail()).getByText('本次任务：运行中')).toBeTruthy();
+  });
+
+  it('任务已结束，即便 current_node 仍有值，也不显示运行中', () => {
+    renderCenter({
+      agents: [agentStub('prose_writer', 'writing')],
+      workflow: workflow([true], { status: 'completed', current_node: 'prose_writer' }),
+      activeAgentIds: ['prose_writer'],
+    });
+    expect(within(detail()).getByText('本次任务：已完成')).toBeTruthy();
+    expect(within(detail()).queryByText('本次任务：运行中')).toBeNull();
+  });
+
+  it('重试成功显示最近结果，先前失败仍留在时间线', () => {
+    renderCenter({
+      agents: [agentStub('prose_writer', 'writing')],
+      workflow: workflow([false, true]),
+    });
+    expect(within(detail()).getByText('本次任务：已完成')).toBeTruthy();
+    expect(screen.getByText(/调用失败：upstream_5xx/)).toBeTruthy();
+  });
+
+  it('调用失败显示任务失败，不把模型配置一起说成失败', () => {
+    renderCenter({
+      agents: [agentStub('prose_writer', 'writing')],
+      workflow: workflow([false], { status: 'failed' }),
+    });
+    expect(within(detail()).getByText('配置：可运行')).toBeTruthy();
+    expect(within(detail()).getByText('本次任务：失败')).toBeTruthy();
+  });
+
+  it('记录加载失败时明确未知，不回落成未参与或已完成', () => {
+    renderCenter({
+      agents: [agentStub('prose_writer', 'writing')],
+      workflow: { ...workflow([true]), error: '连接失败' },
+    });
+    expect(within(detail()).getByText('本次任务：状态未知')).toBeTruthy();
+  });
+
+  it('可选能力未配置不计入必需模型阻断数', () => {
+    renderCenter({ agents: [agentStub('optional_agent', 'review', {
+      resolvedBy: null, slot: 'ai_style_detection',
+    })] });
+    expect(document.querySelector('.ov-status')?.textContent).toContain('1 个可选能力未配置');
+    expect(document.querySelector('.ov-status')?.textContent).not.toContain('会被阻断');
+  });
+
+  it('返回 Agent 中心时保留原角色', () => {
+    renderCenter({ initialAgentId: 'prose_writer' });
+    expect(within(detail()).getByRole('heading', { name: '代号 prose_writer' })).toBeTruthy();
+  });
+});
+
 describe('AI 味检测三层（可选槽位降级）', () => {
   const AI_STYLE = agentStub('ai_style_detector', 'review', { slot: 'ai_style_detection' });
 
@@ -552,7 +670,7 @@ describe('协作区双视图', () => {
 
     const table = screen.getByRole('table', { name: 'Agent 列表' });
     const heads = within(table).getAllByRole('columnheader').map(cell => cell.textContent);
-    expect(heads).toEqual(['Agent', '组', '状态', '能力槽位', 'Prompt 版本']);
+    expect(heads).toEqual(['Agent', '组', '配置 / 本次任务', '能力槽位', 'Prompt 版本']);
   });
 
   it('切视图不丢选中的 Agent', async () => {

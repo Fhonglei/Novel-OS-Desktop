@@ -12,16 +12,21 @@
  * 「这是卷级目标」和「这是第 12 章要写什么」完全不是一回事。
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OutlineList } from '@/features/browser/OutlineList';
 import { fetchAssets, fetchOutline } from '@/services/inspectorClient';
+import { loadVolumeTree } from '@/services/novelClient';
+import type { OutlineProjection, OutlineQueryResponse } from '@/types/inspector';
+import type { ChapterSummary, VolumeWithChapters } from '@/types/novel';
 
 vi.mock('@/services/inspectorClient', () => ({
   fetchAssets: vi.fn(),
   fetchOutline: vi.fn(),
 }));
+vi.mock('@/services/novelClient', () => ({ loadVolumeTree: vi.fn() }));
 
 const mockedFetchOutline = vi.mocked(fetchOutline);
 const mockedFetchAssets = vi.mocked(fetchAssets);
@@ -29,6 +34,56 @@ const mockedFetchAssets = vi.mocked(fetchAssets);
 beforeEach(() => {
   mockedFetchOutline.mockReset();
   mockedFetchAssets.mockReset();
+  vi.mocked(loadVolumeTree).mockReset().mockResolvedValue([]);
+});
+
+function chapterStub(number: number, volumeId = 'vol-1'): ChapterSummary {
+  return {
+    chapter_id: `chapter-${number}`, volume_id: volumeId, chapter_number: number,
+    title: `情节 ${number}`, status: 'draft', word_count: 0, has_draft: false,
+  };
+}
+
+function volumeTree(): VolumeWithChapters[] {
+  return [
+    { volume: { project_id: 'proj-1', volume_id: 'vol-1', volume_number: 1, title: '启程', chapter_count: 2 },
+      chapters: [chapterStub(1), chapterStub(2)] },
+    { volume: { project_id: 'proj-1', volume_id: 'vol-2', volume_number: 2, title: '归途', chapter_count: 1 },
+      chapters: [chapterStub(3, 'vol-2')] },
+  ];
+}
+
+function outlineResponse(item: Partial<OutlineProjection> = {}): OutlineQueryResponse {
+  const outline = {
+    outline_id: 'outline-1', level: 'chapter', status: 'plan', covers_from: 2, covers_to: 2,
+    content: '主角沿河寻找失落的城门。', payload: JSON.stringify({ name: '沿河寻城' }), ...item,
+  };
+  return { project_id: 'proj-1', outlines: [outline], by_level: { [outline.level]: [outline] }, message: '' };
+}
+
+describe('大纲搜索与失败重试', () => {
+  it('按摘要和章节范围匹配，保留原有层级', async () => {
+    mockedFetchOutline.mockResolvedValue({ project_id: 'proj-1', outlines: [], message: '', by_level: {
+      volume: [{ outline_id: 'v1', level: 'volume', status: 'plan', title: '卷一', summary: '寻找旧城', chapter_from: 1, chapter_to: 10 }],
+      chapter: [{ outline_id: 'c1', level: 'chapter', status: 'canon', title: '湖畔相遇', summary: '相认', chapter_from: 12, chapter_to: 12 }],
+    } });
+    const view = render(<OutlineList projectId="proj-1" query="旧城" />);
+    await screen.findByText('卷一');
+    expect(screen.queryByText('湖畔相遇')).toBeNull();
+    expect(screen.getByText('卷纲（1）')).toBeTruthy();
+    view.rerender(<OutlineList projectId="proj-1" query="12" />);
+    expect(screen.getByText('湖畔相遇')).toBeTruthy();
+    expect(screen.queryByText('卷一')).toBeNull();
+    expect(mockedFetchOutline).toHaveBeenCalledTimes(1);
+  });
+
+  it('读取失败可以重试，恢复后显示真实内容', async () => {
+    mockedFetchOutline.mockRejectedValueOnce(new Error('暂时无法读取'))
+      .mockResolvedValueOnce({ project_id: 'proj-1', outlines: [], by_level: {}, message: '确实没有大纲' });
+    render(<OutlineList projectId="proj-1" />);
+    await userEvent.click(await screen.findByRole('button', { name: '重试' }));
+    expect(await screen.findByText('确实没有大纲')).toBeTruthy();
+  });
 });
 
 describe('大纲走独立接口与三级层次', () => {
@@ -101,5 +156,113 @@ describe('大纲走独立接口与三级层次', () => {
 
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('HTTP 500'));
     expect(screen.queryByText(/还没有已确认的大纲/)).toBeNull();
+  });
+});
+
+describe('大纲到对应章节', () => {
+  beforeEach(() => {
+    mockedFetchOutline.mockResolvedValue(outlineResponse());
+    vi.mocked(loadVolumeTree).mockResolvedValue(volumeTree());
+  });
+
+  it('按真实投影字段展示标题、正文与范围，正文参与搜索', async () => {
+    render(<OutlineList projectId="proj-1" query="城门" />);
+    expect(await screen.findByText('沿河寻城')).toBeTruthy();
+    expect(screen.getByText('第 2 章')).toBeTruthy();
+    await userEvent.click(screen.getByText('查看大纲正文'));
+    expect(screen.getByText('主角沿河寻找失落的城门。')).toBeTruthy();
+  });
+
+  it('单章纲通过真实章节 ID 打开章节和生成入口', async () => {
+    const onOpenChapter = vi.fn(async () => {});
+    render(<OutlineList projectId="proj-1" onOpenChapter={onOpenChapter} />);
+    await userEvent.click(await screen.findByRole('button', { name: '打开章节' }));
+    expect(onOpenChapter).toHaveBeenLastCalledWith({ projectId: 'proj-1', chapterId: 'chapter-2', destination: 'manuscript' });
+    await userEvent.click(screen.getByRole('button', { name: '生成本章' }));
+    expect(onOpenChapter).toHaveBeenLastCalledWith({ projectId: 'proj-1', chapterId: 'chapter-2', destination: 'wizard' });
+  });
+
+  it('近纲跨卷覆盖多章，选择前不默认跳第一章，选择后准确携带目标', async () => {
+    mockedFetchOutline.mockResolvedValue(outlineResponse({ level: 'near_term', covers_from: 2, covers_to: 3 }));
+    const onOpenChapter = vi.fn(async () => {});
+    render(<OutlineList projectId="proj-1" onOpenChapter={onOpenChapter} />);
+    const select = await screen.findByRole('combobox', { name: '沿河寻城的对应章节' });
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '打开章节' }).disabled).toBe(true);
+    expect(screen.queryByRole('option', { name: /第 1 章/ })).toBeNull();
+    await userEvent.selectOptions(select, 'chapter-3');
+    await userEvent.click(screen.getByRole('button', { name: '生成本章' }));
+    expect(onOpenChapter).toHaveBeenCalledWith({ projectId: 'proj-1', chapterId: 'chapter-3', destination: 'wizard' });
+  });
+
+  it('卷纲按 payload 中的卷号限定范围，只有一章也要求明确选择', async () => {
+    mockedFetchOutline.mockResolvedValue(outlineResponse({
+      level: 'volume', covers_from: null, covers_to: null,
+      payload: JSON.stringify({ name: '归途计划', volume_number: 2 }),
+    }));
+    render(<OutlineList projectId="proj-1" onOpenChapter={vi.fn(async () => {})} />);
+    await screen.findByRole('combobox', { name: '归途计划的对应章节' });
+    expect(screen.queryByRole('option', { name: /第 1 卷/ })).toBeNull();
+    expect(screen.getByRole('option', { name: /第 2 卷 · 第 3 章/ })).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '生成本章' }).disabled).toBe(true);
+  });
+
+  it('显式关联章节不可用时不改按同名或同号猜测其他章节', async () => {
+    mockedFetchOutline.mockResolvedValue(outlineResponse({ chapter_id: 'removed-chapter' }));
+    const onOpenChapter = vi.fn(async () => {});
+    render(<OutlineList projectId="proj-1" onOpenChapter={onOpenChapter} />);
+    expect(await screen.findByText(/对应章节暂不可用/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '生成本章' })).toBeNull();
+    expect(onOpenChapter).not.toHaveBeenCalled();
+  });
+
+  it('不完整范围不会映射到全项目；没有已建章节时给出可恢复的说明', async () => {
+    mockedFetchOutline.mockResolvedValue(outlineResponse({ covers_to: null }));
+    const view = render(<OutlineList projectId="proj-1" onOpenChapter={vi.fn(async () => {})} />);
+    expect(await screen.findByText('这条大纲尚未关联明确的章节范围。')).toBeTruthy();
+    mockedFetchOutline.mockResolvedValue(outlineResponse({ covers_from: 12, covers_to: 12 }));
+    view.rerender(<OutlineList projectId="proj-1" reloadToken={1} onOpenChapter={vi.fn(async () => {})} />);
+    expect(await screen.findByText(/对应章节暂不可用/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开章节' })).toBeNull();
+  });
+
+  it('章节目录失败保留大纲，允许重试，并拒绝其他项目的卷', async () => {
+    vi.mocked(loadVolumeTree).mockRejectedValueOnce(new Error('目录暂时不可用'))
+      .mockResolvedValueOnce(volumeTree().map(node => ({ ...node, volume: { ...node.volume, project_id: 'other-project' } })))
+      .mockResolvedValueOnce(volumeTree());
+    render(<OutlineList projectId="proj-1" onOpenChapter={vi.fn(async () => {})} />);
+    await screen.findByText('沿河寻城');
+    await userEvent.click(await screen.findByRole('button', { name: '重试章节目录' }));
+    expect(await screen.findByText(/章节目录的项目归属不一致/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '打开章节' })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '重试章节目录' }));
+    expect(await screen.findByRole('button', { name: '打开章节' })).toBeTruthy();
+  });
+
+  it('保存失败显示在原条目，等待期间不重复发起跳转，失败后可重试', async () => {
+    let reject!: (reason: Error) => void;
+    const pending = new Promise<void>((_, rejectPromise) => { reject = rejectPromise; });
+    const onOpenChapter = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
+    render(<OutlineList projectId="proj-1" onOpenChapter={onOpenChapter} />);
+    await userEvent.click(await screen.findByRole('button', { name: '生成本章' }));
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '打开章节' }).disabled).toBe(true);
+    await userEvent.click(screen.getByRole('button', { name: '正在打开……' }));
+    expect(onOpenChapter).toHaveBeenCalledTimes(1);
+    await act(async () => { reject(new Error('草稿未保存成功')); });
+    expect((await screen.findByRole('alert')).textContent).toContain('草稿未保存成功');
+    await userEvent.click(screen.getByRole('button', { name: '生成本章' }));
+    expect(onOpenChapter).toHaveBeenCalledTimes(2);
+  });
+
+  it('切项目后旧响应不能重新显示旧条目或建立导航', async () => {
+    let finish!: (value: OutlineQueryResponse) => void;
+    mockedFetchOutline.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ project_id: 'proj-2', outlines: [], by_level: {}, message: '新项目还没有大纲' });
+    const onOpenChapter = vi.fn(async () => {});
+    const view = render(<OutlineList projectId="proj-1" onOpenChapter={onOpenChapter} />);
+    view.rerender(<OutlineList projectId="proj-2" onOpenChapter={onOpenChapter} />);
+    await screen.findByText('新项目还没有大纲');
+    await act(async () => { finish(outlineResponse()); });
+    expect(screen.queryByText('沿河寻城')).toBeNull();
+    expect(screen.queryByRole('button', { name: '打开章节' })).toBeNull();
   });
 });

@@ -10,7 +10,7 @@
  * 3. **删除原因要显示。** 几天后回头判断该不该恢复时，那句话是唯一线索。
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -114,6 +114,37 @@ describe('列表与空态', () => {
 });
 
 describe('恢复', () => {
+  it('恢复完成后定位到该章节，同时保留打开入口', async () => {
+    mockedList.mockResolvedValueOnce({ project_id: 'p1', items: [recycled()], message: '回收站里有 1 章。' })
+      .mockResolvedValueOnce({ project_id: 'p1', items: [], message: '回收站是空的。' });
+    mockedRestore.mockResolvedValue({ chapter_id: 'c1', message: '已恢复' });
+    const onRestored = vi.fn();
+    const onOpenChapter = vi.fn();
+    render(<RecycleBin projectId="p1" onRestored={onRestored} onOpenChapter={onOpenChapter} />);
+    await userEvent.click(await screen.findByRole('button', { name: '恢复第 3 章' }));
+    await waitFor(() => expect(onOpenChapter).toHaveBeenCalledWith('c1'));
+    expect(onRestored).toHaveBeenCalledWith('c1');
+    expect(screen.getByRole('status').textContent).toContain('回到原卷的第 3 章');
+    expect(screen.getByRole('button', { name: '打开已恢复章节' })).toBeTruthy();
+  });
+
+  it('切换作品后忽略旧作品延迟返回的回收站', async () => {
+    const pending: { resolve?: (value: Awaited<ReturnType<typeof listRecycleBin>>) => void } = {};
+    mockedList.mockImplementation(projectId => projectId === 'p1'
+      ? new Promise(resolve => { pending.resolve = resolve; })
+      : Promise.resolve({ project_id: 'p2', items: [recycled({ chapter_id: 'c2', title: '另一部作品' })], message: '回收站里有 1 章。' }));
+    const props = { onRestored: vi.fn() };
+    const view = render(<RecycleBin projectId="p1" {...props} />);
+    view.rerender(<RecycleBin projectId="p2" {...props} />);
+    await screen.findByText(/另一部作品/);
+    await act(async () => {
+      pending.resolve?.({ project_id: 'p1', items: [recycled()], message: '旧作品回收站' });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/写废了的一章/)).toBeNull();
+    expect(screen.getByText(/另一部作品/)).toBeTruthy();
+  });
+
   it('恢复成功后重取列表并通知外层', async () => {
     // 不通知外层的话用户看到「已恢复」，但卷章树上没有那一章。
     mockedList.mockResolvedValue({

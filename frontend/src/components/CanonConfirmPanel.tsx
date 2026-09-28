@@ -151,7 +151,7 @@ export function commitNotice(result: CommitChapterResponse): string {
   }
   if (batch.failed > 0) {
     return `${base} 后处理已自动执行：${batch.completed} 项成功、${batch.failed} 项失败。`
-      + '失败项多半是相关能力槽位还没绑模型，可在下方逐项查看原因并重试。';
+      + '可在下方查看失败原因并逐项重试。';
   }
   return `${base} ${batch.completed} 项后处理已自动执行完成。`;
 }
@@ -176,11 +176,12 @@ interface CanonConfirmPanelProps {
   projectId?: string | undefined;
   /** 跳到某一章去处理它的补丁。不传就只显示章号，不给跳转按钮。 */
   onOpenChapter?: ((chapterId: string) => void) | undefined;
+  onCommitted?: (() => void) | undefined;
 }
 
 export function CanonConfirmPanel({
   chapterId, disabled, onBusyChange, onNotice, onError, onEditDraft,
-  projectId, onOpenChapter,
+  projectId, onOpenChapter, onCommitted,
 }: CanonConfirmPanelProps) {
   const [prepared, setPrepared] = useState<PrepareCommitResponse | null>(null);
   const [tasks, setTasks] = useState<PostcommitTaskView[]>([]);
@@ -292,14 +293,17 @@ export function CanonConfirmPanel({
       return;
     }
     if (!window.confirm(
-      `确认把勾选的 ${selected.size} 项写入 Canon？写入经 State Manager 执行，冲突项不会被提交。`,
+      selected.size === 0
+        ? '确认当前版本正文？本次不接受任何设定变化，已有设定保持不变。'
+        : `确认当前版本正文，并接受勾选的 ${selected.size} 项设定变化？冲突项不会被提交。`,
     )) return;
     await run(async () => {
       const result = await commitChapter(chapterId, prepared.draft_hash, [...selected]);
-      onNotice(commitNotice(result));
+      onCommitted?.();
       await load();
       // 刚应用的补丁要从积压清单里消失，否则用户会以为没生效又点一次。
       if (projectId?.trim()) await loadBacklog(projectId);
+      onNotice(commitNotice(result));
     });
   }
 
@@ -345,7 +349,6 @@ export function CanonConfirmPanel({
     if (blockerCount > 0) {
       return `有 ${blockerCount} 条阻断级冲突未处理。必须先逐条处理（改正文或标记为有意为之）才能提交。`;
     }
-    if (selected.size === 0) return '还没有勾选任何变更。';
     return null;
   })();
 
@@ -353,7 +356,7 @@ export function CanonConfirmPanel({
     {/* 闸门说明常驻顶部：这是「草稿不是事实」这条原则唯一出现在界面上的地方。 */}
     <p className="canon-gate-note">
       <b>草稿不是事实。</b>
-      正文已经写好，但设定还没变。只有你在这里确认的项才会经 State Manager 写入 Canon。
+      正文与设定分别确认。只有你在这里接受的变化才会成为已确认设定。
       冲突项默认不勾选。
     </p>
 
@@ -452,7 +455,7 @@ export function CanonConfirmPanel({
             {/* 写入路径与提交按钮。路径写在按钮旁边，点之前就能看到会发生什么。 */}
             <div className="canon-foot">
               <span className="canon-foot-path">
-                写入路径：Agent 提案 → 你确认 → State Manager → Canon
+                设定变化：Agent 提案 → 你确认 → 已确认设定
               </span>
               {blockedReason !== null && <span className="canon-foot-blocked">{blockedReason}</span>}
               {/* `.btn primary` 34px：稿 2065 的这个底栏就是这一档
@@ -464,7 +467,7 @@ export function CanonConfirmPanel({
                 disabled={disabled || blockedReason !== null}
                 title={blockedReason ?? undefined}
               >
-                确认写入 Canon（{selected.size} 项）
+                {selected.size === 0 ? '只确认正文' : `确认正文与 ${selected.size} 项设定变化`}
               </button>
             </div>
 

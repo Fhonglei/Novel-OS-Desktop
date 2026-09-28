@@ -69,9 +69,12 @@ beforeEach(() => {
 
 afterEach(() => { vi.useRealTimers(); });
 
-function setup() {
+function setup(scopeKey = 'default') {
   const onCompleted = vi.fn();
-  const view = renderHook(() => useAiCommand({ onCompleted }));
+  const view = renderHook(
+    ({ scope }: { scope: string }) => useAiCommand({ onCompleted, scopeKey: scope }),
+    { initialProps: { scope: scopeKey } },
+  );
   return { ...view, onCompleted };
 }
 
@@ -355,6 +358,51 @@ describe('卸载', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(ONE_POLL * 2); });
     expect(getJob).not.toHaveBeenCalled();
     expect(onCompleted).not.toHaveBeenCalled();
+  });
+});
+
+describe('切换作用域', () => {
+  it('切章后旧任务的迟到轮询不能清掉或完成新章节的任务', async () => {
+    let releaseOld: ((value: unknown) => void) | null = null;
+    startSelectionOperation
+      .mockResolvedValueOnce({
+        job: job({ job_id: 'old-job', chapter_id: 'c1' }),
+        stream_url: '',
+      })
+      .mockResolvedValueOnce({
+        job: job({ job_id: 'new-job', chapter_id: 'c2' }),
+        stream_url: '',
+      });
+    getJob.mockImplementationOnce(
+      () => new Promise(resolve => { releaseOld = resolve; }),
+    );
+
+    const { result, rerender, onCompleted } = setup('p1:c1');
+    await act(async () => { await result.current.run('rewrite', PAYLOAD); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(ONE_POLL); });
+    expect(getJob).toHaveBeenCalledWith('old-job');
+
+    // ManuscriptPane 切章时组件仍挂着；作用域变化应同步让旧任务失效并清空界面。
+    await act(async () => { rerender({ scope: 'p1:c2' }); });
+    expect(result.current.running).toBe(false);
+    expect(result.current.job).toBeNull();
+
+    getJob.mockResolvedValue(job({ job_id: 'new-job', chapter_id: 'c2', status: 'completed' }));
+    await act(async () => { await result.current.run('rewrite', { ...PAYLOAD, chapterId: 'c2' }); });
+    expect(result.current.job?.job_id).toBe('new-job');
+
+    // 旧请求此刻才返回；它不能调用新章节的 onCompleted，也不能清掉 new-job。
+    await act(async () => {
+      releaseOld?.(job({ job_id: 'old-job', chapter_id: 'c1', status: 'completed' }));
+      await Promise.resolve();
+    });
+    expect(result.current.job?.job_id).toBe('new-job');
+    expect(result.current.running).toBe(true);
+    expect(onCompleted).not.toHaveBeenCalled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(ONE_POLL); });
+    expect(onCompleted).toHaveBeenCalledTimes(1);
+    expect(result.current.running).toBe(false);
   });
 });
 

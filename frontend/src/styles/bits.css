@@ -14,7 +14,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
   white-space: nowrap;
 }
 
@@ -90,7 +90,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   white-space: nowrap;
 }
 
@@ -159,7 +159,7 @@
 .empty {
   padding: var(--s3) 0;
   color: var(--ink-3);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   text-align: center;
 }
 
@@ -183,7 +183,7 @@
   border-radius: var(--r);
   background: var(--panel-2);
   color: var(--ink-3);
-  font-size: 13px;
+  font-size: var(--fs-3);
 }
 
 /*
@@ -236,7 +236,7 @@
   border-radius: var(--r-lg);
   background: var(--panel-2);
   color: var(--ink-3);
-  font-size: 18px;
+  font-size: var(--fs-glyph-lg);
 }
 
 /* 黄=降级/待配置（不是坏了），红=真错误。区分靠图标与文字，色是辅助。 */
@@ -265,18 +265,18 @@
 .state-mini .state-ico {
   width: 34px;
   height: 34px;
-  font-size: 15px;
+  font-size: var(--fs-glyph);
 }
 
 .state-title {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--fs-4);
   font-weight: 650;
   color: var(--ink-1);
 }
 
 .state-mini .state-title {
-  font-size: 12px;
+  font-size: var(--fs-2);
   font-weight: 600;
   color: var(--ink-2);
 }
@@ -286,14 +286,14 @@
   margin: 0;
   max-width: 44ch;
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: var(--fs-2);
   line-height: 1.7;
 }
 
 .state-mini .state-why {
   max-width: 34ch;
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.6;
 }
 
@@ -302,7 +302,7 @@
   margin: 0;
   max-width: 44ch;
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.7;
 }
 
@@ -323,7 +323,7 @@
   border-radius: var(--r);
   background: var(--panel-2);
   color: var(--ink-3);
-  font: 10.5px/1.6 var(--mono);
+  font: var(--fs-1)/1.6 var(--mono);
   text-align: left;
   word-break: break-all;
 }
@@ -335,7 +335,7 @@
   gap: 9px;
   padding: var(--s3) 14px;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .spin {
@@ -455,3 +455,47 @@
  * 要按钮行就在自己这一屏的 CSS 里定一个（例如 panels.css 的 `.archive-actions`），
  * 或者确实处在上述父级之内再用 `.acts`。
  */
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 可复制的内部标识（CopyableCode）
+ *
+ * 诊断标识只有一个用途：出问题时贴给别人看。手选 32 位 hex 容易漏首尾，
+ * 所以配一个复制钮（报告第 212 行）。
+ * ═════════════════════════════════════════════════════════════════════ */
+
+.copyable {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+  /* 值可能很长（32 位 hex），窄栏里要能换行而不是把 dl 顶宽。 */
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+/*
+ * 复制钮比通用 `.btn-icon`（26px）更小：它贴在一行 11px 的等宽字旁边，
+ * 26px 会让这一行的行高被撑开、上下两个字段错位。
+ *
+ * 24px 是 WCAG 2.5.8（AA）的可点目标下限，不能再往下调——`styleScale.test.ts`
+ * 有一条守卫钉住这个数。
+ */
+.copyable-btn,
+.btn-icon.copyable-btn {
+  width: 24px;
+  min-height: 24px;
+  font-size: var(--fs-1);
+  /* 图标是字符不是 SVG，等宽字体下 ⧉ 和 ✓ 宽度一致，切换时不跳。 */
+  font-family: var(--mono);
+}
+
+/*
+ * 反馈文字。
+ *
+ * 不用 `position: absolute` 浮出来：那样在窄栏里会盖住相邻字段的值，
+ * 而这一组字段本来就是给人逐个看的。占位换行的代价是这一行会高一点点，
+ * 只在点了之后出现，可以接受。
+ */
+.copyable-note {
+  color: var(--up);
+  font-size: var(--fs-1);
+}

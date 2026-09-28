@@ -290,7 +290,7 @@ describe('编辑', () => {
     expect(sent['parent_asset_id']).toBe('a-7f3c');
   });
 
-  it('编辑时不给改分层——那要走 Canon 确认', () => {
+  it('编辑时不给改分层，候选需到独立设定确认页处理', () => {
     render(<AssetForm
       projectId="p-1"
       assetType="character"
@@ -303,6 +303,6 @@ describe('编辑', () => {
     // candidate → canon 是「确认提案」，有独立流程会记录确认人与原因。
     // 在编辑表单里顺手改掉分层等于绕过最高原则 11、12 的闸门。
     expect(screen.queryByRole('radio', { name: /正式设定/ })).toBeNull();
-    expect(screen.getByText(/改分层要走 Canon 确认/)).toBeTruthy();
+    expect(screen.getByText(/保存后可到待确认设定里选择正式或计划/)).toBeTruthy();
   });
 });

@@ -48,7 +48,9 @@ import { ConfigCheck } from '@/features/settings/ConfigCheck';
 import { MemorySection } from '@/features/settings/MemorySection';
 import { FallbackPage } from '@/features/settings/FallbackPage';
 import { ModelCenterRail } from '@/features/settings/ModelCenterRail';
-import { ReadinessNote } from '@/features/settings/ReadinessNote';
+import { ModelSetupChecklist } from '@/features/settings/ModelSetupChecklist';
+import { SLOT_ORDER } from '@/features/settings/slots';
+import { modelTestKey, type ModelConnectionTest } from '@/features/settings/modelConnectionTests';
 import { TemplatePanel } from '@/features/settings/TemplatePanel';
 import type { SlotRecommendation } from '@/features/settings/recommendedTemplate';
 import {
@@ -73,6 +75,8 @@ import type {
   DiscoveredModel, ModelConfig, ProviderView, ReadinessReport,
 } from '@/types/models';
 import type { SettingsFocus } from '@/types/ui';
+
+import '@/styles/model-setup.css';
 
 interface ModelSettingsPanelProps {
   readiness: ReadinessReport | null;
@@ -112,6 +116,7 @@ export function ModelSettingsPanel({
 
   const [providerForm, setProviderForm] = useState<ProviderFormState>(EMPTY_PROVIDER_FORM);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [providerFormOpen, setProviderFormOpen] = useState(false);
   const [modelForm, setModelForm] = useState<ModelFormState>(EMPTY_MODEL_FORM);
   /**
    * 正在编辑的模型配置 id。`null` = 新建。
@@ -121,6 +126,7 @@ export function ModelSettingsPanel({
    * 会让点开其中一个把另一个也切进编辑态。
    */
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
+  const [priceFocusId, setPriceFocusId] = useState<string | null>(null);
 
   const [discovered, setDiscovered] = useState<DiscoveredModel[]>([]);
   const [discoverLoading, setDiscoverLoading] = useState(false);
@@ -128,8 +134,11 @@ export function ModelSettingsPanel({
   const [discoverFetched, setDiscoverFetched] = useState(false);
 
   const [testTargetId, setTestTargetId] = useState('');
-  const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
+  const [connectionTests, setConnectionTests] = useState<Record<string, ModelConnectionTest>>({});
+  const [testingTarget, setTestingTarget] = useState<{ providerId: string; wireModelId: string } | null>(null);
   const [testing, setTesting] = useState(false);
+  const testInProgress = useRef(false);
+  const providerConfigVersions = useRef<Record<string, number>>({});
 
   /**
    * 「测试全部」的进度与逐条结果。
@@ -142,6 +151,8 @@ export function ModelSettingsPanel({
    * 一个不动的「正在测试…」会让人以为卡死了。
    */
   const [batch, setBatch] = useState<{
+    providerId: string;
+    providerName: string;
     total: number;
     done: number;
     results: { model: ModelConfig; result: ConnectionTestResult | null; error: string | null }[];
@@ -150,6 +161,7 @@ export function ModelSettingsPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [configurationError, setConfigurationError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const [page, setPage] = useState<ModelCenterPage>(DEFAULT_MODEL_CENTER_PAGE);
@@ -199,6 +211,10 @@ export function ModelSettingsPanel({
     () => providerModels.filter(model => model.enabled),
     [providerModels],
   );
+  const selectedProviderRef = useRef(selectedProviderId);
+  selectedProviderRef.current = selectedProviderId;
+  const editingModelRef = useRef(editingModelId);
+  editingModelRef.current = editingModelId;
 
   async function reload() {
     setLoading(true);
@@ -210,11 +226,13 @@ export function ModelSettingsPanel({
       setModels(nextModels);
       setBindings(nextBindings);
       setAgents(nextAgents);
+      setConfigurationError(null);
       setErrorMessage(null);
       // 没选过就自动选第一个：这一屏所有后续步骤都以「当前 Provider」为轴。
       setSelectedProviderId(current => current
         || (nextProviders.length > 0 ? nextProviders[0]!.provider_id : ''));
     } catch (error) {
+      setConfigurationError(messageOf(error, '读取模型设置失败。'));
       setErrorMessage(messageOf(error, '读取模型设置失败。'));
     } finally {
       setLoading(false);
@@ -236,18 +254,20 @@ export function ModelSettingsPanel({
     两档处理：
       - assignment：切到模型路由页。绑定槽位的控件就在那一页顶部，
         切页本身就是落点，不必再抢焦点。
-      - consent：同意区段不属于任何一页，所以页签不动，滚到那段并
-        把焦点放到那枚按钮上。滚动在 jsdom 里没有实现（`scrollIntoView`
+      - consent：切到唯一的云端传输告知页，再把焦点放到同意按钮上。
+        滚动在 jsdom 里没有实现（`scrollIntoView`
         不存在），所以可选调用——测试验的是焦点，那才是键盘用户真正
         用得到的一半。
     `null` 表示用户自己进来浏览，不抢任何东西。
   */
   useEffect(() => {
-    if (focus === 'assignment') {
-      setPage('assignment');
-      return;
+    if (focus === 'assignment' || focus === 'usage' || focus === 'memory' || focus === 'consent') {
+      setPage(focus);
     }
-    if (focus !== 'consent') return;
+  }, [focus]);
+
+  useEffect(() => {
+    if (focus !== 'consent' || page !== 'consent') return;
     /*
       OverlayHost 打开时会把焦点移进对话框（`panelRef.current?.focus()`），
       而 React 的 effect 是子先父后——我们这一帧先跑、它后跑，会把刚放上
@@ -263,24 +283,32 @@ export function ModelSettingsPanel({
       target?.focus();
     });
     return () => { cancelled = true; };
-  }, [focus]);
+  }, [focus, page]);
+
+  useEffect(() => {
+    if (page !== 'models' || priceFocusId === null || editingModelId !== priceFocusId) return;
+    const input = document.getElementById('model-price-input') as HTMLInputElement | null;
+    input?.scrollIntoView?.({ block: 'center' });
+    input?.focus();
+  }, [page, priceFocusId, editingModelId]);
 
   // 用量与模型配置分开取：它查的是 agent_runs，与 providers/models 无关，
   // 且失败时不该让整屏配置读不出来。
   useEffect(() => { void loadUsage(); }, [loadUsage]);
 
-  // 切 Provider 时清掉上一个 Provider 的列表与测试结果，
-  // 留着会让用户以为当前 Provider 已经拉过、已经测过。
+  // 切服务商时清空发现列表；连接测试结果按对象独立保留。
   useEffect(() => {
     setDiscovered([]);
+    setDiscoverLoading(false);
     setDiscoverError(null);
     setDiscoverFetched(false);
-    setModelForm(EMPTY_MODEL_FORM);
-    setTestResult(null);
+    if (editingModelRef.current === null) setModelForm(EMPTY_MODEL_FORM);
     setTestTargetId('');
     if (!selectedProviderId) return;
+    let active = true;
     // 读缓存列表，纯读库不发上游请求。有缓存就先让用户能选。
     void listDiscoveredModels(selectedProviderId).then(items => {
+      if (!active) return;
       if (items.length > 0) {
         setDiscovered(items);
         setDiscoverFetched(true);
@@ -288,6 +316,7 @@ export function ModelSettingsPanel({
     }).catch(() => {
       // 缓存读不到不是错误路径：用户点「获取模型列表」仍能重新拉。
     });
+    return () => { active = false; };
   }, [selectedProviderId]);
 
   useEffect(() => {
@@ -305,10 +334,12 @@ export function ModelSettingsPanel({
 
   /** 统一的写操作外壳：置忙、清错、报错、收尾刷新。 */
   async function mutate(label: string, action: () => Promise<string | null>) {
+    let saved = false;
     setBusy(true);
     setErrorMessage(null);
     try {
       const message = await action();
+      saved = true;
       if (message) setNotice(message);
       await refreshAll();
     } catch (error) {
@@ -316,6 +347,7 @@ export function ModelSettingsPanel({
     } finally {
       setBusy(false);
     }
+    return saved;
   }
 
   async function submitProvider(event: React.FormEvent) {
@@ -326,7 +358,7 @@ export function ModelSettingsPanel({
     }
     const apiKey = providerForm.apiKey;
     try {
-      await mutate('保存 Provider', async () => {
+      const saved = await mutate('保存 Provider', async () => {
         if (editingId !== null) {
           await updateProvider(editingId, {
             display_name: providerForm.displayName,
@@ -334,6 +366,11 @@ export function ModelSettingsPanel({
             ...(apiKey ? { api_key: apiKey } : {}),
             enabled: providerForm.enabled,
           });
+          // 地址或凭据可能已变化，旧的连接测试不能替新配置作结论。
+          providerConfigVersions.current[editingId] = (providerConfigVersions.current[editingId] ?? 0) + 1;
+          setBatch(current => current?.providerId === editingId ? null : current);
+          setConnectionTests(current => Object.fromEntries(Object.entries(current)
+            .filter(([, item]) => item.providerId !== editingId)));
           return 'Provider 已保存。';
         }
         const created = await createProvider({
@@ -346,8 +383,11 @@ export function ModelSettingsPanel({
         setSelectedProviderId(created.provider_id);
         return 'Provider 已添加。接着获取它的模型列表。';
       });
-      setEditingId(null);
-      setProviderForm(EMPTY_PROVIDER_FORM);
+      if (saved) {
+        setEditingId(null);
+        setProviderForm(EMPTY_PROVIDER_FORM);
+        setProviderFormOpen(false);
+      }
     } finally {
       // 明文 Key 到达请求体后立即清理，不持久化、不记录、不回显（规格 19.1）。
       setProviderForm(current => ({ ...current, apiKey: '' }));
@@ -356,10 +396,12 @@ export function ModelSettingsPanel({
 
   async function runDiscover() {
     if (!selectedProviderId) return;
+    const providerId = selectedProviderId;
     setDiscoverLoading(true);
     setDiscoverError(null);
     try {
-      const result = await discoverModels(selectedProviderId);
+      const result = await discoverModels(providerId);
+      if (selectedProviderRef.current !== providerId) return;
       setDiscoverFetched(true);
       setDiscovered(result.models);
       if (result.success) {
@@ -369,9 +411,10 @@ export function ModelSettingsPanel({
         setDiscoverError(describeFailure(result.message, result.http_status, result.request_url));
       }
     } catch (error) {
+      if (selectedProviderRef.current !== providerId) return;
       setDiscoverError(messageOf(error, '请求模型列表时出错。'));
     } finally {
-      setDiscoverLoading(false);
+      if (selectedProviderRef.current === providerId) setDiscoverLoading(false);
     }
   }
 
@@ -397,6 +440,8 @@ export function ModelSettingsPanel({
       supportsEmbedding: model.supports_embedding,
       embeddingDimensions: model.embedding_dimensions === null
         ? '' : String(model.embedding_dimensions),
+      priceInput: model.price_input_per_1m === null ? '' : String(model.price_input_per_1m),
+      priceOutput: model.price_output_per_1m === null ? '' : String(model.price_output_per_1m),
     });
     /*
       表单在这一页的下半段，卡片在上半段：不滚过去的话点了 ⚙ 看起来毫无反应。
@@ -408,6 +453,7 @@ export function ModelSettingsPanel({
   function cancelEditModel() {
     setEditingModelId(null);
     setModelForm(EMPTY_MODEL_FORM);
+    setPriceFocusId(null);
   }
 
   async function submitModel(event: React.FormEvent) {
@@ -429,6 +475,8 @@ export function ModelSettingsPanel({
           supports_embedding: modelForm.supportsEmbedding,
           embedding_dimensions: modelForm.embeddingDimensions
             ? Number(modelForm.embeddingDimensions) : null,
+          price_input_per_1m: modelForm.priceInput.trim() === '' ? null : Number(modelForm.priceInput),
+          price_output_per_1m: modelForm.priceOutput.trim() === '' ? null : Number(modelForm.priceOutput),
         });
         setEditingModelId(null);
         setModelForm(EMPTY_MODEL_FORM);
@@ -451,6 +499,8 @@ export function ModelSettingsPanel({
         supports_streaming: modelForm.supportsStreaming,
         supports_embedding: modelForm.supportsEmbedding,
         embedding_dimensions: modelForm.embeddingDimensions ? Number(modelForm.embeddingDimensions) : null,
+        price_input_per_1m: modelForm.priceInput.trim() === '' ? null : Number(modelForm.priceInput),
+        price_output_per_1m: modelForm.priceOutput.trim() === '' ? null : Number(modelForm.priceOutput),
         enabled: true,
       });
       setModelForm(EMPTY_MODEL_FORM);
@@ -465,19 +515,40 @@ export function ModelSettingsPanel({
    * 后者让「选中 → 立刻验证」成为可能，不必先把一条未验证的配置写进库。
    */
   async function runTest(target: { modelConfigId?: string; wireModelId?: string }) {
-    if (!selectedProviderId) return;
     if (!target.modelConfigId && !target.wireModelId) return;
+    if (testInProgress.current) return;
+    const model = target.modelConfigId ? models.find(item => item.model_config_id === target.modelConfigId) : null;
+    const providerId = model?.provider_id ?? selectedProviderId;
+    const wireModelId = model?.wire_model_id ?? target.wireModelId ?? '';
+    if (!providerId || !wireModelId) return;
+    const key = modelTestKey(providerId, target.modelConfigId ?? null, wireModelId);
+    const configVersion = providerConfigVersions.current[providerId] ?? 0;
+    const record: ModelConnectionTest = {
+      providerId, providerName: providers.find(provider => provider.provider_id === providerId)?.display_name ?? providerId,
+      modelConfigId: target.modelConfigId ?? null, wireModelId, result: null, error: null, testedAt: new Date().toISOString(),
+    };
+    testInProgress.current = true;
     setTesting(true);
+    setTestingTarget({ providerId, wireModelId });
     setErrorMessage(null);
     try {
-      setTestResult(await testProvider(selectedProviderId, target));
-      await onRefreshReadiness();
-      await reload();
+      const result = await testProvider(providerId, target);
+      if ((providerConfigVersions.current[providerId] ?? 0) === configVersion) {
+        setConnectionTests(current => ({ ...current, [key]: { ...record, result, testedAt: result.tested_at } }));
+      }
     } catch (error) {
-      setErrorMessage(messageOf(error, '连接测试失败。'));
+      const message = messageOf(error, '连接测试失败。');
+      if ((providerConfigVersions.current[providerId] ?? 0) === configVersion) {
+        setConnectionTests(current => ({ ...current, [key]: { ...record, error: message } }));
+      }
+      setErrorMessage(`${record.providerName} · ${wireModelId}：${message}`);
     } finally {
+      testInProgress.current = false;
       setTesting(false);
+      setTestingTarget(null);
     }
+    await onRefreshReadiness().catch(error => setErrorMessage(messageOf(error, '测试已完成，但就绪状态刷新失败。')));
+    await reload();
   }
 
   /**
@@ -496,33 +567,54 @@ export function ModelSettingsPanel({
    * 测完统一刷一次 readiness 与列表：每条刷一次会让这一屏闪 N 下。
    */
   async function testAll() {
-    if (!selectedProviderId || testable.length === 0) return;
+    if (!selectedProviderId || testable.length === 0 || testInProgress.current) return;
     const targets = [...testable];
-    setBatch({ total: targets.length, done: 0, results: [] });
+    testInProgress.current = true;
+    setTesting(true);
+    setBatch({ providerId: selectedProviderId,
+      providerName: providers.find(provider => provider.provider_id === selectedProviderId)?.display_name ?? selectedProviderId,
+      total: targets.length, done: 0, results: [] });
     setErrorMessage(null);
     for (const model of targets) {
+      setTestingTarget({ providerId: model.provider_id, wireModelId: model.wire_model_id });
+      const configVersion = providerConfigVersions.current[model.provider_id] ?? 0;
       let entry: { model: ModelConfig; result: ConnectionTestResult | null; error: string | null };
       try {
         entry = {
           model,
-          result: await testProvider(selectedProviderId, { modelConfigId: model.model_config_id }),
+          result: await testProvider(model.provider_id, { modelConfigId: model.model_config_id }),
           error: null,
         };
       } catch (error) {
         entry = { model, result: null, error: messageOf(error, '请求没有发出或没有响应。') };
       }
+      if ((providerConfigVersions.current[model.provider_id] ?? 0) !== configVersion) {
+        entry = { model, result: null, error: '测试期间服务商配置已变化，请重新测试当前配置。' };
+      }
+      if ((providerConfigVersions.current[model.provider_id] ?? 0) === configVersion) setConnectionTests(current => ({ ...current, [modelTestKey(model.provider_id, model.model_config_id, model.wire_model_id)]: {
+        providerId: model.provider_id,
+        providerName: providers.find(provider => provider.provider_id === model.provider_id)?.display_name ?? model.provider_id,
+        modelConfigId: model.model_config_id, wireModelId: model.wire_model_id,
+        result: entry.result, error: entry.error, testedAt: entry.result?.tested_at ?? new Date().toISOString(),
+      } }));
       setBatch(current => (current === null ? null : {
         ...current,
         done: current.done + 1,
         results: [...current.results, entry],
       }));
     }
-    await onRefreshReadiness();
+    testInProgress.current = false;
+    setTesting(false);
+    setTestingTarget(null);
+    await onRefreshReadiness().catch(error => setErrorMessage(messageOf(error, '测试已完成，但就绪状态刷新失败。')));
     await reload();
   }
 
   const selectedProvider = providers.find(item => item.provider_id === selectedProviderId) ?? null;
   const testTarget = testable.find(item => item.model_config_id === testTargetId) ?? null;
+  const manualWireId = modelForm.wireModelId || modelForm.manualWireModelId.trim();
+  const manualTest = connectionTests[modelTestKey(selectedProviderId, null, manualWireId)];
+  const selectedTest = testTarget ? connectionTests[modelTestKey(testTarget.provider_id, testTarget.model_config_id, testTarget.wire_model_id)] : undefined;
 
   /**
    * 把推荐模板逐条写进槽位。
@@ -563,7 +655,7 @@ export function ModelSettingsPanel({
   }
 
   return <MkScope>
-    <div className="ov-split">
+    <div className="ov-split model-center">
       <ModelCenterRail
         page={page}
         onPageChange={setPage}
@@ -637,16 +729,19 @@ export function ModelSettingsPanel({
           3. 加载中不画。原先 `readiness === null` 与「正在读」不可分，于是
              每次打开这一页都先闪一条横幅——用户学会的是「顶部那条不用看」。
         */}
-        <ReadinessNote
+        <ModelSetupChecklist
+          providers={providers}
+          models={models}
           readiness={readiness}
-          loading={readinessLoading}
-          error={readinessError}
+          loading={readinessLoading || loading}
+          error={readinessError ?? configurationError}
           /*
             模型数用来判「首次启动」。传全部模型的长度，不是当前 Provider 那份：
             在另一个 Provider 下加过模型的人不是首次启动。
           */
-          modelCount={models.length}
+          consented={consented}
           onGoto={setPage}
+          onRecheck={() => void refreshAll()}
         />
 
         {loading && <p className="notice" role="status">正在读取模型配置…</p>}
@@ -665,12 +760,17 @@ export function ModelSettingsPanel({
           selectedProviderId={selectedProviderId}
           form={providerForm}
           editingId={editingId}
-          disabled={busy}
+          disabled={busy || loading}
+          showForm={providerFormOpen || editingId !== null || (providers.length === 0 && !loading && configurationError === null)}
+          onAdd={() => { setEditingId(null); setProviderForm(EMPTY_PROVIDER_FORM); setProviderFormOpen(true); }}
+          connectionTests={Object.values(connectionTests)}
+          testingTarget={testingTarget}
           onFormChange={setProviderForm}
           onSelect={setSelectedProviderId}
           onSubmit={submitProvider}
           onEdit={provider => {
             setEditingId(provider.provider_id);
+            setProviderFormOpen(true);
             setSelectedProviderId(provider.provider_id);
             setProviderForm({
               displayName: provider.display_name,
@@ -680,7 +780,7 @@ export function ModelSettingsPanel({
               enabled: provider.enabled,
             });
           }}
-          onCancelEdit={() => { setEditingId(null); setProviderForm(EMPTY_PROVIDER_FORM); }}
+          onCancelEdit={() => { setEditingId(null); setProviderForm(EMPTY_PROVIDER_FORM); setProviderFormOpen(false); }}
           onDelete={provider => {
             if (!window.confirm(
               `确认删除 Provider「${provider.display_name}」？`
@@ -726,7 +826,9 @@ export function ModelSettingsPanel({
           disabled={busy}
           testing={testing}
           onVerifyBeforeSave={wireModelId => void runTest({ wireModelId })}
-          verifyResult={testResult}
+          verifyResult={manualTest?.result ?? null}
+          verifyError={manualTest?.error ?? null}
+          connectionTests={connectionTests}
           /*
             传全部模型，不是当前 Provider 那一份。
             稿上这一页的三张卡分属「我的 Provider A」「我的 Provider B」「本机」
@@ -746,7 +848,7 @@ export function ModelSettingsPanel({
             管的是别的页面；这里给的是这一区自己的那一份。
           */
           loading={loading}
-          error={errorMessage}
+          error={configurationError}
           onRetry={() => void reload()}
           onGotoProviders={() => setPage('api')}
           /* 「已绑 N 个槽位 · M 个 Agent」要这两份数据才算得出来。 */
@@ -795,9 +897,9 @@ export function ModelSettingsPanel({
           testable={testable}
           testTargetId={testTargetId}
           testTarget={testTarget}
-          testing={testing}
-          result={testResult}
-          disabled={busy}
+          testing={testing && testingTarget?.providerId === selectedProviderId && testingTarget.wireModelId === testTarget?.wire_model_id}
+          result={selectedTest ?? null}
+          disabled={busy || testing}
           onTargetChange={setTestTargetId}
           onRun={() => void runTest({ modelConfigId: testTargetId })}
         />}
@@ -816,7 +918,7 @@ export function ModelSettingsPanel({
         {page === 'assignment' && <section className="sec" aria-labelledby="binding-heading">
           <h3 className="sec-h" id="binding-heading">能力槽位与 Agent 绑定</h3>
           <p className="sec-desc">
-            九个能力槽位，三十个 Agent。Agent 默认继承所属槽位的模型，需要时可单独覆盖。
+            {SLOT_ORDER.length} 个能力槽位，{agents.length} 个 Agent。Agent 默认继承所属槽位的模型，需要时可单独覆盖。
             系统不提供任何内置默认模型。
           </p>
           <BindingMatrix
@@ -852,6 +954,14 @@ export function ModelSettingsPanel({
           loading={usageLoading}
           error={usageError}
           onReload={() => void loadUsage()}
+          unpricedModels={models.filter(model => model.price_input_per_1m === null || model.price_output_per_1m === null)}
+          providers={providers}
+          onConfigurePrices={modelId => {
+            const model = models.find(item => item.model_config_id === modelId)
+              ?? models.find(item => item.price_input_per_1m === null || item.price_output_per_1m === null);
+            setPage('models');
+            if (model) { beginEditModel(model); setPriceFocusId(model.model_config_id); }
+          }}
         />}
 
         {/*
@@ -892,7 +1002,7 @@ export function ModelSettingsPanel({
           bindings={bindingsBySlot}
         />}
 
-        <section className="sec" aria-labelledby="consent-heading">
+        {page === 'consent' && <section className="sec" aria-labelledby="consent-heading">
           <h3 className="sec-h" id="consent-heading">云端传输告知</h3>
           <p className="sec-desc">
             调用云端模型时，正文与设定内容会发送给该 Provider 的服务商。
@@ -932,7 +1042,7 @@ export function ModelSettingsPanel({
           {!consented && <p className="note warn" style={{ marginTop: 10 }}>
             未同意前，需要把内容发给云端服务商的功能会保持禁用，不会静默发送。
           </p>}
-        </section>
+        </section>}
 
         {/*
           「改动即时生效」这句留着，但不再单独占一条底部动作条。
@@ -940,7 +1050,7 @@ export function ModelSettingsPanel({
           × 负责（设计稿 `.ov-h` 右端那一枚）。
         */}
         <p className="note" style={{ marginTop: 4 }}>
-          改动即时生效并已写入本地数据库，不需要额外保存。
+          表单点击保存后生效；模型启停、用途绑定与云端同意在操作后立即生效。
         </p>
       </div>
     </div>
@@ -961,6 +1071,8 @@ export function ModelSettingsPanel({
  */
 function BatchTestResults({ batch, onDismiss }: {
   batch: {
+    providerId: string;
+    providerName: string;
     total: number;
     done: number;
     results: { model: ModelConfig; result: ConnectionTestResult | null; error: string | null }[];
@@ -973,6 +1085,7 @@ function BatchTestResults({ batch, onDismiss }: {
   return <section className="sec" aria-labelledby="batch-test-heading">
     <h3 className="sec-h" id="batch-test-heading">
       连接测试结果
+      <span className="slug">{batch.providerName}</span>
       {running
         ? <span className="count amber">{batch.done}/{batch.total}</span>
         : <span className={failed > 0 ? 'count red' : 'count'}>
@@ -1020,7 +1133,7 @@ function TestSection({
   testTargetId: string;
   testTarget: ModelConfig | null;
   testing: boolean;
-  result: ConnectionTestResult | null;
+  result: ModelConnectionTest | null;
   disabled: boolean;
   onTargetChange: (value: string) => void;
   onRun: () => void;
@@ -1069,7 +1182,11 @@ function TestSection({
 
             {testing && <p className="notice" role="status">正在发送最小请求并等待上游响应……</p>}
 
-            {result && !testing && <TestResultCard result={result} />}
+            {result && !testing && <div className="connection-test-detail">
+              <p className="hint">最近测试：{result.providerName} · <code>{result.wireModelId}</code></p>
+              {result.result && <TestResultCard result={result.result} />}
+              {result.error && <p role="alert" className="warning">{result.error}</p>}
+            </div>}
           </>}
     </div>
   </section>;

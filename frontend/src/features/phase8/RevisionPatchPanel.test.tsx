@@ -81,6 +81,7 @@ function versionStub(overrides: Partial<ChapterVersion> & { version_id: string }
 
 function renderPanel(props: Partial<Parameters<typeof RevisionPatchPanel>[0]> = {}) {
   return render(<RevisionPatchPanel
+    initialFindingId={props.initialFindingId ?? null}
     patches={props.patches ?? [patchStub({ patch_id: 'p1' })]}
     findings={props.findings ?? []}
     versions={props.versions ?? []}
@@ -96,6 +97,39 @@ function renderPanel(props: Partial<Parameters<typeof RevisionPatchPanel>[0]> = 
 }
 
 describe('四种状态各自可辨', () => {
+  it('换稿失效意见保留历史，不能冒充已解决或待应用修订', () => {
+    renderPanel({
+      findings: [findingStub({ finding_id: 'fnd_3c91', superseded_at: '2026-09-11T01:00:00Z',
+        superseded_reason: '已切换候选稿', resolved: false })],
+      patches: [patchStub({ patch_id: 'old', status: 'stale', stale_reason: '来源意见已因换稿失效。' })],
+    });
+    expect(screen.getByText('已失效，仅供追溯')).toBeTruthy();
+    expect(screen.getByText('来源意见已因换稿失效。')).toBeTruthy();
+    expect(screen.getByText('这条修订已不能应用，保留在这里供你追溯。')).toBeTruthy();
+    expect(screen.queryByText(/这条已应用到草稿/)).toBeNull();
+    expect(screen.getByText(/另有 1 条已失效，仅保留历史/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: '应用到草稿' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('从意见进入时定位对应修订，不默认选另一条待办', () => {
+    renderPanel({ initialFindingId: 'target', patches: [
+      patchStub({ patch_id: 'other', target_finding_id: 'other', replacement_text: '另一条修订' }),
+      patchStub({ patch_id: 'target', target_finding_id: 'target', replacement_text: '对应这条意见的修改' }),
+    ] });
+    expect(screen.getByRole('button', { current: true }).textContent).toContain('意见 target');
+    expect(screen.getByText('对应这条意见的修改')).toBeTruthy();
+    expect(screen.queryByText('另一条修订')).toBeNull();
+  });
+
+  it('没有对应修订时说明原因，允许用户自行选择其他记录', async () => {
+    renderPanel({ initialFindingId: 'missing', patches: [patchStub({ patch_id: 'other' })] });
+    expect(screen.getByText('这条意见还没有对应修订')).toBeTruthy();
+    expect(screen.queryByRole('button', { current: true })).toBeNull();
+    await userEvent.setup().click(screen.getByRole('button', { name: /AI 建议/ }));
+    expect(screen.queryByText('这条意见还没有对应修订')).toBeNull();
+    expect(screen.getByRole('button', { current: true })).toBeTruthy();
+  });
+
   it('还没读与读过但没有补丁是两件事', () => {
     const { unmount } = renderPanel({ loaded: false, patches: [] });
     expect(screen.getByText('还没有读取修订记录')).toBeTruthy();
@@ -103,8 +137,9 @@ describe('四种状态各自可辨', () => {
 
     renderPanel({ loaded: true, patches: [] });
     expect(screen.getByText('这一章还没有修订')).toBeTruthy();
-    // 「审校跑过但没检出问题」与「审校没跑过」也不能混。
-    expect(screen.getByText(/这与「审校没跑过」是两件事/)).toBeTruthy();
+    // 空修订列表不能被宣称为已经审校通过。
+    expect(screen.getByText(/审校发现需要修改的内容/)).toBeTruthy();
+    expect(screen.queryByText(/审校已通过/)).toBeNull();
   });
 
   it('读取失败时说清已应用的修订没有丢', () => {
@@ -171,7 +206,8 @@ describe('应用到草稿 ≠ 写入 Canon', () => {
 
   it('已应用的那条说明设定没有跟着变', () => {
     renderPanel({ patches: [patchStub({ patch_id: 'p1', status: 'applied' })] });
-    expect(screen.getByText(/设定没有跟着变/)).toBeTruthy();
+    expect(screen.getByText(/修订只改草稿正文/)).toBeTruthy();
+    expect(screen.getByText(/必须单独走 Canon 确认，且冲突项默认不勾选/)).toBeTruthy();
   });
 });
 
@@ -475,11 +511,11 @@ describe('正文里发起的修订（合成 finding_id）', () => {
   });
 
   it('说出是哪种操作，不显示裸 id', () => {
-    renderPanel({ patches: [inEditor] });
+    const { container } = renderPanel({ patches: [inEditor] });
     // 左栏那一行
     expect(screen.getByText(/选区润色 · 你在正文里发起/)).toBeTruthy();
     // 中栏说明
-    expect(screen.getByText(/你在正文里选中一段发起的，不来自审校/)).toBeTruthy();
+    expect(within(container.querySelector('.rv-mid') as HTMLElement).getByText(/^选区润色，由你在正文里发起/)).toBeTruthy();
     expect(screen.queryByText('意见 selection_selection_polish')).toBeNull();
   });
 

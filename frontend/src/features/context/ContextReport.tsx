@@ -30,15 +30,17 @@
  *    重建上下文 / 看构建事件。前两个都没有端点——改槽位预算要在模型设置里改
  *    （这一页只能跳过去），重建上下文没有独立接口（它随任务构建）。
  *    所以这里给「去模型设置改预算」与「打开控制台」两个跳转，不放假动作按钮。
- * 2. **不显示 `job_id` 与 Canon 待确认数。** `ContextPacket` 里没有 job_id
- *    字段，Canon 待确认数属于另一个接口。设计稿右栏那两行是稿子里的假数据。
+ * 2. **Canon 待确认数不在这一页。** 它属于另一个接口。任务 ID 现在有了
+ *    （`packet.job_id`），配复制钮——排查「这次 AI 读了什么」时要贴它。
  */
 
 import { useEffect, useState } from 'react';
 
+import { CopyableCode } from '@/components/CopyableCode';
 import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
+import { contextTruncation } from '@/features/context/contextTruncation';
 import {
   BUDGET_SOURCE_TEXT, EXCLUDED_REASON_TEXT,
   type ExcludedReason,
@@ -76,6 +78,7 @@ const COMP_COLORS = [
 
 export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props) {
   const [bundle, setBundle] = useState<ContextPacketBundle | null>(null);
+  const [bundleChapterId, setBundleChapterId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [neverBuilt, setNeverBuilt] = useState(false);
@@ -83,13 +86,14 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
   const [retryAt, setRetryAt] = useState(0);
 
   useEffect(() => {
-    if (!chapterId) { setBundle(null); setNeverBuilt(false); return; }
+    if (!chapterId) { setBundle(null); setNeverBuilt(false); setLoading(false); setError(null); return; }
     const controller = new AbortController();
     setLoading(true);
     setError(null);
     void fetchLatestContextPacket(chapterId, controller.signal).then(loaded => {
       if (controller.signal.aborted) return;
       setBundle(loaded);
+      setBundleChapterId(chapterId);
       setNeverBuilt(loaded === null);
     }).catch(caught => {
       if (controller.signal.aborted) return;
@@ -109,7 +113,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
       nextStep="在左栏卷章树选一章，这里显示它最近一次组装的上下文。"
     />;
   }
-  if (loading && bundle === null) {
+  if ((loading && bundle === null) || bundleChapterId !== chapterId && error === null) {
     return <StateBlock type="loading" title="正在读取上下文报告……" />;
   }
   if (error !== null) {
@@ -143,20 +147,23 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
   const truncatedSections = packet.sections.filter(item => item.truncated);
   // 缺摘要的章节会以 no_data 出现，那是「postcommit 摘要任务没跑或失败」
   // 留下的真实记忆断层，必须让用户看见。
-  const missingSummaries = excluded.filter(item => item.excluded_reason === 'no_data');
+  const missingSummaries = excluded.filter(item => item.excluded_reason === 'no_data'
+    && /summary/.test(item.source_type));
 
   /*
    * 是否发生过裁剪。这是这一屏最重要的一个二元判断（规格 11.4），
    * 所以它决定整个概览区的措辞：「完整注入」还是「已裁剪」。
    *
-   * 两个来源都要算：truncated_sources 是整条被丢的，sections[].truncated
-   * 是只截了尾部的。只看前者会把「注入了一半」显示成「完整注入」。
+   * 裁剪记录既含整条丢弃，也含部分截断。片段还会标记 truncated，
+   * 所以要合并同一来源，兼容只有片段标记的旧记录，不能重复计数。
    */
-  const truncationHappened = packet.truncated_sources.length > 0 || truncatedSections.length > 0;
-  const droppedTokens = packet.truncated_sources.reduce(
-    (total, item) => total + item.dropped_tokens, 0);
-  const droppedEntirely = packet.truncated_sources.filter(item => item.dropped_entirely).length;
+  const truncation = contextTruncation(packet);
+  const truncationHappened = truncation.count > 0;
+  const { droppedTokens, droppedEntirely } = truncation;
   const hit = breakdown.filter(item => item.entry_count > 0);
+  const hasContent = hit.length > 0 || packet.sections.length > 0;
+  const builtAt = new Date(packet.built_at);
+  const builtTime = Number.isNaN(builtAt.getTime()) ? packet.built_at : builtAt.toLocaleString('zh-CN', { hour12: false });
   /** 预算占用比例。没有上限时不画条——画一个没有分母的进度条是假信息。 */
   const budgetRatio = packet.budget_limit !== null && packet.budget_limit > 0
     ? Math.min(1, packet.total_tokens / packet.budget_limit)
@@ -164,16 +171,17 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
 
   return <MkScope><div className="cx-wrap">
     <div className="cx-main">
+      <p className="context-report-scope">本章最近一次任务的上下文 · {builtTime} 构建。新任务会重新组装。</p>
       {/* ── 1 概览。用户扫一眼就要能回答「这次完整吗、丢了多少」 ── */}
       <div className="sec-h" style={{ marginBottom: 10 }}>概览</div>
       <div className="cx-sum">
-        <div className={`cx-cell ${truncationHappened ? 'warn' : 'ok'}`}>
+        <div className={`cx-cell ${truncationHappened ? 'warn' : hasContent ? 'ok' : ''}`}>
           <label>状态</label>
-          <b style={{ fontSize: 14 }}>{truncationHappened ? '已裁剪' : '完整注入'}</b>
+          <b style={{ fontSize: 14 }}>{truncationHappened ? '已裁剪' : hasContent ? '完整注入' : '上下文为空'}</b>
           <span>
             {truncationHappened
               ? '部分来源没有进入本次上下文'
-              : '命中的来源全部按序注入，无丢弃'}
+              : hasContent ? '命中的来源全部按序注入，无丢弃' : '没有实际注入的来源'}
           </span>
         </div>
         <div className="cx-cell">
@@ -181,13 +189,13 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
           <b className="mono">{hit.length}</b>
           <span>共 {breakdown.length} 类可注入来源</span>
         </div>
-        <div className={`cx-cell ${truncationHappened ? 'warn' : 'ok'}`}>
+        <div className={`cx-cell ${truncationHappened ? 'warn' : hasContent ? 'ok' : ''}`}>
           <label>被裁剪</label>
-          <b className="mono">{packet.truncated_sources.length + truncatedSections.length}</b>
+          <b className="mono">{truncation.count}</b>
           <span>
             {truncationHappened
-              ? `${droppedEntirely} 条整条丢弃 · ${truncatedSections.length} 段截断 · 共 ${n(droppedTokens)} token`
-              : '预算充足'}
+              ? `${droppedEntirely} 条整条丢弃 · ${truncation.partialCount} 段截断 · 已记录丢弃 ${n(droppedTokens)} token`
+              : hasContent ? '预算充足' : '没有可裁剪的内容'}
           </span>
         </div>
         <div className="cx-cell">
@@ -223,8 +231,22 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
         或把那条设定改成常驻（always_on）——常驻条目不参与裁剪。
       </p>}
 
-      {/* ── 2 已注入来源 ── */}
-      <div className="sec-h" style={{ marginBottom: 4 }}>已注入来源</div>
+      <div className="sec-h" style={{ marginBottom: 8 }}>AI 实际读到的内容</div>
+      {packet.sections.length > 0 && <div className="context-fragments">
+        {packet.sections.map((section, index) => {
+          const manifest = packet.source_manifest.find(item => item.section_index === index);
+          const sourceLabel = manifest?.label ?? breakdown.find(item => item.source_type === section.source_type)?.label ?? '上下文片段';
+          return <details className="context-fragment" key={`${section.source_type}-${index}`}>
+            <summary>
+              <strong>{sourceLabel}</strong>
+              <span>{section.status === 'canon' ? '已确认' : '剧情计划'} · {n(section.token_count)} token{section.truncated ? ' · 部分内容' : ''}</span>
+            </summary>
+            <pre>{section.content}</pre>
+          </details>;
+        })}
+      </div>}
+      <details className="context-diagnostics">
+      <summary>来源分类与注入顺序（{hit.length} 类命中 / {breakdown.length} 类）</summary>
       {/*
         顺序即优先级，这一句必须写出来。裁剪从末尾开始，所以语义检索
         必然最先被丢（规格 11.2：语义检索只是补充，绝不能替代标签与 Canon）。
@@ -267,13 +289,14 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
           <span />
         </div>)}
       </div>
+      </details>
 
       {/* ── 3 被裁剪来源。规格 11.4：必须在 UI 可见，且要逐条 ── */}
       <div className="sec-h" style={{ margin: '22px 0 4px' }}>被裁剪来源</div>
       {packet.truncated_sources.length > 0
         ? <>
             <p className="sec-desc">
-              规格 11.4 要求任何裁剪都必须在此可见。这些内容<b>没有</b>完整进入本次模型上下文。
+              以下内容<b>没有</b>完整进入这次模型上下文。
             </p>
             <div className="cx-tbl">
               <div className="cx-r head" style={{ gridTemplateColumns: DROP_COLUMNS }}>
@@ -320,8 +343,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
               })}
             </div>
             <p className="hint" style={{ marginTop: 10 }}>
-              语义检索排在最后一位，所以它总是最先被丢——规格 11.2：
-              「语义检索只是补充，绝不能替代标签与 Canon。」
+              语义检索是补充来源，预算不足时优先保留红线、章节目标与已确认设定。
             </p>
           </>
         /*
@@ -394,9 +416,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
         <b>{missingSummaries.length} 条内容因为没有摘要而缺席。</b>
         已提交的章节应该有摘要。缺摘要通常是提交后的摘要任务没跑或失败了，
         这会在记忆里留下真实的断层。
-        {/* 重跑入口没接通就如实说需要什么，不写「将读取 /api/…」。 */}
-        {' '}重跑摘要任务的入口还没接到界面上：需要把 postcommit 任务重试接到
-        运行日志那一屏。当前只能等下一次提交时补上。
+        {' '}请在任务记录中查看章节提交后的摘要任务及失败原因。
       </p>}
     </div>
 
@@ -455,7 +475,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
                 </p>
               </div>}
             </>
-          : <StateBlock
+          : !hasContent ? <p className="hint">上下文为空，尚不能判断资料是否齐全。</p> : <StateBlock
               /*
                 同上一处：绿色走 `ok` 态的图标底座，不再拿内联样式染标题文字。
                 这样一屏之内「查过了，没问题」永远是同一个样子——绿色只出现在
@@ -473,12 +493,15 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
         <h4>本次构建</h4>
         <div className="kv">
           <span>构建于</span>
-          <strong className="mono" style={{ fontSize: 10 }}>{packet.built_at}</strong>
+          <strong title={packet.built_at}>{builtTime}</strong>
         </div>
+        <details className="context-diagnostics"><summary>构建诊断</summary>
+        {packet.job_id && <p>任务：<CopyableCode label="任务 ID" value={packet.job_id} /></p>}
         <div className="kv">
           <span>组装器</span>
           <strong className="mono" style={{ fontSize: 10 }}>{packet.builder_version}</strong>
         </div>
+        </details>
       </div>
 
       <div className="ctx-grp" style={{ borderBottom: 0 }}>

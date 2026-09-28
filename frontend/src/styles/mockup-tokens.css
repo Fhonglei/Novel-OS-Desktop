@@ -246,7 +246,7 @@
   margin-top: 7px;
   padding: 6px 7px;
   border-radius: 6px;
-  font-size: 10px;
+  font-size: var(--fs-1);
   background: var(--surface-2);
   /* 左侧竖条给颜色，不给整块上色：整块染红会把这张卡在一屏里喊得比它重要。 */
   border-left: 2px solid var(--line);
@@ -312,7 +312,7 @@
 .mk .cap-set legend {
   padding: 0 5px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 /* `align-items:flex-start` 而不是 center：说明文字换行后勾选框要与第一行齐。 */
@@ -323,7 +323,7 @@
   flex: 1 1 230px;
   min-width: 0;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   cursor: pointer;
 }
 
@@ -341,7 +341,7 @@
 .mk .cap-line .hint {
   margin: 0;
   color: var(--faint);
-  font-size: 10px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -360,7 +360,7 @@
 .mk .kb-pipe-h {
   margin: 0 0 9px;
   color: var(--faint);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: 0.09em;
   /* 中文不受 uppercase 影响，这条是给里面可能出现的英文缩写（TXT/MD）用的。 */

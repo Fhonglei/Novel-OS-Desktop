@@ -25,22 +25,40 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AssetList } from '@/features/browser/AssetList';
 import { BIBLE_SECTIONS } from '@/features/browser/bibleSections';
-import { fetchAssets, updateAssetPayload } from '@/services/inspectorClient';
+import {
+  fetchAssets, fetchForeshadowReminders, fetchNarrativeLineStatus, updateAssetPayload,
+} from '@/services/inspectorClient';
 import type { AssetStatus, AssetView } from '@/types/inspector';
 
 vi.mock('@/services/inspectorClient', () => ({
   fetchAssets: vi.fn(),
   updateAssetPayload: vi.fn(),
+  fetchForeshadowReminders: vi.fn(),
+  fetchNarrativeLineStatus: vi.fn(),
 }));
 
 const mockedFetchAssets = vi.mocked(fetchAssets);
 const mockedUpdate = vi.mocked(updateAssetPayload);
+const mockedReminders = vi.mocked(fetchForeshadowReminders);
+const mockedLines = vi.mocked(fetchNarrativeLineStatus);
 
 // vi.mock 工厂里建的 vi.fn() 不受 setup.ts 的 restoreAllMocks 影响，
 // 调用记录会跨用例累积——「未选项目时不发请求」那条会读到上一条留下的调用。
 beforeEach(() => {
   mockedFetchAssets.mockReset();
   mockedUpdate.mockReset();
+  // 伏笔与叙事线的分组要用逾期／停滞判定，默认给空集：不给的话这两类的
+  // 用例会拿到 undefined 而不是「没有逾期」，报错方向会指向分组逻辑。
+  mockedReminders.mockReset();
+  mockedLines.mockReset();
+  mockedReminders.mockResolvedValue({
+    project_id: 'proj-1', current_chapter: 1, lookahead: 10,
+    items: [], overdue_count: 0, message: '',
+  });
+  mockedLines.mockResolvedValue({
+    lines: [],
+    health: { project_id: 'proj-1', current_chapter: 1, alerts: [], message: '' },
+  });
 });
 
 function assetStub(overrides: Partial<AssetView> & { name: string; status: AssetStatus }): AssetView {
@@ -544,5 +562,191 @@ describe('改角色定位', () => {
       .toContain('HTTP 409'));
     // 失败时不该重取——列表里那一条没变，重取会让人以为改成功了。
     expect(mockedFetchAssets).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * 伏笔按生命周期分组、叙事线按推进状态分组（原报告 §五）。
+ *
+ * ## 逾期与停滞为什么不在前端算
+ *
+ * 「过期几章」要用当前进度章号，「停滞」要用每条线自己的 `stall_threshold`
+ * （规格 12.3）。这两条规则后端已经各有一个实现（`foreshadow-reminders`
+ * 与 `narrative-lines/stalled`）。前端再算一遍就会出现两个口径，而不一致的
+ * 那天列表会显示一个和右栏审校面板对不上的数字。
+ *
+ * 所以这里守的是「判定来自那两个接口」，不是「前端算得对不对」。
+ */
+describe('伏笔生命周期分组', () => {
+  function foreshadow(name: string, state: string, extra: Record<string, unknown> = {}): AssetView {
+    return assetStub({
+      name, status: 'canon', asset_type: 'foreshadow',
+      payload: { state, hint_description: `${name}的线索`, ...extra },
+    });
+  }
+
+  function renderForeshadow(items: AssetView[]) {
+    mockedFetchAssets.mockResolvedValue(items);
+    return render(<AssetList
+      assetType="foreshadow"
+      label="伏笔"
+      onSelect={() => { /* 受控模式 */ }}
+      projectId="proj-1"
+      selectedId={null}
+    />);
+  }
+
+  it('按已规划 → 已埋设 → 已回收的顺序分组', async () => {
+    const { container } = renderForeshadow([
+      foreshadow('已回收的线', 'paid_off', { paid_off_in_chapter: 3 }),
+      foreshadow('刚埋下的线', 'planted', { planted_in_chapter: 2 }),
+      foreshadow('还没埋的线', 'planned'),
+    ]);
+    await waitFor(() => expect(screen.getByText('刚埋下的线')).toBeTruthy());
+
+    const heads = [...container.querySelectorAll('.bb-listhead')]
+      .map(node => node.textContent ?? '')
+      // 第一个 .bb-listhead 是列表总标题行，分组头从第二个起。
+      .slice(1);
+    expect(heads[0]).toContain('已规划');
+    expect(heads[1]).toContain('已埋设');
+    expect(heads[2]).toContain('已回收');
+  });
+
+  it('逾期的单独一组排最前，判定来自伏笔提醒接口', async () => {
+    mockedReminders.mockResolvedValue({
+      project_id: 'proj-1', current_chapter: 12, lookahead: 10,
+      items: [{
+        asset_id: 'a-该回收的线', name: '该回收的线', summary: null, state: 'planted',
+        hint_description: null, payoff_description: '在渡口对质时揭穿',
+        planted_in_chapter: 2, expected_payoff_chapter: 5, is_visible_to_reader: true,
+        status: 'canon', chapters_until_due: -7, is_overdue: true,
+      }],
+      overdue_count: 1, message: '',
+    });
+    const { container } = renderForeshadow([
+      foreshadow('该回收的线', 'planted', { planted_in_chapter: 2, expected_payoff_chapter: 5 }),
+      foreshadow('还没埋的线', 'planned'),
+    ]);
+    await waitFor(() => expect(screen.getByText('该回收的线')).toBeTruthy());
+
+    const heads = [...container.querySelectorAll('.bb-listhead')]
+      .map(node => node.textContent ?? '')
+      .slice(1);
+    expect(heads[0]).toContain('已过期');
+    // 章数取接口给的 chapters_until_due，不用前端自己减。
+    expect(screen.getByText('已过期 7 章')).toBeTruthy();
+  });
+
+  it('接口没报逾期就不标逾期——不拿 expected 章号自己判', async () => {
+    /*
+     * 这一条防的是「前端偷偷补一套判定」：payload 里有 expected_payoff_chapter，
+     * 但当前进度章号只有后端知道。自己判会在读不到进度时把没到期的标成过期。
+     */
+    renderForeshadow([
+      foreshadow('预计很晚回收', 'planted', { planted_in_chapter: 2, expected_payoff_chapter: 5 }),
+    ]);
+    await waitFor(() => expect(screen.getByText('预计很晚回收')).toBeTruthy());
+    expect(screen.queryByText(/已过期/)).toBeNull();
+    expect(screen.getByText('预计第 5 章回收')).toBeTruthy();
+  });
+
+  it('埋设与回收章节直接显示在行里', async () => {
+    renderForeshadow([
+      foreshadow('已回收的线', 'paid_off', { planted_in_chapter: 2, paid_off_in_chapter: 9 }),
+    ]);
+    await waitFor(() => expect(screen.getByText('已回收的线')).toBeTruthy());
+    expect(screen.getByText('埋于第 2 章')).toBeTruthy();
+    expect(screen.getByText('已于第 9 章回收')).toBeTruthy();
+  });
+
+  it('伏笔提醒读失败时列表照常显示，只是没有逾期标记', async () => {
+    /*
+     * 逾期判定是列表的附加信息，不是列表本身。两个请求分开发：
+     * 提醒接口 503 时按 state 分组仍然可用，把整份设定列表变成错误页
+     * 会让用户以为伏笔数据丢了——而它就在本地库里。
+     */
+    mockedReminders.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    renderForeshadow([foreshadow('刚埋下的线', 'planted', { planted_in_chapter: 2 })]);
+    await waitFor(() => expect(screen.getByText('刚埋下的线')).toBeTruthy());
+    expect(screen.getByText('埋于第 2 章')).toBeTruthy();
+    expect(screen.queryByText(/已过期/)).toBeNull();
+  });
+});
+
+describe('叙事线按推进状态分组', () => {
+  function line(name: string, state: string, extra: Record<string, unknown> = {}): AssetView {
+    return assetStub({
+      name, status: 'canon', asset_type: 'narrative_line',
+      payload: { state, line_type: 'main', ...extra },
+    });
+  }
+
+  function renderLines(items: AssetView[]) {
+    mockedFetchAssets.mockResolvedValue(items);
+    return render(<AssetList
+      assetType="narrative_line"
+      label="叙事线"
+      onSelect={() => { /* 受控模式 */ }}
+      projectId="proj-1"
+      selectedId={null}
+    />);
+  }
+
+  it('停滞的单独一组排最前，判定与告警文案都来自停滞接口', async () => {
+    mockedLines.mockResolvedValue({
+      lines: [],
+      health: {
+        project_id: 'proj-1', current_chapter: 20,
+        alerts: [{
+          line_asset_id: 'a-旧友下落', title: '旧友下落',
+          last_active_chapter: 4, current_chapter: 20, stall_threshold: 10,
+          inactive_chapters: 16, state: 'active',
+          message: '叙事线《旧友下落》已连续 16 章未推进，超过停滞阈值 10 章。请在后续近纲中安排推进。',
+          suggested_action: '在近纲里安排一场推进。',
+        }],
+        message: '',
+      },
+    });
+    const { container } = renderLines([
+      line('旧友下落', 'active', { last_active_chapter: 4 }),
+      line('主线推进', 'active', { last_active_chapter: 19 }),
+    ]);
+    await waitFor(() => expect(screen.getByText('旧友下落')).toBeTruthy());
+
+    const heads = [...container.querySelectorAll('.bb-listhead')]
+      .map(node => node.textContent ?? '')
+      .slice(1);
+    expect(heads[0]).toContain('停滞');
+    expect(heads[1]).toContain('推进中');
+    // 章数取接口的 inactive_chapters，不用前端拿 current - last_active 自己减。
+    expect(screen.getByText('停滞 16 章')).toBeTruthy();
+  });
+
+  it('接口没报停滞就不标停滞——阈值是每条线自己的', async () => {
+    /*
+     * `stall_threshold` 默认 10 但可以逐条设。前端按固定阈值判会把设了
+     * 30 章阈值的线误标成停滞。
+     */
+    renderLines([line('慢线', 'active', { last_active_chapter: 1 })]);
+    await waitFor(() => expect(screen.getByText('慢线')).toBeTruthy());
+    expect(screen.queryByText(/停滞/)).toBeNull();
+    expect(screen.getByText('最近推进第 1 章')).toBeTruthy();
+  });
+
+  it('未开始与已收束各自成组，不混进推进中', async () => {
+    const { container } = renderLines([
+      line('已收束的线', 'resolved'),
+      line('推进中的线', 'active', { last_active_chapter: 5 }),
+      line('还没开始', 'not_started'),
+    ]);
+    await waitFor(() => expect(screen.getByText('推进中的线')).toBeTruthy());
+
+    const heads = [...container.querySelectorAll('.bb-listhead')]
+      .map(node => node.textContent ?? '')
+      .slice(1);
+    expect(heads[0]).toContain('推进中');
+    expect(heads[1]).toContain('未开始');
+    expect(heads[2]).toContain('已收束');
   });
 });

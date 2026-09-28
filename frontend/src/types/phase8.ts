@@ -41,6 +41,8 @@ export interface StyleProfile {
   source_note: string | null;
 }
 export interface StyleProfileResponse { profile: StyleProfile | null; message: string | null }
+export interface StyleProfileVersion { asset_id: string; profile: StyleProfile }
+export interface StyleProfileVersionsResponse { items: StyleProfileVersion[]; current_asset_id: string | null }
 
 export interface RevisionPatch {
   patch_id: string;
@@ -54,6 +56,7 @@ export interface RevisionPatch {
   base_draft_hash: string;
   created_at: string;
   reject_reason: string | null;
+  stale_reason?: string | null;
   unresolved_finding_ids: string[];
   summary: string;
 }

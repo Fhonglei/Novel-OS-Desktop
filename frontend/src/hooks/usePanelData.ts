@@ -37,7 +37,7 @@ export function usePanelData<T>(
   deps: readonly unknown[],
   fallbackMessage: string,
 ): PanelData<T> {
-  const [data, setData] = useState<T | null>(null);
+  const [snapshot, setSnapshot] = useState<{ deps: readonly unknown[]; data: T } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -46,22 +46,27 @@ export function usePanelData<T>(
   // 用 ref 持有最新的那一份，依赖只跟调用方声明的 deps 走。
   const loadRef = useRef(load);
   loadRef.current = load;
+  const depsRef = useRef(deps);
+  depsRef.current = deps;
+  const sameScope = (left: readonly unknown[], right: readonly unknown[]) =>
+    left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
 
   const reload = useCallback(async () => {
-    const pending = loadRef.current();
-    if (pending === null) {
-      setData(null);
-      setError(null);
-      setLoading(false);
-      return;
-    }
     const ticket = ticketRef.current + 1;
     ticketRef.current = ticket;
+    const scope = [...depsRef.current];
     setLoading(true);
+    setError(null);
     try {
+      // 先使旧请求失效，前置条件变为空时也不能让旧章结果回流。
+      const pending = loadRef.current();
+      if (pending === null) {
+        setSnapshot(null);
+        return;
+      }
       const loaded = await pending;
       if (ticketRef.current !== ticket) return;
-      setData(loaded);
+      setSnapshot({ deps: scope, data: loaded });
       setError(null);
     } catch (caught) {
       if (ticketRef.current !== ticket) return;
@@ -75,9 +80,12 @@ export function usePanelData<T>(
 
   useEffect(() => {
     void reload();
+    return () => { ticketRef.current += 1; };
     // deps 由调用方声明，这里透传。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
+  // 同章刷新失败可保留快照；跨章渲染的第一帧就隔离旧快照。
+  const data = snapshot !== null && sameScope(snapshot.deps, deps) ? snapshot.data : null;
   return { data, loading, error, reload };
 }

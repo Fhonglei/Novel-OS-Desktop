@@ -27,14 +27,14 @@
  * 确认，那正是这条原则要挡住的东西，而「都调过」验不出来。
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AiDock } from '@/features/dock/AiDock';
 import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
 import {
-  confirmAction, createSession, deleteSession, executeAction,
+  cancelAgenticMessage, confirmAction, createSession, deleteSession, editAction, executeAction,
   listMessages, listSessions, rejectAction, sendMessageAgentic, streamMessage,
   structureMessage,
 } from '@/services/chatClient';
@@ -44,10 +44,12 @@ import type { ProviderType, ReadinessReport } from '@/types/models';
 import type { SettingsFocus } from '@/types/ui';
 
 vi.mock('@/services/chatClient', () => ({
+  cancelAgenticMessage: vi.fn(async () => ({ status: 'cancelling' })),
   confirmAction: vi.fn(async () => ({ ok: true })),
   createSession: vi.fn(),
   deleteSession: vi.fn(async () => ({ ok: true })),
   executeAction: vi.fn(async () => ({ status: 'completed', error: null })),
+  editAction: vi.fn(async () => ({ ok: true, status: 'pending' })),
   listMessages: vi.fn(async () => []),
   listSessions: vi.fn(async () => [
     { session_id: 's1', project_id: 'p1', mode: 'chat', created_at: '2026-08-21T10:00:00' },
@@ -129,7 +131,7 @@ function renderDock(overrides: {
   readiness?: ReadinessReport | null;
   consented?: boolean;
   providerType?: ProviderType | null;
-  selection?: { start: number; end: number } | null;
+  selection?: { start: number; end: number; text?: string; chapterId?: string } | null;
   onOpenWizard?: (chapterId: string) => void;
   onOpenCharacters?: (assetId: string | null) => void;
   /*
@@ -170,7 +172,7 @@ function renderDock(overrides: {
  * 东西了（实测症状是 sessions 里混进一个 undefined 然后整棵树崩）。
  */
 async function openSession(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole('button', { name: /08-21T10:00/ }));
+  await user.click(await screen.findByRole('button', { name: /08\/21 10:00/ }));
 }
 
 async function send(user: ReturnType<typeof userEvent.setup>, content: string) {
@@ -197,6 +199,7 @@ function mockStream(
 }
 
 beforeEach(() => {
+  sessionStorage.clear();
   vi.clearAllMocks();
   vi.mocked(listMessages).mockResolvedValue([]);
   mockStream();
@@ -518,6 +521,8 @@ describe('未经确认不得执行操作（原则 12、17）', () => {
     await user.click(screen.getByRole('button', { name: '批准并继续' }));
 
     expect(await screen.findByText('写入被红线规则拦下。')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toBe('写入被红线规则拦下。');
+    expect(screen.getByRole('button', { name: '重试执行' })).toBeTruthy();
     expect(screen.queryByText('操作已执行。')).toBeNull();
   });
 });
@@ -640,7 +645,7 @@ describe('失败路径不吞信息', () => {
 
     expect(await screen.findByText('删除会话失败：后端不可用')).toBeTruthy();
     // 会话没被删掉，列表里那一条还在。
-    expect(screen.getByRole('button', { name: /08-21T10:00/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /08\/21 10:00/ })).toBeTruthy();
     confirmSpy.mockRestore();
   });
 });
@@ -1269,5 +1274,138 @@ describe('助手模式', () => {
     await disableAgenticMode(user);
 
     expect(screen.queryByRole('button', { name: '东方玄幻' })).toBeNull();
+  });
+});
+
+describe('助手审查修复：真实范围、停止与提案终态', () => {
+  it('默认工具路径携带当前章、选区原文与只回答约束', async () => {
+    const user = userEvent.setup();
+    renderDock({ selection: { start: 2, end: 8, text: '尚未保存的选区', chapterId: 'chapter-1' } });
+    await openSession(user);
+    await send(user, '检查这段');
+    expect(sendMessageAgentic).toHaveBeenCalledWith('s1', '检查这段', expect.objectContaining({
+      requested_action: 'answer', tags: [], chapter_id: 'chapter-1',
+      span_start: 2, span_end: 8, selection_text: '尚未保存的选区',
+      turn_id: expect.any(String), signal: expect.any(AbortSignal),
+    }));
+  });
+
+  it('别章的选区不会误套到当前锁定章节', async () => {
+    const user = userEvent.setup();
+    renderDock({ selection: { start: 2, end: 8, text: '另一章选区', chapterId: 'chapter-other' } });
+    await openSession(user);
+    await send(user, '检查当前章');
+    const options = vi.mocked(sendMessageAgentic).mock.calls[0]?.[2];
+    expect(options?.chapter_id).toBe('chapter-1');
+    expect(options).not.toHaveProperty('span_start');
+    expect(options).not.toHaveProperty('selection_text');
+  });
+
+  it('停止先请求服务端，确认结束前不会显示已取消', async () => {
+    const user = userEvent.setup();
+    let finish!: (result: AgenticMessageResponse) => void;
+    vi.mocked(sendMessageAgentic).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    renderDock();
+    await openSession(user);
+    await send(user, '这次可能需要多步查询');
+    await user.click(await screen.findByRole('button', { name: '停止生成' }));
+    expect(cancelAgenticMessage).toHaveBeenCalledWith('s1', expect.any(String));
+    expect(screen.getByRole('button', { name: '正在停止…' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.queryByText(/服务端已停止本轮/)).toBeNull();
+    await act(async () => { finish({ ...AGENTIC_SENT, stop_reason: 'cancelled' }); });
+    expect(await screen.findByText(/服务端已停止本轮/)).toBeTruthy();
+    expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).value).toBe('这次可能需要多步查询');
+  });
+
+  it('协作提案的追问选项保留原授权档位', async () => {
+    const user = userEvent.setup();
+    vi.mocked(sendMessageAgentic).mockResolvedValue({
+      ...AGENTIC_SENT, stop_reason: 'awaiting_answer', pending_question: '主角做什么工作？',
+      pending_options: [{ label: '守灯人', fills: '主角是一名守灯人。' }],
+    });
+    renderDock();
+    await openSession(user);
+    await user.selectOptions(screen.getByLabelText('这条消息想要什么'), 'prose');
+    await send(user, '一起完善主角设定');
+    await user.click(await screen.findByRole('button', { name: '守灯人' }));
+    expect(vi.mocked(sendMessageAgentic).mock.calls.at(-1)?.[2]?.requested_action).toBe('prose');
+    expect(streamMessage).not.toHaveBeenCalled();
+  });
+
+  it('写作操作起手入口能走完整向导卡路径', async () => {
+    const user = userEvent.setup();
+    renderDock();
+    await openSession(user);
+    await user.click(await screen.findByRole('button', { name: '开始写这一章' }));
+    await waitFor(() => expect(streamMessage).toHaveBeenCalled());
+    expect(sendMessageAgentic).not.toHaveBeenCalled();
+    expect(vi.mocked(streamMessage).mock.calls[0]?.[5]).toBe('prose');
+  });
+
+  it('拒绝后更新计数与终态，不能重复批准', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue(WITH_CARD);
+    renderDock();
+    await openSession(user);
+    expect(await screen.findByText('待确认 1')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '拒绝' }));
+    expect(await screen.findByText('待确认 0')).toBeTruthy();
+    expect(screen.getByText('已拒绝')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '批准并继续' })).toBeNull();
+  });
+
+  it('重新读取历史时采用服务端的已处理状态', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue([{
+      message_id: 'history', role: 'assistant', content: '设定已创建为候选。',
+      cards: [{ card_type: 'save_as_candidate', title: '主角设定', request_id: 'done', request_status: 'executed', result_note: '候选已创建，待正式确认。' }],
+    }]);
+    renderDock();
+    await openSession(user);
+    expect(await screen.findByText('已处理')).toBeTruthy();
+    expect(screen.getByText('待确认 0')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '批准并继续' })).toBeNull();
+    expect(screen.getByText('候选已创建，待正式确认。')).toBeTruthy();
+  });
+
+  it('修改批次内容保存真实载荷，不触发批准或执行', async () => {
+    const user = userEvent.setup();
+    const item = { asset_type: 'character', name: '林舟', content: '守灯人林舟一直守着港口旧灯塔。', rationale: '来自作者设定' };
+    vi.mocked(listMessages).mockResolvedValue([{
+      message_id: 'proposal', role: 'assistant', content: '请核对人物设定。',
+      cards: [{ card_type: 'save_as_candidate', title: '主角设定', request_id: 'editable', items: [item], source_text: '作者原话' }],
+    }]);
+    renderDock();
+    await openSession(user);
+    await user.click(await screen.findByRole('button', { name: '改一改' }));
+    const field = screen.getByLabelText('第 1 项内容');
+    await user.clear(field);
+    await user.type(field, '守灯人林舟正在追查妹妹失踪的线索。');
+    await user.click(screen.getByRole('button', { name: '保存修改' }));
+    await waitFor(() => expect(editAction).toHaveBeenCalledWith('editable', {
+      items: [{ ...item, content: '守灯人林舟正在追查妹妹失踪的线索。' }],
+    }));
+    expect(confirmAction).not.toHaveBeenCalled();
+    expect(executeAction).not.toHaveBeenCalled();
+  });
+
+  it('纯准备状态不再出现整理为设定', async () => {
+    const user = userEvent.setup();
+    vi.mocked(listMessages).mockResolvedValue([{
+      message_id: 'state-only', role: 'assistant', content: '准备创作第 3 章《渡口》。',
+      cards: [{ card_type: 'open_chapter_wizard', title: '进入章节生成向导', chapter_id: 'chapter-1' }],
+    }]);
+    renderDock();
+    await openSession(user);
+    expect(screen.queryByRole('button', { name: '整理为设定' })).toBeNull();
+  });
+
+  it('离开后重新挂载同一作品会恢复未发送草稿', async () => {
+    const user = userEvent.setup();
+    const first = renderDock();
+    await user.type(screen.getByLabelText('输入消息'), '这个想法还没想完');
+    first.unmount();
+    renderDock();
+    expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).value).toBe('这个想法还没想完');
   });
 });

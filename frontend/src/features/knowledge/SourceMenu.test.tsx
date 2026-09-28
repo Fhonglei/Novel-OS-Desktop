@@ -14,7 +14,7 @@
  *    「写进设定」——用户是在这一屏里打字，不是选一个外部文件。
  */
 
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 
@@ -22,12 +22,12 @@ import { SourceMenu } from '@/features/knowledge/SourceMenu';
 
 type Handlers = {
   onFiles: Mock<(files: File[]) => void>;
-  onNote: Mock<(title: string, text: string) => void>;
-  onUrl: Mock<(url: string) => void>;
+  onNote: Mock<(title: string, text: string) => Promise<boolean>>;
+  onUrl: Mock<(url: string) => Promise<boolean>>;
 };
 
 function renderMenu(options: { busy?: string; disabled?: boolean } = {}): Handlers {
-  const handlers: Handlers = { onFiles: vi.fn(), onNote: vi.fn(), onUrl: vi.fn() };
+  const handlers: Handlers = { onFiles: vi.fn(), onNote: vi.fn(async () => true), onUrl: vi.fn(async () => true) };
   render(<SourceMenu
     busy={options.busy ?? ''}
     disabled={options.disabled ?? false}
@@ -174,6 +174,22 @@ describe('粘贴笔记', () => {
     await user.click(screen.getByRole('button', { name: '粘贴笔记' }));
     expect((screen.getByLabelText('笔记正文') as HTMLTextAreaElement).value).toBe('');
   });
+
+  it('后端保存失败时保留标题与正文，可以修正后重试', async () => {
+    const user = userEvent.setup();
+    const handlers = renderMenu();
+    handlers.onNote.mockResolvedValue(false);
+    await user.click(screen.getByRole('button', { name: '粘贴笔记' }));
+    await user.type(screen.getByLabelText('笔记标题'), '待核对资料');
+    await user.type(screen.getByLabelText('笔记正文'), '保存失败也不能丢失的正文');
+    await user.click(screen.getByRole('button', { name: '存为资料' }));
+    await waitFor(() => expect((screen.getByLabelText('笔记正文') as HTMLTextAreaElement).disabled).toBe(false));
+    expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('待核对资料');
+    expect((screen.getByLabelText('笔记正文') as HTMLTextAreaElement).value).toBe('保存失败也不能丢失的正文');
+    handlers.onNote.mockResolvedValue(true);
+    await user.click(screen.getByRole('button', { name: '存为资料' }));
+    expect(screen.queryByLabelText('笔记正文')).toBeNull();
+  });
 });
 
 describe('添加链接', () => {
@@ -229,5 +245,16 @@ describe('添加链接', () => {
     // 同时展开会把中栏推得很长，而两者是二选一的操作。
     expect(screen.queryByLabelText('笔记正文')).toBeNull();
     expect(screen.getByLabelText('要导入的网址')).toBeTruthy();
+  });
+
+  it('链接取回失败后保留地址并显示错误', async () => {
+    const user = userEvent.setup();
+    const handlers = renderMenu();
+    handlers.onUrl.mockRejectedValue(new Error('网页需要登录，请改用粘贴笔记。'));
+    await user.click(screen.getByRole('button', { name: '添加链接' }));
+    await user.type(screen.getByLabelText('要导入的网址'), 'https://example.com/reference{Enter}');
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect((screen.getByLabelText('要导入的网址') as HTMLInputElement).value).toBe('https://example.com/reference');
+    expect((screen.getByRole('button', { name: '取回并导入' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

@@ -42,30 +42,52 @@ export function SourceMenu({
   /** 整块不可用（比如项目还没加载出来）。 */
   disabled?: boolean;
   onFiles: (files: File[]) => void;
-  onNote: (title: string, text: string) => void;
-  onUrl: (url: string) => void;
+  onNote: (title: string, text: string) => Promise<boolean>;
+  onUrl: (url: string) => Promise<boolean>;
 }) {
   /** 展开哪个面板。null = 都收起。 */
   const [open, setOpen] = useState<'note' | 'url' | null>(null);
   const [noteTitle, setNoteTitle] = useState('');
   const [noteText, setNoteText] = useState('');
   const [url, setUrl] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [selectionNote, setSelectionNote] = useState('');
 
-  const locked = busy !== '' || disabled === true;
+  const locked = busy !== '' || disabled === true || submitting;
 
-  function submitNote() {
-    if (noteText.trim() === '') return;
-    onNote(noteTitle.trim(), noteText);
-    setNoteTitle('');
-    setNoteText('');
-    setOpen(null);
+  async function submitNote() {
+    if (locked || noteText.trim() === '') return;
+    setSubmitting(true);
+    setSubmitError('');
+    try {
+      // 只有服务端确认保存成功才清空，失败时保留标题和正文供重试。
+      if (await onNote(noteTitle.trim(), noteText)) {
+        setNoteTitle('');
+        setNoteText('');
+        setOpen(null);
+      }
+    } catch (caught) {
+      setSubmitError(caught instanceof Error ? caught.message : '笔记未保存，请重试。');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
-  function submitUrl() {
-    if (url.trim() === '') return;
-    onUrl(url.trim());
-    setUrl('');
-    setOpen(null);
+  async function submitUrl() {
+    if (locked || url.trim() === '') return;
+    setSubmitting(true);
+    setSubmitError('');
+    try {
+      if (await onUrl(url.trim())) {
+        setUrl('');
+        setOpen(null);
+      }
+    } catch (caught) {
+      setSubmitError(caught instanceof Error ? caught.message : '链接未导入，请重试。');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   /**
@@ -78,7 +100,13 @@ export function SourceMenu({
   function pickFromDirectory(list: FileList | null) {
     const all = Array.from(list ?? []);
     const usable = all.filter(file => /\.(txt|md)$/i.test(file.name));
-    onFiles(usable.slice(0, MAX_BATCH));
+    const selected = usable.slice(0, MAX_BATCH);
+    setSelectionNote(usable.length === 0
+      ? '目录中没有 TXT 或 MD 文件，请选择其他目录。'
+      : `本次处理 ${selected.length} 份资料。`
+        + (all.length > usable.length ? `已跳过 ${all.length - usable.length} 份不支持的文件。` : '')
+        + (usable.length > MAX_BATCH ? `还有 ${usable.length - MAX_BATCH} 份超过本批 ${MAX_BATCH} 份上限，请分批导入。` : ''));
+    onFiles(selected);
   }
 
   return <div className="kb-src">
@@ -98,6 +126,7 @@ export function SourceMenu({
           disabled={locked}
           style={{ display: 'none' }}
           onChange={event => {
+            setSelectionNote('');
             onFiles(Array.from(event.target.files ?? []));
             // 清掉值，否则同一批文件第二次选不触发 change。
             event.target.value = '';
@@ -136,7 +165,7 @@ export function SourceMenu({
         className="btn"
         disabled={locked}
         aria-expanded={open === 'note'}
-        onClick={() => setOpen(open === 'note' ? null : 'note')}
+        onClick={() => { setOpen(open === 'note' ? null : 'note'); setSubmitError(''); }}
       >
         粘贴笔记
       </button>
@@ -146,12 +175,15 @@ export function SourceMenu({
         className="btn"
         disabled={locked}
         aria-expanded={open === 'url'}
-        onClick={() => setOpen(open === 'url' ? null : 'url')}
+        onClick={() => { setOpen(open === 'url' ? null : 'url'); setSubmitError(''); }}
       >
         <Icon name="globe" small />
         添加链接
       </button>
     </div>
+
+    {selectionNote && <p className="hint" role="status">{selectionNote}</p>}
+    {submitError && <p className="error-note" role="alert">{submitError}</p>}
 
     {open === 'note' && <div className="kb-src-panel">
       <label className="field">
@@ -162,6 +194,7 @@ export function SourceMenu({
           maxLength={80}
           placeholder="例如：主角动机的三个版本"
           aria-label="笔记标题"
+          disabled={locked}
           onChange={event => setNoteTitle(event.target.value)}
         />
       </label>
@@ -172,6 +205,7 @@ export function SourceMenu({
           rows={7}
           placeholder="把想留作参考的文字粘在这里。"
           aria-label="笔记正文"
+          disabled={locked}
           onChange={event => setNoteText(event.target.value)}
         />
       </label>
@@ -187,10 +221,10 @@ export function SourceMenu({
         <button
           type="button"
           className="btn primary small"
-          disabled={noteText.trim() === ''}
-          onClick={submitNote}
-        >存为资料</button>
-        <button type="button" className="btn small" onClick={() => setOpen(null)}>取消</button>
+          disabled={locked || noteText.trim() === ''}
+          onClick={() => void submitNote()}
+        >{submitting ? '正在保存…' : '存为资料'}</button>
+        <button type="button" className="btn small" disabled={locked} onClick={() => setOpen(null)}>取消</button>
       </div>
     </div>}
 
@@ -203,8 +237,9 @@ export function SourceMenu({
           maxLength={2000}
           placeholder="https://…"
           aria-label="要导入的网址"
+          disabled={locked}
           onChange={event => setUrl(event.target.value)}
-          onKeyDown={event => { if (event.key === 'Enter') submitUrl(); }}
+          onKeyDown={event => { if (event.key === 'Enter') void submitUrl(); }}
         />
       </label>
       {/*
@@ -220,10 +255,10 @@ export function SourceMenu({
         <button
           type="button"
           className="btn primary small"
-          disabled={url.trim() === ''}
-          onClick={submitUrl}
-        >取回并导入</button>
-        <button type="button" className="btn small" onClick={() => setOpen(null)}>取消</button>
+          disabled={locked || url.trim() === ''}
+          onClick={() => void submitUrl()}
+        >{submitting ? '正在导入…' : '取回并导入'}</button>
+        <button type="button" className="btn small" disabled={locked} onClick={() => setOpen(null)}>取消</button>
       </div>
     </div>}
   </div>;

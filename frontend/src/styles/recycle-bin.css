@@ -1,0 +1,29 @@
+/* 回收对象的名称与去向需要能完整读到，不能只靠悬停查看。 */
+.recycle-bin .recycle-item-name {
+  color: var(--ink-1);
+  font-size: var(--fs-3);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.recycle-bin .recycle-item-meta,
+.recycle-bin .recycle-item-reason,
+.recycle-item-location {
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+  line-height: 1.6;
+}
+
+.recycle-bin .btn { min-height: 34px; }
+
+.recycle-restored {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  color: var(--ink-1);
+  background: var(--surface);
+  font-size: var(--fs-3);
+}
+
+.recycle-restored p { margin: 0 0 8px; }

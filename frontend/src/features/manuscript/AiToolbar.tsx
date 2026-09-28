@@ -40,11 +40,12 @@ interface Props {
   onInsert: (command: AiCommand) => void;
   /** 面板类命令：打开对应面板。 */
   onOpenPanel: (command: AiCommand) => void;
+  onGenerate?: (() => void) | undefined;
 }
 
 export function AiToolbar({
   hasChapter, hasSelection, readOnly, running, notReady,
-  onRunJob, onInsert, onOpenPanel,
+  onRunJob, onInsert, onOpenPanel, onGenerate,
 }: Props) {
   /** 展开说明的那个受阻命令。一次只展开一个。 */
   const [explaining, setExplaining] = useState<string | null>(null);
@@ -89,9 +90,11 @@ export function AiToolbar({
     .find(command => command.id === explaining);
 
   return <MkScope><div className="ed-toolbar" role="toolbar" aria-label="AI 工具栏">
+    {onGenerate && <button type="button" className="tool" disabled={!hasChapter || readOnly || running}
+      onClick={onGenerate}>生成本章</button>}
     {/* 光标类在前：续写是这一栏最常用的动作。 */}
     {CURSOR_COMMANDS.map(renderTool)}
-    {SELECTION_COMMANDS.map(renderTool)}
+    {hasSelection && SELECTION_COMMANDS.map(renderTool)}
     <span className="toolbar-sep" aria-hidden="true" />
     {LOCAL_COMMANDS.map(renderTool)}
 

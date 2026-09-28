@@ -74,6 +74,7 @@ export function useNovelTree({
   const [projectsLoading, setProjectsLoading] = useState(true);
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [tree, setTree] = useState<VolumeWithChapters[]>([]);
+  const [treeProjectId, setTreeProjectId] = useState('');
   const [treeLoading, setTreeLoading] = useState(false);
   const [treeError, setTreeError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -98,19 +99,22 @@ export function useNovelTree({
   }, []);
 
   const reloadTree = useCallback(async () => {
+    // 清空项目也要使旧请求失效，否则迟到的响应会重新带回旧作品目录。
+    const ticket = ++treeRequestRef.current;
+    setTreeError(null);
     if (!projectId) {
       setTree([]);
+      setTreeProjectId('');
       setTreeError(null);
       setTreeLoading(false);
       return;
     }
-    const ticket = treeRequestRef.current + 1;
-    treeRequestRef.current = ticket;
     setTreeLoading(true);
     try {
       const loaded = await loadVolumeTree(projectId);
       if (treeRequestRef.current !== ticket) return;
       setTree(loaded);
+      setTreeProjectId(projectId);
       setTreeError(null);
     } catch (caught) {
       if (treeRequestRef.current !== ticket) return;
@@ -178,7 +182,8 @@ export function useNovelTree({
 
   return {
     projects, projectsLoading, projectsError,
-    tree, treeLoading, treeError,
+    // 数据保留用于本作品刷新失败后的恢复，跨作品时绝不暴露旧树及其写入入口。
+    tree: treeProjectId === projectId ? tree : [], treeLoading, treeError,
     creating, createError,
     reloadProjects, reloadTree,
     addProject, addVolume, addChapter,

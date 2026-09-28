@@ -98,15 +98,12 @@ export function UsageTab({ projectId }: UsageTabProps) {
           不靠 hover——用户不会去 hover 一个他不知道有问题的数字。
         */}
         <b>
-          {formatCost(data.cost)}
-          {data.cost_is_partial && <span className="tag amber" style={{
-            marginLeft: 6, fontSize: 10, verticalAlign: 'middle',
-          }}>不完整</span>}
+          {data.cost_is_partial ? '费用未完整计价' : formatCost(data.cost)}
         </b>
         <span>
           {data.cost_is_partial
-            ? `被低估：${data.runs_without_cost} 次调用没配价格`
-            : '没有预算上限功能'}
+            ? `已知费用 ${formatCost(data.cost)} · ${data.runs_without_cost} 次未计价`
+            : '按已配置价格统计'}
         </span>
       </div>
       <div className="usage-card">

@@ -120,6 +120,7 @@ describe('App 的 AI 坞 provider_type 接线', () => {
     vi.mocked(useReadiness).mockReturnValue(readiness);
     vi.mocked(useTheme).mockReturnValue(theme);
     window.localStorage.clear();
+    window.sessionStorage.clear();
   });
 
   it('local 真实传入 App→DesktopShell→AiDock→Composer 后无需云端同意', async () => {

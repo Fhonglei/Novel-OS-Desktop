@@ -20,7 +20,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BibleOverlay } from '@/features/browser/BibleOverlay';
 import { BIBLE_SECTIONS } from '@/features/browser/bibleSections';
+import { searchBibleAssets } from '@/services/bibleClient';
 import { fetchAsset, fetchAssetHistory, fetchAssets, fetchBibleSummary, fetchOutline } from '@/services/inspectorClient';
+import { loadVolumeTree } from '@/services/novelClient';
 import type { AssetTypeSummary, AssetView } from '@/types/inspector';
 
 vi.mock('@/services/inspectorClient', () => ({
@@ -30,6 +32,21 @@ vi.mock('@/services/inspectorClient', () => ({
   fetchAssetHistory: vi.fn(),
   fetchOutline: vi.fn(),
   updateAssetPayload: vi.fn(),
+  // AssetList 在伏笔与叙事线两类上会额外取逾期／停滞判定（规格 7.1、12.3）。
+  // 工厂里漏声明会让这两类的用例抛「No export is defined」，而报错指向 AssetList
+  // 的 effect，看着像分组逻辑坏了。
+  fetchForeshadowReminders: vi.fn(async () => ({
+    project_id: 'p1', current_chapter: 1, lookahead: 10,
+    items: [], overdue_count: 0, message: '',
+  })),
+  fetchNarrativeLineStatus: vi.fn(async () => ({
+    lines: [],
+    health: { project_id: 'p1', current_chapter: 1, alerts: [], message: '' },
+  })),
+}));
+vi.mock('@/services/bibleClient', () => ({ searchBibleAssets: vi.fn() }));
+vi.mock('@/services/novelClient', async importOriginal => ({
+  ...await importOriginal<typeof import('@/services/novelClient')>(), loadVolumeTree: vi.fn(),
 }));
 
 const mockedAsset = vi.mocked(fetchAsset);
@@ -44,6 +61,8 @@ beforeEach(() => {
   mockedSummary.mockReset();
   mockedHistory.mockReset();
   mockedOutline.mockReset();
+  vi.mocked(loadVolumeTree).mockReset().mockResolvedValue([]);
+  vi.mocked(searchBibleAssets).mockReset().mockResolvedValue([]);
   mockedAssets.mockResolvedValue([]);
   mockedSummary.mockResolvedValue([]);
   mockedHistory.mockResolvedValue([]);
@@ -88,6 +107,23 @@ function renderOverlay(section = 'characters') {
 }
 
 describe('八类导航', () => {
+  it('大纲分类透传准确章节和生成落点，保留搜索入口', async () => {
+    mockedOutline.mockResolvedValue({ project_id: 'proj-1', outlines: [], message: '', by_level: {
+      chapter: [{ outline_id: 'o-3', level: 'chapter', status: 'plan', covers_from: 3, covers_to: 3,
+        content: '追查旧城', payload: JSON.stringify({ name: '故地重逢' }) }],
+    } });
+    vi.mocked(loadVolumeTree).mockResolvedValue([{
+      volume: { project_id: 'proj-1', volume_id: 'volume-1', volume_number: 1, title: '重逢', chapter_count: 1 },
+      chapters: [{ chapter_id: 'chapter-3', volume_id: 'volume-1', chapter_number: 3, title: '旧城',
+        status: 'draft', word_count: 0, has_draft: false }],
+    }]);
+    const onOpenChapter = vi.fn(async () => {});
+    render(<BibleOverlay projectId="proj-1" initialSectionId="outline" onOpenChapter={onOpenChapter} />);
+    await userEvent.type(screen.getByRole('textbox', { name: '在当前分类里搜索' }), '旧城');
+    await userEvent.click(await screen.findByRole('button', { name: '生成本章' }));
+    expect(onOpenChapter).toHaveBeenCalledWith({ projectId: 'proj-1', chapterId: 'chapter-3', destination: 'wizard' });
+  });
+
   it('八个分类都在，点任一类都发对应 asset_type 的请求', async () => {
     const user = userEvent.setup();
     renderOverlay();
@@ -195,15 +231,18 @@ describe('三栏联动', () => {
 
     // 写入 Canon 必须经确认闸门（最高原则 11、12），详情里不许有绕过它的按钮。
     expect(screen.queryByRole('button', { name: /^接受|直接确认|写入 Canon$/ })).toBeNull();
-    await user.click(screen.getByRole('button', { name: '去 Canon 确认' }));
-    expect(onOpenCanon).toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '确认这条设定' }));
+    expect(onOpenCanon).toHaveBeenCalledWith({ assetId: 'a-苏尘' });
   });
 });
 
 describe('设定 ≠ 知识库', () => {
-  it('对照卡默认展开，两边职责都写明', async () => {
+  it('对照帮助默认收起，保留一句说明，展开后可查看完整职责', async () => {
     renderOverlay();
-    expect(screen.getByRole('button', { name: /设定 ≠ 知识库/ }).getAttribute('aria-expanded')).toBe('true');
+    const help = screen.getByRole('button', { name: /设定 ≠ 知识库/ });
+    expect(help.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText(/知识库提供参考资料/)).toBeTruthy();
+    await userEvent.click(help);
     expect(screen.getByText(/它就是 Canon/)).toBeTruthy();
     expect(screen.getByText(/可被检索、供 Agent 引用的资料/)).toBeTruthy();
   });
@@ -366,7 +405,7 @@ describe('按 asset_id 预选中', () => {
     expect(await screen.findByRole('heading', { name: /苏尘/ })).toBeTruthy();
   });
 
-  it('目标设定已被删时不报错，分类照常可用', async () => {
+  it('目标设定已被删时说明该对象不可用，分类照常可用', async () => {
     /*
       那条设定可能已经删了，而覆盖层本身是好的。弹一条错误只会让用户
       以为设定库坏了。
@@ -376,12 +415,46 @@ describe('按 asset_id 预选中', () => {
     render(<BibleOverlay projectId="proj-1" initialSectionId="characters" initialAssetId="gone" />);
     await waitFor(() => expect(mockedAsset).toHaveBeenCalled());
     expect(await screen.findByRole('button', { name: /别人/ })).toBeTruthy();
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toContain('这条设定已不可用');
   });
 
   it('不传 initialAssetId 时不发单条请求', async () => {
     renderOverlay();
     await waitFor(() => expect(mockedAssets).toHaveBeenCalled());
     expect(mockedAsset).not.toHaveBeenCalled();
+  });
+});
+
+describe('主区录入与统一搜索', () => {
+  it('只有一个搜索输入，长表单进入主区并提供可见保存操作', async () => {
+    renderOverlay();
+    expect(screen.getAllByRole('textbox')).toHaveLength(1);
+    await userEvent.click(screen.getByRole('button', { name: '新建角色' }));
+    const form = screen.getByRole('form', { name: '新建角色' });
+    expect(form.closest('section')?.getAttribute('aria-label')).toBe('设定录入');
+    expect(form.closest('aside')).toBeNull();
+    expect(screen.getByRole('button', { name: '新建角色' })).toBeTruthy();
+  });
+
+  it('全部范围通过项目检索接口返回其他分类，并保留详情的对象', async () => {
+    vi.mocked(searchBibleAssets).mockResolvedValue([assetStub({ name: '藏书楼', asset_type: 'location' })]);
+    const user = userEvent.setup();
+    renderOverlay();
+    await user.selectOptions(screen.getByLabelText('搜索范围'), 'all');
+    await user.type(screen.getByLabelText('搜索全部设定'), '藏书');
+    await user.click(await screen.findByRole('button', { name: /藏书楼/ }));
+    expect(vi.mocked(searchBibleAssets)).toHaveBeenLastCalledWith('proj-1', '藏书');
+    expect(screen.getByLabelText('设定详情').textContent).toContain('藏书楼');
+  });
+
+  it('大纲接收同一个搜索词，搜索没有匹配时不伪装为没有大纲', async () => {
+    mockedOutline.mockResolvedValue({ project_id: 'proj-1', outlines: [], message: '', by_level: {
+      volume: [{ outline_id: 'o1', title: '寻找旧城', summary: '河谷中的追踪', level: 'volume', status: 'plan' }],
+    } });
+    renderOverlay('outline');
+    await screen.findByText('寻找旧城');
+    await userEvent.type(screen.getByLabelText('在当前分类里搜索'), '无关内容');
+    expect(screen.queryByText('寻找旧城')).toBeNull();
+    expect(screen.getByText(/没有匹配.*大纲/)).toBeTruthy();
   });
 });

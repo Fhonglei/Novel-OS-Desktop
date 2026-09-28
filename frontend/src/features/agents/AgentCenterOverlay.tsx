@@ -5,12 +5,13 @@
  * 便于用固定入参逐条钉住「数量与分类来自真实 API」这类断言。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { AgentCenter } from '@/features/agents/AgentCenter';
 import { EMPTY_WORKFLOW, type WorkflowState } from '@/features/agents/WorkflowTimeline';
 import { useVisiblePolling } from '@/hooks/useVisiblePolling';
 import { fetchJobNodeEvents, fetchJobs } from '@/services/inspectorClient';
+import { fetchEditorialStatus } from '@/services/editorialClient';
 import { listAgents } from '@/services/modelsClient';
 import type { JobStatus } from '@/types/inspector';
 import type { AgentModelStatus, ReadinessReport } from '@/types/models';
@@ -20,8 +21,9 @@ interface Props {
   projectId: string;
   /** readiness 由外壳统一维护，这里只读它判断可选槽位有没有绑。 */
   readiness: ReadinessReport | null;
-  onOpenPrompts?: (() => void) | undefined;
+  onOpenPrompts?: ((agentId: string) => void) | undefined;
   onOpenSettings?: (() => void) | undefined;
+  initialAgentId?: string | null;
 }
 
 /**
@@ -32,11 +34,15 @@ interface Props {
  */
 const ACTIVE: JobStatus[] = ['pending', 'running', 'awaiting_user', 'paused'];
 
-export function AgentCenterOverlay({ projectId, readiness, onOpenPrompts, onOpenSettings }: Props) {
+export function AgentCenterOverlay({
+  projectId, readiness, onOpenPrompts, onOpenSettings, initialAgentId = null,
+}: Props) {
   const [agents, setAgents] = useState<AgentModelStatus[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [workflow, setWorkflow] = useState<WorkflowState>(EMPTY_WORKFLOW);
+  const [activeAgentIds, setActiveAgentIds] = useState<string[] | null>(null);
+  const workflowRequest = useRef(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -53,8 +59,10 @@ export function AgentCenterOverlay({ projectId, readiness, onOpenPrompts, onOpen
   useEffect(() => { void load(); }, [load]);
 
   const loadWorkflow = useCallback(async () => {
+    const request = ++workflowRequest.current;
     if (projectId === '') {
       setWorkflow(EMPTY_WORKFLOW);
+      setActiveAgentIds([]);
       return;
     }
     setWorkflow(current => ({ ...current, loading: true }));
@@ -63,12 +71,27 @@ export function AgentCenterOverlay({ projectId, readiness, onOpenPrompts, onOpen
        * 列表按 created_at 倒序，活跃任务几乎总在最前，20 条足够覆盖
        * 「几条已完成的排在一个活跃任务前面」的情况。
        */
-      const jobs = await fetchJobs({ projectId, limit: 20 });
+      // 运行节点名通常不等于 Agent id；复用编辑部接口的真实节点映射。
+      const [jobsResult, editorialResult] = await Promise.allSettled([
+        fetchJobs({ projectId, limit: 20 }),
+        fetchEditorialStatus(projectId),
+      ]);
+      if (request !== workflowRequest.current) return;
+      if (jobsResult.status === 'rejected') throw jobsResult.reason;
+      const jobs = jobsResult.value;
       const job = jobs.items.find(item => ACTIVE.includes(item.status))
         ?? jobs.items[0] ?? null;
       const events = job === null ? null : await fetchJobNodeEvents(job.job_id);
+      if (request !== workflowRequest.current) return;
+      const editorial = editorialResult.status === 'fulfilled' ? editorialResult.value : null;
+      setActiveAgentIds(editorial !== null && editorial.active_job_id === job?.job_id
+        ? editorial.groups.flatMap(group => group.agents
+          .filter(agent => agent.activity === 'running').map(agent => agent.agent_id))
+        : null);
       setWorkflow({ job, events, loading: false, error: null });
     } catch (caught) {
+      if (request !== workflowRequest.current) return;
+      setActiveAgentIds(null);
       setWorkflow(current => ({
         ...current,
         loading: false,
@@ -77,7 +100,13 @@ export function AgentCenterOverlay({ projectId, readiness, onOpenPrompts, onOpen
     }
   }, [projectId]);
 
-  useEffect(() => { void loadWorkflow(); }, [loadWorkflow]);
+  useEffect(() => {
+    // 换作品时清掉上一作品的任务；迟到的响应不能写回新作品。
+    setWorkflow({ ...EMPTY_WORKFLOW, loading: projectId !== '' });
+    setActiveAgentIds(null);
+    void loadWorkflow();
+    return () => { workflowRequest.current += 1; };
+  }, [loadWorkflow, projectId]);
 
   /*
    * 任务还在往前走时轮询刷新（5s，页面可见才跑）。SSE 是向导在用的实时通道；
@@ -109,6 +138,8 @@ export function AgentCenterOverlay({ projectId, readiness, onOpenPrompts, onOpen
     onOpenSettings={onOpenSettings}
     aiStyleSlotBound={aiStyleSlotBound}
     workflow={workflow}
+    activeAgentIds={activeAgentIds}
+    initialAgentId={initialAgentId}
     onRetryWorkflow={() => void loadWorkflow()}
   />;
 }

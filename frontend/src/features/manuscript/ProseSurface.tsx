@@ -178,13 +178,25 @@ const surfaceTheme = EditorView.theme({
    *
    * 这里用等宽字体而不是只用 tabular-nums——设计稿明确写了 var(--mono)，
    * 而行号列是纯数字纵列，等宽字体的竖直对齐比 tabular-nums 更稳。
+   *
+   * 色与字号**刻意偏离稿**，理由同 `mockup-tokens.css` 文件头那条先例
+   * （照抄稿，但无障碍不退让）：
+   *
+   *   - 稿的 #65748a 压在稿纸底上实测 4.1:1，正文 AA 要 4.5:1。而且它是写死的，
+   *     深浅主题拿到同一个值——浅色稿纸底下本该换一档墨色。改用 --sheet-ink-3
+   *     后两个主题分别是 6.40:1 与 4.75:1，都过线，肉眼几乎看不出差别。
+   *   - 稿的 10px 落在字阶之下。行号是次要信息但仍要读得出来，抬到最小档 --fs-1。
+   *
+   * 这两处此前谁都管不到：`check-contrast.py` 只读 tokens.css，
+   * `styleScale.test.ts` 只扫 styles/*.css，而这里是 CSS-in-JS。
+   * 现由 `cssInJsScale.test.ts` 覆盖。
    */
   '.cm-gutters': {
     backgroundColor: 'transparent',
     border: 'none',
-    color: '#65748a',
+    color: 'var(--sheet-ink-3)',
     fontFamily: 'var(--mono)',
-    fontSize: '10px',
+    fontSize: 'var(--fs-1)',
     fontVariantNumeric: 'tabular-nums',
   },
   '.cm-lineNumbers .cm-gutterElement': {

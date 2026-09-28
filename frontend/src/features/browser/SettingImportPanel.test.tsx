@@ -28,6 +28,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SettingImportPanel } from '@/features/browser/SettingImportPanel';
 import {
   cancelSettingImport,
+  fetchSettingImport,
+  listSettingImports,
   planSettingImport,
   retrySettingImportFailures,
   runSettingImportChunk,
@@ -46,6 +48,8 @@ vi.mock('@/services/settingImportClient', () => ({
   cancelSettingImport: vi.fn(),
   retrySettingImportFailures: vi.fn(),
   fetchSettingImportChunkSource: vi.fn(),
+  fetchSettingImport: vi.fn(),
+  listSettingImports: vi.fn(),
 }));
 
 const mockedPlan = vi.mocked(planSettingImport);
@@ -58,6 +62,8 @@ beforeEach(() => {
   mockedRun.mockReset();
   mockedCancel.mockReset();
   mockedRetry.mockReset();
+  vi.mocked(fetchSettingImport).mockReset();
+  vi.mocked(listSettingImports).mockReset().mockResolvedValue([]);
 });
 
 function chunk(
@@ -152,12 +158,14 @@ function chunkResult(
 function renderPanel(overrides: {
   onExtracted?: (created: AssetView[]) => void;
   onClose?: () => void;
+  onOpenProposals?: (sessionId: string) => void;
 } = {}) {
   return render(<SettingImportPanel
     projectId="proj-1"
     label="角色"
     onExtracted={overrides.onExtracted ?? (() => {})}
     onClose={overrides.onClose ?? (() => {})}
+    onOpenProposals={overrides.onOpenProposals}
   />);
 }
 
@@ -262,7 +270,7 @@ describe('逐块推进', () => {
 
     // 少了这半句，用户会以为设定库已经更新，接着按它写后续章节。
     await waitFor(() => {
-      expect(screen.getByText(/确认之后才会/)).toBeTruthy();
+      expect(screen.getByText(/尚未确认的提案不参与生成/)).toBeTruthy();
     });
   });
 });
@@ -446,5 +454,38 @@ describe('入口处的提醒', () => {
   it('说明出计划这一步不花钱', () => {
     renderPanel();
     expect(screen.getByText(/这一步不调模型、不花钱/)).toBeTruthy();
+  });
+});
+
+describe('导入历史与批次确认', () => {
+  it('从历史读取原会话，恢复时不会启动模型调用', async () => {
+    const restored = session({ status: 'cancelled', chunks: [chunk(0, { status: 'done', created_count: 2 }), chunk(1)], created_total: 2 });
+    vi.mocked(listSettingImports).mockResolvedValue([{
+      session_id: 's-1', title: '文明档案', source_format: 'md', char_count: 3600,
+      status: 'cancelled', chunk_count: 2, pending_count: 1, created_total: 2,
+      created_at: restored.created_at, updated_at: restored.updated_at,
+    }]);
+    vi.mocked(fetchSettingImport).mockResolvedValue(restored);
+    const onOpenProposals = vi.fn();
+    renderPanel({ onOpenProposals });
+    await userEvent.click(await screen.findByRole('button', { name: '查看 / 继续' }));
+    expect(await screen.findByRole('button', { name: '继续（还剩 1 块）' })).toBeTruthy();
+    expect(mockedPlan).not.toHaveBeenCalled();
+    expect(mockedRun).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: '查看本批候选并确认' }));
+    expect(onOpenProposals).toHaveBeenCalledWith('s-1');
+  });
+
+  it('历史会话与当前作品不符时不接入该批次', async () => {
+    vi.mocked(listSettingImports).mockResolvedValue([{
+      session_id: 's-2', title: '另一部作品', source_format: 'md', char_count: 20,
+      status: 'planning', chunk_count: 1, pending_count: 1, created_total: 0,
+      created_at: '', updated_at: '',
+    }]);
+    vi.mocked(fetchSettingImport).mockResolvedValue(session({ project_id: 'another-project' }));
+    renderPanel();
+    await userEvent.click(await screen.findByRole('button', { name: '查看 / 继续' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('不属于当前作品');
+    expect(mockedRun).not.toHaveBeenCalled();
   });
 });

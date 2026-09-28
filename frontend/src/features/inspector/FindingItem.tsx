@@ -19,6 +19,7 @@ import { useState } from 'react';
 import {
   findingCategoryLabel, findingSeverityLabel,
 } from '@/features/inspector/findingLabels';
+import { reviewSourceLabel, reviewVersionLabel } from '@/features/inspector/reviewScope';
 import type { Finding } from '@/types/inspector';
 
 /*
@@ -29,9 +30,16 @@ import type { Finding } from '@/types/inspector';
  * 见 `findingLabels.ts` 文件头。
  */
 
-export function FindingItem({ finding }: { finding: Finding }) {
+export interface FindingActions {
+  onLocate?: ((finding: Finding) => void) | undefined;
+  onRevise?: ((finding: Finding) => void) | undefined;
+  readOnly?: boolean;
+}
+
+export function FindingItem({ finding, onLocate, onRevise, readOnly = false }: { finding: Finding } & FindingActions) {
   const [open, setOpen] = useState(false);
   const hasMore = Boolean(finding.evidence) || Boolean(finding.suggestion);
+  const historical = readOnly || finding.resolved || Boolean(finding.superseded_at);
 
   return <li className={`finding-row severity-${finding.severity}`}>
     <p className="finding-head">
@@ -41,17 +49,32 @@ export function FindingItem({ finding }: { finding: Finding }) {
       <span className="finding-category">
         {findingCategoryLabel(finding.category)}
       </span>
-      {finding.auto_fixable && <span className="tag">可自动修复</span>}
+      {finding.superseded_at
+        ? <span className="round-tag" title={finding.superseded_reason ?? undefined}>已失效 · 历史</span>
+        : finding.resolved ? <span className="round-tag">已处理 · 历史</span>
+          : readOnly && <span className="round-tag">当前待办 · 仅回看</span>}
+      {finding.auto_fixable && !historical && <span className="tag">可自动修复</span>}
       {finding.revision_round > 0
         && <span className="chapter-meta">第 {finding.revision_round} 轮</span>}
     </p>
 
     <p className="finding-desc">{finding.description}</p>
+    <p className="chapter-meta finding-provenance" title={finding.source_draft_hash ?? undefined}>
+      {reviewSourceLabel(finding.source_agent)} · {reviewVersionLabel(finding)}
+    </p>
 
     {/* 能定位到原文的才显示位置。定位不到的意见（例如「整章节奏偏慢」）
         不该显示一个假的区间。 */}
     {finding.span_start !== null && finding.span_end !== null
-      && <p className="chapter-meta">原文第 {finding.span_start}-{finding.span_end} 字</p>}
+      && <p className="chapter-meta">来源稿第 {finding.span_start + 1}–{finding.span_end} 字</p>}
+    <div className="finding-actions">
+      {onLocate && (finding.span_start !== null || finding.evidence) && <button
+        type="button" className="btn small" onClick={() => onLocate(finding)}
+      >定位原文</button>}
+      {onRevise && !historical && <button type="button" className="btn small" onClick={() => onRevise(finding)}>
+        查看修订
+      </button>}
+    </div>
 
     {/*
       展开/收起开关**刻意留在 `.btn-quiet btn-sm`**，没跟着统一到 `.btn` 那套：
@@ -81,6 +104,7 @@ interface PanelShellProps {
   children?: React.ReactNode;
   /** 标题右侧的计数徽标。 */
   badge?: React.ReactNode;
+  controls?: React.ReactNode;
 }
 
 /**
@@ -89,13 +113,14 @@ interface PanelShellProps {
  * 错误必须带重试按钮：只显示一句「读取失败」会让用户唯一的选择是重启应用。
  */
 export function PanelShell({
-  title, loading, error, onRetry, blockedHint, children, badge,
+  title, loading, error, onRetry, blockedHint, children, badge, controls,
 }: PanelShellProps) {
   return <section className="inspector-block">
     <h3>
       {title}
       {badge}
     </h3>
+    {controls}
 
     {blockedHint
       ? <p className="hint">{blockedHint}</p>

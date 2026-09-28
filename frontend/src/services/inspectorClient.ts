@@ -32,6 +32,7 @@ import type {
   StoryHealthReport,
   ThreePerspectiveReview,
   UsageSummary,
+  UploadArchiveResult,
   VerifyResult,
 } from '@/types/inspector';
 
@@ -46,23 +47,43 @@ const q = encodeURIComponent;
  *
  * 与 `fetchChapterFindings` 分开取：那个给的是意见列表加两个一维计数，
  * 答不了「文风这一列查过吗」——它的 `has_any_run` 是**一个**布尔量。
- * 矩阵需要逐类的查验状态，那是后端按 `agent_runs` 算的。
+ * 矩阵需要逐类的查验状态，由后端按所选稿件的成功来源记录计算。
  */
+export interface FindingQuery {
+  category?: string;
+  includeResolved?: boolean;
+  sourceAgent?: string;
+  revisionRound?: number;
+  sourceCandidateId?: string;
+  sourceDraftHash?: string;
+  unrecordedVersion?: boolean;
+}
+
+function findingQuery(options: FindingQuery): string {
+  const params = new URLSearchParams();
+  if (options.category) params.set('category', options.category);
+  if (options.includeResolved) params.set('include_resolved', 'true');
+  if (options.sourceAgent) params.set('source_agent', options.sourceAgent);
+  if (options.revisionRound !== undefined) params.set('revision_round', String(options.revisionRound));
+  if (options.sourceCandidateId !== undefined) params.set('source_candidate_id', options.sourceCandidateId);
+  if (options.sourceDraftHash) params.set('source_draft_hash', options.sourceDraftHash);
+  if (options.unrecordedVersion) params.set('unrecorded_version', 'true');
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
 export function fetchChapterFindingMatrix(
   chapterId: string,
+  options: FindingQuery = {},
 ): Promise<ChapterFindingMatrix> {
-  return callSidecar(`/api/chapters/${q(chapterId)}/finding-matrix`);
+  return callSidecar(`/api/chapters/${q(chapterId)}/finding-matrix${findingQuery(options)}`);
 }
 
 export function fetchChapterFindings(
   chapterId: string,
-  options: { category?: string; includeResolved?: boolean } = {},
+  options: FindingQuery = {},
 ): Promise<FindingsByChapter> {
-  const params = new URLSearchParams();
-  if (options.category) params.set('category', options.category);
-  if (options.includeResolved) params.set('include_resolved', 'true');
-  const query = params.toString();
-  return callSidecar(`/api/chapters/${q(chapterId)}/findings${query ? `?${query}` : ''}`);
+  return callSidecar(`/api/chapters/${q(chapterId)}/findings${findingQuery(options)}`);
 }
 
 export function fetchThreePerspectiveReview(chapterId: string): Promise<ThreePerspectiveReview> {
@@ -423,13 +444,41 @@ export function inspectArchive(archivePath: string): Promise<InspectArchiveResul
   });
 }
 
-export function importArchive(
-  archivePath: string,
-  title?: string,
+/** 浏览器直接发送文件内容；后端流式暂存并复用完整归档校验。 */
+export function uploadArchive(file: File): Promise<UploadArchiveResult> {
+  return callSidecar('/api/projects/import/upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip' },
+    body: file,
+  });
+}
+
+export function importUploadedArchive(
+  uploadId: string,
+  title: string | undefined,
+  contentDigest: string,
 ): Promise<ProjectImportResult> {
   return callSidecar('/api/projects/import', {
     method: 'POST',
-    body: JSON.stringify(title ? { archive_path: archivePath, title } : { archive_path: archivePath }),
+    body: JSON.stringify({ upload_id: uploadId, title, content_digest: contentDigest }),
+  });
+}
+
+export function importArchive(
+  archivePath: string,
+  title?: string,
+  contentDigest?: string,
+): Promise<ProjectImportResult> {
+  return callSidecar('/api/projects/import', {
+    method: 'POST',
+    body: JSON.stringify({ archive_path: archivePath, title, content_digest: contentDigest }),
+  });
+}
+
+export function createWorkspaceRestorePoint(label: string): Promise<RestorePoint> {
+  return callSidecar('/api/backups', {
+    method: 'POST',
+    body: JSON.stringify({ label }),
   });
 }
 

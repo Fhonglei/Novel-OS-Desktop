@@ -15,7 +15,7 @@
  * 不是可选的无障碍加分项。
  */
 
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 
@@ -83,6 +83,7 @@ function renderNav(options: {
   activeLibraryId?: string | null;
   busy?: string;
   embeddingOptions?: KnowledgeEmbeddingOption[];
+  openSettings?: boolean;
 } = {}): Handlers {
   const handlers: Handlers = {
     onPick: vi.fn(),
@@ -102,6 +103,10 @@ function renderNav(options: {
     embeddingOptions={options.embeddingOptions ?? []}
     {...handlers}
   />);
+  // 既有用例验证设置里的动作；先按真实入口展开，再操作对应控件。
+  if (options.openSettings !== false) {
+    for (const summary of screen.getAllByText('库设置')) fireEvent.click(summary);
+  }
   return handlers;
 }
 
@@ -119,6 +124,20 @@ function rowOf(name: string): HTMLElement {
 }
 
 describe('检索开关', () => {
+  it('默认收起库设置，点入口后才显示开关与模型配置', async () => {
+    const user = userEvent.setup();
+    renderNav({ openSettings: false, embeddingOptions: [optionStub()] });
+    const toggle = screen.getByLabelText('「小说资料」库设置');
+    const details = toggle.closest('details') as HTMLDetailsElement;
+    // jsdom 的可访问性查询不排除关闭的 details；以原生展开状态验证隐藏边界。
+    expect(details.open).toBe(false);
+    expect(screen.getByLabelText('「小说资料」参与检索').closest('details')).toBe(details);
+    expect(screen.getByLabelText('「小说资料」用哪个 embedding 模型').closest('details')).toBe(details);
+    await user.click(toggle);
+    expect(details.open).toBe(true);
+    expect(screen.getByRole('checkbox', { name: '「小说资料」参与检索' })).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: '「小说资料」用哪个 embedding 模型' })).toBeTruthy();
+  });
   it('开关是 checkbox，读屏能读出当前是开还是关', () => {
     renderNav({
       libraries: [

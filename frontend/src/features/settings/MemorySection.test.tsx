@@ -12,7 +12,7 @@
  * - 实测维度与配置不一致时用告警样式，因为那需要用户动手改配置。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MemorySection } from '@/features/settings/MemorySection';
@@ -95,6 +95,24 @@ beforeEach(() => {
 });
 
 describe('MemorySection', () => {
+  it('当前作品摘要与全局统计分开，并向对应作品发起重建', async () => {
+    mocked.fetchMemoryStatus.mockResolvedValue(statusStub({ project: {
+      project_id: 'p-1', project_title: '雾河', indexed_count: 7, pending_count: 2, failed_count: 1,
+      knowledge: [{ key: 'character', label: '人物', count: 3 }],
+    } }));
+    mocked.rebuildProjectIndex.mockResolvedValue({ project_id: 'p-1', queued: 7, indexed: 7, failed: 0, message: '本作品已完成重建' });
+    render(<MemorySection projectId="p-1" />);
+    await screen.findByText('《雾河》的记忆');
+    expect(mocked.fetchMemoryStatus).toHaveBeenCalledWith('p-1');
+    const summary = document.querySelector('[aria-label="当前作品记忆"]') as HTMLElement;
+    expect(within(summary).getByText('7')).toBeTruthy();
+    expect(within(summary).queryByText('12,842')).toBeNull();
+    expect(document.querySelector('details')?.open).toBe(false);
+    fireEvent.click(within(summary).getByRole('button', { name: '重建本作品索引' }));
+    await waitFor(() => expect(mocked.rebuildProjectIndex).toHaveBeenCalledWith('p-1'));
+    await screen.findByText('本作品已完成重建');
+  });
+
   it('启用时显示已启用与所用模型', async () => {
     renderSection(statusStub());
 

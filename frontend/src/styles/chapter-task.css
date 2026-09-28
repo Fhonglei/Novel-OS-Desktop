@@ -1,0 +1,18 @@
+.cand-task-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--ink-1);
+}
+.cand-task-main { flex: 1 1 220px; min-width: 0; }
+.cand-task-main > p { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); margin: 0; }
+.cand-task-main > p + p { margin-top: var(--s1); overflow-wrap: anywhere; }
+.cand-task-summary[data-status='failed'] .tag { color: var(--down); }
+.cand-task-summary[data-status='paused'] .tag,
+.cand-task-summary[data-status='awaiting_user'] .tag { color: var(--warn); }
+.cand-task-error { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); color: var(--ink-2); font-size: var(--fs-2); }
+.cand-task-summary + .cand-bar { flex-wrap: wrap; }

@@ -41,6 +41,14 @@ export interface KnowledgeCategory {
 }
 
 export interface MemorySystemStatus {
+  project?: {
+    project_id: string;
+    project_title: string;
+    indexed_count: number | null;
+    pending_count: number;
+    failed_count: number;
+    knowledge: KnowledgeCategory[];
+  } | null;
   slot_bound: boolean;
   embedding_model: EmbeddingModelView | null;
   vector_index: VectorIndexStatus;

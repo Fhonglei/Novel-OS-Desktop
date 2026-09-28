@@ -1,0 +1,60 @@
+import type { FindingQuery } from '@/services/inspectorClient';
+import type { Finding } from '@/types/inspector';
+
+export interface ReviewScope {
+  history: boolean;
+  source: string;
+  round: string;
+  version: string;
+}
+
+export interface ReviewScopeProps {
+  scope?: ReviewScope;
+  onScopeChange?: (scope: ReviewScope) => void;
+}
+
+export const DEFAULT_REVIEW_SCOPE: ReviewScope = { history: false, source: '', round: '', version: '' };
+export const UNRECORDED_VERSION = 'unrecorded';
+
+type VersionSource = Pick<Finding, 'source_candidate_id' | 'source_draft_hash'>;
+
+export function reviewVersionKey(source: VersionSource): string {
+  return source.source_draft_hash
+    ? JSON.stringify([source.source_candidate_id ?? '', source.source_draft_hash])
+    : UNRECORDED_VERSION;
+}
+
+export function reviewVersionLabel(source: VersionSource): string {
+  if (!source.source_draft_hash) return '版本来源未记录';
+  const id = source.source_candidate_id;
+  const candidate = id ? `候选 ${id.length > 16 ? `…${id.slice(-8)}` : id}` : '正文稿';
+  return `${candidate} · 稿 ${source.source_draft_hash.slice(0, 8)}`;
+}
+
+export function reviewScopeQuery(scope: ReviewScope): FindingQuery {
+  const query: FindingQuery = {};
+  if (scope.history) query.includeResolved = true;
+  if (scope.source) query.sourceAgent = scope.source;
+  if (scope.round !== '') query.revisionRound = Number(scope.round);
+  if (scope.version === UNRECORDED_VERSION) query.unrecordedVersion = true;
+  else if (scope.version) {
+    const [candidateId, draftHash] = JSON.parse(scope.version) as [string, string];
+    query.sourceCandidateId = candidateId;
+    query.sourceDraftHash = draftHash;
+  }
+  return query;
+}
+
+export function findingMatchesScope(finding: Finding, scope: ReviewScope): boolean {
+  return (scope.history || (!finding.resolved && !finding.superseded_at))
+    && (!scope.source || finding.source_agent === scope.source)
+    && (scope.round === '' || finding.revision_round === Number(scope.round))
+    && (!scope.version || reviewVersionKey(finding) === scope.version);
+}
+
+export function reviewSourceLabel(source: string): string {
+  return ({ reviewer_reader: '读者视角', reviewer_professional: '专业视角', reviewer_editor: '编辑视角',
+    continuity_checker: '连续性检查', redline_checker: '红线检查', ai_style_detector: 'AI 味检测',
+    naming_normalizer: '命名检查', reviser: '修订', character_keeper: '角色检查',
+    pacing_controller: '节奏检查', foreshadow_tracker: '伏笔检查' } as Record<string, string>)[source] ?? source;
+}

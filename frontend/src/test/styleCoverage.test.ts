@@ -519,7 +519,7 @@ describe('样式覆盖守卫', () => {
     const defined = definedClasses();
     const wizardClasses = [
       'wizard', 'step-rail', 'step-chip', 'step-panel', 'step-panel-head',
-      'rail-phase', 'rail-phase-name', 'rail-sep', 'rail-steps',
+      'rail-phase', 'rail-phase-name', 'rail-steps',
       'finding-group', 'finding-row', 'job-line', 'job-output',
     ];
     const missing = wizardClasses.filter(name => !defined.has(name));

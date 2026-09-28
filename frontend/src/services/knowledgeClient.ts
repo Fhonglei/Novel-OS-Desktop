@@ -2,6 +2,7 @@ import { callSidecar } from '@/services/sidecarClient';
 import type {
   KnowledgeChunk,
   KnowledgeDeleteResult,
+  KnowledgeDocumentContent,
   KnowledgeEmbeddingOption,
   KnowledgeImportResult,
   KnowledgeLibrary,
@@ -62,6 +63,12 @@ export const importKnowledgeFromUrl = (
 export const fetchKnowledgeChunks = (documentId: string) =>
   callSidecar<KnowledgeChunk[]>(
     `/api/knowledge/documents/${encodeURIComponent(documentId)}/chunks`,
+  );
+
+/** 打开原文时才读取，作品归属由服务端校验。 */
+export const fetchKnowledgeDocumentContent = (projectId: string, documentId: string) =>
+  callSidecar<KnowledgeDocumentContent>(
+    `/api/knowledge/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}/content`,
   );
 
 /**

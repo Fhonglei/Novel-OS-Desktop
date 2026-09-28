@@ -20,19 +20,22 @@
  * 不为 lazy 改成默认导出——默认导出会让 IDE 重命名与 re-export 都变脆。
  */
 
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
+import type { OutlineChapterTarget } from '@/features/browser/outlineChapters';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { NAV_DESTINATIONS } from '@/layouts/navDestinations';
 import { OverlayHost } from '@/layouts/OverlayHost';
+import { getChapter } from '@/services/chapterClient';
 import type { CloudTransmissionConsentController } from '@/hooks/useCloudTransmissionConsent';
 import type { OperationController } from '@/hooks/useOperation';
 import type { EditorDisplay } from '@/hooks/useEditorDisplay';
 import type { ProsePreferences } from '@/hooks/useProsePreferences';
 import type { ReadinessController } from '@/hooks/useReadiness';
 import type { ThemeController } from '@/hooks/useTheme';
-import type { OverlayView, SettingsFocus } from '@/types/ui';
+import type { AssetProposalTarget } from '@/types/assetProposal';
+import { OVERLAY_TITLES, type OverlayView, type SettingsFocus } from '@/types/ui';
 
 const AgentCenterOverlay = lazy(() => import('@/features/agents/AgentCenterOverlay').then(m => ({ default: m.AgentCenterOverlay })));
 const ArchivePanel = lazy(() => import('@/features/archive/ArchivePanel').then(m => ({ default: m.ArchivePanel })));
@@ -42,6 +45,7 @@ const ColdstartWizard = lazy(() => import('@/features/coldstart/ColdstartWizard'
 const ConsoleOverlay = lazy(() => import('@/features/console/ConsoleOverlay').then(m => ({ default: m.ConsoleOverlay })));
 const ContextReport = lazy(() => import('@/features/context/ContextReport').then(m => ({ default: m.ContextReport })));
 const GeneralSettingsPanel = lazy(() => import('@/features/settings/GeneralSettingsPanel').then(m => ({ default: m.GeneralSettingsPanel })));
+const ProjectSettingsPanel = lazy(() => import('@/features/settings/ProjectSettingsPanel').then(m => ({ default: m.ProjectSettingsPanel })));
 const ModelSettingsPanel = lazy(() => import('@/features/settings/ModelSettingsPanel').then(m => ({ default: m.ModelSettingsPanel })));
 const Phase8Workspace = lazy(() => import('@/features/phase8/Phase8Workspace').then(m => ({ default: m.Phase8Workspace })));
 const PromptsWorkspace = lazy(() => import('@/features/prompts/PromptsWorkspace').then(m => ({ default: m.PromptsWorkspace })));
@@ -54,8 +58,14 @@ const StatsPanel = lazy(() => import('@/features/stats/StatsPanel').then(m => ({
  * Suspense 没有 fallback 时挂起会把整棵树换成空白，看起来像点了没反应。
  */
 const OVERLAY_LOADING = <StateBlock size="mini" type="loading" title="正在打开……" />;
+const AssetProposalsPanel = lazy(() => import('@/features/browser/AssetProposalsPanel').then(m => ({ default: m.AssetProposalsPanel })));
 
 interface Props {
+  onLocatePassage?: (chapterId: string, excerpt: string) => void;
+  initialFindingId?: string | null;
+  initialWizardJobId?: string | null;
+  onKnowledgeReference?: (reference: import('@/types/knowledge').KnowledgeReference,
+    target: import('@/types/knowledge').KnowledgeReferenceTarget, chapterId: string) => void;
   view: OverlayView | null;
   onClose: () => void;
   projectId: string;
@@ -98,6 +108,8 @@ interface Props {
   project: { name: string; chapters: number; totalChapters: number; words: number } | null;
   /** 设置页里跳到别的覆盖层（例如归档）。 */
   onOpenView: (view: OverlayView) => void;
+  /** 打开一个新的生成向导，并清掉上一次从首页带来的任务目标。 */
+  onOpenWizard: () => void;
   /**
    * 打开设置并落在指定控件上。
    *
@@ -126,7 +138,7 @@ interface Props {
 /** 哪些覆盖层要宽版。两栏内容需要，单栏表单不需要。 */
 /* coldstart 也是两栏（左步骤、右表单），窄版会把 216px 的步骤栏挤没。 */
 const WIDE_VIEWS: OverlayView[] = [
-  'settings', 'bible', 'wizard', 'archive', 'prefs', 'coldstart',
+  'settings', 'bible', 'asset-proposals', 'wizard', 'archive', 'prefs', 'project-settings', 'craft', 'style', 'coldstart',
 ];
 
 /**
@@ -149,10 +161,13 @@ function headerWork(
       return context.chapterLabel;
     /* 项目级的屏写项目名：设定与知识库都是整本共用的。 */
     case 'bible':
+    case 'asset-proposals':
     case 'knowledge':
     case 'stats':
     case 'archive':
     case 'style':
+    case 'craft':
+    case 'project-settings':
       return context.projectName;
     default:
       return null;
@@ -209,6 +224,107 @@ export function OverlayRouter(props: Props) {
   const chapter = useChapterContext();
   const { view, onClose, projectId } = props;
   const chapterId = chapter.displayChapterId;
+  const [promptAgentId, setPromptAgentId] = useState<string | null>(null);
+  const [assetProposalTarget, setAssetProposalTarget] = useState<AssetProposalTarget | null>(null);
+  const [bibleRefreshSignal, setBibleRefreshSignal] = useState(0);
+  const [returnTrail, setReturnTrail] = useState<Array<{
+    view: OverlayView; destination: OverlayView; projectId: string; chapterId: string;
+  }>>([]);
+  const returnTarget = returnTrail[returnTrail.length - 1] ?? null;
+  const outlineNavigationIntent = useRef(0);
+  const outlineNavigationScope = useRef({
+    projectId, view, activeChapterId: chapter.activeChapterId, displayChapterId: chapterId,
+    busy: props.operation.busy,
+  });
+  outlineNavigationScope.current = {
+    projectId, view, activeChapterId: chapter.activeChapterId, displayChapterId: chapterId,
+    busy: props.operation.busy,
+  };
+
+  useEffect(() => () => { outlineNavigationIntent.current += 1; }, [projectId, view]);
+
+  useEffect(() => {
+    // 覆盖层已经关闭时，来路只对当前这一轮打开链有效。
+    // 显式清空而不是依赖「destination 不匹配」的间接条件，避免同一批次
+    // 关闭后立即重开时把上一轮的“返回……”带进一个独立页面。
+    if (view === null) {
+      if (returnTrail.length > 0) setReturnTrail([]);
+      return;
+    }
+    if (returnTarget !== null && (view !== returnTarget.destination
+      || projectId !== returnTarget.projectId || chapterId !== returnTarget.chapterId)) {
+      setReturnTrail([]);
+    }
+  }, [view, projectId, chapterId, returnTarget, returnTrail.length]);
+
+  function openRelated(destination: OverlayView, focus?: SettingsFocus | null) {
+    if (view === null || destination === view) return;
+    setReturnTrail(current => [
+      ...(returnTarget?.destination === view ? current : []),
+      { view, destination, projectId, chapterId },
+    ]);
+    if (destination === 'settings') props.onOpenSettings(focus ?? null);
+    else props.onOpenView(destination);
+  }
+
+  async function openOutlineChapter(target: OutlineChapterTarget) {
+    if (target.projectId !== projectId || view !== 'bible') {
+      throw new Error('项目或页面已变化，请在当前大纲中重新选择章节。');
+    }
+    if (props.operation.busy) throw new Error('当前操作尚未结束，请完成后再打开章节。');
+    const intent = ++outlineNavigationIntent.current;
+    const sourceChapterId = chapter.activeChapterId;
+    const sourceDisplayId = chapterId;
+    const isCurrent = () => intent === outlineNavigationIntent.current
+      && outlineNavigationScope.current.projectId === target.projectId
+      && outlineNavigationScope.current.view === 'bible';
+    const canSwitch = () => isCurrent() && !outlineNavigationScope.current.busy
+      && outlineNavigationScope.current.activeChapterId === sourceChapterId
+      && outlineNavigationScope.current.displayChapterId === sourceDisplayId;
+
+    try {
+      const existing = await getChapter(target.chapterId);
+      if (!canSwitch()) return;
+      if (existing.project_id !== projectId || existing.chapter_id !== target.chapterId) {
+        throw new Error('对应章节不属于当前项目，请刷新大纲与章节目录后重试。');
+      }
+      // open 对当前编辑章直接返回，因此同章生成也必须显式等待正文保存。
+      if (target.chapterId === sourceChapterId) {
+        const saved = await chapter.prepareToLeave();
+        if (!canSwitch()) return;
+        if (!saved) throw new Error('当前章节的草稿没保存成功，请处理保存失败后重试。');
+      }
+      const opened = await chapter.open(target.chapterId, canSwitch);
+      if (!isCurrent()) return;
+      if (!opened) {
+        if (!canSwitch()) return;
+        throw new Error('当前章节的草稿没保存成功，请处理保存失败后重试。');
+      }
+      if (target.destination === 'wizard') {
+        setReturnTrail([{ view: 'bible', destination: 'wizard', projectId, chapterId: target.chapterId }]);
+        props.onOpenWizard();
+      } else {
+        if (target.excerpt) props.onLocatePassage?.(target.chapterId, target.excerpt);
+        onClose();
+      }
+    } catch (caught: unknown) {
+      if (isCurrent()) throw caught;
+    }
+  }
+
+  const related = returnTarget !== null && view === returnTarget.destination
+    && projectId === returnTarget.projectId && chapterId === returnTarget.chapterId
+    ? returnTarget : null;
+  // 连续打开相关页面时保留来路上的实例，返回后输入和步骤仍在原处。
+  const retainedViews = related === null ? [] : returnTrail.map(item => item.view);
+  const keepWizard = view === 'wizard' || retainedViews.includes('wizard');
+  const keepBible = view === 'bible' || retainedViews.includes('bible');
+  const keepPrefs = view === 'prefs' || retainedViews.includes('prefs');
+  const keepProjectSettings = view === 'project-settings' || retainedViews.includes('project-settings');
+  const wizardFromOutline = related !== null && returnTrail.some(item => item.view === 'bible'
+    && item.destination === 'wizard' && item.projectId === projectId && item.chapterId === chapterId);
+  const phaseView = view === 'craft' || view === 'style' || view === 'patches'
+    ? view : retainedViews.find((item): item is 'craft' | 'style' | 'patches' => item === 'craft' || item === 'style' || item === 'patches');
 
   if (view === null) return null;
 
@@ -232,30 +348,56 @@ export function OverlayRouter(props: Props) {
     width={width}
     work={work}
     status={headerStatus(view, props.readiness)}
+    back={related === null ? null : {
+      label: `返回${OVERLAY_TITLES[related.view]}`,
+      onBack: () => {
+        props.onOpenView(related.view);
+        setReturnTrail(current => current.slice(0, -1));
+      },
+    }}
   >
     <Suspense fallback={OVERLAY_LOADING}>
-    {view === 'bible' && <BibleOverlay
+    {keepBible && <div key={`bible:${projectId}`} hidden={view !== 'bible'} style={{ display: view === 'bible' ? 'contents' : 'none' }}><BibleOverlay
       projectId={projectId}
       initialSectionId={props.bibleSection}
       initialAssetId={props.bibleAssetId ?? undefined}
-      onOpenKnowledge={() => props.onOpenView('knowledge')}
-      onOpenCanon={() => props.onOpenView('canon')}
+      refreshSignal={bibleRefreshSignal}
+      onOpenKnowledge={() => openRelated('knowledge')}
+      onOpenCanon={target => { setAssetProposalTarget(target ?? null); openRelated('asset-proposals'); }}
+      onOpenChapter={openOutlineChapter}
+      onOutlineChanged={() => { void chapter.refresh(); }}
+      chapterNavigationDisabled={props.operation.busy}
+    /></div>}
+
+    {view === 'asset-proposals' && <AssetProposalsPanel
+      key={`${projectId}:${assetProposalTarget?.assetId ?? ''}:${assetProposalTarget?.importSessionId ?? ''}`}
+      projectId={projectId} target={assetProposalTarget}
+      onChanged={() => setBibleRefreshSignal(value => value + 1)}
     />}
 
-    {view === 'wizard' && <ChapterWizard
+    {keepWizard && <div key={`${projectId}:${chapterId}`} hidden={view !== 'wizard'}
+      style={{ display: view === 'wizard' ? 'contents' : 'none' }}>
+      <ChapterWizard
       chapterId={chapterId}
       projectId={projectId}
+      initialJobId={wizardFromOutline ? undefined : props.initialWizardJobId ?? undefined}
+      onBeforeGenerate={chapter.prepareToLeave}
       operation={props.operation}
       readiness={props.readiness.readiness}
       consented={props.cloudTransmission.consented}
-      onOpenSettings={props.onOpenSettings}
-    />}
+      onOpenSettings={focus => openRelated('settings', focus)}
+      onOpenReview={() => openRelated('patches')}
+      onEditDraft={onClose}
+      onCommitted={() => { props.onPatchesChanged(); void chapter.refresh(); }}
+      />
+    </div>}
 
-    {view === 'prompts' && <PromptsWorkspace />}
+    {view === 'prompts' && <PromptsWorkspace initialAgentId={promptAgentId} />}
 
     {/* Phase8Workspace 自己按 view 分派 craft / style / patches 三块。 */}
-    {(view === 'craft' || view === 'style' || view === 'patches') && <Phase8Workspace
-      view={view}
+    {phaseView !== undefined && <div key={`phase8:${projectId}`} hidden={view !== phaseView}
+      style={{ display: view === phaseView ? 'contents' : 'none' }}><Phase8Workspace
+      view={phaseView}
       projectId={projectId}
       chapterId={chapterId}
       operation={props.operation}
@@ -274,12 +416,13 @@ export function OverlayRouter(props: Props) {
       */
       onOpenSettings={props.onOpenSettings}
       onPatchesChanged={props.onPatchesChanged}
+      initialFindingId={props.initialFindingId ?? null}
       onOpenCanon={() => props.onOpenView('canon')}
-      onOpenKnowledge={() => props.onOpenView('knowledge')}
+      onOpenKnowledge={() => openRelated('knowledge')}
       /* 与 Canon 那边的 onEditDraft 同一个约定：关掉覆盖层就是回手稿，
          手稿一直在底下没被卸载。版本对比与回退在那里。 */
       onOpenManuscript={onClose}
-    />}
+    /></div>}
 
     {view === 'canon' && <CanonConfirmPanel
       chapterId={chapterId}
@@ -288,7 +431,7 @@ export function OverlayRouter(props: Props) {
       projectId={projectId}
       /* 跳过去处理别的章的补丁：切章后关掉覆盖层，用户落在那一章的手稿上，
          再打开 Canon 屏就是那一章的清单。不自动重开，避免连跳两层。 */
-      onOpenChapter={id => { void chapter.open(id).then(onClose); }}
+      onOpenChapter={id => { void chapter.open(id).then(opened => { if (opened) onClose(); }); }}
       /* 「修改本章正文」= 关掉覆盖层回手稿。手稿一直在底下，没被卸载。 */
       onEditDraft={onClose}
       disabled={props.operation.busy}
@@ -297,11 +440,14 @@ export function OverlayRouter(props: Props) {
         : props.operation.endBusy())}
       onNotice={props.operation.reportNotice}
       onError={props.operation.reportError}
+      onCommitted={() => { props.onPatchesChanged(); void chapter.refresh(); }}
     />}
 
     {view === 'archive' && <ArchivePanel
       projectId={projectId}
       onProjectsChanged={props.onProjectsChanged}
+      onOpenProject={props.onProjectCreated}
+      onOpenChapter={id => { void chapter.open(id).then(opened => { if (opened) onClose(); }); }}
     />}
 
     {view === 'coldstart' && <ColdstartWizard
@@ -331,21 +477,36 @@ export function OverlayRouter(props: Props) {
     {view === 'agents' && <AgentCenterOverlay
       projectId={projectId}
       readiness={props.readiness.readiness}
-      onOpenPrompts={() => props.onOpenView('prompts')}
-      onOpenSettings={() => props.onOpenSettings(null)}
+      initialAgentId={promptAgentId}
+      onOpenPrompts={agentId => {
+        setPromptAgentId(agentId);
+        openRelated('prompts');
+      }}
+      onOpenSettings={() => openRelated('settings', 'assignment')}
     />}
 
     {view === 'stats' && <StatsPanel
       projectId={projectId}
-      onOpenWizard={() => props.onOpenView('wizard')}
+      onOpenWizard={props.onOpenWizard}
       /* token 与费用在模型中心的调用统计页，不在这一屏（边界见 navDestinations 3）。 */
-      onOpenUsage={() => props.onOpenView('settings')}
+      onOpenUsage={() => openRelated('settings', 'usage')}
     />}
 
-    {view === 'knowledge' && <KnowledgePanel
+    {view === 'knowledge' && <KnowledgePanel key={projectId}
       projectId={projectId}
+      currentChapterId={chapter.displayChapterId}
+      onReference={async (reference, target) => {
+        if (!props.onKnowledgeReference) return;
+        const targetId = chapter.displayChapterId;
+        if (target === 'chapter') {
+          if (!targetId || !await chapter.open(targetId)) return;
+          if (chapter.pinned && chapter.contextChapterId !== targetId) chapter.togglePinned();
+        }
+        props.onKnowledgeReference(reference, target, targetId);
+        onClose();
+      }}
       /* embedding 槽位绑在模型设置的记忆系统页。 */
-      onOpenModelSettings={() => props.onOpenView('settings')}
+      onOpenModelSettings={() => openRelated('settings', 'memory')}
     />}
 
     {/*
@@ -377,7 +538,17 @@ export function OverlayRouter(props: Props) {
       focus={props.settingsFocus}
     />}
 
-    {view === 'prefs' && <GeneralSettingsPanel
+    {keepProjectSettings && <div key={`project-settings:${projectId}`} hidden={view !== 'project-settings'}
+      style={{ display: view === 'project-settings' ? 'contents' : 'none' }}><ProjectSettingsPanel
+      projectId={projectId}
+      onSaved={props.onProjectsChanged}
+      onOpenWizard={() => openRelated('wizard')}
+      onOpenCraft={() => openRelated('craft')}
+      onOpenStyle={() => openRelated('style')}
+      onOpenArchive={() => openRelated('archive')}
+    /></div>}
+
+    {keepPrefs && <div hidden={view !== 'prefs'} style={{ display: view === 'prefs' ? 'contents' : 'none' }}><GeneralSettingsPanel
       theme={props.theme}
       prose={props.prose}
       onProseChange={patch => props.onProseChange(patch)}
@@ -385,8 +556,12 @@ export function OverlayRouter(props: Props) {
       display={props.display}
       onDisplayChange={props.onDisplayChange}
       project={props.project}
-      onOpenArchive={() => props.onOpenView('archive')}
-    />}
+      onOpenArchive={() => openRelated('archive')}
+      onOpenProjectSettings={() => openRelated('project-settings')}
+      onOpenModels={() => openRelated('settings')}
+      onOpenConsole={() => openRelated('console')}
+      onOpenAgents={() => openRelated('agents')}
+    /></div>}
 
     {/*
       顶栏导航里还没做的去处。只说明为什么还没有，不给任何控件——

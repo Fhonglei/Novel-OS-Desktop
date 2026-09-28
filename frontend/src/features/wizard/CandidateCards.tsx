@@ -11,7 +11,7 @@
  * 现在每张卡把正文摊开，三稿并排读。这是「抽卡」这个功能存在的全部意义：
  * 比较。
  *
- * ## 选用候选会丢弃审校结论，必须先说
+ * ## 选用候选会让旧稿意见失效，必须先说
  *
  * 后端 `select_candidate` 会把 findings 置换、`revision_patch` 清空、
  * 审校节点从 completed_nodes 摘掉（`services/jobs_service.py`）。这是对的——
@@ -32,14 +32,16 @@ import type { Candidate } from '@/types/candidate';
 
 interface Props {
   candidates: Candidate[];
-  /** 当前已有的审校问题条数。>0 时选用候选要先确认——它们会被丢弃。 */
+  /** 当前已有的审校问题条数。换稿后旧意见仅保留为历史，需先说明。 */
   findingCount: number;
   /** 切换进行中，拦住重复点击。 */
   selecting: boolean;
+  canSelect?: boolean;
+  disabledReason?: string;
   onSelect: (candidateId: string) => void;
 }
 
-export function CandidateCards({ candidates, findingCount, selecting, onSelect }: Props) {
+export function CandidateCards({ candidates, findingCount, selecting, canSelect = true, disabledReason, onSelect }: Props) {
   /** 正在等确认的候选 id。 */
   const [pending, setPending] = useState<string | null>(null);
 
@@ -81,17 +83,17 @@ export function CandidateCards({ candidates, findingCount, selecting, onSelect }
 
         <footer className="candidate-foot">
           <span className="candidate-meta">
-            {candidate.source_node}
+            候选初稿
             {candidate.revision_round > 0 && ` · 第 ${candidate.revision_round} 轮修订`}
           </span>
 
           {candidate.selected
-            ? <span className="candidate-meta">当前进入审校的就是这一稿</span>
+            ? <span className="candidate-meta">当前审阅稿基于此候选，修订后的正文见上方</span>
             : <button
                 type="button"
                 className="btn primary small"
-                disabled={stale || selecting}
-                title={stale ? '这一稿已失效，不能选用' : undefined}
+                disabled={stale || selecting || !canSelect}
+                title={stale ? '这一稿已失效，不能选用' : !canSelect ? disabledReason : undefined}
                 onClick={() => {
                   // 没有审校结论可丢时不必多问一步。
                   if (findingCount === 0) { onSelect(candidate.candidate_id); return; }
@@ -106,8 +108,8 @@ export function CandidateCards({ candidates, findingCount, selecting, onSelect }
           aria-label={`确认选用候选 ${candidate.ordinal}`}
         >
           <p>
-            换稿会丢掉当前这 {findingCount} 条审校问题与已生成的修订补丁，
-            需要重新审校一轮。审校结论是针对某一稿的内容做的，换了稿就不再适用。
+            当前这 {findingCount} 条审校问题与修订补丁不再适用于新稿，历史记录仍会保留。
+            换稿后将重新审校，再由你决定是否接受。
           </p>
           <div className="candidate-confirm-actions">
             <button

@@ -30,11 +30,41 @@ export function CommandPalette({ open, commands, onClose }: Props) {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const paletteRef = useRef<HTMLDivElement | null>(null);
 
   // 每次打开都清空搜索：上次搜的词留着会让用户以为列表就这么短。
   useEffect(() => {
     if (open) { setQuery(''); setCursor(0); inputRef.current?.focus(); }
   }, [open]);
+
+  // 命令面板位于其它浮层之上，必须独立拦截 Escape 与 Tab，避免事件落到底层浮层。
+  useEffect(() => {
+    if (!open) return;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onClose();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const palette = paletteRef.current;
+      if (!palette) return;
+      const controls = [...palette.querySelectorAll<HTMLElement>(
+        'input:not(:disabled), button:not(:disabled), [tabindex="0"]',
+      )];
+      if (controls.length === 0) { event.preventDefault(); palette.focus(); return; }
+      const first = controls[0]!;
+      const last = controls.at(-1)!;
+      if (event.shiftKey && (document.activeElement === first || !palette.contains(document.activeElement))) {
+        event.preventDefault(); last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !palette.contains(document.activeElement))) {
+        event.preventDefault(); first.focus();
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [open, onClose]);
 
   const matched = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -62,7 +92,7 @@ export function CommandPalette({ open, commands, onClose }: Props) {
     role="presentation"
     onPointerDown={event => { if (event.target === event.currentTarget) onClose(); }}
   >
-    <div className="palette" role="dialog" aria-modal="true" aria-label="命令面板">
+    <div ref={paletteRef} className="palette" role="dialog" aria-modal="true" aria-label="命令面板" tabIndex={-1}>
       <input
         ref={inputRef}
         value={query}

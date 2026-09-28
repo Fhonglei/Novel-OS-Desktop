@@ -33,7 +33,7 @@ function sceneLine(scene: Record<string, unknown>, index: number): string {
   return `场景 ${index + 1}：${JSON.stringify(scene)}`;
 }
 
-export function BlueprintView({ blueprint, onSave, saving = false }: {
+export function BlueprintView({ blueprint, onSave, saving = false, onEditingChange }: {
   blueprint: ChapterBlueprint;
   /**
    * 保存改动。不传就是纯查看态。
@@ -41,8 +41,9 @@ export function BlueprintView({ blueprint, onSave, saving = false }: {
    * 只交回整份蓝图，不做增量：后端 `UpdateBlueprintRequest.blueprint` 收的是
    * 完整 `ChapterBlueprint`，传部分字段会让没传的那些被 Schema 拒掉。
    */
-  onSave?: (next: ChapterBlueprint) => void;
+  onSave?: (next: ChapterBlueprint) => void | boolean | Promise<void | boolean>;
   saving?: boolean;
+  onEditingChange?: (editing: boolean) => void;
 }) {
   const [rawOpen, setRawOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -57,19 +58,20 @@ export function BlueprintView({ blueprint, onSave, saving = false }: {
   // 让按钮置灰并说明原因，比让用户点了之后吃一个 422 好。
   const invalid = goalDraft.trim() === '' || beats.length === 0;
 
-  function save() {
+  async function save() {
     if (invalid || !onSave) return;
     // scene_list 与 reader_pull 原样回传：这个界面不编辑它们，
     // 而 PUT 收的是整份蓝图，漏传会被 Schema 拒。
-    onSave({ ...blueprint, chapter_goal: goalDraft.trim(), key_beats: beats });
-    setEditing(false);
+    const saved = await onSave({ ...blueprint, chapter_goal: goalDraft.trim(), key_beats: beats });
+    // 保存失败仍保留作者正在编辑的文字，避免一次网络错误吃掉蓝图修改。
+    if (saved !== false) { setEditing(false); onEditingChange?.(false); }
   }
 
   return <div className="blueprint-view">
     <section className="bp-block">
       <h4>本章目标</h4>
       {editing
-        ? <textarea rows={3} value={goalDraft} onChange={event => setGoalDraft(event.target.value)} />
+        ? <textarea aria-label="蓝图章节目标" rows={3} value={goalDraft} onChange={event => setGoalDraft(event.target.value)} />
         : <p className="bp-goal">{blueprint.chapter_goal}</p>}
     </section>
 
@@ -93,7 +95,7 @@ export function BlueprintView({ blueprint, onSave, saving = false }: {
 
     {pullType !== null && <section className="bp-block">
       <h4>读者驱动力</h4>
-      <p className="hint">钩子类型：{pullType}</p>
+      <p className="hint">钩子类型：{({ crisis: '危机', suspense: '悬念', twist: '反转', promise: '承诺', emotion: '情绪', conflict: '冲突', cliffhanger: '悬念收尾' } as Record<string, string>)[pullType] ?? pullType}</p>
     </section>}
 
     <div className="actions">
@@ -102,13 +104,14 @@ export function BlueprintView({ blueprint, onSave, saving = false }: {
         setGoalDraft(blueprint.chapter_goal);
         setBeatsDraft(blueprint.key_beats.join('\n'));
         setEditing(true);
+        onEditingChange?.(true);
       }}>编辑目标与节拍</button>}
       {onSave && editing && <>
         <button type="button" className="btn primary small" disabled={invalid || saving}
           title={invalid ? '本章目标与关键节拍都不能为空' : undefined}
-          onClick={save}>{saving ? '保存中…' : '保存'}</button>
+          onClick={() => void save()}>{saving ? '保存中…' : '保存'}</button>
         <button type="button" className="btn small" disabled={saving}
-          onClick={() => setEditing(false)}>取消</button>
+          onClick={() => { setEditing(false); onEditingChange?.(false); }}>取消</button>
       </>}
       <button type="button" className="btn small" onClick={() => setRawOpen(open => !open)}>
         {rawOpen ? '收起原始 JSON' : '查看原始 JSON'}

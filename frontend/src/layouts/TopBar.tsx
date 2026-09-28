@@ -19,6 +19,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 
+import { useOptionalChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { resolveReadiness } from '@/features/settings/readinessState';
 import { formatCost, formatTokens, type TopBarStats } from '@/hooks/useTopBarStats';
 import { NavRail } from '@/layouts/NavRail';
@@ -44,8 +45,10 @@ interface TopBarProps {
   readinessError: string | null;
   /** 去「模型与设置」。给模型状态胶囊与「去绑定」这类提示用。 */
   onOpenSettings: () => void;
+  onOpenUsage?: () => void;
   /** 去「设置」（主题、排版、默认行为）。只有那颗齿轮用它。 */
   onOpenPrefs: () => void;
+  onOpenProjectSettings?: () => void;
   operation: OperationState;
   theme: Theme;
   onToggleTheme: () => void;
@@ -274,17 +277,33 @@ export function locateChapter(
 export function TopBar({
   projectId, chapterId, onProjectIdChange, onChapterIdChange, novelTree,
   sidecarStatus, sidecarVersion, sidecarError, onRecheck,
-  readiness, readinessLoading, readinessError, onOpenSettings, onOpenPrefs,
+  readiness, readinessLoading, readinessError, onOpenSettings, onOpenUsage, onOpenPrefs, onOpenProjectSettings,
   operation, theme, onToggleTheme, activeModelName, stats,
   createProjectRequested = false, onCreateProjectHandled, onGoHome,
   navCurrent, onNavigate, onOpenPalette, onOpenCanon,
 }: TopBarProps) {
   const unboundRequired = readiness?.unbound_required_slots.length ?? 0;
+  /*
+   * 切章要经手稿区的 flush，所以走 Provider 的 `open()` 而不是直接改
+   * 选中态。首页那份顶栏在 Provider 之外（没有手稿区），拿到 null 就退回
+   * 直接改——那里没有待保存内容可言。
+   *
+   * 曾经两个选择器都直接 `onChapterIdChange(...)`，于是「敲几个字、从顶栏
+   * 换一章」会把那几个字丢掉：自动保存要空闲 1.2 秒才动，而换章会让手稿区
+   * 的读章 effect 清掉缓冲与定时器。与单击预览那个缺陷是同一条缝，
+   * 只是入口不同。保存失败时 `open()` 还会拦住切换并给出提示。
+   */
+  const chapter = useOptionalChapterContext();
   const [detailOpen, setDetailOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [newProjectTitle, setNewProjectTitle] = useState('');
   const [composingProject, setComposingProject] = useState(false);
   const wrapRef = useRef<HTMLElement | null>(null);
+
+  async function leaveWorkspace(action: () => void) {
+    if (chapter !== null && !await chapter.prepareToLeave()) return;
+    action();
+  }
 
   const located = locateChapter(novelTree.tree, chapterId);
   // 五态判定与设置面板共用一份，避免两处各写一遍再次分叉。
@@ -294,6 +313,30 @@ export function TopBar({
   const projectLabels = useMemo(
     () => projectOptionLabels(novelTree.projects), [novelTree.projects],
   );
+
+  /** 换一章。经 Provider 走 flush；拿不到 Provider（首页）就直接改。 */
+  async function switchChapter(next: string) {
+    if (chapter === null) {
+      onChapterIdChange(next);
+      return true;
+    }
+    return chapter.open(next);
+  }
+
+  /**
+   * 换项目。项目与章节是一个整体：项目变了，上个项目的章节必须一起离开，
+   * 否则手稿会拿别的项目的正文当这一章的正文（顺带把 AI 命令、在场探测、
+   * 保存全指到那一章上）。
+   *
+   * 先离开章节再换项目，且离不开就整件事都不做：反了的话项目已经换过去，
+   * 而章节还留在旧项目里——那正是要避免的状态，而且此时用户看到的是
+   * 「保存失败，已停在这一章」，却已经站在另一个项目里了。
+   */
+  async function switchProject(next: string) {
+    if (next === projectId) return;
+    if (!await switchChapter('')) return;
+    onProjectIdChange(next);
+  }
 
   // 纸内空态点「新建项目」时，把浮层展开并直接进入输入态——
   // 让用户点一次就能开始打标题，而不是再自己找到浮层里的那个按钮。
@@ -349,7 +392,7 @@ export function TopBar({
       className="brand"
       aria-label="回首页"
       title="回首页"
-      onClick={onGoHome}
+      onClick={() => void leaveWorkspace(onGoHome)}
     >
       <span className="brand-mark" aria-hidden="true">N</span>
       <span className="brand-name">AI小说创作工作台</span>
@@ -374,7 +417,10 @@ export function TopBar({
       <span className="chev" aria-hidden="true">▾</span>
     </button>
 
-    <NavRail current={navCurrent} onNavigate={onNavigate} />
+    <NavRail current={navCurrent} onNavigate={id => {
+      if (id === 'home') void leaveWorkspace(() => onNavigate(id));
+      else onNavigate(id);
+    }} />
 
     <div className="top-actions">
       {located !== null && <span className="top-bar-chapter">
@@ -442,20 +488,19 @@ export function TopBar({
         Canon <span className="pill-count">{stats.pendingCanon}</span>
       </button>}
 
-      <span
+      <button type="button" onClick={onOpenUsage ?? onOpenSettings}
         className="status-pill is-usage"
         title={stats.totalTokens === null ? '还没有模型调用记录' : '累计 token'}
       >
         Token<b>{stats.totalTokens === null ? '—' : formatTokens(stats.totalTokens)}</b>
-      </span>
-      <span
+      </button>
+      <button type="button" onClick={onOpenUsage ?? onOpenSettings}
         className="status-pill is-usage"
         title={stats.cost === null ? '还没有模型调用记录'
           : stats.costIsPartial ? '有模型没填价格，实际花费高于这个数' : '累计费用'}
       >
-        费用<b>{stats.cost === null ? '—' : formatCost(stats.cost)}</b>
-        {stats.costIsPartial && <span className="pill-warn" aria-hidden="true">*</span>}
-      </span>
+        费用<b className={stats.costIsPartial ? 'pill-warn' : undefined}>{stats.costIsPartial ? '未完整计价' : stats.cost === null ? '—' : formatCost(stats.cost)}</b>
+      </button>
 
       <button
         type="button"
@@ -485,17 +530,14 @@ export function TopBar({
     </div>
 
     {pickerOpen && <div className="status-popover" style={{ right: 'auto', left: 'var(--s3)' }}>
+      {projectId && onOpenProjectSettings && <button type="button" className="btn small"
+        onClick={() => { setPickerOpen(false); onOpenProjectSettings(); }}>作品设置</button>}
       <label className="field">
         <span>项目</span>
         <select
           value={projectId}
           aria-label="选择项目"
-          onChange={event => {
-            onProjectIdChange(event.target.value);
-            // 切项目必须清空章节：上个项目的章节留着，手稿会继续显示
-            // 别的项目的正文，比置灰更糟。
-            onChapterIdChange('');
-          }}
+          onChange={event => { void switchProject(event.target.value); }}
         >
           <option value="">{projectPlaceholder(novelTree)}</option>
           {novelTree.projects.map(project => (
@@ -534,7 +576,7 @@ export function TopBar({
           value={chapterId}
           aria-label="选择章节"
           disabled={!projectId || novelTree.tree.length === 0}
-          onChange={event => onChapterIdChange(event.target.value)}
+          onChange={event => { void switchChapter(event.target.value); }}
         >
           <option value="">
             {!projectId ? '请先选择项目'

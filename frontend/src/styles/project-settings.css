@@ -1,0 +1,25 @@
+/* 应用与作品两个作用范围，共用现有颜色与控件。 */
+.mk .general-settings-workspace { grid-template-columns: 190px minmax(0, 1fr); }
+.general-settings-workspace > .ov-main { width: 100%; max-width: 840px; }
+.settings-availability { padding: 12px 0; border-top: 1px solid var(--ac-line); }
+.settings-availability > summary { cursor: pointer; color: var(--ink-2); }
+.project-settings-page { min-height: 0; height: 100%; overflow: auto; padding: 20px 28px; }
+.project-settings-page > div,
+.project-settings-page > form { max-width: 920px; margin-inline: auto; }
+.project-settings-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 20px; }
+.project-settings-head h3 { margin: 0 0 8px; font-size: var(--fs-6); }
+.project-settings-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--ac-line); }
+.project-settings-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 22px; padding: 0; margin: 0; border: 0; min-width: 0; }
+.project-settings-form .field { min-width: 0; margin: 0; }
+.project-settings-form > legend { grid-column: 1 / -1; padding: 0 0 12px; font-weight: 600; }
+.project-settings-form .inline-field { align-items: flex-start; }
+.project-settings-save { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 22px; padding: 14px 0; border-top: 1px solid var(--ac-line); background: var(--ac-panel); }
+.project-settings-save > .hint { flex: 1 1 240px; margin: 0; }
+@media (max-width: 900px) {
+  .mk .general-settings-workspace { grid-template-columns: 150px minmax(0, 1fr); }
+  .project-settings-page { padding: 16px; }
+  .project-settings-head { flex-wrap: wrap; }
+}
+@media (max-width: 650px) {
+  .project-settings-form { grid-template-columns: minmax(0, 1fr); }
+}

@@ -1,9 +1,6 @@
 /*
- * 控制台：界面操作日志，以及底部控制台外壳。
- *
- * 原本还包着后台任务与 token 用量两块。它们已迁到设计稿的类名，这里只留
- * 迁移去向的注释——留着是因为「往哪找」比「删干净」有用，两块的类名与稿上
- * 的名字（`.job` / `.usage-card` / `.cx-r`）看不出对应关系。
+ * 控制台：后台任务的可读展示、详情和窄窗口布局，以及界面操作日志。
+ * token 用量继续复用 mockup.css 的 `.usage-card` / `.cx-r`。
  *
  * ## 为什么单独一个文件
  *
@@ -15,17 +12,317 @@
 /* ============================================================================
  * 后台任务（JobsTab）
  *
- * `.jobs-tab` `.job-list` `.job-type` `.job-actions` 及
- * `.job-list .op-error` 已删：这一页迁到设计稿的 `.job` 六列栅格
- * （mockup.css 699-707，`.job.head` 是表头行），筛选走 `.chipf`。
- * 任务类型仍是等宽的内部标识符，由稿的 `.job .slug` 给——那条判断没变：
- * 它要和后端日志里的字符串对得上，翻译会让排障时对不上号。
- * 暂停 / 继续 / 取消也仍在行内直接可点，没有藏进 hover 或右键菜单。
- *
- * `.job-list .op-error` 那条 `flex:1 0 100%` 是随容器一起失效的：它靠
- * `.job-list` 是 flex 才能撑满一行，而现在错误段是 `.job` 的**兄弟**
- * （JobsTab 收起态那一段），外层是普通 div，不需要占位规则。
+ * 名称使用界面字体，数字等宽便于比较；内部标识放进展开详情。
+ * 按面板实际宽度调整列布局，控制台缩小时仍保留三个任务控制按钮。
  * ========================================================================= */
+
+.jobs-tab {
+  min-width: 0;
+  container: jobs-panel / inline-size;
+}
+
+.jobs-tab .jobs-toolbar {
+  flex-wrap: wrap;
+}
+
+.jobs-tab .jobs-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jobs-tab .job-record {
+  border-bottom: 1px solid var(--ac-line-soft);
+}
+
+.jobs-tab .job {
+  grid-template-columns: 32px minmax(0, 1.5fr) 76px minmax(0, 1fr) 104px auto;
+  grid-template-areas: 'expand task status stage elapsed actions';
+  gap: var(--s3);
+  min-height: 72px;
+  border-bottom: 0;
+  padding: var(--s3) var(--s4);
+  font-size: var(--fs-2);
+}
+
+.jobs-tab .job.head {
+  min-height: 0;
+  padding-block: var(--s2);
+  color: var(--muted);
+  font-size: var(--fs-1);
+  letter-spacing: normal;
+}
+
+.jobs-tab .job-expander {
+  grid-area: expand;
+}
+
+.jobs-tab button.job-expander {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  min-height: 32px;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+  font-size: var(--fs-glyph);
+}
+
+.jobs-tab button.job-expander:hover {
+  background: var(--ac-hover);
+  color: var(--text);
+}
+
+.jobs-tab button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.jobs-tab .job-info {
+  grid-area: task;
+  min-width: 0;
+}
+
+.jobs-tab .job-info b {
+  font-size: var(--fs-3);
+  line-height: 1.5;
+}
+
+.jobs-tab .job-scope {
+  display: block;
+  margin-top: var(--s1);
+  color: var(--muted);
+  font-size: var(--fs-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.jobs-tab .job-status {
+  grid-area: status;
+  font-size: var(--fs-2);
+}
+
+.jobs-tab .job-stage {
+  grid-area: stage;
+  min-width: 0;
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.jobs-tab .job-stage small {
+  display: block;
+  margin-top: var(--s1);
+  font-size: var(--fs-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.jobs-tab .job-elapsed {
+  grid-area: elapsed;
+  color: var(--muted);
+  text-align: right;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.jobs-tab .job-field-label {
+  display: none;
+}
+
+.jobs-tab .job-actions {
+  grid-area: actions;
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s1);
+}
+
+.jobs-tab .job-actions .btn {
+  min-height: 32px;
+  white-space: nowrap;
+}
+
+.jobs-tab .job-details {
+  min-width: 0;
+  margin: 0 var(--s4) var(--s3) 60px;
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--ac-line-soft);
+  border-radius: var(--r-sm);
+  background: var(--ac-card);
+}
+
+.jobs-tab .job-progress {
+  margin: 0 0 var(--s3);
+  color: var(--text);
+  font-size: var(--fs-2);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.jobs-tab .job-details h4 {
+  margin: var(--s4) 0 var(--s2);
+  color: var(--muted);
+  font-size: var(--fs-2);
+  font-weight: 600;
+}
+
+.jobs-tab .job-metadata {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s2) var(--s4);
+  margin: 0;
+  font-size: var(--fs-2);
+  line-height: 1.6;
+}
+
+.jobs-tab .job-metadata > div {
+  min-width: 0;
+}
+
+.jobs-tab .job-metadata dt {
+  color: var(--muted);
+}
+
+.jobs-tab .job-metadata dd {
+  margin: 0;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.jobs-tab .job-identifiers code {
+  font: var(--fs-1)/1.6 var(--mono);
+  user-select: text;
+}
+
+.jobs-tab .job-error-detail {
+  margin-top: var(--s3);
+  padding: 0;
+  border-bottom: 0;
+}
+
+.jobs-tab .job-error-detail .trace {
+  color: var(--text);
+  font-size: var(--fs-1);
+  overflow-wrap: anywhere;
+}
+
+.jobs-tab .job-error-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin: 0;
+  padding: 0 var(--s4) var(--s3) 60px;
+  font-size: var(--fs-2);
+  line-height: 1.5;
+}
+
+.jobs-tab .job-error-summary > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.jobs-tab .job-error-summary .btn {
+  flex: none;
+}
+
+.jobs-tab .jobs-notice {
+  margin: 0;
+  padding: var(--s2) var(--s4);
+}
+
+.jobs-tab .jobs-explanation {
+  margin: 0;
+  padding: var(--s3) var(--s4);
+  color: var(--muted);
+  font-size: var(--fs-2);
+  line-height: 1.6;
+}
+
+@container jobs-panel (max-width: 760px) {
+  .jobs-tab .job.head {
+    display: none;
+  }
+
+  .jobs-tab .job {
+    grid-template-columns: 32px minmax(0, 1fr) 104px;
+    grid-template-areas:
+      'expand task status'
+      '. stage elapsed'
+      '. actions actions';
+    align-items: start;
+  }
+
+  .jobs-tab .job-status {
+    justify-content: flex-end;
+    padding-top: var(--s1);
+  }
+
+  .jobs-tab .job-field-label {
+    display: block;
+    margin-bottom: var(--s1);
+    color: var(--muted);
+    font-size: var(--fs-1);
+  }
+
+  .jobs-tab .job-actions {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    gap: var(--s2);
+  }
+
+  .jobs-tab .job-actions .btn {
+    min-width: 56px;
+    min-height: 36px;
+  }
+}
+
+@container jobs-panel (max-width: 480px) {
+  .jobs-tab .job {
+    grid-template-columns: 32px minmax(0, 1fr);
+    grid-template-areas:
+      'expand task'
+      '. status'
+      '. stage'
+      '. elapsed'
+      '. actions';
+  }
+
+  .jobs-tab .job-status {
+    justify-content: flex-start;
+    padding-top: 0;
+  }
+
+  .jobs-tab .job-elapsed {
+    text-align: left;
+  }
+
+  .jobs-tab .job-details {
+    margin-left: var(--s4);
+  }
+
+  .jobs-tab .job-metadata {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .jobs-tab .job-error-summary {
+    flex-wrap: wrap;
+    padding-left: var(--s4);
+  }
+}
+
+@media (pointer: coarse) {
+  .jobs-tab .jobs-toolbar button,
+  .jobs-tab button.job-expander,
+  .jobs-tab .job-actions .btn,
+  .jobs-tab .job-error-summary .btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .jobs-tab .job {
+    column-gap: var(--s4);
+  }
+}
 
 /* ============================================================================
  * token 用量（UsageTab）

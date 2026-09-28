@@ -1,6 +1,7 @@
 import { callSidecar, callSidecarStream } from '@/services/sidecarClient';
 import type { ChapterBlueprint } from '@/types/blueprint';
 import type { CandidateListResponse } from '@/types/candidate';
+import type { GenerationParams } from '@/types/novel';
 /**
  * 任务视图。字段名与后端 `schemas/jobs.py` 的 `JobView` 对齐。
  *
@@ -17,6 +18,9 @@ export interface JobView {
   progress_note: string | null;
   error_type?: string | null;
   error_detail?: string | null;
+  job_type?: string;
+  created_at?: string;
+  revision_round?: number;
 }
 export interface JobAcceptedResponse { job: JobView; stream_url: string; }
 export const getJob = (id: string) => callSidecar<JobView>(`/api/jobs/${encodeURIComponent(id)}`);
@@ -30,6 +34,38 @@ export const generateBlueprint = (chapter_id: string, payload: unknown) => callS
 export const saveBlueprint = (chapter_id: string, payload: unknown) => callSidecar(`/api/chapters/${encodeURIComponent(chapter_id)}/blueprint`, { method: 'PUT', body: JSON.stringify(payload) });
 export const generateChapter = (chapter_id: string, payload: unknown) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/generate`, { method: 'POST', body: JSON.stringify(payload) });
 export const getFindings = (id: string) => callSidecar(`/api/jobs/${encodeURIComponent(id)}/findings`);
+
+export interface WorkflowSnapshot {
+  job_id: string;
+  operation: string | null;
+  instruction: string | null;
+  blueprint: ChapterBlueprint | null;
+  blueprint_hash: string | null;
+  blueprint_source_job_id: string | null;
+  pacing_plan: Record<string, unknown> | null;
+  foreshadow_plan: Record<string, unknown> | null;
+  generation_params: Partial<GenerationParams>;
+  completed_nodes: string[];
+  prose_draft: string | null;
+  draft_hash: string | null;
+  selected_candidate_id: string | null;
+  revision_round: number;
+  human_review_decision: string | null;
+  awaiting_explicit_commit: boolean;
+  /** 本任务的这一稿已确认；老版本服务端未提供时不推断。 */
+  prose_committed?: boolean;
+}
+
+export const getWorkflowState = (id: string) => callSidecar<WorkflowSnapshot>(`/api/jobs/${encodeURIComponent(id)}/workflow-state`);
+export const resolveHumanReview = (id: string, decision: 'approved' | 'revise' | 'abort', payload: {
+  draft_hash: string; candidate_id: string | null; feedback?: string;
+}) => callSidecar<{ job: JobView; message: string }>(`/api/jobs/${encodeURIComponent(id)}/resolve-interrupt`, {
+  method: 'POST', body: JSON.stringify({ decision, payload }),
+});
+
+export const saveGenerationDefaults = (projectId: string, params: GenerationParams) => callSidecar<GenerationParams>(
+  `/api/projects/${encodeURIComponent(projectId)}`, { method: 'PUT', body: JSON.stringify(params) },
+);
 
 /** 章节蓝图（Planning Crew 的产出）。`blueprint` 为空时 `message` 说明原因。 */
 export interface BlueprintResponse { blueprint: ChapterBlueprint | null; message: string | null }
@@ -53,9 +89,7 @@ export const getCandidates = (id: string) => callSidecar<CandidateListResponse>(
 /**
  * 选用某个候选。
  *
- * ⚠ 这个操作会**丢弃当前的审校结论**：后端 `select_candidate` 把 findings
- * 置换、`revision_patch` 清空、审校相关节点从 completed_nodes 里摘掉
- * （`services/jobs_service.py`）。理由是审校结论绑定在某一稿的内容哈希上，
- * 换了稿子还留着旧结论就是错的。所以调用方必须在已有 Findings 时先让用户确认。
+ * 后端按所选稿重新审校，旧稿意见标记失效并保留在历史中。
+ * 意见与修订绑定到具体稿件，不能沿用到新候选；已有意见时先确认换稿。
  */
 export const selectCandidate = (id: string, candidate_id: string) => callSidecar<CandidateListResponse>(`/api/jobs/${encodeURIComponent(id)}/candidates/select`, { method: 'POST', body: JSON.stringify({ candidate_id }) });

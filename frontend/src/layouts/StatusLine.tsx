@@ -17,6 +17,7 @@
 
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import type { SaveState } from '@/features/manuscript/useAutoSave';
+import { saveStatusText } from '@/features/manuscript/saveStatusText';
 import type { OperationState } from '@/types/ui';
 
 interface Props {
@@ -52,15 +53,6 @@ interface Props {
   dockToggle?: { open: boolean; onToggle: () => void };
 }
 
-/** 保存状态文案。五态各自不同，「改过没存」绝不能显示成「已保存」。 */
-function saveText(state: SaveState, savedAt: string | null): string {
-  if (state === 'saving') return '正在保存…';
-  if (state === 'dirty') return '有改动，即将自动保存';
-  if (state === 'failed') return '保存失败，内容仍在';
-  if (state === 'saved') return savedAt !== null ? `已保存 ${savedAt}` : '已保存';
-  return '与已保存内容一致';
-}
-
 export function StatusLine({
   draftWords, todayDelta, showWordCount = true, saveState, savedAt, saveError,
   operation, pendingCount, onOpenConsole, onOpenContext, onJumpToPending, onToggleFocus,
@@ -84,7 +76,7 @@ export function StatusLine({
         role={saveState === 'failed' ? 'alert' : 'status'}
         aria-live="polite"
         title={saveError ?? undefined}
-      >{saveText(saveState, savedAt)}</span>
+      >{saveStatusText(saveState, savedAt)}</span>
     </>}
 
     {!hasChapter && <span>没有打开的章节</span>}

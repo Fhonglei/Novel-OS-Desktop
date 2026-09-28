@@ -20,11 +20,12 @@
  * 合成一句会让用户在错误的方向上排查很久。
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
+import { KnowledgeReferenceActions } from '@/features/knowledge/KnowledgeOriginal';
 import { searchKnowledge } from '@/services/knowledgeClient';
-import type { KnowledgeLibrary, KnowledgeSearchResult } from '@/types/knowledge';
+import type { KnowledgeLibrary, KnowledgeReference, KnowledgeReferenceTarget, KnowledgeSearchHit, KnowledgeSearchResult } from '@/types/knowledge';
 
 /**
  * 派生条目类型的中文名。未知值原样显示。
@@ -62,10 +63,14 @@ interface Props {
   libraries?: KnowledgeLibrary[] | undefined;
   /** 去绑 embedding 模型。不传就不渲染那个按钮。 */
   onOpenModelSettings?: (() => void) | undefined;
+  onOpenDocument?: ((hit: KnowledgeSearchHit) => void) | undefined;
+  onReference?: ((reference: KnowledgeReference, target: KnowledgeReferenceTarget) => void) | undefined;
+  canReferenceChapter?: boolean | undefined;
 }
 
 export function RetrievalTest({
   projectId, semanticEnabled, degradedReason, libraries, onOpenModelSettings,
+  onOpenDocument, onReference, canReferenceChapter = false,
 }: Props) {
   const [query, setQuery] = useState('');
   const [result, setResult] = useState<KnowledgeSearchResult | null>(null);
@@ -78,20 +83,30 @@ export function RetrievalTest({
    * 被检索到」。多选的结果里各库混在一起，恰恰答不出那个问题。
    */
   const [scope, setScope] = useState<string | null>(null);
+  const requestVersion = useRef(0);
+
+  useEffect(() => {
+    requestVersion.current += 1;
+    setResult(null); setFailed(null); setRunning(false); setScope(null);
+    return () => { requestVersion.current += 1; };
+  }, [projectId]);
 
   async function run() {
-    if (query.trim() === '') return;
+    if (query.trim() === '' || running || !semanticEnabled) return;
+    const version = ++requestVersion.current;
     setRunning(true);
     setFailed(null);
     try {
-      setResult(await searchKnowledge(
+      const next = await searchKnowledge(
         projectId, query.trim(), 5, scope === null ? undefined : [scope],
-      ));
+      );
+      if (requestVersion.current === version) setResult(next);
     } catch (caught) {
+      if (requestVersion.current !== version) return;
       setResult(null);
       setFailed(caught instanceof Error ? caught.message : '检索测试请求失败。');
     } finally {
-      setRunning(false);
+      if (requestVersion.current === version) setRunning(false);
     }
   }
 
@@ -100,10 +115,9 @@ export function RetrievalTest({
   const scopedLibrary = options.find(item => item.library_id === scope) ?? null;
 
   return <section className="kb-test">
-    <h4>检索测试</h4>
+    <h4>查找资料</h4>
     <p className="hint">
-      拿一句查询词<b>真发一次检索</b>，看看 AI 现在能不能从知识库里找到东西。
-      「已导入」不等于「能检索到」——中间还隔着切块、embedding、向量索引三步。
+      用一句话查找相关片段，打开原文核对后，可引用到对话。
     </p>
 
     <div className="kb-test-bar">
@@ -129,7 +143,7 @@ export function RetrievalTest({
           value={scope ?? ''}
           aria-label="检索范围"
           disabled={!semanticEnabled || running}
-          onChange={event => setScope(event.target.value === '' ? null : event.target.value)}
+          onChange={event => { setScope(event.target.value === '' ? null : event.target.value); setResult(null); }}
         >
           <option value="">按各库的检索开关</option>
           {options.map(item => (
@@ -167,7 +181,7 @@ export function RetrievalTest({
       type="first"
       title="语义检索还没启用，所以测不了"
       description={degradedReason ?? '向量检索能力还没绑定 embedding 模型。'}
-      nextStep="导入资料、按标签检索、全文检索都不受影响。只有「按语义找相关资料」这一项需要 embedding。"
+      nextStep="仍可导入、按分类浏览和打开原文；按语义查找需要先配置检索模型。"
       action={onOpenModelSettings !== undefined
         ? <button type="button" className="btn primary small" onClick={onOpenModelSettings}>
             去绑定 embedding 模型
@@ -192,19 +206,33 @@ export function RetrievalTest({
       {result.available && result.hits.length > 0 && <ul className="kb-hits">
         {result.hits.map(hit => <li className="kb-hit" key={`${hit.source_type}-${hit.source_id}`}>
           <span className="kb-hit-head">
+            <strong>{hit.title ?? '相关片段'}</strong>
             <span className="kb-hit-type">
               {SOURCE_TYPE_LABEL[hit.source_type] ?? hit.source_type}
             </span>
-            {/*
-              相关度与原始距离都给。相关度是加工后的数（1/(1+d)），
-              距离是原始事实——排查「为什么这条排在前面」时要看后者。
-            */}
-            <span className="kb-hit-score" title={`原始距离 ${hit.distance}`}>
-              相关度 {Math.round(hit.relevance * 100)}%
-            </span>
           </span>
+          {(hit.library_name || hit.chunk_seq !== null && hit.chunk_seq !== undefined) && <p className="hint">
+            {hit.library_name}{hit.chunk_seq !== null && hit.chunk_seq !== undefined ? ` · 片段 ${hit.chunk_seq}` : ''}
+          </p>}
           <p className="kb-hit-snippet">{hit.snippet}</p>
-          <code className="kb-hit-id">{hit.source_id}</code>
+          {hit.source_url && <p className="kb-source-line">出处：{hit.source_url}</p>}
+          <div className="kb-hit-actions">
+            {hit.document_id && onOpenDocument && <button
+              type="button" className="btn small" onClick={() => onOpenDocument(hit)}
+            >打开原文</button>}
+            <KnowledgeReferenceActions
+              reference={{ title: hit.title ?? SOURCE_TYPE_LABEL[hit.source_type] ?? '检索片段',
+                text: hit.snippet, source_type: hit.source_type, source_id: hit.source_id,
+                document_id: hit.document_id ?? undefined, source_url: hit.source_url }}
+              canReferenceChapter={canReferenceChapter}
+              onReference={onReference}
+            />
+          </div>
+          <details className="kb-search-details">
+            <summary>检索细节</summary>
+            <p className="hint" title={`原始距离 ${hit.distance}`}>排序参考值 {hit.relevance.toFixed(3)} · 距离 {hit.distance}，仅用于排序，不代表准确率。</p>
+            <code className="kb-hit-id">{hit.source_id}</code>
+          </details>
         </li>)}
       </ul>}
 

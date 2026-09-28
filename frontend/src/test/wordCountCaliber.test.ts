@@ -276,7 +276,15 @@ describe('不许再长出第二套算法（反向扫描）', () => {
     const pane = readFileSync(join(SRC_DIR, 'features/manuscript/ManuscriptPane.tsx'), 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, ' ')
       .replace(/\/\/.*$/gm, ' ');
-    expect(pane).toMatch(/当前字数 \{countWords\(draft\)/);
-    expect(pane).not.toMatch(/当前字数 \{draft\.length/);
+    /*
+     * 参数钉 `sheetContent` 而不是 `draft`，这一条比口径本身更容易错。
+     *
+     * 预览别章时纸上显示的是被预览那一章（`sheetContent`），而 `draft` 是编辑
+     * 缓冲区里本章的正文。数 `draft` 会得到一个口径正确、对象却不是纸上这篇的
+     * 数字——比用串长更难发现：串长至少偏得明显，这个偏差看着完全合理。
+     */
+    expect(pane).toMatch(/当前字数 \{countWords\(sheetContent\)/);
+    expect(pane).not.toMatch(/当前字数 \{sheetContent\.length/);
+    expect(pane).not.toMatch(/当前字数 \{countWords\(draft\)/);
   });
 });

@@ -1,22 +1,7 @@
-/**
- * 覆盖层路由的去处接线。
- *
- * ## 为什么这条守卫必须在这一层
- *
- * 「打开模型设置」这个按钮由 `StyleProfilePanel` 渲染、`Phase8Workspace` 转发，
- * 而**决定它通向哪里**的是 OverlayRouter 传下去的 `onOpenSettings`。
- * `Phase8Workspace.test.tsx:94` 只断言按钮存在、且它自己传的是 `vi.fn()`——
- * 于是 OverlayRouter 传一个空函数下来时，那条测试照样绿，按钮照样是死的。
- *
- * 缺的不是断言强度，是断言位置：接线错误只在真正接线的那一层看得见。
- *
- * 判据写在 `navDestinations.ts`：还没做的去处要「可点、点开说明原因」，
- * 而不是留一个点了没反应的死按钮。一个可点不禁用、点了什么都不发生的按钮，
- * 比置灰更糟——用户不知道是自己点错了还是程序坏了。
- */
+/** 本地文风统计不受云端门禁影响；正文生成的授权跳转仍需接到真实设置落点。 */
 
-import { render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChapterContextProvider } from '@/features/chapter/ChapterContextProvider';
 import { OverlayRouter } from '@/layouts/OverlayRouter';
@@ -39,11 +24,15 @@ vi.mock('@/services/phase8Client', () => ({
   fetchCraftReference: vi.fn(async () => null),
   fetchRevisionPatches: vi.fn(async () => ({ items: [], message: null })),
   fetchStyleProfile: vi.fn(async () => ({ profile: null })),
+  fetchStyleProfileVersions: vi.fn(async () => ({ items: [], current_asset_id: null })),
+  previewStyleProfile: vi.fn(async () => ({ profile: null, message: null })),
   rejectRevisionPatch: vi.fn(),
   saveCraftReference: vi.fn(),
 }));
 
 const fetchChapterContext = vi.fn();
+// 这里验证真实组件的门禁接线，不把 Vitest 首次编译懒加载模块的时间当作按钮响应时间。
+beforeAll(async () => { await import('@/features/wizard/ChapterWizard'); });
 vi.mock('@/services/chapterContextClient', () => ({
   fetchChapterContext: (...args: unknown[]) => fetchChapterContext(...args),
 }));
@@ -79,15 +68,7 @@ beforeEach(() => {
 });
 
 function renderRouter(view: OverlayView, onOpenView = vi.fn(), onOpenSettings = vi.fn()) {
-  /*
-   * `consented: false` 是让拦截提示出现的那一档：未同意云端传输时
-   * Phase8Workspace 会算出 intercept，StyleProfilePanel 才渲染
-   * 「打开模型设置」。已同意的话这个按钮根本不存在，测试会变成空断言。
-   *
-   * `settingsFocus={null}` 是这里的正确值：本文件断言的是**发出去**的落点
-   * （OverlayRouter 把 `onOpenSettings` 接到了哪里），不是收回来的落点
-   * ——后者归 ModelSettingsPanel.test.tsx 的焦点用例。
-   */
+  // 两个页面共享未授权状态，以确认门禁仅作用于需要调用模型的操作。
   const cloudTransmission = {
     consented: false,
     grant: vi.fn(),
@@ -120,6 +101,7 @@ function renderRouter(view: OverlayView, onOpenView = vi.fn(), onOpenSettings = 
       onDisplayChange={vi.fn()}
       project={null}
       onOpenView={onOpenView}
+      onOpenWizard={vi.fn()}
       onOpenSettings={onOpenSettings}
       settingsFocus={null}
       onOpenBibleSection={vi.fn()}
@@ -129,28 +111,16 @@ function renderRouter(view: OverlayView, onOpenView = vi.fn(), onOpenSettings = 
   return { onOpenView, onOpenSettings };
 }
 
-describe('覆盖层里的「去设置」不能是死按钮', () => {
-  it('文风档案的「打开模型设置」带着 consent 目标打开设置', async () => {
+describe('覆盖层按实际能力决定门禁与去处', () => {
+  it('文风档案在未同意云端时仍可准备本地统计，不要求跳转模型设置', async () => {
     const { onOpenView, onOpenSettings } = renderRouter('style');
-
-    /*
-     * 覆盖层全部 React.lazy，所以要等 chunk 到位。
-     * findByRole 自带等待，不用手写 waitFor。
-     */
-    const button = await screen.findByRole('button', { name: '打开模型设置' });
-    // 死按钮的第一个特征：可点、不禁用，看起来完全正常。
-    expect((button as HTMLButtonElement).disabled).toBe(false);
-
-    button.click();
-
-    /*
-     * 断言落在「带着目标打开设置」这件事上。
-     *
-     * 原先只断言 onOpenView('settings')：那会把用户丢在模型管理页，
-     * 同意钮在整屏最底部（缺陷 B2）。拦截成因是未同意，所以目标必须是
-     * consent——接线错误只在真正接线的这一层看得见。
-     */
-    await waitFor(() => expect(onOpenSettings).toHaveBeenCalledWith('consent'));
+    fireEvent.change(await screen.findByLabelText('本人样章'), {
+      target: { value: '雪落在青石台阶上，沈砚推开旧门，看见故人留下的铜印。他收起铜印，走向院外。' },
+    });
+    fireEvent.click(screen.getByLabelText('我确认这段样本由本人创作'));
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '预览本地统计' }).disabled).toBe(false);
+    expect(screen.queryByRole('button', { name: '打开模型设置' })).toBeNull();
+    expect(onOpenSettings).not.toHaveBeenCalled();
     expect(onOpenView).not.toHaveBeenCalled();
   });
 

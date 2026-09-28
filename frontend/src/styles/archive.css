@@ -1,0 +1,184 @@
+/* 归档沿用工作台主题，窄窗保留名称、范围说明与操作入口。 */
+.archive-panel {
+  container: archive / inline-size;
+  min-width: 0;
+  overflow: auto;
+  padding: 20px;
+}
+
+.archive-panel .sec { margin-bottom: 28px; }
+.archive-panel .sec-h { font-size: var(--fs-4); }
+
+.archive-panel .sec-desc,
+.archive-panel .set-row .desc,
+.archive-panel .hint {
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+  line-height: 1.65;
+}
+
+.archive-panel .field { margin: 0; }
+.archive-panel .field > span:first-child,
+.archive-panel .set-row .lbl { font-size: var(--fs-3); }
+.archive-panel .btn { min-height: 34px; }
+
+.archive-import-fields {
+  display: grid;
+  gap: 10px;
+  max-width: 680px;
+  margin-bottom: 14px;
+}
+
+.archive-import-fields > .btn { justify-self: start; }
+
+.archive-panel input[type="file"] {
+  width: 100%;
+  max-width: 100%;
+  min-height: 42px;
+  padding: 5px;
+  color: var(--ink-1);
+}
+
+.archive-panel input[type="file"]::file-selector-button {
+  margin-right: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink-1);
+  font: inherit;
+  cursor: pointer;
+}
+
+.archive-local-path { padding: 12px 0 4px; }
+
+.archive-result {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--ac-line);
+  border-radius: 8px;
+  background: var(--ac-card);
+}
+
+.archive-result h3 {
+  margin: 0 0 10px;
+  color: var(--ink-1);
+  font-size: var(--fs-3);
+}
+
+.archive-result .kv {
+  align-items: start;
+  gap: 14px;
+  font-size: var(--fs-2);
+}
+
+.archive-result .kv strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
+  font-weight: 500;
+}
+
+.archive-result .archive-actions,
+.archive-imported { margin-top: 12px; }
+
+.archive-details {
+  margin: 10px 0;
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+}
+
+.archive-details > summary {
+  width: fit-content;
+  min-height: 32px;
+  padding: 5px 0;
+  cursor: pointer;
+}
+
+.archive-details > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.archive-path {
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+}
+
+.archive-backup-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.archive-backup-form .field {
+  flex: 1;
+  max-width: 480px;
+  min-width: 0;
+}
+
+.archive-backup-table .cx-r {
+  grid-template-columns: minmax(120px, 1.3fr) minmax(140px, 1fr) 76px 90px 132px;
+  font-size: var(--fs-2);
+}
+
+.archive-backup-table .cx-r .nm {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.archive-backup-table .backup-actions {
+  gap: 6px;
+  justify-content: end;
+}
+
+.archive-panel .restore-confirm {
+  display: block;
+  margin: 8px;
+  padding: 14px;
+}
+
+.archive-panel .restore-confirm p {
+  margin: 0 0 10px;
+  font-size: var(--fs-3);
+  line-height: 1.6;
+}
+
+@container archive (max-width: 760px) {
+  .archive-backup-table .cx-r.head { display: none; }
+
+  .archive-backup-table .cx-r:not(.head) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'name actions' 'time actions' 'size validation';
+    gap: 6px 12px;
+    padding: 14px;
+  }
+
+  .backup-name { grid-area: name; }
+  .backup-time { grid-area: time; color: var(--ink-2); }
+  .backup-size { grid-area: size; color: var(--ink-2); }
+  .backup-validation { grid-area: validation; justify-self: end; }
+  .backup-actions { grid-area: actions; }
+}
+
+@container archive (max-width: 460px) {
+  .archive-panel .set-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .archive-panel .set-ctl { justify-self: start; }
+
+  .archive-backup-form {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .archive-panel .btn { min-height: 40px; }
+
+  .archive-backup-table .cx-r:not(.head) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'name name' 'time validation' 'size size' 'actions actions';
+  }
+}

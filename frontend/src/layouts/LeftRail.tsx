@@ -148,105 +148,116 @@ export function LeftRail({
       {...(onCreateChapterHandled === undefined ? {} : { onCreateChapterHandled })}
     />
 
-    {/* 本章相关。跟着当前章变，是章节联动在左栏的落点。 */}
-    {chapter.displayChapterId !== '' && <ChapterContextBlock />}
-
     {/*
-      设定按三组进同一棵树（设计稿左栏：世界观 / 人物 / 剧情 与「章节」并列）。
-      此前是一排等宽按钮（`.bible-strip`），八个词平铺——看不出「地点」和
-      「叙事线」根本不是一类东西，也没有层级可收起。
-    */}
-    {filteredBibleTree.map(group => {
-      /*
-       * 搜索时强制展开：过滤出结果却留在收起的组里，看起来像没搜到。
-       * 不改 `openBibleGroups` 本身——清空搜索后要回到用户自己的展开状态。
-       */
-      const open = treeQuery.trim() !== '' || openBibleGroups.has(group.id);
-      return <div className="tree-group" key={group.id}>
-        <button
-          type="button"
-          className="tree-group-h"
-          aria-expanded={open}
-          onClick={() => setOpenBibleGroups(current => {
-            const next = new Set(current);
-            if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
-            return next;
-          })}
-        >
-          <span className="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
-          <span className="tree-group-name">{group.label}</span>
-          <span className="tree-count">{group.sections.length}</span>
-        </button>
-        {open && <div className="tree-kids">
-          {group.sections.map(section => {
-            const isForeshadow = section.id === 'foreshadow';
-            const badgeClass = isForeshadow && overdueCount > 0 ? ' has-overdue'
-              : isForeshadow && pendingForeshadow > 0 ? ' has-pending' : '';
-            return <button
-              key={section.id}
-              type="button"
-              className={`tree-child${badgeClass}`}
-              onClick={() => onOpenBible(section.id)}
-            >
-              <span className="nm">{section.label}</span>
-              {/* 过期伏笔的数字必须刺眼：它是要求用户做决定的（规格 24.3）。 */}
-              {isForeshadow && overdueCount > 0
-                && <span className="tree-count is-overdue">⚠{overdueCount}</span>}
-            </button>;
-          })}
-        </div>}
-      </div>;
-    })}
+      树以下的次级区，整叠共用一个滚动条。
 
-    {/*
-      红线降级为标记。放第八个折叠面板永远不会有人打开。
-      它真正该生效的三个地方是：写的时候行内提示、生成前注入 prompt、
-      生成后由 Findings 报违规。前两项后端已实现（REDLINE 是 UNTRIMMABLE
-      第 1 项），UI 只需让用户知道它在生效。
+      不是为了排版分组。这一叠原先与卷章树平级，各自按内容高把可用高度先分完，
+      而树是 `flex: 1`（基准 0），于是树从 0 起步、无可长——09-08 评审第 3 条
+      实测树高就是 0，章节列表整个看不见。两个区各自的收缩规则与「为什么只给
+      树加下限不够」见 browser.css 的 `.tree-pane` 与 `.rail-aside`。
     */}
-    {/*
-      三档，不是两档。
+    <div className="rail-aside">
+      {/* 本章相关。跟着当前章变，是章节联动在左栏的落点。 */}
+      {chapter.displayChapterId !== '' && <ChapterContextBlock />}
 
-      上下文包按章拉，所以「没选章节」时 context 必然是 null——那是正常状态。
-      原先以 `context === null` 作唯一判据，于是没选章节时显示「红线条数未取到」，
-      读起来像接口挂了，用户会去查一个不存在的问题。
-
-      但也不能反过来把读取失败一并说成正常：红线是会拦住生成的硬约束，
-      「以为在生效、实际一条都没注入」比一句「未取到」危险得多。
-      所以真失败时仍然明说未取到。
-    */}
-    <button type="button" className="redline-mark" onClick={onOpenRedlines}>
-      <span aria-hidden="true">▲</span>
-      {chapter.displayChapterId === ''
-        ? '选中章节后显示生效的红线'
-        : context !== null
-          ? `${context.redline_count} 条红线生效中`
-          : chapter.contextLoading
-            ? '正在读取红线'
-            : '红线条数未取到'}
-    </button>
-
-    {/*
-      回收站（K-3）。默认收起放在最底：它是「出问题时才去的地方」，
-      不是日常导航的一环。
-    */}
-    <details
-      className="recycle-strip"
-      onToggle={event => setBinOpen((event.currentTarget as HTMLDetailsElement).open)}
-    >
-      <summary>回收站</summary>
       {/*
-        只在展开后才挂载 RecycleBin，因此收起时不发请求。
-
-        `<details>` 只是视觉折叠——里面的组件照常挂载、effect 照常跑。
-        不做这个条件渲染的话，每次打开左栏都会白取一次回收站列表，
-        而且取失败时会在左栏底部冒出一个 role="alert"。
+        设定按三组进同一棵树（设计稿左栏：世界观 / 人物 / 剧情 与「章节」并列）。
+        此前是一排等宽按钮（`.bible-strip`），八个词平铺——看不出「地点」和
+        「叙事线」根本不是一类东西，也没有层级可收起。
       */}
-      {binOpen && <RecycleBin
-        projectId={projectId}
-        onRestored={() => void novelTree.reloadTree()}
-      />}
-    </details>
+      {filteredBibleTree.map(group => {
+        /*
+         * 搜索时强制展开：过滤出结果却留在收起的组里，看起来像没搜到。
+         * 不改 `openBibleGroups` 本身——清空搜索后要回到用户自己的展开状态。
+         */
+        const open = treeQuery.trim() !== '' || openBibleGroups.has(group.id);
+        return <div className="tree-group" key={group.id}>
+          <button
+            type="button"
+            className="tree-group-h"
+            aria-expanded={open}
+            onClick={() => setOpenBibleGroups(current => {
+              const next = new Set(current);
+              if (next.has(group.id)) next.delete(group.id); else next.add(group.id);
+              return next;
+            })}
+          >
+            <span className="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
+            <span className="tree-group-name">{group.label}</span>
+            <span className="tree-count">{group.sections.length}</span>
+          </button>
+          {open && <div className="tree-kids">
+            {group.sections.map(section => {
+              const isForeshadow = section.id === 'foreshadow';
+              const badgeClass = isForeshadow && overdueCount > 0 ? ' has-overdue'
+                : isForeshadow && pendingForeshadow > 0 ? ' has-pending' : '';
+              return <button
+                key={section.id}
+                type="button"
+                className={`tree-child${badgeClass}`}
+                onClick={() => onOpenBible(section.id)}
+              >
+                <span className="nm">{section.label}</span>
+                {/* 过期伏笔的数字必须刺眼：它是要求用户做决定的（规格 24.3）。 */}
+                {isForeshadow && overdueCount > 0
+                  && <span className="tree-count is-overdue">⚠{overdueCount}</span>}
+              </button>;
+            })}
+          </div>}
+        </div>;
+      })}
+
+      {/*
+        红线降级为标记。放第八个折叠面板永远不会有人打开。
+        它真正该生效的三个地方是：写的时候行内提示、生成前注入 prompt、
+        生成后由 Findings 报违规。前两项后端已实现（REDLINE 是 UNTRIMMABLE
+        第 1 项），UI 只需让用户知道它在生效。
+      */}
+      {/*
+        三档，不是两档。
+
+        上下文包按章拉，所以「没选章节」时 context 必然是 null——那是正常状态。
+        原先以 `context === null` 作唯一判据，于是没选章节时显示「红线条数未取到」，
+        读起来像接口挂了，用户会去查一个不存在的问题。
+
+        但也不能反过来把读取失败一并说成正常：红线是会拦住生成的硬约束，
+        「以为在生效、实际一条都没注入」比一句「未取到」危险得多。
+        所以真失败时仍然明说未取到。
+      */}
+      <button type="button" className="redline-mark" onClick={onOpenRedlines}>
+        <span aria-hidden="true">▲</span>
+        {chapter.displayChapterId === ''
+          ? '选中章节后显示生效的红线'
+          : context !== null
+            ? `${context.redline_count} 条红线生效中`
+            : chapter.contextLoading
+              ? '正在读取红线'
+              : '红线条数未取到'}
+      </button>
+
+      {/*
+        回收站（K-3）。默认收起放在最底：它是「出问题时才去的地方」，
+        不是日常导航的一环。
+      */}
+      <details
+        className="recycle-strip"
+        onToggle={event => setBinOpen((event.currentTarget as HTMLDetailsElement).open)}
+      >
+        <summary>回收站</summary>
+        {/*
+          只在展开后才挂载 RecycleBin，因此收起时不发请求。
+
+          `<details>` 只是视觉折叠——里面的组件照常挂载、effect 照常跑。
+          不做这个条件渲染的话，每次打开左栏都会白取一次回收站列表，
+          而且取失败时会在左栏底部冒出一个 role="alert"。
+        */}
+        {binOpen && <RecycleBin
+          projectId={projectId}
+          onRestored={() => void novelTree.reloadTree()}
+          onOpenChapter={id => { void chapter.open(id); }}
+        />}
+      </details>
+    </div>
   </nav>;
 }
 

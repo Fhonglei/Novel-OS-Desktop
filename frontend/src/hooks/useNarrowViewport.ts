@@ -22,21 +22,21 @@ import { useEffect, useState } from 'react';
 /** 1280px 以下为窄。1280 本身仍走三栏。 */
 export const NARROW_VIEWPORT_QUERY = '(max-width: 1279px)';
 
-function readNarrow(): boolean {
+function readNarrow(query: string): boolean {
   try {
-    return window.matchMedia(NARROW_VIEWPORT_QUERY).matches;
+    return window.matchMedia(query).matches;
   } catch {
     return false;
   }
 }
 
-export function useNarrowViewport(): boolean {
-  const [narrow, setNarrow] = useState<boolean>(readNarrow);
+export function useNarrowViewport(query = NARROW_VIEWPORT_QUERY): boolean {
+  const [narrow, setNarrow] = useState<boolean>(() => readNarrow(query));
 
   useEffect(() => {
     let media: MediaQueryList;
     try {
-      media = window.matchMedia(NARROW_VIEWPORT_QUERY);
+      media = window.matchMedia(query);
     } catch {
       return undefined;
     }
@@ -45,7 +45,7 @@ export function useNarrowViewport(): boolean {
     setNarrow(media.matches);
     media.addEventListener('change', onChange);
     return () => media.removeEventListener('change', onChange);
-  }, []);
+  }, [query]);
 
   return narrow;
 }

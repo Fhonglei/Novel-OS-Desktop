@@ -215,6 +215,7 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
           size="mini"
           title="这个窗口内还没有正文落库"
           description="草稿不进版本记录，所以在编辑器里写但还没提交的内容不出现在这里。"
+          nextStep="在写作区保存正文（不是草稿），或者走确认本章的流程，这根柱子就会出现。"
         />
         : <DailyChart
           startDay={writing.window_start}
@@ -233,6 +234,7 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
           size="mini"
           title="还没有审校记录"
           description="这个项目还没跑过审校，所以没有意见可以统计。这不等于「零问题」。"
+          nextStep="生成一章正文后审校会自动跟着跑；也可以在右栏「审阅」里对当前章单独发起。"
         />
         : <>
           <div className="metric-grid">
@@ -308,6 +310,7 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
           size="mini"
           title="还没有 AI 改写记录"
           description="跑过修订之后，这里会显示你接受了多少、拒绝了多少。"
+          nextStep="在正文里选一段用改写、扩写或润色，产出的修订会进「修订记录」等你逐条处置。"
         />
         : <div className="metric-grid">
           <div className="metric">

@@ -95,6 +95,7 @@ export interface ContextPacketDetail {
   packet_id: string;
   project_id: string;
   chapter_id: string | null;
+  job_id?: string | null;
   sections: ContextSection[];
   truncated_sources: TruncatedSource[];
   source_manifest: SourceManifestEntry[];

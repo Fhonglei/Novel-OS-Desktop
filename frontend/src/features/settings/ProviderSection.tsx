@@ -17,6 +17,7 @@
  */
 
 import type { ProviderType, ProviderView } from '@/types/models';
+import type { ModelConnectionTest } from '@/features/settings/modelConnectionTests';
 
 /** 已实现适配器的类型。其余类型不能保存，也不能静默失败。 */
 export const IMPLEMENTED_PROVIDER_TYPES: ProviderType[] = [
@@ -104,6 +105,10 @@ interface ProviderSectionProps {
   form: ProviderFormState;
   editingId: string | null;
   disabled: boolean;
+  showForm?: boolean;
+  onAdd?: () => void;
+  connectionTests?: ModelConnectionTest[];
+  testingTarget?: { providerId: string; wireModelId: string } | null;
   onFormChange: (form: ProviderFormState) => void;
   onSelect: (providerId: string) => void;
   onSubmit: (event: React.FormEvent) => void;
@@ -120,9 +125,6 @@ interface ProviderSectionProps {
  * 这里多一列「模型」（见那一格的注释），操作列也更宽——稿里只有一个
  * 「测试」钮，这里是选中/编辑/删除三个。
  */
-const PROVIDER_COLS
-  = 'minmax(0,1fr) minmax(0,1.5fr) 88px 78px 108px minmax(216px,auto)';
-
 /**
  * 上次测试时间。
  *
@@ -149,26 +151,25 @@ function formatTestedAt(iso: string): string {
 }
 
 export function ProviderSection({
-  providers, selectedProviderId, form, editingId, disabled,
+  providers, selectedProviderId, form, editingId, disabled, showForm = true, onAdd,
   onFormChange, onSelect, onSubmit, onEdit, onCancelEdit, onDelete, enabledModelCount,
+  connectionTests = [], testingTarget = null,
 }: ProviderSectionProps) {
   const supported = IMPLEMENTED_PROVIDER_TYPES.includes(form.providerType);
 
-  return <section className="sec" aria-labelledby="provider-heading">
-    <h3 className="sec-h" id="provider-heading">Provider 与凭据</h3>
+  return <section className="sec provider-section" aria-labelledby="provider-heading">
+    <h3 className="sec-h"><span id="provider-heading">服务商与凭据</span>
+      {!showForm && onAdd && <button type="button" className="btn small primary" disabled={disabled} onClick={onAdd}>添加服务商</button>}
+    </h3>
     <p className="sec-desc">
-      Base URL 有三种写法，按你的中转站选一种：
-      <code>https://host</code> 是标准布局，程序自动补 <code>/v1/…</code>；
-      末尾加 <code>/</code>（如 <code>https://host/api/</code>）表示 API 根就在那里，不补版本号；
-      末尾加 <code>#</code> 表示原样使用这个地址，什么都不补。
-      输入框下方会实时显示最终请求的地址。
+      选择服务商后可以测试它的模型连接。凭据与模型配置分开保存，每份凭据可以配多个模型。
     </p>
 
     <div className="section-body">
       {providers.length === 0
         ? <p className="empty">还没有 Provider。先在下面添加一个，它是后面所有步骤的前提。</p>
-        : <div className="rtbl" role="table" aria-label="Provider 列表">
-          <div className="rrow head" role="row" style={{ gridTemplateColumns: PROVIDER_COLS }}>
+        : <div className="rtbl provider-table" role="table" aria-label="Provider 列表">
+          <div className="rrow head" role="row">
             <span role="columnheader">名称</span>
             <span role="columnheader">Base URL</span>
             <span role="columnheader">Key</span>
@@ -178,24 +179,25 @@ export function ProviderSection({
           </div>
           {providers.map(provider => {
             const selected = provider.provider_id === selectedProviderId;
-            /*
-              状态列＝最近一次连接测试的结果。三档都得分开：
-              从未测过不是「正常」也不是「失败」——把它显示成正常，用户会
-              以为这份凭据已经验过了。空心点（`.dot.none`）就是稿给未测试
-              准备的那一档（mockup.css:71）。
-            */
-            const test = provider.last_test_success === null
+            const latestTest = connectionTests
+              .filter(item => item.providerId === provider.provider_id)
+              .sort((left, right) => right.testedAt.localeCompare(left.testedAt))[0];
+            const activeTest = testingTarget?.providerId === provider.provider_id ? testingTarget : null;
+            // 服务商级旧字段未记录所测模型，不能把它当作这家服务商全部模型可用。
+            const succeeded = latestTest ? latestTest.result?.success === true && latestTest.error === null
+              : provider.last_test_success;
+            const test = activeTest ? { cls: 'wait', text: '正在测试' } : succeeded === null
               ? { cls: 'none', text: '未测试' }
-              : provider.last_test_success
-                ? { cls: 'done', text: '正常' }
-                : { cls: 'err', text: '失败' };
+              : succeeded
+                ? { cls: 'done', text: '上次通过' }
+                : { cls: 'err', text: '上次失败' };
+            const testedAt = latestTest?.testedAt ?? provider.last_tested_at;
             const enabledCount = enabledModelCount(provider.provider_id);
 
             return <div
               className={`rrow${selected ? ' is-selected' : ''}`}
               role="row"
               key={provider.provider_id}
-              style={{ gridTemplateColumns: PROVIDER_COLS }}
             >
               <span role="cell">
                 <b>{provider.display_name}</b>
@@ -262,8 +264,12 @@ export function ProviderSection({
                   <i className={`dot ${test.cls}`} aria-hidden="true" />
                   {test.text}
                 </span>
-                {provider.last_tested_at !== null && provider.last_test_success !== null
-                  && <span className="slug">{formatTestedAt(provider.last_tested_at)}</span>}
+                {(activeTest || latestTest) && <code className="provider-test-model" title={activeTest?.wireModelId ?? latestTest?.wireModelId}>
+                  {activeTest?.wireModelId ?? latestTest?.wireModelId}
+                </code>}
+                {!activeTest && testedAt !== null && succeeded !== null
+                  && <span className="slug">{formatTestedAt(testedAt)}</span>}
+                {!activeTest && !latestTest && succeeded !== null && <span className="slug">测试模型未记录</span>}
               </span>
 
               <span role="cell" className="provider-actions">
@@ -292,18 +298,19 @@ export function ProviderSection({
           })}
         </div>}
 
-      <form className="form-grid" onSubmit={onSubmit}>
+      {showForm && <form className="form-grid provider-form" onSubmit={onSubmit} aria-label={editingId ? '编辑服务商' : '添加服务商'}>
         <label>Provider 名称
           <input
             value={form.displayName}
             required
+            disabled={disabled}
             onChange={event => onFormChange({ ...form, displayName: event.target.value })}
           />
         </label>
         <label>类型
           <select
             value={form.providerType}
-            disabled={editingId !== null}
+            disabled={disabled || editingId !== null}
             onChange={event => onFormChange({ ...form, providerType: event.target.value as ProviderType })}
           >
             {ALL_PROVIDER_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
@@ -313,10 +320,17 @@ export function ProviderSection({
           <input
             value={form.baseUrl}
             required
+            disabled={disabled}
             placeholder="https://example.com"
             onChange={event => onFormChange({ ...form, baseUrl: event.target.value })}
           />
         </label>
+        <details className="provider-address-help">
+          <summary>地址格式说明</summary>
+          <p>通常只填协议和主机，例如 https://example.com，程序会补齐请求路径。
+            若服务商使用特殊路径，末尾加 / 可保留 API 根路径，末尾加 # 可原样使用完整地址。
+            下方会显示实际请求位置。</p>
+        </details>
         {/*
           实时告诉用户这串地址最终会打到哪里。
           这一行是必需的：后端会按规格 25.1.1 规范化 Base URL，
@@ -336,6 +350,7 @@ export function ProviderSection({
           <input
             type="password"
             value={form.apiKey}
+            disabled={disabled}
             autoComplete="off"
             placeholder={editingId !== null ? '留空表示不修改已保存的 Key' : ''}
             onChange={event => onFormChange({ ...form, apiKey: event.target.value })}
@@ -350,10 +365,12 @@ export function ProviderSection({
           <button type="submit" className="btn primary" disabled={disabled || !supported}>
             {editingId !== null ? '保存 Provider' : '添加 Provider'}
           </button>
-          {editingId !== null && <button type="button" onClick={onCancelEdit}>取消编辑</button>}
+          {(editingId !== null || providers.length > 0) && <button type="button" className="btn" disabled={disabled} onClick={onCancelEdit}>
+            {editingId !== null ? '取消编辑' : '取消添加'}
+          </button>}
           <span className="hint">API Key 提交后不再回显，也不会写入浏览器存储。</span>
         </div>
-      </form>
+      </form>}
     </div>
   </section>;
 }

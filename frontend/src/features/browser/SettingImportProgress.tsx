@@ -39,6 +39,7 @@ interface Props {
   /** 回到选文件那一步。 */
   onBack: () => void;
   onClose: () => void;
+  onOpenProposals?: (() => void) | undefined;
   busy: boolean;
 }
 
@@ -58,7 +59,7 @@ const STATUS_CLASS: Record<SettingImportChunkStatus, string> = {
 };
 
 export function SettingImportProgress({
-  session, runningSeq, failure, onStart, onStop, onRetryFailed, onBack, onClose, busy,
+  session, runningSeq, failure, onStart, onStop, onRetryFailed, onBack, onClose, busy, onOpenProposals,
 }: Props) {
   const total = session.chunks.length;
   const finished = total - session.pending_count;
@@ -119,10 +120,12 @@ export function SettingImportProgress({
       待确认列表里。
     </p>}
 
-    {session.created_total > 0 && <p className="success-note" style={{ marginTop: 10 }}>
-      已抽出 {session.created_total} 条待确认提案。它们现在不参与生成，
-      在设定库里逐条确认之后才会。
-    </p>}
+    {session.created_total > 0 && <div className="setting-import-review">
+      <p className="success-note">本批累计抽出 {session.created_total} 条提案。尚未确认的提案不参与生成。</p>
+      {onOpenProposals !== undefined && <button type="button" className="btn primary small"
+        disabled={busy} onClick={onOpenProposals}>查看本批候选并确认</button>}
+    </div>}
+    {session.pending_count > 0 && !busy && <p className="hint">可先离开，之后从「导入历史」恢复这个计划与进度。</p>}
 
     <div className="sec-h" style={{ marginTop: 14 }}>
       切块明细（{finished} / {total}）

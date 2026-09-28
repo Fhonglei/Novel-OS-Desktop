@@ -18,7 +18,7 @@ interface Props {
 
 export function ContextBar({ onOpenDetail }: Props) {
   const chapter = useChapterContext();
-  const identity = chapter.context?.identity ?? null;
+  const identity = chapter.aiContext?.identity ?? null;
 
   return <div className="context-bar">
     <span className="context-bar-label">上下文</span>
@@ -47,7 +47,7 @@ export function ContextBar({ onOpenDetail }: Props) {
     <button
       type="button"
       className="btn-quiet"
-      style={{ minHeight: 20, padding: '1px 6px', fontSize: '10.5px' }}
+      style={{ minHeight: 20, padding: '1px 6px', fontSize: 'var(--fs-1)' }}
       onClick={onOpenDetail}
     >实际注入了什么</button>
   </div>;

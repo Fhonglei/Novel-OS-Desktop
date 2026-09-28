@@ -1,160 +1,219 @@
-/**
- * 提案卡。
- *
- * ## AI 永远不直接写进正文
- *
- * 每份输出都是提案，接受后才落地。Canon 确认已经是这个哲学
- * （冲突项默认不勾选、不自动提交），正文用同一条规则。
- *
- * 长输出折叠成标题 + 前三行 + 展开：两千字草稿塞进气泡不可读。
- * 改写类提案必须原文与建议并排——只给建议就是「相信我」而不是「你来检查」。
- */
+/** 提案卡展示实际批准内容；编辑只保存待批准载荷，不会替用户批准。 */
 
 import { useState } from 'react';
 
-export interface ProposalSegment {
-  id: string;
-  /** 原文。新增段落时为 null。 */
-  before: string | null;
-  after: string;
+import type { ActionCard } from '@/types/chat';
+
+import '@/styles/proposals.css';
+
+export type ProposalStatus = 'pending' | 'confirmed' | 'executed' | 'rejected' | 'unavailable';
+
+interface EditableField {
+  path: (string | number)[];
+  label: string;
+  value: string;
 }
 
 export interface Proposal {
   id: string;
   title: string;
-  /** 提案正文。长输出走折叠。 */
   body: string;
-  /** 逐段接受用。为空则整份接受。 */
-  segments: ProposalSegment[];
-  /**
-   * 依据。审批卡没有依据链接就是让用户信任一个陌生人。
-   * 后端不给依据时如实说明，不假造一个「查看依据」按钮。
-   */
+  segments: { id: string; label: string; before: string | null; after: string }[];
+  source: string | null;
   basis: string | null;
-  /** 需要用户拍板才能执行的操作 id。为 null 表示纯文本回答。 */
   requestId: string | null;
-  /** 影响面：条数、金额、是否不可撤回。 */
-  impact: string | null;
-  /** 这次花了多少。取不到时为 null，显示为暂不可用。 */
-  cost: string | null;
+  status: ProposalStatus;
+  resultNote: string | null;
+  impact: string;
+  fields: EditableField[];
+  card: ActionCard;
 }
 
-interface Props {
+const FIELD_LABELS: Record<string, string> = {
+  identity: '身份', gender: '性别', age: '年龄', appearance: '外貌', personality: '性格',
+  motivation: '动机', goals: '目标', background: '经历', description: '描述', statement: '规则',
+  content: '内容', summary: '摘要', name: '名称', suggested_name: '名称', instruction: '修改要求',
+  custom_fields: '补充', proposal: '设定内容', evidence: '依据', source_text: '待整理内容',
+  topic: '讨论主题', status: '状态', secret: '秘密', abilities: '能力', traits: '特征',
+};
+
+function labelFor(key: string): string {
+  return FIELD_LABELS[key] ?? (/^[\u4e00-\u9fa5]/.test(key) ? key : '补充内容');
+}
+
+function asText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+function readable(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(readable).filter(Boolean).join('、');
+  if (typeof value === 'object') return Object.entries(value).map(
+    ([key, item]) => `${labelFor(key)}：${readable(item)}`,
+  ).join('\n');
+  return String(value);
+}
+
+function payloadFields(value: unknown, path: (string | number)[] = ['proposed_fields']): EditableField[] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return [];
+  return Object.entries(value).flatMap(([key, item]) => typeof item === 'string'
+    ? [{ path: [...path, key], label: labelFor(key), value: item }]
+    : payloadFields(item, [...path, key]));
+}
+
+/** 旧值为 null 只表示新增提案；不把另一个同名对象冒充即将被覆盖的旧值。 */
+export function proposalFromCard(card: ActionCard, messageId: string): Proposal {
+  const items = Array.isArray(card.items)
+    ? card.items.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+    : [];
+  const structured = card.proposed_fields !== null && typeof card.proposed_fields === 'object' ? card.proposed_fields : null;
+  const proposedText = asText(card.content) ?? (structured ? readable(structured) : null);
+  const instruction = asText(card.instruction);
+  const isSetting = ['save_as_candidate', 'structure_as_character', 'structure_as_world_rule', 'structure_as_foreshadow', 'structure_as_redline'].includes(card.card_type);
+  const segments = items.length > 0 ? items.map((item, index) => ({
+    id: `${messageId}-${index}`, label: asText(item.name) ?? `第 ${index + 1} 项`,
+    before: null, after: readable(item.content),
+  })) : proposedText && (isSetting || card.card_type === 'save_as_plan') ? [{
+    id: `${messageId}-content`, label: asText(card.name) ?? asText(card.suggested_name) ?? '提案内容',
+    before: null, after: proposedText,
+  }] : [];
+  let impact = '批准后执行这项操作，请先核对目标。';
+  if (isSetting) impact = `创建 ${items.length || 1} 条待确认设定，正式生效前还需在设定库确认。`;
+  else if (card.card_type === 'save_as_plan') impact = '保存为剧情计划，供后续规划使用。';
+  else if (card.card_type === 'review_chapter') impact = '启动本章审校，产出问题清单，正文保持不变。';
+  else if (card.card_type === 'polish_selection' || card.card_type === 'rewrite_selection') {
+    impact = `为选区 ${card.span_start ?? '?'}–${card.span_end ?? '?'} 生成修改建议，接受修订后才替换正文。`;
+  } else if (card.card_type === 'open_canon_confirm_ui') impact = '打开本章确认清单，由你分别确认正文与设定变化。';
+  else if (card.card_type === 'create_canon_change_proposal') impact = '提取本章待确认事实，需在确认清单中批准才正式生效。';
+  else if (card.card_type === 'generate_plot_options') impact = `准备 ${card.option_count ?? 3} 个剧情候选，供你比较选择。`;
+
+  let fields: EditableField[] = [];
+  if (items.length > 0) fields = items.flatMap((item, index) => ['name', 'content'].map(key => ({
+    path: ['items', index, key], label: `第 ${index + 1} 项${key === 'name' ? '名称' : '内容'}`, value: readable(item[key]),
+  })));
+  else {
+    const nameKey = typeof card.name === 'string' ? 'name' : 'suggested_name';
+    if (nameKey in card && (isSetting || card.card_type === 'save_as_plan')) {
+      fields.push({ path: [nameKey], label: '提案名称', value: asText(card[nameKey]) ?? '' });
+    }
+    if (structured) fields.push(...payloadFields(structured));
+    else {
+      const key = typeof card.content === 'string' ? 'content'
+        : typeof card.instruction === 'string' ? 'instruction'
+          : typeof card.topic === 'string' ? 'topic'
+            : isSetting && typeof card.source_text === 'string' ? 'source_text' : null;
+      if (key) fields.push({ path: [key], label: labelFor(key), value: readable(card[key]) });
+    }
+  }
+  const reasons = items.map(item => asText(item.rationale)).filter(Boolean).join('\n');
+  return {
+    id: String(card.card_id ?? `${messageId}-${card.title}`), title: card.title,
+    body: asText(card.note) ?? instruction ?? asText(card.topic) ?? '', segments,
+    source: asText(card.evidence) ?? asText(card.source_text), basis: reasons || asText(card.rationale),
+    requestId: typeof card.request_id === 'string' ? card.request_id : null,
+    status: card.request_id ? card.request_status ?? 'pending' : 'unavailable',
+    resultNote: asText(card.reject_reason) ?? asText(card.result_note), impact, fields, card,
+  };
+}
+
+function editedChanges(proposal: Proposal, values: Record<string, string>): Record<string, unknown> {
+  const changes: Record<string, unknown> = {};
+  for (const field of proposal.fields) {
+    const root = String(field.path[0]);
+    if (!(root in changes)) changes[root] = structuredClone(proposal.card[root]);
+    if (field.path.length === 1) { changes[root] = values[field.path.join('.')]; continue; }
+    let target = changes[root] as Record<string | number, unknown>;
+    for (const key of field.path.slice(1, -1)) target = target[key] as Record<string | number, unknown>;
+    target[field.path.at(-1)!] = values[field.path.join('.')];
+  }
+  // 提案同时携带两个名称字段时保持一致，防止卡面名称与执行器读取的名称不同。
+  if (typeof changes.name === 'string' && 'suggested_name' in proposal.card) changes.suggested_name = changes.name;
+  return changes;
+}
+
+const STATUS_LABELS: Record<ProposalStatus, string> = {
+  pending: '等你拍板', confirmed: '已批准，待执行', executed: '已处理', rejected: '已拒绝', unavailable: '缺少操作信息',
+};
+
+export function ProposalCard({ proposal, onAccept, onReject, onEdit }: {
   proposal: Proposal;
-  /** 已确认过的操作 id 集合。确认前「执行」保持禁用。 */
-  confirmed: boolean;
-  onAccept: () => void;
-  onReject: () => void;
-  /** 接受某一段。逐段接受用。 */
-  onAcceptSegment: (segmentId: string) => void;
-  /** 改一改再接受：把提案内容送回输入框。 */
-  onEdit: () => void;
-}
-
-export function ProposalCard({
-  proposal, confirmed, onAccept, onReject, onAcceptSegment, onEdit,
-}: Props) {
+  onAccept: () => Promise<void>;
+  onReject: () => Promise<void>;
+  onEdit: (changes: Record<string, unknown>) => Promise<boolean>;
+}) {
   const [open, setOpen] = useState(false);
-  const pending = proposal.requestId !== null && !confirmed;
-  const long = proposal.body.length > 160;
+  const [editing, setEditing] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const pending = proposal.status === 'pending';
+  const actionable = pending || proposal.status === 'confirmed';
+  async function perform(action: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    try { await action(); } finally { setBusy(false); }
+  }
+  async function save() {
+    if (proposal.fields.some(field => !values[field.path.join('.')]?.trim())) {
+      setError('名称和内容不能为空，请补充后保存。'); return;
+    }
+    setError(''); setBusy(true);
+    try {
+      if (await onEdit(editedChanges(proposal, values))) setEditing(false);
+    } finally { setBusy(false); }
+  }
 
-  return <article className={`proposal ${pending ? 'is-pending' : ''} ${open ? 'is-open' : ''}`}>
+  return <article className={`proposal ${pending ? 'is-pending' : ''} ${open ? 'is-open' : ''}`} aria-busy={busy}>
     <div className="proposal-head">
       <strong className="proposal-title">{proposal.title}</strong>
-      {pending && <span className="tag tag-accent">等你拍板</span>}
-      {long && <button
-        type="button"
-        className="btn-icon"
-        aria-expanded={open}
-        aria-label={open ? '折叠内容' : '展开内容'}
-        onClick={() => setOpen(!open)}
-      >{open ? '▴' : '▾'}</button>}
+      <span className={`tag ${pending ? 'tag-accent' : ''}`}>{STATUS_LABELS[proposal.status]}</span>
     </div>
-
-    {proposal.impact !== null && <p className="proposal-basis">
-      影响：<span className="proposal-impact">{proposal.impact}</span>
-    </p>}
-
-    <p className="proposal-preview">{proposal.body}</p>
-
-    {/* 原文与建议并排。改写类提案的价值就在这个对照上。 */}
-    {proposal.segments.length > 0 && proposal.segments.map(segment => (
-      <div key={segment.id}>
-        {segment.before !== null && <div className="proposal-diff">
-          <div>
-            <p className="diff-label">原文</p>
-            <p className="diff-old">{segment.before}</p>
-          </div>
-          <div>
-            <p className="diff-label">建议</p>
-            <p className="diff-new">{segment.after}</p>
-          </div>
-        </div>}
-        <div className="proposal-segment">
-          {segment.before === null && <p>{segment.after}</p>}
-          <button type="button" onClick={() => onAcceptSegment(segment.id)}>接受这段</button>
-        </div>
+    <p className="proposal-basis">影响：{proposal.impact}</p>
+    {proposal.body && <p className="proposal-preview">{proposal.body}</p>}
+    {proposal.body.length > 160 && <button className="btn small" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+      {open ? '收起说明' : '展开说明'}
+    </button>}
+    {proposal.segments.map(segment => <details className="proposal-content" key={segment.id} open={proposal.segments.length === 1}>
+      <summary>{segment.label}</summary>
+      <div className="proposal-diff">
+        <div><p className="diff-label">原值</p><p className="diff-old">{segment.before ?? '新增提案，无旧值'}</p></div>
+        <div><p className="diff-label">拟保存内容</p><p className="diff-new">{segment.after}</p></div>
       </div>
-    ))}
-
-    <p className="proposal-basis">
-      {proposal.basis ?? '后端未提供可追溯的依据链接，请自行核对上面的内容再决定。'}
-    </p>
-
-    {/*
-      三个钮整组用 `.btn small` 一套（稿 1534 的「应用」就是 `btn small primary`）。
-      整组一起改是必须的：主钮单独换套会变成 29px 站在两个 26px 裸钮旁边，
-      修掉一处不统一反而造出一处新的不齐。
-
-      `requestId === null` 时接受/拒绝**必须置灰**。原先它们照常渲染，而
-      `AiDock` 的回调里是 `if (proposal.requestId !== null)`——点下去不发请求、
-      不报错、界面无任何变化。用户会以为生效了。这类「按钮看着能用、点了什么
-      都不发生」的洞能潜很久，因为它不产生任何可观测信号；置灰加原因是唯一
-      能让它在下次出现时立刻暴露的做法（规格 18.5、3.2 对未配置槽位是同一条
-      处置：置灰并说明，不静默失败）。
-
-      为什么不干脆隐藏：卡片有两类会走到这里。一类是只读卡
-      （`view_character` 等，`CARD_TO_ACTION` 映射 `None`），它本来就不该有
-      审批钮；另一类是本该有 `request_id` 却没拿到，那是后端的问题。隐藏会
-      把后者也一起藏掉，于是故障表现为「审批钮时有时无」，比置灰难查得多。
-    */}
-    <div className="proposal-actions">
-      <button
-        type="button"
-        className="btn small primary"
-        disabled={proposal.requestId === null}
-        title={proposal.requestId === null ? actionlessReason : undefined}
-        onClick={onAccept}
-      >批准并继续</button>
-      {/* 改一改不是可选项：只给接受/拒绝会逼用户为改一个参数重跑整轮，
-          结果是他学会接受本该改的东西。
-          它纯本地（把正文送回输入框），不依赖 request_id，所以不置灰。 */}
-      <button type="button" className="btn small" onClick={onEdit}>改一改</button>
-      <button
-        type="button"
-        className="btn small"
-        disabled={proposal.requestId === null}
-        title={proposal.requestId === null ? actionlessReason : undefined}
-        onClick={onReject}
-      >拒绝</button>
-      <span style={{ flex: 1 }} />
-      <span className="receipt" style={{ padding: 0 }}>
-        {proposal.cost ?? 'token 与费用暂不可用'}
-      </span>
-    </div>
+    </details>)}
+    <details className="proposal-source">
+      <summary>查看来源与依据</summary>
+      <p>{proposal.source ?? '来自这条对话操作卡，历史记录未附原文。'}</p>
+      {proposal.basis && <p>提案说明：{proposal.basis}</p>}
+    </details>
+    {editing && <form className="proposal-editor" onSubmit={event => { event.preventDefault(); void save(); }}>
+      <p className="hint">修改后仍需批准，保存不会执行操作。</p>
+      {proposal.fields.map(field => <label key={field.path.join('.')}>
+        <span>{field.label}</span>
+        <textarea
+          value={values[field.path.join('.')] ?? ''}
+          onChange={event => setValues(current => ({ ...current, [field.path.join('.')]: event.target.value }))}
+          rows={field.path.at(-1) === 'name' || field.path.at(-1) === 'suggested_name' ? 1 : 4}
+          disabled={busy}
+        />
+      </label>)}
+      {error && <p role="alert" className="op-error">{error}</p>}
+      <div className="proposal-editor-actions">
+        <button type="submit" className="btn small primary" disabled={busy}>保存修改</button>
+        <button type="button" className="btn small" disabled={busy} onClick={() => setEditing(false)}>取消编辑</button>
+      </div>
+    </form>}
+    {proposal.resultNote && <p className="proposal-result" role={proposal.status === 'confirmed' ? 'alert' : 'status'}>{proposal.resultNote}</p>}
+    {!editing && actionable && <div className="proposal-actions">
+      <button type="button" className="btn small primary" disabled={busy} onClick={() => void perform(onAccept)}>
+        {busy ? '处理中…' : proposal.status === 'confirmed' ? '重试执行' : '批准并继续'}
+      </button>
+      {pending && proposal.fields.length > 0 && <button type="button" className="btn small" disabled={busy} onClick={() => {
+        setValues(Object.fromEntries(proposal.fields.map(field => [field.path.join('.'), field.value])));
+        setError(''); setEditing(true);
+      }}>改一改</button>}
+      <button type="button" className="btn small" disabled={busy} onClick={() => void perform(onReject)}>拒绝</button>
+    </div>}
+    {proposal.status === 'unavailable' && <p className="proposal-result">这条历史卡缺少操作编号，请重新提出请求。</p>}
   </article>;
 }
-
-/**
- * 置灰时的 title。写清「为什么点不了」而不是只说「不可用」（规格 23.1）。
- *
- * 原文末句是「若是后者，重发一次这句话即可」，而当时走到这里的卡里就有
- * `open_chapter_wizard`——它**设计上**没有操作编号（`CARD_TO_ACTION` 映射
- * `None`，确认发生在向导里），于是那句话让用户对着一张永远不会有编号的卡
- * 反复重发。跳转卡现在由 `AiDock` 按 `card_type` 分出去单独渲染，不再经过
- * 这里；剩下会落到这条文案的只有两类，措辞因此可以更准。
- */
-const actionlessReason =
-  '这张卡没有待确认的操作。若它是查看类卡片（比如查看人物、打开相关章节），'
-  + '本来就不需要审批，点标题即可。若它看起来该有审批动作，'
-  + '那是后端没有下发操作编号，重发一次这句话即可。';

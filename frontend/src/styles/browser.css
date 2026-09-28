@@ -11,11 +11,32 @@
  * 「小说浏览器」这个标题也去掉了——浏览器是文件管理器的词，这些是设定不是文件。
  */
 
+/*
+ * 卷章树。
+ *
+ * `min-height` 不是 0——这是 09-08 评审第 3 条：1280×720 下这一栏实测高度为 0，
+ * 章节列表整个看不见（内容 82px 全被裁掉），1024×768 下也只剩 8.6px。
+ *
+ * 成因在 flex 基准上，不在高度上。`flex: 1` 展开是 `1 1 0`，所以这一栏的**基准
+ * 是 0**；而 `.rail-aside` 是默认的 `0 1 auto`，基准等于自身内容高。于是那一叠
+ * 先把可用高度分完，剩余空间为负，树从 0 起步、无可长——最重要的导航承担了
+ * 全部收缩压力。
+ *
+ * 反过来也要留意：基准保持 0（不写成 `1 1 auto`）才让长卷章列表不影响这个分配。
+ * 基准若取内容高，300 章的项目会按比例把 `.rail-aside` 挤到几乎没有。
+ *
+ * 只加下限不够，必须同时改滚动归属：`.side-pane-body` 是 `overflow: hidden`，
+ * 给树留出高度只会把裁切转移到栏底，设定入口变成够不着。所以树以下那一叠收进
+ * `.rail-aside` 自己持有滚动条。两件事一起做才成立。
+ *
+ * 取 `min()` 而不是写死 200px：窗口很矮时下限跟着缩，否则下限自己会挤掉
+ * `.rail-aside`。200px 约等于树头加 6 行章节——够看出「我在第几卷第几章」。
+ */
 .tree-pane {
   display: flex;
   flex: 1;
   flex-direction: column;
-  min-height: 0;
+  min-height: min(200px, 30vh);
 }
 
 .tree-head {
@@ -56,7 +77,7 @@
   width: 100%;
   background: transparent;
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .side-pane-body .tree-search input::placeholder { color: var(--ink-3); }
@@ -65,7 +86,7 @@
   flex: 1;
   min-width: 0;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: .06em;
   text-transform: uppercase;
@@ -90,7 +111,7 @@
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: var(--fs-2);
   text-align: left;
 }
 
@@ -100,7 +121,7 @@
   flex: none;
   width: 14px;
   color: var(--ink-3);
-  font-size: 9px;
+  font-size: var(--fs-1);
   text-align: center;
 }
 
@@ -125,7 +146,7 @@
   gap: 2px;
   padding-left: 6px;
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .chapter-range-name {
@@ -138,7 +159,7 @@
 
 .chapter-range-count {
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
 
@@ -163,7 +184,7 @@
   border-color: transparent;
   background: transparent;
   color: var(--ink-3);
-  font-size: 13px;
+  font-size: var(--fs-3);
   opacity: 0;
 }
 
@@ -190,7 +211,7 @@
   border-color: transparent;
   background: transparent;
   color: var(--ink-3);
-  font-size: 12px;
+  font-size: var(--fs-2);
   opacity: 0;
 }
 
@@ -209,7 +230,7 @@ li:hover > .chapter-recycle,
 .recycle-strip > summary {
   padding: var(--s1) var(--s2);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   cursor: pointer;
   list-style: none;
 }
@@ -249,7 +270,7 @@ li:hover > .chapter-recycle,
 
 .recycle-item-name {
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -257,14 +278,14 @@ li:hover > .chapter-recycle,
 
 .recycle-item-meta {
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
 
 /* 删除原因用次级墨色而不是三级：几天后判断该不该恢复时，这句话是唯一线索。 */
 .recycle-item-reason {
   color: var(--ink-2);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   line-height: 1.4;
 }
 
@@ -280,7 +301,7 @@ li:hover > .chapter-recycle,
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: var(--fs-2);
   text-align: left;
 }
 
@@ -313,7 +334,7 @@ li:hover > .chapter-recycle,
 .chapter-meta {
   flex: none;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
 
@@ -334,10 +355,38 @@ li:hover > .chapter-recycle,
   flex: 1;
   min-width: 0;
   min-height: 22px;
-  font-size: 12px;
+  font-size: var(--fs-2);
 }
 
 .inline-new.is-chapter { padding-left: 22px; }
+
+/* ------------------------------------------------ 树以下的次级区 */
+
+/*
+ * 卷章树下面那一叠（本章相关、设定三组、红线、回收站）的滚动归属。
+ *
+ * 有它，左栏才是两个各自独立的滚动区，而不是一个 `overflow: hidden` 的死栏。
+ * 见 `.tree-pane` 上那段：树拿到下限之后，被挤走的换成这一叠，而它原先会被
+ * 栏的 `overflow: hidden` 直接裁掉——设定入口够不着，且没有任何滚动提示。
+ *
+ * `min-height: 0` 是关键的一半：它让这一叠可以缩到比内容更矮，于是树的下限
+ * 总能兑现，而这一叠是「变矮并且可滚」，不是「被裁掉」。两者的差别就是用户
+ * 还能不能够到设定入口。
+ *
+ * 基准仍是内容高（`flex: 0 1 auto` 是默认值，不写出来）：宽裕时这一叠按自然
+ * 高度显示，与改版前一样；只有挤起来才收缩。刻意不给 `flex-grow`——多出来的
+ * 高度应该全给树。
+ *
+ * `gap` 要在这里再写一遍：这几块原先是 `.side-pane-body` 的直接子元素，靠那条
+ * `gap` 隔开；收进这个容器后它们之间的间距由这里负责，不写会挤成一坨。
+ */
+.rail-aside {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: var(--s2);
+  overflow-y: auto;
+}
 
 /* ------------------------------------------------ 资料层入口 */
 
@@ -376,13 +425,13 @@ li:hover > .chapter-recycle,
   border: 0;
   background: none;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
   text-align: left;
 }
 
 .tree-group-h:hover { background: var(--panel-2); color: var(--ink-1); }
-.tree-group-h .chev { color: var(--ink-3); font-size: 9px; }
+.tree-group-h .chev { color: var(--ink-3); font-size: var(--fs-1); }
 .tree-group-name { flex: 1; min-width: 0; }
 
 .tree-kids { display: flex; flex-direction: column; }
@@ -396,7 +445,7 @@ li:hover > .chapter-recycle,
   border: 0;
   background: none;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   text-align: left;
 }
 
@@ -413,7 +462,7 @@ li:hover > .chapter-recycle,
 .tree-count {
   flex: none;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
 
@@ -436,7 +485,7 @@ li:hover > .chapter-recycle,
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
   text-align: left;
 }
 
@@ -470,7 +519,7 @@ li:hover > .chapter-recycle,
   align-items: center;
   justify-content: space-between;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: .04em;
 }
@@ -484,7 +533,7 @@ li:hover > .chapter-recycle,
 .tree-empty, .tree-error {
   padding: var(--s2);
   color: var(--ink-3);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .tree-error { color: var(--down); }
@@ -512,7 +561,7 @@ li:hover > .chapter-recycle,
   align-items: center;
   gap: var(--s1);
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
 
@@ -532,7 +581,7 @@ li:hover > .chapter-recycle,
   padding: 2px 0 1px;
   border-bottom: 1px solid var(--border);
   color: var(--ink-2);
-  font-size: 10px;
+  font-size: var(--fs-1);
   letter-spacing: .04em;
 }
 
@@ -558,7 +607,7 @@ li:hover > .chapter-recycle,
 
 .role-picker-label {
   color: var(--ink-2);
-  font-size: 10px;
+  font-size: var(--fs-1);
   letter-spacing: .04em;
 }
 
@@ -581,7 +630,7 @@ li:hover > .chapter-recycle,
   border-color: transparent;
   background: transparent;
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .role-picker-options button:hover:not(:disabled) {
@@ -610,7 +659,7 @@ li:hover > .chapter-recycle,
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: var(--fs-2);
   text-align: left;
 }
 
@@ -632,7 +681,7 @@ li:hover > .chapter-recycle,
   border-radius: var(--r-sm);
   background: var(--panel-3);
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 .asset-status-candidate {
@@ -655,7 +704,7 @@ li:hover > .chapter-recycle,
 
 .asset-summary {
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -680,7 +729,7 @@ li:hover > .chapter-recycle,
 
 .outline-level-title {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: .04em;
 }
@@ -693,8 +742,24 @@ li:hover > .chapter-recycle,
   gap: var(--s2);
   min-width: 0;
   padding: 2px var(--s2);
-  font-size: 12px;
+  font-size: var(--fs-2);
 }
+
+.outline-item { min-width: 0; padding: 12px var(--s2); border-bottom: 1px solid var(--ac-line); }
+.outline-list .outline-row { flex-wrap: wrap; padding: 0; }
+.outline-list .asset-name { flex: 1 1 180px; white-space: normal; overflow-wrap: anywhere; }
+.outline-list .asset-summary { margin: 7px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.outline-content { margin-top: 8px; color: var(--ink-2); font-size: var(--fs-2); }
+.outline-content > summary { cursor: pointer; }
+.outline-content > p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.outline-chapter-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; margin-top: 12px; }
+.outline-chapter-label { flex: 1 1 240px; min-width: 0; margin: 0; color: var(--ink-2); font-size: var(--fs-2); overflow-wrap: anywhere; }
+.outline-chapter-picker { display: flex; flex: 1 1 260px; flex-direction: column; gap: 5px; min-width: 0; color: var(--ink-2); font-size: var(--fs-2); }
+.outline-chapter-picker > select { width: 100%; min-width: 0; }
+.outline-action-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.outline-chapter-actions > .hint,
+.outline-chapter-actions > .error-note { flex-basis: 100%; margin: 0; }
+.outline-directory-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 /* ============================================================================
  * 设定详情右栏（交接文档阶段 2，mockup #scrBible 的 .ov-side）
@@ -756,7 +821,7 @@ li:hover > .chapter-recycle,
   border-radius: var(--r-lg);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 14px;
+  font-size: var(--fs-4);
   font-weight: 600;
 }
 
@@ -765,7 +830,7 @@ li:hover > .chapter-recycle,
 .bb-hero-text h3 {
   margin: 0;
   color: var(--ink-1);
-  font-size: 13.5px;
+  font-size: var(--fs-3);
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -774,7 +839,7 @@ li:hover > .chapter-recycle,
 .bb-hero-meta {
   margin: 2px 0 0;
   color: var(--ink-3);
-  font: 10px/1.5 var(--mono);
+  font: var(--fs-1)/1.5 var(--mono);
   overflow-wrap: anywhere;
 }
 
@@ -800,7 +865,7 @@ li:hover > .chapter-recycle,
 .bb-pending p {
   margin: 0 0 var(--s2);
   color: var(--warn);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.7;
 }
 
@@ -826,7 +891,7 @@ li:hover > .chapter-recycle,
   border-bottom: 1px solid var(--border);
   background: var(--panel-2);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: .03em;
   text-align: left;
@@ -839,7 +904,7 @@ li:hover > .chapter-recycle,
 .chev {
   margin-left: auto;
   color: var(--ink-3);
-  font-size: 8px;
+  font-size: var(--fs-1);
 }
 
 .dgrp-b { padding: var(--s2) var(--s3); }
@@ -847,7 +912,7 @@ li:hover > .chapter-recycle,
 .bb-prose {
   margin: 0;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.8;
 }
 
@@ -873,13 +938,13 @@ li:hover > .chapter-recycle,
 
 .bb-f dt {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 .bb-f dd {
   margin: 0;
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
@@ -897,12 +962,12 @@ li:hover > .chapter-recycle,
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--s1) var(--s2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .bb-rel-who { color: var(--ink-1); }
-.bb-rel-type { color: var(--accent); font-size: 10.5px; }
-.bb-rel-state { color: var(--ink-3); font-size: 10.5px; }
+.bb-rel-type { color: var(--accent); font-size: var(--fs-1); }
+.bb-rel-state { color: var(--ink-3); font-size: var(--fs-1); }
 
 /* ------------------------------------------------ 出处 */
 
@@ -917,7 +982,7 @@ li:hover > .chapter-recycle,
   grid-template-columns: 74px minmax(0, 1fr);
   gap: var(--s2);
   align-items: baseline;
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .bb-src-when {
@@ -929,4 +994,95 @@ li:hover > .chapter-recycle,
   color: var(--ink-2);
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+
+/* 设定管理：列表与详情各司其职，长表单、提取、导入占用宽主区。 */
+.mk .bible-workspace.ov-split.three {
+  grid-template-columns: 172px minmax(230px, 1fr) minmax(280px, .85fr);
+}
+
+.mk .bible-workspace.ov-split.three.is-editing,
+.mk .bible-workspace.ov-split.three.is-outline {
+  grid-template-columns: 172px minmax(0, 1fr);
+}
+
+.bible-nav-total { margin: 0 6px 12px; color: var(--ink-2); font-size: var(--fs-2); line-height: 1.7; }
+.mk .bible-pending-entry { margin-top: 16px; width: 100%; height: auto; min-height: 34px; white-space: normal; }
+.bible-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.bible-main-editor { flex: 1; min-height: 0; overflow: auto; padding: 20px 24px; }
+.bible-main-editor > div,
+.bible-main-editor > form { width: 100%; max-width: 920px; margin-inline: auto; }
+.mk .bible-toolbar { flex-direction: column; align-items: stretch; gap: 10px; }
+.bible-search-controls { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bible-search-controls > select { width: auto; flex: 0 0 100px; min-width: 0; height: 32px; }
+.bible-help { padding: 12px 16px 0; }
+.bible-help-summary { margin: 0 12px 10px; color: var(--ink-2); font-size: var(--fs-2); line-height: 1.65; }
+.bible-list-scroll { flex: 1; min-height: 0; overflow: auto; }
+
+.mk .bible-search-result {
+  display: flex; flex-direction: column; align-items: stretch; gap: 5px;
+  width: 100%; height: auto; padding: 12px; border: 1px solid var(--ac-line);
+  border-radius: 7px; background: var(--ac-panel); color: var(--text); text-align: left;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.bible-search-result > span:first-child { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.mk .bible-search-result:hover:not(:disabled) { background: var(--ac-hover); }
+.mk .bible-search-result[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.mk .bible-search-result:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.asset-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.asset-form-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 20px; row-gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.asset-form-fields > .field:has(textarea),
+.asset-form-fields > fieldset,
+.asset-form-fields > .hint,
+.asset-form-fields > .error-note { grid-column: 1 / -1; }
+.asset-form-fields .field { min-width: 0; }
+.asset-form-fields .inline-field { align-items: flex-start; }
+.mk .asset-form-actions { position: sticky; bottom: 0; z-index: 1; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid var(--ac-line); background: var(--ac-panel); }
+.asset-form-actions > .hint { flex: 1 1 220px; margin: 0; }
+
+.asset-proposals-page { display: flex; flex-direction: column; gap: 12px; min-height: 0; height: 100%; padding: 18px; }
+.asset-proposals-summary { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.asset-proposals-summary h3 { margin: 0 0 6px; font-size: var(--fs-5); }
+.asset-proposals-summary p { margin: 0; }
+.asset-proposals-layout { display: grid; grid-template-columns: minmax(210px, 28%) minmax(0, 1fr); flex: 1; min-height: 0; gap: 18px; }
+.asset-proposals-list { min-width: 0; min-height: 0; overflow: auto; padding: 2px 8px 8px 2px; }
+.asset-proposals-list > input { width: 100%; }
+.asset-proposals-list h4 { margin: 16px 0 8px; color: var(--ink-2); font-size: var(--fs-2); overflow-wrap: anywhere; }
+.asset-proposals-list .bible-search-result { margin-bottom: 8px; }
+.asset-proposals-detail { min-width: 0; min-height: 0; overflow: auto; padding: 2px 6px 0 2px; }
+.asset-proposals-layout.is-editing .asset-proposals-detail { padding-right: 12px; }
+.asset-proposals-actions { position: sticky; bottom: 0; z-index: 1; margin-top: 16px; padding: 14px; border: 1px solid var(--ac-line); border-radius: 8px; background: var(--ac-panel); }
+.asset-proposals-actions > .hint { margin-bottom: 0; }
+
+.setting-import-history { margin: 14px 0 20px; padding: 12px 14px; border: 1px solid var(--ac-line); border-radius: 8px; background: var(--ac-panel); }
+.setting-import-history > summary { color: var(--ink-1); cursor: pointer; font-weight: 600; }
+.setting-import-history .asset-items { max-height: 260px; overflow: auto; margin-top: 10px; }
+.setting-import-history-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 10px 0; }
+.setting-import-history-row > div { min-width: 0; overflow-wrap: anywhere; }
+.setting-import-history-row p { margin: 4px 0 0; }
+.setting-import-review { margin: 14px 0; padding: 12px 14px; border: 1px solid var(--ac-line); border-radius: 8px; background: var(--ac-panel); }
+.setting-import-review p { margin: 0 0 10px; }
+
+@media (max-width: 900px) {
+  .mk .bible-workspace.ov-split.three { grid-template-columns: 138px minmax(0, 1fr); grid-template-rows: minmax(280px, 1fr) auto; overflow: auto; }
+  .mk .bible-workspace > .ov-nav { grid-row: 1 / 3; padding-inline: 6px; }
+  .mk .bible-workspace > .ov-side { grid-column: 2; max-height: 44vh; border-top: 1px solid var(--ac-line); }
+  .mk .bible-workspace.ov-split.three.is-editing,
+  .mk .bible-workspace.ov-split.three.is-outline { grid-template-columns: 138px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .bible-main-editor { padding: 16px; }
+  .asset-proposals-page { padding: 12px; }
+  .asset-proposals-layout { grid-template-columns: 190px minmax(0, 1fr); gap: 12px; }
+  .asset-form-fields { grid-template-columns: minmax(0, 1fr); }
+  .asset-proposals-actions .acts { flex-wrap: wrap; }
+}
+
+@media (max-width: 650px) {
+  .asset-proposals-layout { display: flex; flex-direction: column; }
+  .asset-proposals-list { flex: 0 0 auto; max-height: 25vh; }
+  .asset-proposals-detail { flex: 1; }
+  .asset-proposals-summary { flex-wrap: wrap; }
+  .mk .bible-toolbar { padding-inline: 10px; }
+  .bible-search-controls { flex-wrap: wrap; }
+  .bible-search-controls > .bb-search { flex-basis: 100%; }
 }

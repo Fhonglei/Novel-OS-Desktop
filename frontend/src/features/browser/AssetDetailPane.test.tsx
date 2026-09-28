@@ -215,7 +215,7 @@ describe('待确认变更提示', () => {
     expect(note.textContent).toContain('fact_extractor');
     expect(note.textContent).toContain('还不是正式设定');
     // 详情里不许有「直接接受」——那会绕开 Canon 确认那道闸门。
-    expect(screen.getByRole('button', { name: '去 Canon 确认' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '确认这条设定' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /接受|写入/ })).toBeNull();
   });
 });

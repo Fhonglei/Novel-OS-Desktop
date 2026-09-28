@@ -34,7 +34,7 @@
   border-radius: var(--r-sm);
   background: var(--accent-soft);
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.6;
 }
 
@@ -56,7 +56,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -120,7 +120,7 @@
   gap: var(--s2);
   padding: 3px 0;
   border-bottom: 1px solid var(--border);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .kb-chunk:last-child { border-bottom: 0; }
@@ -131,7 +131,7 @@
 .kb-chunk-seq {
   color: var(--ink-3);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
 
@@ -142,7 +142,7 @@
 
 .kb-chunk-state {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   text-align: right;
 }
 
@@ -158,7 +158,7 @@
 .kb-chunk-error {
   grid-column: 1 / -1;
   color: var(--down);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -220,7 +220,7 @@
   background: transparent;
   color: var(--ink-2);
   font: inherit;
-  font-size: 10px;
+  font-size: var(--fs-1);
   cursor: pointer;
 }
 
@@ -258,7 +258,7 @@
   background: var(--panel-2);
   color: var(--ink-2);
   font: inherit;
-  font-size: 10px;
+  font-size: var(--fs-1);
   cursor: pointer;
 }
 
@@ -305,7 +305,7 @@
   padding: 0 var(--s2) var(--s1);
   border-bottom: 1px solid var(--border);
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
   letter-spacing: 0.04em;
 }
 
@@ -350,7 +350,7 @@
   background: none;
   color: var(--ink-2);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--fs-2);
   text-align: left;
   cursor: pointer;
   overflow: hidden;
@@ -365,7 +365,7 @@
 .kb-cat-cell {
   min-width: 0;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -384,13 +384,13 @@
   gap: 5px;
   margin-top: 2px;
   color: var(--ink-3);
-  font-size: 9.5px;
+  font-size: var(--fs-1);
 }
 
 .kb-table .kb-time {
   color: var(--ink-3);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 /* =========================================================================
@@ -464,7 +464,7 @@
 .kb-test h4 {
   margin: 0;
   color: var(--ink-1);
-  font-size: 12px;
+  font-size: var(--fs-2);
   font-weight: 600;
 }
 
@@ -497,7 +497,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.7;
 }
 
@@ -528,25 +528,14 @@
 
 .kb-hit-type {
   color: var(--info);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
-}
-
-/*
- * 相关度。等宽数字——几条结果并排时要能纵向比较。
- * 原始距离挂在 title 上：相关度是加工后的数，排查时要看原始事实。
- */
-.kb-hit-score {
-  margin-left: auto;
-  color: var(--ink-2);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
 }
 
 .kb-hit-snippet {
   margin: 4px 0 3px;
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
@@ -554,8 +543,124 @@
 .kb-hit-id {
   color: var(--ink-3);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: var(--fs-1);
   overflow-wrap: anywhere;
+}
+
+/* 资料阅读优先，配置与处理信息按需展开。 */
+.knowledge-panel .kb-boundary {
+  flex: none;
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+  line-height: 1.65;
+}
+
+.mk .knowledge-workspace.ov-split.three {
+  grid-template-columns: 176px minmax(0, 1fr) minmax(290px, 34%);
+}
+
+.knowledge-workspace > .ov-main,
+.knowledge-workspace > .ov-side { min-width: 0; }
+
+.kb-import-options,
+.kb-list-heading,
+.kb-original-pages,
+.kb-reference-actions,
+.kb-hit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.kb-import-options { margin-bottom: var(--s2); }
+.kb-import-options select { min-width: 0; max-width: 100%; }
+.kb-import-help { margin-bottom: var(--s3); }
+.kb-import-help > summary,
+.kb-lib-settings > summary,
+.kb-capability-settings > summary,
+.kb-processing-details > summary,
+.kb-search-details > summary {
+  cursor: pointer;
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+  line-height: 1.7;
+}
+
+.kb-lib-settings { padding: 0 var(--s2) var(--s2); }
+.kb-lib-settings > summary { font-size: var(--fs-1); }
+.kb-lib-settings .kb-lib-ops { opacity: 1; flex-wrap: wrap; padding: var(--s2) 0; }
+.kb-lib-settings .kb-lib-embed { flex-wrap: wrap; padding: 0; }
+.kb-lib-settings .kb-lib-embed-select { height: 28px; font-size: var(--fs-1); }
+.kb-capability-settings { margin-top: var(--s3); padding: 0 var(--s2); }
+.kb-capability-settings > summary { margin-bottom: var(--s2); }
+
+.kb-list-heading { justify-content: space-between; margin: var(--s4) 0 var(--s2); }
+.kb-list-heading h3 { margin: 0; font-size: var(--fs-4); }
+.kb-list-heading h3 > span { color: var(--ink-3); font-size: var(--fs-2); font-weight: 400; }
+.kb-list-heading input { width: 180px; max-width: 100%; }
+.kb-hit-head { flex-wrap: wrap; align-items: baseline; }
+.kb-hit-head strong { font-size: var(--fs-3); color: var(--ink-1); overflow-wrap: anywhere; }
+.kb-hit-actions { margin-top: var(--s2); }
+.kb-search-details { margin-top: var(--s2); }
+.kb-search-details > summary { font-size: var(--fs-1); }
+
+.kb-original { padding: var(--s3); }
+.kb-original h3 { margin: 0 0 var(--s1); font-size: var(--fs-4); }
+.kb-source-line { color: var(--ink-2); font-size: var(--fs-1); line-height: 1.7; overflow-wrap: anywhere; }
+.kb-source-line a { color: var(--accent); }
+.kb-original-text {
+  max-height: 48vh;
+  overflow: auto;
+  padding: var(--s2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--ink-1);
+  font-size: var(--fs-4);
+  line-height: 1.85;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  scrollbar-gutter: stable;
+}
+.kb-original-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kb-original-pages { justify-content: space-between; margin-top: var(--s2); font-size: var(--fs-2); }
+.kb-processing-details { border-top: 1px solid var(--border); }
+.kb-processing-details > summary { padding: var(--s2) var(--s3); }
+.kb-back-list { display: none; }
+
+@media (max-width: 1100px) {
+  .mk .knowledge-workspace.ov-split.three { grid-template-columns: 164px minmax(0, 1fr); }
+  .knowledge-workspace > .ov-side { display: none; }
+  .knowledge-workspace.has-selection > .ov-main { display: none; }
+  .knowledge-workspace.has-selection > .ov-side { display: block; grid-column: 2; grid-row: 1; }
+  .knowledge-workspace .kb-back-list { display: inline-flex; margin: var(--s3) var(--s3) 0; }
+  .knowledge-workspace .kb-original-text { max-height: 54vh; }
+  .knowledge-workspace .kb-th,
+  .knowledge-workspace .kb-tr { grid-template-columns: minmax(0, 1fr) minmax(110px, 42%); }
+  .knowledge-workspace .kb-th > :nth-child(2),
+  .knowledge-workspace .kb-th > :nth-child(4) { display: none; }
+  .knowledge-workspace .kb-tr > :nth-child(1) { grid-column: 1; grid-row: 1; }
+  .knowledge-workspace .kb-tr > :nth-child(3) { grid-column: 2; grid-row: 1; }
+  .knowledge-workspace .kb-tr > :nth-child(2) { grid-column: 1; grid-row: 2; }
+  .knowledge-workspace .kb-tr > :nth-child(4) { grid-column: 2; grid-row: 2; }
+}
+
+@media (max-width: 680px) {
+  .mk .knowledge-workspace.ov-split.three { grid-template-columns: 132px minmax(0, 1fr); }
+  .knowledge-workspace > .ov-main { padding: var(--s2); }
+  .knowledge-workspace .kb-test { padding: var(--s2); }
+  .knowledge-workspace .kb-test-bar .field { min-width: 0; flex-basis: 100%; }
+  .knowledge-workspace .kb-import-options > .field { width: 100%; }
+  .knowledge-workspace .kb-th { display: none; }
+  .knowledge-workspace .kb-tr { grid-template-columns: minmax(0, 1fr); }
+  .knowledge-workspace .kb-tr > :nth-child(n) { grid-column: 1; grid-row: auto; }
+  .knowledge-workspace .kb-original { padding: var(--s2); }
 }
 
 /* ------------------------------------------------ 三者关系

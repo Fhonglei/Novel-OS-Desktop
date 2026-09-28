@@ -99,13 +99,12 @@ describe('续写与总结现在通了', () => {
 });
 
 describe('禁用的命令是真的 disabled，且说清缺什么', () => {
-  it('没有选区时三个选区命令都禁用，原因指向选区', () => {
-    setup({ hasSelection: false });
+  it('没有选区时收起三个选区命令，避免占用写作工具栏', () => {
+    const { onRunJob } = setup({ hasSelection: false });
     for (const label of ['改写', '扩写', '润色']) {
-      const element = button(label);
-      expect(element.hasAttribute('disabled'), `${label} 应被禁用`).toBe(true);
-      expect(element.getAttribute('title')).toContain('选中一段文字');
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
     }
+    expect(onRunJob).not.toHaveBeenCalled();
   });
 
   it('未绑定槽位时禁用，并把槽位名透出来，不回退到任何内置模型', () => {
@@ -130,7 +129,7 @@ describe('禁用的命令是真的 disabled，且说清缺什么', () => {
     expect(button('改写').getAttribute('title')).toContain('双击左栏章节');
   });
 
-  it('没选区时只有选区类命令被禁用，光标类与整章类不受影响', () => {
+  it('没选区时只收起选区类命令，光标类与整章类不受影响', () => {
     /*
      * 这一条守的是「禁用范围不能扩大到不该管的命令」。改版初期三个选区命令与
      * 续写、总结混在一起判，于是没选区时整栏都点不动——而续写最常用的场景
@@ -138,7 +137,7 @@ describe('禁用的命令是真的 disabled，且说清缺什么', () => {
      */
     setup({ hasSelection: false });
     for (const label of ['改写', '扩写', '润色']) {
-      expect(button(label).hasAttribute('disabled'), `${label} 应被禁用`).toBe(true);
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
     }
     for (const label of ['续写', '总结', '插入设定', 'AI 检查']) {
       expect(button(label).hasAttribute('disabled'), `${label} 不该被禁用`).toBe(false);

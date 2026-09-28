@@ -40,11 +40,12 @@
  * 而这一步还没做。给一个看起来能拖、实际把界面弄没了的框，比不给更糟。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { StateBlock } from '@/components/StateBlock';
 import { LibraryNav } from '@/features/knowledge/LibraryNav';
+import { KnowledgeOriginal } from '@/features/knowledge/KnowledgeOriginal';
 import { RetrievalTest } from '@/features/knowledge/RetrievalTest';
 import { SourceMenu } from '@/features/knowledge/SourceMenu';
 import {
@@ -66,6 +67,9 @@ import type {
   KnowledgeEmbeddingOption,
   KnowledgeLibrary,
   KnowledgeOverview,
+  KnowledgeReference,
+  KnowledgeReferenceTarget,
+  KnowledgeSearchHit,
 } from '@/types/knowledge';
 
 /** 单份上限，与后端 `MAX_FILE_BYTES` 一致。写在界面上省得用户试出来。 */
@@ -108,18 +112,18 @@ type IndexState = 'ok' | 'running' | 'failed' | 'idle';
 
 function indexStateOf(document: KnowledgeDocument): IndexState {
   if (document.parse_status === 'failed') return 'failed';
+  if (document.parse_status === 'pending') return 'running';
   if (document.chunk_count === 0) return 'idle';
   if (document.failed_chunk_count > 0) return 'failed';
   if (document.indexed_chunk_count === document.chunk_count) return 'ok';
-  if (document.indexed_chunk_count > 0) return 'running';
   return 'idle';
 }
 
 const INDEX_LABEL: Record<IndexState, string> = {
-  ok: '已索引',
-  running: '索引中',
-  failed: '索引失败',
-  idle: '未索引',
+  ok: '可检索',
+  running: '处理中',
+  failed: '失败',
+  idle: '待处理',
 };
 
 /** 状态徽标的颜色。与设计稿 `.tag.green / .purple / .red` 对应。 */
@@ -130,12 +134,24 @@ const INDEX_TAG: Record<IndexState, string> = {
   idle: 'tag',
 };
 
-export function KnowledgePanel({ projectId, onOpenModelSettings }: {
+function retrievalRestriction(document: KnowledgeDocument, data: KnowledgeOverview | null): string | null {
+  const library = data?.libraries.find(item => item.library_id === document.category);
+  if (library?.retrieval_enabled === false) return '已暂停检索';
+  if (library?.embedding_stale) return '待重建';
+  if (data && !data.semantic_search_enabled) return '待配置检索';
+  return null;
+}
+
+export function KnowledgePanel({ projectId, onOpenModelSettings, currentChapterId, onReference }: {
   projectId: string;
   /** 去绑 embedding 模型。不传就不渲染那些按钮（不留点了没反应的按钮）。 */
   onOpenModelSettings?: (() => void) | undefined;
+  currentChapterId?: string | null | undefined;
+  onReference?: ((reference: KnowledgeReference, target: KnowledgeReferenceTarget) => void) | undefined;
 }) {
-  const [data, setData] = useState<KnowledgeOverview | null>(null);
+  const [loadedData, setData] = useState<KnowledgeOverview | null>(null);
+  // 请求身份在首帧即按项目隔离，effect 清理之前也不能展示上一作的资料。
+  const data = loadedData?.project_id === projectId ? loadedData : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -151,6 +167,7 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
   const [filterCategory, setFilterCategory] = useState<string | null>(null);
   /** 按格式筛（设计稿左栏的「格式」组）。null = 不限。与分类筛可叠加。 */
   const [filterFormat, setFilterFormat] = useState<string | null>(null);
+  const [titleQuery, setTitleQuery] = useState('');
   /** 右栏详情选中的那一份。 */
   const [selected, setSelected] = useState<string | null>(null);
   const [chunks, setChunks] = useState<KnowledgeChunk[]>([]);
@@ -164,41 +181,75 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
    * 改名、删库之后重拉。合在一起会让每一次库操作都顺带重查一遍模型表。
    */
   const [embeddingOptions, setEmbeddingOptions] = useState<KnowledgeEmbeddingOption[]>([]);
+  const activeProject = useRef(projectId);
+  const selectedDocument = useRef(selected);
+  const mounted = useRef(false);
+  const overviewRequest = useRef(0);
+  const chunkRequest = useRef(0);
+  activeProject.current = projectId;
+  selectedDocument.current = selected;
 
   const load = useCallback(async () => {
-    if (!projectId) { setData(null); return; }
+    if (!mounted.current || activeProject.current !== projectId) return;
+    const version = ++overviewRequest.current;
+    const current = () => mounted.current && activeProject.current === projectId
+      && overviewRequest.current === version;
+    if (!projectId) { setData(null); setLoading(false); return; }
     setLoading(true);
     try {
-      setData(await fetchKnowledgeOverview(projectId));
+      const next = await fetchKnowledgeOverview(projectId);
+      if (!current()) return;
+      if (next.project_id !== projectId) throw new Error('资料与当前作品不匹配，请刷新后重试。');
+      setData(next);
       setError(null);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '读取知识库失败。');
+      if (current()) setError(caught instanceof Error ? caught.message : '读取知识库失败。');
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
   }, [projectId]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    mounted.current = true;
+    setData(null); setSelected(null); selectedDocument.current = null;
+    setChunks([]); setShowChunks(false); setConfirmingDelete(null);
+    setError(null); setNotice(null); setNotes([]); setBusy('');
+    void load();
+    return () => {
+      mounted.current = false;
+      overviewRequest.current += 1;
+      chunkRequest.current += 1;
+    };
+  }, [load]);
 
   useEffect(() => {
+    let active = true;
     if (!projectId) { setEmbeddingOptions([]); return; }
     // 拉失败就当没有候选：那会让下拉不出现，而这一页的主功能（导入、
     // 看状态）不受影响。为一个可选功能把整页变成错误态不值。
     void fetchEmbeddingOptions(projectId)
-      .then(setEmbeddingOptions)
-      .catch(() => setEmbeddingOptions([]));
+      .then(next => { if (active && activeProject.current === projectId) setEmbeddingOptions(next); })
+      .catch(() => { if (active && activeProject.current === projectId) setEmbeddingOptions([]); });
+    return () => { active = false; };
   }, [projectId]);
 
-  async function run(key: string, action: () => Promise<string>) {
+  async function run(key: string, action: () => Promise<string>): Promise<boolean> {
+    const current = () => mounted.current && activeProject.current === projectId;
+    if (busy !== '' || !current()) return false;
     setBusy(key);
     setError(null);
+    setNotice(null);
     try {
-      setNotice(await action());
+      const message = await action();
+      if (!current()) return false;
+      setNotice(message);
       await load();
+      return true;
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '操作失败。');
+      if (current()) setError(caught instanceof Error ? caught.message : '操作失败。');
+      return false;
     } finally {
-      setBusy('');
+      if (current()) setBusy('');
     }
   }
 
@@ -217,23 +268,22 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
    * 一次、想补进新增的那几份，是完全正常的用法。撞上第一个重复就停的话，
    * 后面那些新文件永远进不来。
    */
-  async function handleFiles(files: File[]) {
-    if (files.length === 0) return;
+  async function handleFiles(files: File[]): Promise<boolean> {
+    if (files.length === 0) return false;
     setNotes([]);
     if (files.length === 1) {
       const only = files[0];
-      if (only === undefined) return;
-      await run('import', async () => {
+      if (only === undefined) return false;
+      return run('import', async () => {
         const result = await importKnowledgeDocument(projectId, only, category);
         // 解析阶段做了什么处理要说出来：猜错编码的结果是一堆乱码被安静地
         // 建进索引，而用户看到的只是「导入成功」。
         setNotes(result.notes);
         return result.message;
       });
-      return;
     }
 
-    await run('import', async () => {
+    return run('import', async () => {
       const collected: string[] = [];
       let ok = 0;
       for (const file of files) {
@@ -274,13 +324,13 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
     const file = new File([text], `${name.replace(/[<>:"/\\|?*]/g, '_')}.md`, {
       type: 'text/markdown',
     });
-    await handleFiles([file]);
+    return handleFiles([file]);
   }
 
   /** 从一个网址取回正文并导入。取页与地址校验都在后端。 */
   async function handleUrl(url: string) {
     setNotes([]);
-    await run('import', async () => {
+    return run('import', async () => {
       const result = await importKnowledgeFromUrl(projectId, url, category);
       // 这里的 notes 比文件导入更要紧：「跟随跳转到 X」意味着导进来的不是
       // 用户以为的那一页。
@@ -290,18 +340,34 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
   }
 
   /** 选中一份资料 → 右栏详情。切片按需拉，不在选中时就拉。 */
-  function pick(document: KnowledgeDocument) {
-    setSelected(document.document_id);
+  function pick(document: KnowledgeDocument | null) {
+    chunkRequest.current += 1;
+    selectedDocument.current = document?.document_id ?? null;
+    setSelected(document?.document_id ?? null);
     setShowChunks(false);
     setChunks([]);
+    setConfirmingDelete(null);
+  }
+
+  function openSearchDocument(hit: KnowledgeSearchHit) {
+    const document = data?.documents.find(item => item.document_id === hit.document_id);
+    if (document) pick(document);
+    else setError('这份资料已不在当前列表中，请刷新资料后重试。');
   }
 
   async function loadChunks(documentId: string) {
+    if (!mounted.current || activeProject.current !== projectId || selectedDocument.current !== documentId) return;
+    const version = ++chunkRequest.current;
+    const current = () => mounted.current && activeProject.current === projectId
+      && selectedDocument.current === documentId && chunkRequest.current === version;
     if (showChunks) { setShowChunks(false); return; }
     setShowChunks(true);
+    setChunks([]);
     try {
-      setChunks(await fetchKnowledgeChunks(documentId));
+      const next = await fetchKnowledgeChunks(documentId);
+      if (current()) setChunks(next);
     } catch (caught) {
+      if (!current()) return;
       setChunks([]);
       setError(caught instanceof Error ? caught.message : '读取切块失败。');
     }
@@ -318,7 +384,8 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
 
   const visible = (data?.documents ?? []).filter(item =>
     (filterCategory === null || item.category === filterCategory)
-    && (filterFormat === null || item.source_format === filterFormat));
+    && (filterFormat === null || item.source_format === filterFormat)
+    && item.title.toLocaleLowerCase().includes(titleQuery.trim().toLocaleLowerCase()));
 
   const current = (data?.documents ?? []).find(item => item.document_id === selected) ?? null;
 
@@ -328,23 +395,18 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
     return <p className="empty">请先在顶栏选择项目。知识库按项目隔离。</p>;
   }
 
-  return <div className="mk" style={{
+  return <div className="mk knowledge-panel" style={{
     display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%',
   }}>
     {/*
       最高原则 17 写在用户看得见的地方（设计稿把它做成屏顶一条横幅）。
       导入参考小说时最容易产生的误解就是「这些设定现在成了我的设定」。
     */}
-    <p className="note kb-boundary" style={{
-      borderRadius: 0, borderLeft: 0, borderBottom: '1px solid var(--purple)', flex: 'none',
-    }}>
-      <b>知识库不是设定。</b>
-      这里放<b>外部资料</b>：参考小说、别人的设定集、你以前写的章节、文风样本。
-      它们只作检索材料，<b>不会成为本作的设定</b>——想把其中一条变成你的设定，
-      要走设定那边的确认通路。
+    <p className="kb-boundary">
+      <b>外部资料只作参考，不会成为本作的设定。</b> 采用其中的设定仍需确认。
     </p>
 
-    <div className="ov-split three" style={{ flex: 1, minHeight: 0 }}>
+    <div className={`ov-split three knowledge-workspace${current ? ' has-selection' : ''}`} style={{ flex: 1, minHeight: 0 }}>
       <KnowledgeNav
         data={data}
         loading={loading}
@@ -419,11 +481,11 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
           busy={busy}
           disabled={data === null}
           onFiles={files => void handleFiles(files)}
-          onNote={(title, text) => void handleNote(title, text)}
-          onUrl={url => void handleUrl(url)}
+          onNote={handleNote}
+          onUrl={handleUrl}
         />
 
-        <div style={{ display: 'flex', gap: 8, marginBottom: 14, alignItems: 'center' }}>
+        <div className="kb-import-options">
           <label className="field" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span className="hint">分类</span>
             {/*
@@ -440,6 +502,7 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
             <select
               value={category}
               aria-label="导入分类"
+              disabled={busy !== '' || data === null}
               onChange={event => setCategory(event.target.value)}
             >
               {(data?.libraries ?? []).map(item => (
@@ -457,8 +520,11 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
           为什么没有 docx / pdf 要写出来。不写的话用户会反复尝试，
           然后以为是自己的文件有问题。
         */}
-        <p className="hint" style={{ margin: '0 0 12px' }}>
-          当前支持 .txt 与 .md。docx 与 pdf 需要新增解析依赖，还没做。
+        <details className="kb-import-help">
+          <summary>导入与检索说明</summary>
+          <p className="hint">参考小说、别人的设定集、旧章节和文风样本都可作为外部资料。</p>
+        <p className="hint">
+          当前支持 .txt 与 .md。请将 docx 与 pdf 转为 TXT 或 MD 后导入。
           {data?.max_input_tokens_is_default === true
             && ' 切分上限用的是保守默认值，因为 embedding 模型没填最大输入长度。'}
         </p>
@@ -493,6 +559,9 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
           </p>}
         </div>
 
+        <KnowledgeFlowCard />
+        </details>
+
         {error !== null && <p className="error-note" role="alert">{error}</p>}
         {notice !== null && <p className="success-note" role="status">{notice}</p>}
         {notes.length > 0 && <ul className="kb-notes">
@@ -505,15 +574,22 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
           同一句话在一屏里出现三遍，用户会以为是三个不同的判断。
         */}
 
-        <KnowledgeFlowCard />
-
         {data !== null && <RetrievalTest
           projectId={projectId}
           semanticEnabled={data.semantic_search_enabled}
           degradedReason={data.degraded_reason}
           libraries={data.libraries}
           onOpenModelSettings={onOpenModelSettings}
+          onOpenDocument={openSearchDocument}
+          onReference={onReference}
+          canReferenceChapter={Boolean(currentChapterId)}
         />}
+
+        <div className="kb-list-heading">
+          <h3>已导入的资料 <span>{visible.length}</span></h3>
+          <input type="search" value={titleQuery} aria-label="按标题筛选资料" placeholder="按标题筛选"
+            onChange={event => setTitleQuery(event.target.value)} />
+        </div>
 
         <KnowledgeList
           data={data}
@@ -521,13 +597,15 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
           error={error}
           visible={visible}
           selected={selected}
-          filtered={filterCategory !== null || filterFormat !== null}
+          filtered={filterCategory !== null || filterFormat !== null || titleQuery.trim() !== ''}
           onPick={pick}
           onRetry={() => void load()}
+          busy={busy}
         />
       </div>
 
       <aside className="ov-side" aria-label="资料详情">
+        {current && <button type="button" className="btn small kb-back-list" onClick={() => pick(null)}>返回资料列表</button>}
         <KnowledgeDetail
           document={current}
           data={data}
@@ -535,6 +613,9 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
           chunks={chunks}
           showChunks={showChunks}
           confirmingDelete={confirmingDelete}
+          projectId={projectId}
+          canReferenceChapter={Boolean(currentChapterId)}
+          onReference={onReference}
           onToggleChunks={() => { if (current !== null) void loadChunks(current.document_id); }}
           onReindex={document => void run(`reindex-${document.document_id}`, async () => {
             const result = await reindexKnowledgeDocument(document.document_id);
@@ -567,7 +648,7 @@ export function KnowledgePanel({ projectId, onOpenModelSettings }: {
                 ? <span><i className="dot" />语义检索已启用</span>
                 : <>
                     <span style={{ color: 'var(--amber)' }}>语义检索未启用</span>
-                    <span style={{ color: 'var(--amber)' }}>· 当前仅标签检索</span>
+                    <span style={{ color: 'var(--amber)' }}>· 仍可浏览资料原文</span>
                   </>}
               <span>{formatCount(totalChunks)} 切片</span>
               {!data.semantic_search_enabled && onOpenModelSettings !== undefined && <span>
@@ -651,7 +732,8 @@ function KnowledgeNav({
       </button>)}
     </>}
 
-    <h4>检索能力</h4>
+    <details className="kb-capability-settings">
+    <summary>检索能力与配置</summary>
     <div style={{ padding: '0 8px' }}>
       {unknown
         ? <div className="xcap">
@@ -664,7 +746,7 @@ function KnowledgeNav({
             {/* 标签检索不依赖任何模型，永远可用——这一点要明说。 */}
             <div className="xcap-row">
               <span className="on">✓</span>
-              <span className="nm">标签 / 条件检索</span>
+              <span className="nm">分类 / 标题浏览</span>
             </div>
             {data.semantic_search_enabled
               ? <div className="xcap-row">
@@ -693,6 +775,7 @@ function KnowledgeNav({
             >前往模型中心配置 <Icon name="arrow" small /></button>}
           </div>}
     </div>
+    </details>
 
     {/* 闸门提示常驻：资料不会自动变成设定（最高原则 17）。 */}
     <div className="ag-foot" style={{ marginTop: 14 }}>
@@ -777,7 +860,7 @@ function KnowledgeFlowCard() {
  * 把读取失败显示成「还没有资料」是在陈述一个错误的事实。
  */
 function KnowledgeList({
-  data, loading, error, visible, selected, filtered, onPick, onRetry,
+  data, loading, error, visible, selected, filtered, onPick, onRetry, busy,
 }: {
   data: KnowledgeOverview | null;
   loading: boolean;
@@ -787,6 +870,7 @@ function KnowledgeList({
   filtered: boolean;
   onPick: (document: KnowledgeDocument) => void;
   onRetry: () => void;
+  busy: string;
 }) {
   if (loading && data === null) {
     /* rows 骨架：资料列表每条是「格式标记 + 文件名 + 分块数」。 */
@@ -812,14 +896,14 @@ function KnowledgeList({
       nextStep={
         '这些资料不会成为本作设定。想把其中一条变成你的设定，'
         + '仍要走设定那边的确认通路。向量化需要 embedding 槽位；'
-        + '未绑定时仍可导入并按标签检索，只是没有语义检索。'
+        + '未绑定时仍可导入、按标题浏览和阅读原文。'
       }
     />;
   }
   if (visible.length === 0) {
     return <p className="empty">
       {filtered
-        ? '这一类下还没有资料。点左栏「全部资料」看其余的。'
+        ? '这一类下还没有资料，或没有匹配的标题。可清空筛选，或点左栏「全部资料」。'
         : (data?.message ?? '还没有资料。')}
     </p>;
   }
@@ -845,7 +929,8 @@ function KnowledgeList({
     </thead>
     <tbody>
     {visible.map(document => {
-      const state = indexStateOf(document);
+      const state = busy === `reindex-${document.document_id}` ? 'running' : indexStateOf(document);
+      const restriction = retrievalRestriction(document, data);
       const picked = selected === document.document_id;
       return <tr
         key={document.document_id}
@@ -859,12 +944,13 @@ function KnowledgeList({
             type="button"
             className="kb-nm"
             aria-pressed={picked}
+            title={document.title}
             onClick={() => onPick(document)}
           >{document.title}</button>
         </th>
-        <td className="kb-cat-cell">{document.category}</td>
+        <td className="kb-cat-cell">{data?.libraries.find(item => item.library_id === document.category)?.name ?? document.category}</td>
         <td>
-          <span className={INDEX_TAG[state]}>{INDEX_LABEL[state]}</span>
+          <span className={restriction && state === 'ok' ? 'tag' : INDEX_TAG[state]}>{state === 'ok' && restriction ? restriction : INDEX_LABEL[state]}</span>
           <span className="kb-meta">
             <span className="mono">{formatBytes(document.byte_size)}</span>
             <span>·</span>
@@ -879,6 +965,9 @@ function KnowledgeList({
             }>
               {document.chunk_count === 0
                 ? '没有切块，检索不会命中它。'
+                : restriction
+                  ? `${document.indexed_chunk_count} / ${document.chunk_count} 块已处理，${restriction}。`
+                    + (document.failed_chunk_count > 0 ? `另有 ${document.failed_chunk_count} 块失败。` : '')
                 : document.failed_chunk_count > 0
                   ? `${document.indexed_chunk_count} / ${document.chunk_count} 块可检索，`
                     + `${document.failed_chunk_count} 块失败。`
@@ -921,6 +1010,7 @@ function KnowledgeList({
 function KnowledgeDetail({
   document, data, busy, chunks, showChunks, confirmingDelete,
   onToggleChunks, onReindex, onAskDelete, onDelete,
+  projectId, canReferenceChapter, onReference,
 }: {
   document: KnowledgeDocument | null;
   data: KnowledgeOverview | null;
@@ -932,20 +1022,26 @@ function KnowledgeDetail({
   onReindex: (document: KnowledgeDocument) => void;
   onAskDelete: (documentId: string | null) => void;
   onDelete: (document: KnowledgeDocument) => void;
+  projectId: string;
+  canReferenceChapter: boolean;
+  onReference?: ((reference: KnowledgeReference, target: KnowledgeReferenceTarget) => void) | undefined;
 }) {
   if (document === null) {
     return <StateBlock
       size="mini"
       type="empty"
       title="没有选中资料"
-      description="导入资料后，在中间那一栏点一条，这里显示它的切片数、索引状态与处理管道。"
+      description="选择一份资料，在这里阅读原文、核对出处，并引用到对话。"
     />;
   }
 
-  const state = indexStateOf(document);
+  const state = busy === `reindex-${document.document_id}` ? 'running' : indexStateOf(document);
   const parsed = document.parse_status === 'parsed';
   const chunked = document.chunk_count > 0;
-  const indexed = state === 'ok';
+  const indexed = indexStateOf(document) === 'ok';
+  const restriction = retrievalRestriction(document, data);
+  const canRetrieve = document.indexed_chunk_count > 0 && !restriction;
+  const library = data?.libraries.find(item => item.library_id === document.category);
 
   return <div>
     <div className="dhead">
@@ -954,21 +1050,30 @@ function KnowledgeDetail({
       </div>
       <div className="who">
         <h2 style={{ fontSize: 13 }}>{document.title}</h2>
-        <p>外部资料 / {document.category}</p>
-        <div className={`st st-txt ${state === 'ok' ? 'done'
+        <p>外部资料 / {library?.name ?? document.category}</p>
+        <div className={`st st-txt ${state === 'ok' && !restriction ? 'done'
           : state === 'running' ? 'run' : state === 'failed' ? 'err' : 'wait'}`}>
-          <i className="dot" />{INDEX_LABEL[state]}
+          <i className="dot" />{state === 'ok' && restriction ? restriction : INDEX_LABEL[state]}
         </div>
       </div>
     </div>
+
+    <KnowledgeOriginal
+      key={`${projectId}/${document.document_id}`}
+      projectId={projectId} documentId={document.document_id}
+      canReferenceChapter={canReferenceChapter} onReference={onReference}
+    />
+
+    <details className="kb-processing-details" open={showChunks || undefined}>
+      <summary>检索状态与处理详情</summary>
 
     <div className="dgrp">
       <div className="dgrp-h">检索状态</div>
       <div className="dgrp-b">
         <div className="kv">
           <span>可被 Agent 检索</span>
-          <strong style={{ color: indexed ? 'var(--green)' : 'var(--amber)' }}>
-            {indexed ? '是' : '否'}
+          <strong style={{ color: canRetrieve ? 'var(--green)' : 'var(--amber)' }}>
+            {canRetrieve ? indexed ? '是' : '部分可检索' : '否'}
           </strong>
         </div>
         <p className="hint" style={{ marginTop: 6 }}>
@@ -976,7 +1081,9 @@ function KnowledgeDetail({
             三种「不能检索」的下一步动作完全不同，所以分开说。
             合成一句「未就绪」用户不知道该去干什么。
           */}
-          {indexed
+          {restriction
+            ? `${restriction}。原文仍可阅读，检索配置可在所属库的「库设置」中查看。`
+            : indexed
             ? '已进入向量库，当前启用的 Agent 可检索到。'
             : document.parse_status === 'failed'
               ? `解析失败，没有可检索的内容。${document.parse_error ?? ''}`
@@ -1002,9 +1109,7 @@ function KnowledgeDetail({
             向量化与建索引
           </span>
         </div>
-        <p className="hint" style={{ marginTop: 7 }}>
-          后端把向量化、入库、建索引做成一次操作，所以这里是三段而不是五段。
-        </p>
+        <p className="hint" style={{ marginTop: 7 }}>处理完成后，启用检索的资料可供助手查询。</p>
       </div>
     </div>
 
@@ -1013,7 +1118,7 @@ function KnowledgeDetail({
       <div className="dgrp-b">
         <div className="kv">
           <span>来源</span>
-          <strong><span className="xsrc file">导入文件</span></strong>
+          <strong><span className="xsrc file">本地保存的资料</span></strong>
         </div>
         <div className="kv">
           <span>格式</span><strong>{document.source_format.toUpperCase()}</strong>
@@ -1039,8 +1144,8 @@ function KnowledgeDetail({
         <div className="kv">
           <span>Embedding 模型</span>
           <strong>
-            {data?.embedding_wire_model_id !== null && data?.embedding_wire_model_id !== undefined
-              ? <code>{data.embedding_wire_model_id}</code>
+            {(library?.embedding_wire_model_id ?? data?.embedding_wire_model_id)
+              ? <code>{library?.embedding_wire_model_id ?? data?.embedding_wire_model_id}</code>
               : '未绑定'}
           </strong>
         </div>
@@ -1111,6 +1216,7 @@ function KnowledgeDetail({
         </ul>
       </div>
     </div>}
+    </details>
 
     <div className="dfoot">
       {/* 已经全部索引好时不给「重建」：点了必然是 0/0，看起来像坏了。 */}

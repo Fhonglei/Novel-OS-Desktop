@@ -4,8 +4,8 @@ import type {
 } from '@/types/memory';
 
 /** 记忆系统状态（规格 3.1、11.2）。 */
-export const fetchMemoryStatus = () =>
-  callSidecar<MemorySystemStatus>('/api/memory/status');
+export const fetchMemoryStatus = (projectId?: string) =>
+  callSidecar<MemorySystemStatus>(`/api/memory/status${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`);
 
 /**
  * 绑定 / 解绑 embedding 槽位。传 null 解绑。

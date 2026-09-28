@@ -1,266 +1,342 @@
-/**
- * 中栏候选条测试。
- *
- * ## 这里守的五件事
- *
- * 1. **没有真数据就整条不渲染**。这一条当初被暂缓的理由就是「放上去是个
- *    永远空的壳」；解除暂缓的前提是壳只在有活跃任务且有候选时出现。
- * 2. **任务匹配按 project + chapter + 活跃状态**，别的章节的任务不认。
- * 3. **换稿丢审校结论要先确认**（与向导三卡同一条规矩），没有结论不多问。
- * 4. **文案说清「不直接替换正文」**——select_candidate 改的是进入审校的稿，
- *    不动 chapters.draft_content，用户点完纸面不变不是坏了。
- * 5. **任务跑完要通知中栏重载**。后端在人审批准后把定稿写进
- *    `chapters.draft_content`，而这条候选条在同一刻就卸掉了；不回调的话
- *    用户看到进度走完、条消失、纸面全白，只能切走再切回来。
- */
-
-import { render, screen, waitFor } from '@testing-library/react';
+/** 候选选择保留原有确认规则；任务完成必须核实终态、产物及章节归属。 */
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CandBar } from '@/features/manuscript/CandBar';
+import type { JobView, WorkflowSnapshot } from '@/services/wizardClient';
 import type { Candidate } from '@/types/candidate';
 
-const listUnfinishedJobs = vi.fn();
-const getCandidates = vi.fn();
-const getFindings = vi.fn();
-const selectCandidate = vi.fn();
-
+const mocks = vi.hoisted(() => ({
+  latest: vi.fn(), job: vi.fn(), state: vi.fn(), candidates: vi.fn(), findings: vi.fn(), select: vi.fn(),
+  poll: null as (() => void) | null,
+}));
+vi.mock('@/services/chapterTaskClient', () => ({ findLatestChapterTask: mocks.latest }));
 vi.mock('@/services/wizardClient', () => ({
-  listUnfinishedJobs: (...args: unknown[]) => listUnfinishedJobs(...args),
-  getCandidates: (...args: unknown[]) => getCandidates(...args),
-  getFindings: (...args: unknown[]) => getFindings(...args),
-  selectCandidate: (...args: unknown[]) => selectCandidate(...args),
+  getJob: mocks.job, getWorkflowState: mocks.state, getCandidates: mocks.candidates,
+  getFindings: mocks.findings, selectCandidate: mocks.select,
+}));
+vi.mock('@/hooks/useVisiblePolling', () => ({
+  useVisiblePolling: (callback: () => void) => { mocks.poll = callback; },
 }));
 
-function jobStub(overrides: Record<string, unknown> = {}) {
+function jobStub(overrides: Partial<JobView> = {}): JobView {
+  return { job_id: 'job-1', project_id: 'p1', chapter_id: 'c1', status: 'awaiting_user',
+    current_node: null, progress_note: null, job_type: 'chapter_generate', ...overrides };
+}
+
+function stateStub(overrides: Partial<WorkflowSnapshot> = {}): WorkflowSnapshot {
   return {
-    job_id: 'job-1',
-    project_id: 'p1',
-    chapter_id: 'c1',
-    status: 'awaiting_user',
-    current_node: null,
-    progress_note: null,
-    ...overrides,
+    job_id: 'job-1', operation: 'chapter_generate', instruction: null, blueprint: null,
+    blueprint_hash: null, blueprint_source_job_id: null, pacing_plan: null, foreshadow_plan: null,
+    generation_params: {}, completed_nodes: [], prose_draft: null, draft_hash: null,
+    selected_candidate_id: null, revision_round: 0, human_review_decision: null,
+    awaiting_explicit_commit: false, ...overrides,
   };
 }
 
 function candidateStub(overrides: Partial<Candidate> = {}): Candidate {
   return {
-    candidate_id: overrides.candidate_id ?? 'cand-1',
-    ordinal: 1,
-    source_node: 'write_prose',
-    content: '血月当空，苏尘握紧断剑。',
-    content_hash: 'hash-1',
-    revision_round: 0,
-    status: 'available',
-    selected: false,
-    ...overrides,
+    candidate_id: 'cand-1', ordinal: 1, source_node: 'write_prose', content: '血月当空，苏尘握紧断剑。',
+    content_hash: 'hash-1', revision_round: 0, status: 'available', selected: false, ...overrides,
   };
 }
 
+function setTask(overrides: Partial<JobView> = {}, snapshot: Partial<WorkflowSnapshot> = {}) {
+  const job = jobStub(overrides);
+  mocks.latest.mockResolvedValue(job);
+  mocks.job.mockResolvedValue(job);
+  mocks.state.mockResolvedValue(stateStub({ job_id: job.job_id, ...snapshot }));
+  return job;
+}
+
 function renderBar(props: Partial<Parameters<typeof CandBar>[0]> = {}) {
-  // onJobFinished 用展开而不是直接传：`exactOptionalPropertyTypes` 下
-  // 显式传 undefined 与不传是两回事，前者不符合可选属性的类型。
-  const optional = props.onJobFinished ? { onJobFinished: props.onJobFinished } : {};
-  return render(<CandBar
-    projectId={props.projectId ?? 'p1'}
-    chapterId={props.chapterId ?? 'c1'}
-    readOnly={props.readOnly ?? false}
-    {...optional}
-  />);
+  return render(<CandBar projectId="p1" chapterId="c1" readOnly={false} {...props} />);
+}
+
+async function poll() {
+  await act(async () => { mocks.poll?.(); });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  listUnfinishedJobs.mockResolvedValue([]);
-  getCandidates.mockResolvedValue({ items: [], message: null });
-  getFindings.mockResolvedValue({ items: [] });
-  selectCandidate.mockResolvedValue({ items: [], message: null });
+  vi.resetAllMocks();
+  mocks.poll = null;
+  mocks.latest.mockResolvedValue(null);
+  mocks.job.mockResolvedValue(jobStub());
+  mocks.state.mockResolvedValue(stateStub());
+  mocks.candidates.mockResolvedValue({ items: [], message: null });
+  mocks.findings.mockResolvedValue({ items: [] });
+  mocks.select.mockResolvedValue({ items: [], message: null });
 });
 
-describe('没有真数据就整条不渲染', () => {
-  it('没有任何未完成任务 → 不渲染', async () => {
-    renderBar();
-    await waitFor(() => expect(listUnfinishedJobs).toHaveBeenCalled());
-    expect(document.querySelector('.cand-bar')).toBeNull();
+describe('任务入口反映当前章节的真实状态', () => {
+  it('已确认任务显示结果入口，不继续催促确认正文', async () => {
+    setTask({ status: 'completed' }, { prose_draft: '已确认正文', draft_hash: 'hash', prose_committed: true });
+    const onOpenWorkflow = vi.fn();
+    renderBar({ onOpenWorkflow });
+    await screen.findByText('本轮正文已确认');
+    expect(screen.queryByRole('button', { name: '继续确认本章' })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '查看确认结果' }));
+    expect(onOpenWorkflow).toHaveBeenCalledWith('job-1');
   });
 
-  it('有任务但还没产出候选 → 不渲染（不放空壳）', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub({ status: 'running' })]);
-    getCandidates.mockResolvedValue({ items: [], message: '当前任务尚未生成可选草稿候选。' });
-    renderBar();
-    await waitFor(() => expect(getCandidates).toHaveBeenCalledWith('job-1'));
+  it('没有任务不渲染候选空壳，也不触发正文刷新', async () => {
+    const onJobFinished = vi.fn();
+    renderBar({ onJobFinished });
+    await waitFor(() => expect(mocks.latest).toHaveBeenCalledWith('p1', 'c1', expect.any(AbortSignal)));
     expect(document.querySelector('.cand-bar')).toBeNull();
+    expect(screen.queryByRole('group', { name: '本章最近一次任务' })).toBeNull();
+    expect(onJobFinished).not.toHaveBeenCalled();
   });
 
-  it('任务属于别的章节 → 不认，不渲染也不取候选', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub({ chapter_id: 'other-chapter' })]);
-    renderBar();
-    await waitFor(() => expect(listUnfinishedJobs).toHaveBeenCalled());
-    expect(getCandidates).not.toHaveBeenCalled();
+  it('尚未产出候选仍可继续当前任务', async () => {
+    setTask({ status: 'pending' });
+    const onOpenWorkflow = vi.fn();
+    renderBar({ onOpenWorkflow });
+    expect(await screen.findByText('等待开始')).not.toBeNull();
     expect(document.querySelector('.cand-bar')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '继续当前任务' }));
+    expect(onOpenWorkflow).toHaveBeenCalledWith('job-1');
   });
 
-  it('只读模式（看历史版本）→ 不渲染', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
+  it('只读历史版本不取任务、不展示操作', () => {
     renderBar({ readOnly: true });
-    // 只读下即便有数据也不出现。
-    await waitFor(() => expect(listUnfinishedJobs).toHaveBeenCalled());
+    expect(mocks.latest).not.toHaveBeenCalled();
     expect(document.querySelector('.cand-bar')).toBeNull();
+  });
+
+  it('列表为空后仍会发现新任务', async () => {
+    renderBar();
+    await waitFor(() => expect(mocks.latest).toHaveBeenCalledTimes(1));
+    setTask({ status: 'running', progress_note: '正在规划节奏' });
+    await poll();
+    expect(await screen.findByText('正在规划节奏')).not.toBeNull();
+  });
+
+  it('任务详情归属不符时不能读取或操作其他章节的候选', async () => {
+    setTask({ chapter_id: 'other-chapter' });
+    renderBar();
+    expect(await screen.findByText('任务与当前章节不匹配，请刷新后重试。')).not.toBeNull();
+    expect(mocks.candidates).not.toHaveBeenCalled();
+    expect(document.querySelector('.cand-bar')).toBeNull();
+  });
+
+  it('失败呈现真实错误，不能继续展示旧进度为成功', async () => {
+    setTask({ status: 'failed', progress_note: '任务已开始执行', error_detail: '上游请求超时，可重试。' });
+    const onOpenWorkflow = vi.fn();
+    renderBar({ onOpenWorkflow });
+    expect(await screen.findByText('执行失败')).not.toBeNull();
+    expect(screen.getByText('上游请求超时，可重试。')).not.toBeNull();
+    expect(screen.queryByText('任务已开始执行')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '查看任务' }));
+    expect(onOpenWorkflow).toHaveBeenCalledWith('job-1');
   });
 });
 
-describe('候选按钮显示真实数据', () => {
-  it('字数从 content 真实计算，选中态用设计稿的 .on', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({
-      items: [
-        candidateStub({ candidate_id: 'a', ordinal: 1, content: '一二三四五', selected: true, status: 'selected' }),
-        candidateStub({ candidate_id: 'b', ordinal: 2, content: '一二三 四五六七' }),
-        candidateStub({ candidate_id: 'c', ordinal: 3, content: '他说：“走。”\t然后转身——离开了。' }),
-      ],
-      message: null,
-    });
-    renderBar();
-
-    const first = await screen.findByRole('button', { name: '方案 A · 5 字' });
-    expect(first.className).toContain('on');
-    // 空白不计入（与 CandidateCards / countWords 同口径）。
-    const second = screen.getByRole('button', { name: '方案 B · 7 字' });
-    expect(second.className).not.toContain('on');
-    // 标点也不计入。旧的私有 countWords 会把这一条算成 17。
-    expect(screen.getByRole('button', { name: '方案 C · 10 字' })).toBeTruthy();
+describe('候选数据及换稿确认', () => {
+  beforeEach(() => {
+    setTask();
+    mocks.candidates.mockResolvedValue({ items: [candidateStub()], message: null });
   });
 
-  it('已失效的候选禁用并写明，不让用户点了才被拒绝', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({
-      items: [candidateStub({ status: 'stale' })],
-      message: null,
-    });
+  it('字数、已选状态、候选四五份均来自真实数据', async () => {
+    mocks.candidates.mockResolvedValue({ items: [
+      candidateStub({ candidate_id: 'a', content: '一二三四五', selected: true, status: 'selected' }),
+      candidateStub({ candidate_id: 'b', ordinal: 2, content: '一二三 四五六七' }),
+      candidateStub({ candidate_id: 'c', ordinal: 3, content: '他说：“走。” 然后转身——离开了。' }),
+      candidateStub({ candidate_id: 'd', ordinal: 4, content: '第四稿' }),
+      candidateStub({ candidate_id: 'e', ordinal: 5, content: '第五稿' }),
+    ], message: null });
     renderBar();
-
-    const stale = await screen.findByRole('button', { name: '方案 A · 已失效' });
-    expect((stale as HTMLButtonElement).disabled).toBe(true);
+    expect((await screen.findByRole('button', { name: '方案 A · 5 字' })).className).toContain('on');
+    expect(screen.getByRole('button', { name: '方案 B · 7 字' }).className).not.toContain('on');
+    expect(screen.getByRole('button', { name: '方案 C · 10 字' })).not.toBeNull();
+    expect(screen.getByRole('button', { name: '方案 D · 3 字' })).not.toBeNull();
+    expect(screen.getByRole('button', { name: '方案 E · 3 字' })).not.toBeNull();
   });
 
-  it('等处理状态下说明「不直接替换正文」，运行中说明候选可能增加', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub({ status: 'awaiting_user' })]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
-    const { unmount } = renderBar();
+  it('失效候选禁用，已选候选不请求换稿', async () => {
+    mocks.candidates.mockResolvedValue({ items: [
+      candidateStub({ selected: true, status: 'selected' }),
+      candidateStub({ candidate_id: 'stale', ordinal: 2, status: 'stale' }),
+    ] });
+    renderBar();
+    await userEvent.click(await screen.findByRole('button', { name: /方案 A/ }));
+    expect((screen.getByRole('button', { name: '方案 B · 已失效' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mocks.findings).not.toHaveBeenCalled();
+    expect(mocks.select).not.toHaveBeenCalled();
+  });
+
+  it('等待处理时说明不直接替换正文，运行时说明候选可能增加', async () => {
+    renderBar();
     expect(await screen.findByText(/不直接替换这里的正文/)).not.toBeNull();
-    unmount();
-
-    listUnfinishedJobs.mockResolvedValue([jobStub({ status: 'running' })]);
-    renderBar();
+    setTask({ status: 'running' });
+    await poll();
     expect(await screen.findByText(/候选可能继续增加/)).not.toBeNull();
   });
-});
 
-describe('换稿的确认规矩', () => {
-  it('没有审校结论时直接换，不多问一步', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
-    getFindings.mockResolvedValue({ items: [] });
+  it('没有结论直接换稿，并重新读取任务状态', async () => {
     renderBar();
-
     await userEvent.click(await screen.findByRole('button', { name: /方案 A/ }));
-    await waitFor(() => expect(selectCandidate).toHaveBeenCalledWith('job-1', 'cand-1'));
-    expect(screen.queryByText(/换稿会丢掉/)).toBeNull();
+    await waitFor(() => expect(mocks.select).toHaveBeenCalledWith('job-1', 'cand-1'));
+    await waitFor(() => expect(mocks.job.mock.calls.length).toBeGreaterThan(1));
+    expect(screen.queryByRole('group', { name: '确认换稿' })).toBeNull();
   });
 
-  it('有审校结论时先确认（说明丢几条），确认后才真的换', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
-    getFindings.mockResolvedValue({ items: [{}, {}, {}] });
+  it('已有结论先说明影响，确认后才换稿', async () => {
+    mocks.findings.mockResolvedValue({ items: [{}, {}, {}] });
     renderBar();
-
     await userEvent.click(await screen.findByRole('button', { name: /方案 A/ }));
-    expect(await screen.findByText(/换稿会丢掉当前这 3 条审校问题/)).not.toBeNull();
-    expect(selectCandidate).not.toHaveBeenCalled();
-
+    expect(await screen.findByText(/当前这 3 条审校结论不再适用于新稿/)).not.toBeNull();
+    expect(mocks.select).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: '确认换稿' }));
-    await waitFor(() => expect(selectCandidate).toHaveBeenCalledWith('job-1', 'cand-1'));
+    await waitFor(() => expect(mocks.select).toHaveBeenCalledWith('job-1', 'cand-1'));
   });
 
-  it('取消确认就什么都不发生', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
-    getFindings.mockResolvedValue({ items: [{}] });
+  it('取消确认不发换稿请求', async () => {
+    mocks.findings.mockResolvedValue({ items: [{}] });
     renderBar();
-
     await userEvent.click(await screen.findByRole('button', { name: /方案 A/ }));
     await userEvent.click(await screen.findByRole('button', { name: '取消' }));
-    expect(selectCandidate).not.toHaveBeenCalled();
-    expect(screen.queryByText(/换稿会丢掉/)).toBeNull();
+    expect(mocks.select).not.toHaveBeenCalled();
+    expect(screen.queryByRole('group', { name: '确认换稿' })).toBeNull();
   });
 
-  it('点已选中的那一稿不发请求（没有可换的）', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({
-      items: [candidateStub({ selected: true, status: 'selected' })],
-      message: null,
-    });
+  it('换稿失败保留错误提示', async () => {
+    mocks.select.mockRejectedValue(new Error('该候选已失效，不能选择。'));
     renderBar();
-
     await userEvent.click(await screen.findByRole('button', { name: /方案 A/ }));
-    expect(getFindings).not.toHaveBeenCalled();
-    expect(selectCandidate).not.toHaveBeenCalled();
-  });
-
-  it('换稿失败要说出来——那是用户的操作丢了，不能静默', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub()]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
-    getFindings.mockResolvedValue({ items: [] });
-    selectCandidate.mockRejectedValue(new Error('该候选已失效，不能选择。'));
-    renderBar();
-
-    await userEvent.click(await screen.findByRole('button', { name: /方案 A/ }));
-    expect(await screen.findByRole('alert')).not.toBeNull();
-    expect(screen.getByText(/该候选已失效/)).not.toBeNull();
+    expect((await screen.findByRole('alert')).textContent).toContain('该候选已失效');
   });
 });
 
-describe('任务跑完要通知中栏重载', () => {
-  /*
-   * 判据是「上一轮见过活跃任务，这一轮没了」。`listUnfinishedJobs` 只列未完成
-   * 任务，所以「跑完了」与「压根没有过任务」在返回值上完全一样——不记住上一轮
-   * 就分不开，而分不开的代价是每次切章都白重载一次。
-   */
-  it('活跃任务从未完成列表里消失 → 回调一次', async () => {
+describe('只在草稿已落库后通知正文刷新', () => {
+  it.each([
+    ['failed', '执行失败'], ['cancelled', '已停止'], ['completed', '任务已结束'],
+  ])('任务从列表消失并转为 %s，不凭消失判成功', async (status, label) => {
+    setTask({ status: 'running' });
     const onJobFinished = vi.fn();
-    listUnfinishedJobs.mockResolvedValue([jobStub({ status: 'running' })]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
     renderBar({ onJobFinished });
-
-    await screen.findByRole('button', { name: /方案 A/ });
-    expect(onJobFinished).not.toHaveBeenCalled();
-
-    // 任务完成：它不再出现在未完成列表里。
-    listUnfinishedJobs.mockResolvedValue([]);
-    await waitFor(() => expect(onJobFinished).toHaveBeenCalledTimes(1), { timeout: 8000 });
-    expect(document.querySelector('.cand-bar')).toBeNull();
-  }, 12000);
-
-  it('一直没有任务时不回调——否则每次切章都白重载一次', async () => {
-    const onJobFinished = vi.fn();
-    listUnfinishedJobs.mockResolvedValue([]);
-    renderBar({ onJobFinished });
-
-    await waitFor(() => expect(listUnfinishedJobs).toHaveBeenCalled());
+    await screen.findByText('正在执行');
+    mocks.latest.mockResolvedValue(null);
+    mocks.job.mockResolvedValue(jobStub({ status }));
+    await poll();
+    expect(await screen.findByText(label)).not.toBeNull();
+    expect(mocks.job).toHaveBeenLastCalledWith('job-1');
     expect(onJobFinished).not.toHaveBeenCalled();
   });
 
-  it('不传回调也不报错（中栏之外的调用方可以不关心）', async () => {
-    listUnfinishedJobs.mockResolvedValue([jobStub({ status: 'running' })]);
-    getCandidates.mockResolvedValue({ items: [candidateStub()], message: null });
-    renderBar();
-    await screen.findByRole('button', { name: /方案 A/ });
+  it('仅蓝图完成保留生成正文的下一步，不刷新正文', async () => {
+    setTask({ status: 'running' });
+    const onJobFinished = vi.fn();
+    renderBar({ onJobFinished, onOpenWorkflow: vi.fn() });
+    await screen.findByText('正在执行');
+    setTask({ status: 'completed' }, { operation: 'blueprint_generate', blueprint: {
+      chapter_goal: '雪夜追踪', key_beats: ['发现线索'], scene_list: [{}], reader_pull: {},
+    } });
+    await poll();
+    expect(await screen.findByText('蓝图已生成')).not.toBeNull();
+    expect(screen.getByRole('button', { name: '继续生成本章' })).not.toBeNull();
+    expect(onJobFinished).not.toHaveBeenCalled();
+  });
 
-    listUnfinishedJobs.mockResolvedValue([]);
-    await waitFor(() => expect(document.querySelector('.cand-bar')).toBeNull(),
-      { timeout: 8000 });
-  }, 12000);
+  it('核实完成状态及落库节点后仅回调一次，并保留确认入口', async () => {
+    setTask({ status: 'running' });
+    const onJobFinished = vi.fn();
+    renderBar({ onJobFinished, onOpenWorkflow: vi.fn() });
+    await screen.findByText('正在执行');
+    setTask({ status: 'completed' }, { prose_draft: '已通过人审的正文', draft_hash: 'draft-hash',
+      completed_nodes: ['prepare_canon_proposals'], awaiting_explicit_commit: true });
+    await poll();
+    expect(await screen.findByText('草稿已准备好')).not.toBeNull();
+    expect(screen.getByRole('button', { name: '继续确认本章' })).not.toBeNull();
+    expect(onJobFinished).toHaveBeenCalledTimes(1);
+    await poll();
+    expect(onJobFinished).toHaveBeenCalledTimes(1);
+  });
+
+  it('初次打开已完成任务不白重载；缺正文也不能声称已生成', async () => {
+    const onJobFinished = vi.fn();
+    setTask({ status: 'completed' }, { awaiting_explicit_commit: true, completed_nodes: ['prepare_canon_proposals'] });
+    renderBar({ onJobFinished });
+    await screen.findByText('任务已结束');
+    expect(screen.queryByText('草稿已准备好')).toBeNull();
+    expect(onJobFinished).not.toHaveBeenCalled();
+  });
+
+  it('终态产物请求失败时保留重试入口，重试核实后才刷新', async () => {
+    setTask({ status: 'running' });
+    const onJobFinished = vi.fn();
+    renderBar({ onJobFinished });
+    await screen.findByText('正在执行');
+    setTask({ status: 'completed' }, { prose_draft: '确认稿', draft_hash: 'h', awaiting_explicit_commit: true });
+    mocks.state.mockRejectedValueOnce(new Error('网络断开'));
+    await poll();
+    expect(await screen.findByText(/任务产物暂未读到/)).not.toBeNull();
+    expect(onJobFinished).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: '刷新任务' }));
+    await waitFor(() => expect(onJobFinished).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe('换作品、换章与卸载隔离迟到响应', () => {
+  it('旧章节的列表迟到，不覆盖新章节也不继续拉旧任务', async () => {
+    const oldList = deferred<JobView | null>();
+    mocks.latest.mockReturnValueOnce(oldList.promise);
+    const view = renderBar();
+    setTask({ project_id: 'p2', chapter_id: 'c2', job_id: 'new-job', status: 'paused' });
+    view.rerender(<CandBar projectId="p2" chapterId="c2" readOnly={false} />);
+    await screen.findByText('已暂停');
+    await act(async () => { oldList.resolve(jobStub()); });
+    expect(mocks.job).not.toHaveBeenCalledWith('job-1');
+    expect(screen.queryByText('等待你处理')).toBeNull();
+  });
+
+  it('旧章候选迟到时，新章首帧也不显示旧候选', async () => {
+    const oldCandidates = deferred<{ items: Candidate[]; message: null }>();
+    setTask();
+    mocks.candidates.mockReturnValueOnce(oldCandidates.promise);
+    const view = renderBar();
+    await waitFor(() => expect(mocks.candidates).toHaveBeenCalled());
+    mocks.latest.mockResolvedValue(null);
+    view.rerender(<CandBar projectId="p1" chapterId="c2" readOnly={false} />);
+    expect(screen.queryByRole('group', { name: '本章最近一次任务' })).toBeNull();
+    await act(async () => { oldCandidates.resolve({ items: [candidateStub()], message: null }); });
+    expect(screen.queryByRole('button', { name: /方案 A/ })).toBeNull();
+  });
+
+  it('查结论期间换章，不把旧章的选择继续提交', async () => {
+    const oldFindings = deferred<{ items: unknown[] }>();
+    setTask();
+    mocks.candidates.mockResolvedValue({ items: [candidateStub()], message: null });
+    mocks.findings.mockReturnValueOnce(oldFindings.promise);
+    const view = renderBar();
+    await userEvent.click(await screen.findByRole('button', { name: /方案 A/ }));
+    mocks.latest.mockResolvedValue(null);
+    view.rerender(<CandBar projectId="p1" chapterId="c2" readOnly={false} />);
+    await act(async () => { oldFindings.resolve({ items: [] }); });
+    expect(mocks.select).not.toHaveBeenCalled();
+  });
+
+  it('卸载后不再触发完成回调', async () => {
+    setTask({ status: 'running' });
+    const onJobFinished = vi.fn();
+    const view = renderBar({ onJobFinished });
+    await screen.findByText('正在执行');
+    const terminalState = deferred<WorkflowSnapshot>();
+    setTask({ status: 'completed' });
+    mocks.state.mockReturnValueOnce(terminalState.promise);
+    await poll();
+    view.unmount();
+    await act(async () => { terminalState.resolve(stateStub({
+      prose_draft: '确认稿', completed_nodes: ['prepare_canon_proposals'], awaiting_explicit_commit: true,
+    })); });
+    expect(onJobFinished).not.toHaveBeenCalled();
+  });
 });

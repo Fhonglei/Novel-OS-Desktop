@@ -50,7 +50,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 
-import { Icon } from '@/components/IconSprite';
+import { Icon, type IconName } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
 import {
@@ -75,17 +75,13 @@ const GROUP_LABEL: Record<string, string> = {
 };
 
 /**
- * 组图标（设计稿的 `GROUP_EMO`）。
- *
- * 用 emoji 而不是 `IconSprite`：稿里就是 emoji，而且树、泳道节点、列表、
- * 详情头四处共用同一个字符，换成 svg 得给四处都定尺寸。未知组给一个中性
- * 的 ◇，不留空——空的那一格会让树的缩进看起来是错的。
+ * 分组沿用应用的线框图标体系，树、列表、泳道与详情共用映射。
  */
-const GROUP_EMOJI: Record<string, string> = {
-  planning: '🎬',
-  writing: '✍',
-  review: '🔍',
-  memory: '🧠',
+const GROUP_ICONS: Record<string, IconName> = {
+  planning: 'layers',
+  writing: 'book',
+  review: 'search',
+  memory: 'db',
 };
 
 /** 组的显示顺序＝创作流程顺序：先规划、再写、再审、最后落记忆。 */
@@ -128,54 +124,45 @@ const LANES: Array<[string, (agent: AgentModelStatus) => boolean]> = [
     && !DISPATCH_AGENT_IDS.includes(agent.agent_id)],
 ];
 
-/**
- * 运行态。取值与设计稿的 `.dot` / `.st-txt` 修饰类一一对应，
- * 所以 className 直接拼这个字符串。
- */
-type AgentState = 'done' | 'run' | 'off' | 'err';
+/** 任务执行状态与模型配置分开，不能用模型已绑定推断任务已完成。 */
+type AgentState = 'done' | 'run' | 'off' | 'err' | 'wait';
 
-/** 五态的中文名。稿的 `ST_CN`，去掉没有数据源的 wait（见 `stateOf`）。 */
 const STATE_LABEL: Record<AgentState, string> = {
   run: '运行中',
   done: '已完成',
-  off: '降级 / 停用',
-  err: '阻断',
+  off: '未参与',
+  err: '失败',
+  wait: '状态未知',
 };
 
-/**
- * 算一个 Agent 的运行态。
- *
- * 稿有五态，这里只出四态——**`wait`（等待）没有数据源**。稿的等待态是
- * 「本章计划要跑但还没跑到」，而后端没有「这个任务计划跑哪些节点」的清单
- * （`WorkflowTimeline` 文件头有完整理由）。编一批等待中的 Agent 出来是
- * 交接文档明令禁止的，所以这一态不出现。
- *
- * 四态各自的真实来源：
- *
- * - `err` 阻断：`resolution === null` 且槽位是必需的。这就是稿图例里
- *   「阻断（槽位未绑定）」那一态。
- * - `off` 降级：`resolution === null` 但槽位可选（`ai_style_detection`
- *   与 `embedding`）。未绑定时降级运行，不是坏了——用灰点而非红点，
- *   否则用户会去排查一个不存在的故障。
- * - `run` 运行中：这个 agent_id 是当前任务的 `current_node`。
- * - `done` 已完成：当前任务的调用记录里有它且成功。
- *
- * 都不命中就回落 `done`（绿点）：能解析出模型，就是「可运行」。稿里绿点
- * 的语义是「这一环是通的」，不是「刚刚跑过」。
- */
+function configurationOf(agent: AgentModelStatus) {
+  if (agent.resolution !== null) return { className: 'done', label: '可运行' };
+  return isOptionalSlot(agent.capability_slot)
+    ? { className: 'off', label: '可选能力未配置' }
+    : { className: 'err', label: '需配置模型' };
+}
+
+/** 运行角色由后端解析节点映射；成功与失败只认本次任务最近一条调用记录。 */
 function stateOf(
   agent: AgentModelStatus,
   ran: Map<string, boolean>,
-  currentNode: string | null,
+  workflow: WorkflowState,
+  activeAgentIds: string[] | null,
 ): AgentState {
-  if (agent.resolution === null) {
-    return isOptionalSlot(agent.capability_slot) ? 'off' : 'err';
-  }
-  if (currentNode !== null && currentNode === agent.agent_id) return 'run';
+  if (workflow.error !== null) return 'wait';
+  const active = workflow.job?.status === 'running' || workflow.job?.status === 'pending';
+  if (active && (activeAgentIds?.includes(agent.agent_id)
+    || workflow.job?.current_node === agent.agent_id)) return 'run';
+  if (workflow.events?.truncated || (workflow.loading && workflow.events === null)
+    || (workflow.job !== null && workflow.events === null)) return 'wait';
   const succeeded = ran.get(agent.agent_id);
-  /* 记录在案但失败了：那一环确实断了，红点。 */
+  if (succeeded === true) return 'done';
   if (succeeded === false) return 'err';
-  return 'done';
+  if (active && activeAgentIds === null) {
+    // 运行角色快照没取到时，不把未见调用记录的角色断言成未参与。
+    return 'wait';
+  }
+  return 'off';
 }
 
 interface Props {
@@ -184,7 +171,7 @@ interface Props {
   error: string | null;
   onRetry: () => void;
   /** 去 Prompt 编辑器。那是这一页唯一真能改的东西。 */
-  onOpenPrompts?: (() => void) | undefined;
+  onOpenPrompts?: ((agentId: string) => void) | undefined;
   /** 去模型设置改绑定。 */
   onOpenSettings?: (() => void) | undefined;
   /**
@@ -200,11 +187,15 @@ interface Props {
    */
   workflow: WorkflowState;
   onRetryWorkflow: () => void;
+  /** 与当前任务 id 匹配的后端运行角色快照。null 表示尚未核实。 */
+  activeAgentIds?: string[] | null;
+  /** 从 Prompt 返回时恢复原先查看的角色。 */
+  initialAgentId?: string | null;
 }
 
 export function AgentCenter({
   agents, loading, error, onRetry, onOpenPrompts, onOpenSettings, aiStyleSlotBound,
-  workflow, onRetryWorkflow,
+  workflow, onRetryWorkflow, activeAgentIds = null, initialAgentId = null,
 }: Props) {
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set(GROUP_ORDER));
   /** 左栏搜索词。按 agent_name 与 agent_id 过滤已载入的清单。 */
@@ -225,7 +216,7 @@ export function AgentCenter({
    * 有选中项）。原来初值是 null、右栏给一句「选一个 Agent」的说明——那句说明
    * 本身没错，但它让右栏在开屏时是空的，而这一屏三分之一的宽度都是它。
    */
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialAgentId);
   /*
    * 协作区的视图（设计稿 `#acSeg` 的 graph / list）。
    * 默认关系图：它回答的「谁和谁在一条泳道上」是打开这一区最常想看的事，
@@ -281,19 +272,16 @@ export function AgentCenter({
    * 「这个 Agent 在本次任务里跑过吗、成功没有」。
    *
    * 来自 `/api/jobs/{id}/node-events` 的调用记录（每次调用结束落库）。
-   * 同一个 Agent 可能有多条记录（重试、多次调用），只要有一条失败就按
-   * 失败算——那一环确实出过问题，标绿会把故障藏掉。
+   * 同一个 Agent 可能重试多次。当前状态以最新记录为准；过去的失败
+   * 仍完整保留在上方时间线，不把已经成功的重试永久显示成失败。
    */
   const ranAgents = useMemo(() => {
     const map = new Map<string, boolean>();
     for (const entry of workflow.events?.entries ?? []) {
-      const previous = map.get(entry.agent_id);
-      map.set(entry.agent_id, previous === false ? false : entry.succeeded);
+      map.set(entry.agent_id, entry.succeeded);
     }
     return map;
   }, [workflow.events]);
-
-  const currentNode = workflow.job?.current_node ?? null;
 
   /** 按 agent_group 分组。组名与顺序都来自数据，未知组排在已知组之后。 */
   const groups = useMemo(() => {
@@ -354,7 +342,10 @@ export function AgentCenter({
   }
 
   const selected = agents.find(item => item.agent_id === selectedId) ?? null;
-  const blockedTotal = agents.filter(item => item.resolution === null).length;
+  const blockedTotal = agents.filter(item => item.resolution === null
+    && !isOptionalSlot(item.capability_slot)).length;
+  const optionalUnbound = agents.filter(item => item.resolution === null
+    && isOptionalSlot(item.capability_slot)).length;
 
   /*
    * 折叠头「执行中」标记的条件。提出来存变量，不写进 className 模板——
@@ -370,7 +361,7 @@ export function AgentCenter({
    * 拿到的 gridTemplateColumns 是 none）。见 components/MkScope.tsx。
    */
   return <MkScope>
-    <div className="ov-split three">
+    <div className="ov-split three agent-center-workspace">
     <nav className="ov-nav" aria-label="Agent 分组">
       {/*
         搜索框（设计稿 `.tree-search`）。31 个 Agent 分四组，要找某一个
@@ -407,7 +398,7 @@ export function AgentCenter({
               })}
             >
               <span className="chev" aria-hidden="true">▾</span>
-              <span className="emo" aria-hidden="true">{GROUP_EMOJI[group.name] ?? '◇'}</span>
+              <span className="emo" aria-hidden="true"><Icon name={GROUP_ICONS[group.name] ?? 'users'} small /></span>
               <span>{GROUP_LABEL[group.name] ?? group.name}</span>
               <span className="n">{group.items.length}</span>
             </button>
@@ -418,11 +409,12 @@ export function AgentCenter({
             */}
             <div className="ag-kids">
               {group.items.map(agent => {
-                const state = stateOf(agent, ranAgents, currentNode);
+                const config = configurationOf(agent);
                 return <button
                   key={agent.agent_id}
                   type="button"
                   className={`ag-item${agent.agent_id === selectedId ? ' on' : ''}`}
+                  title={`配置：${config.label}`}
                   onClick={() => setSelectedId(agent.agent_id)}
                 >
                   <span className="nm">{agent.agent_name}</span>
@@ -430,7 +422,7 @@ export function AgentCenter({
                     状态点：解析不出模型的那些是被阻断的，必须在树里就看得出来，
                     否则用户要逐个点开才知道哪个不能跑。
                   */}
-                  <i className={`dot ${state}`} aria-hidden="true" />
+                  <i className={`dot ${config.className}`} aria-hidden="true" />
                 </button>;
               })}
             </div>
@@ -542,7 +534,8 @@ export function AgentCenter({
                     <span className="lane-lbl">{label}</span>
                     <div className="lane-nodes">
                       {items.map(agent => {
-                        const state = stateOf(agent, ranAgents, currentNode);
+                        const state = stateOf(agent, ranAgents, workflow, activeAgentIds);
+                        const config = configurationOf(agent);
                         return <button
                           key={agent.agent_id}
                           type="button"
@@ -551,14 +544,15 @@ export function AgentCenter({
                         >
                           <b>
                             <span className="emo" aria-hidden="true">
-                              {GROUP_EMOJI[agent.agent_group] ?? '◇'}
+                              <Icon name={GROUP_ICONS[agent.agent_group] ?? 'users'} small />
                             </span>
                             {agent.agent_name}
                           </b>
                           <i>{agent.agent_id}</i>
+                          <em><span className={`st-txt ${config.className}`}>配置：{config.label}</span></em>
                           <em>
                             <i className={`dot ${state}`} aria-hidden="true" />
-                            <span className={`st-txt ${state}`}>{STATE_LABEL[state]}</span>
+                            <span className={`st-txt ${state}`}>任务：{STATE_LABEL[state]}</span>
                           </em>
                         </button>;
                       })}
@@ -566,16 +560,13 @@ export function AgentCenter({
                   </div>;
                 })}
               </div>
-              {/*
-                图例（设计稿 `.legend`）。四态，不含 wait——见 `stateOf`：
-                等待态没有数据源，图例里列一个界面上永远不出现的颜色
-                只会让人以为哪里坏了。
-              */}
+              {/* 图例仅解释任务执行；模型能否运行在每个角色上单独标注。 */}
               <div className="legend">
                 <span><i className="dot run" aria-hidden="true" />运行中</span>
                 <span><i className="dot" aria-hidden="true" />已完成</span>
-                <span><i className="dot off" aria-hidden="true" />降级 / 停用</span>
-                <span><i className="dot err" aria-hidden="true" />阻断（槽位未绑定）</span>
+                <span><i className="dot off" aria-hidden="true" />未参与</span>
+                <span><i className="dot err" aria-hidden="true" />失败</span>
+                <span><i className="dot wait" aria-hidden="true" />状态未知</span>
               </div>
             </div>}
 
@@ -597,21 +588,22 @@ export function AgentCenter({
                 <tr className="ag-th">
                   <th scope="col">Agent</th>
                   <th scope="col">组</th>
-                  <th scope="col">状态</th>
+                  <th scope="col">配置 / 本次任务</th>
                   <th scope="col">能力槽位</th>
                   <th scope="col">Prompt 版本</th>
                 </tr>
               </thead>
               <tbody>
                 {agents.map(agent => {
-                  const state = stateOf(agent, ranAgents, currentNode);
+                  const state = stateOf(agent, ranAgents, workflow, activeAgentIds);
+                  const config = configurationOf(agent);
                   return <tr
                     key={agent.agent_id}
                     className={`ag-tr${agent.agent_id === selectedId ? ' on' : ''}`}
                   >
                     <th scope="row" className="nm">
                       <i className="emo" aria-hidden="true">
-                        {GROUP_EMOJI[agent.agent_group] ?? '◇'}
+                        <Icon name={GROUP_ICONS[agent.agent_group] ?? 'users'} small />
                       </i>
                       <button
                         type="button"
@@ -623,8 +615,8 @@ export function AgentCenter({
                     </th>
                     <td>{GROUP_LABEL[agent.agent_group] ?? agent.agent_group}</td>
                     <td>
-                      <i className={`dot ${state}`} aria-hidden="true" />
-                      <span className={`st-txt ${state}`}>{STATE_LABEL[state]}</span>
+                      <div className={`st-txt ${config.className}`}>配置：{config.label}</div>
+                      <div className={`st-txt ${state}`}>任务：{STATE_LABEL[state]}</div>
                     </td>
                     {/*
                       槽位与 Prompt 版本用 mono：它们是标识符，等宽下逐字符
@@ -660,7 +652,7 @@ export function AgentCenter({
           />
         : <AgentDetail
             agent={selected}
-            state={stateOf(selected, ranAgents, currentNode)}
+            state={stateOf(selected, ranAgents, workflow, activeAgentIds)}
             promptVersion={promptVersions?.[selected.agent_id] ?? null}
             aiStyleSlotBound={aiStyleSlotBound}
             showPermissions={showPermissions}
@@ -685,7 +677,8 @@ export function AgentCenter({
             <i className="dot err" aria-hidden="true" />
             {blockedTotal} 个解析不出模型，相关功能会被阻断
           </span>
-        : <span>全部已解析出模型</span>}
+        : <span>{optionalUnbound > 0 ? '必需模型已配置' : '全部已解析出模型'}</span>}
+      {optionalUnbound > 0 && <span>{optionalUnbound} 个可选能力未配置，可降级运行</span>}
     </footer>
     </div>
   </MkScope>;
@@ -719,13 +712,14 @@ function AgentDetail({
   aiStyleSlotBound: boolean;
   showPermissions: boolean;
   onTogglePermissions: () => void;
-  onOpenPrompts?: (() => void) | undefined;
+  onOpenPrompts?: ((agentId: string) => void) | undefined;
   onOpenSettings?: (() => void) | undefined;
   /** 改完运行限制后重新拉清单，让界面上的值来自库而不是本地状态。 */
   onLimitsSaved: () => void;
 }) {
   const blocked = agent.resolution === null;
   const optional = isOptionalSlot(agent.capability_slot);
+  const config = configurationOf(agent);
   /*
    * AI 味检测的三层状态（规格 3.1）走这一支。
    *
@@ -738,14 +732,15 @@ function AgentDetail({
   return <>
     {/* 头部（设计稿 `.dhead`）：图标方块 + 名字 + mono id + 状态点。 */}
     <div className="dhead">
-      <div className="dico" aria-hidden="true">{GROUP_EMOJI[agent.agent_group] ?? '◇'}</div>
+      <div className="dico" aria-hidden="true"><Icon name={GROUP_ICONS[agent.agent_group] ?? 'users'} /></div>
       <div className="who">
         <h2>{agent.agent_name}</h2>
         <p>{agent.agent_id}</p>
         <div className="st">
           <i className={`dot ${state}`} aria-hidden="true" />
-          <span className={`st-txt ${state}`}>{STATE_LABEL[state]}</span>
+          <span className={`st-txt ${state}`}>本次任务：{STATE_LABEL[state]}</span>
         </div>
+        <div className={`st-txt ${config.className}`}>配置：{config.label}</div>
       </div>
       {/*
         稿的右上角有一个「…」更多菜单。这里不做：那个菜单里稿没画内容，
@@ -866,7 +861,7 @@ function AgentDetail({
           type="button"
           className="btn small"
           style={{ width: '100%', marginTop: 9 }}
-          onClick={onOpenPrompts}
+          onClick={() => onOpenPrompts(agent.agent_id)}
         >改 Prompt</button>}
         <p className="dnote">
           <Icon name="warn" small />改 Prompt 影响所有后续章节，会记录版本

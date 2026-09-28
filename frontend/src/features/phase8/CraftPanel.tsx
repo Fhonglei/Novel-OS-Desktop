@@ -80,7 +80,7 @@ export function CraftPanel({
   const filled = countFilled(craft);
 
   return <MkScope><div className="ov-split">
-    <nav className="ov-nav" aria-label="手法分类">
+    <nav className="ov-nav" aria-label="创作基线分类">
       {GROUPS.map(item => {
         const stat = filled[item.id] ?? { done: 0, total: 0 };
         const active = item.id === groupId;
@@ -104,7 +104,7 @@ export function CraftPanel({
       })}
       <div className="ag-foot" style={{ marginTop: 14 }}>
         <Icon name="shield" small />
-        <span>这是写法参考，不是 Canon</span>
+        <span>当前作品的写作参数</span>
       </div>
     </nav>
 
@@ -122,7 +122,7 @@ export function CraftPanel({
           onClick={onOpenKnowledge}
         >打开知识库</button>}
         <span className="hint" style={{ marginLeft: 'auto' }}>
-          手法是参考，不进 Canon
+          创作基线供写作参考，正式设定仍需单独确认
         </span>
       </div>
 

@@ -100,8 +100,10 @@ describe('用量数字', () => {
      * 顺带钉住它是警示色而不是中性色——中性色等于默认那个偏低的金额是准的。
      */
     const note = container.querySelector('.metric-note.warn');
-    expect(note?.textContent).toContain('金额被低估');
-    expect(screen.getByText(/有 3 次调用没有价格配置/)).toBeTruthy();
+    expect(container.querySelector('.metric-value.is-text')?.textContent).toBe('费用未完整计价');
+    expect(note?.textContent).toContain('已知费用 $8.42');
+    expect(note?.textContent).toContain('3 次未计价');
+    expect(screen.getByText(/有 3 次调用未计价，已知费用不代表总花费/)).toBeTruthy();
   });
 
   it('金额完整时不摆警示色', () => {
@@ -127,8 +129,9 @@ describe('用量数字', () => {
         message: '共 12 次调用。其中 3 次没有价格配置，金额被低估；在设置里为对应模型填写价格后金额才完整。',
       }),
     });
-    const full = (container.textContent ?? '').match(/次调用没有价格配置|次没有价格配置/g) ?? [];
+    const full = (container.textContent ?? '').match(/已知费用不代表总花费/g) ?? [];
     expect(full.length).toBe(1);
+    expect(container.textContent).not.toContain('其中 3 次没有价格配置');
   });
 });
 

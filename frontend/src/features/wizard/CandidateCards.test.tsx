@@ -125,8 +125,8 @@ describe('失效的稿子', () => {
   });
 });
 
-describe('换稿会丢弃审校结论', () => {
-  it('已有审校问题时先确认，并说出会丢掉几条', async () => {
+describe('换稿使旧稿审校结论失效', () => {
+  it('已有审校问题时先确认，并说明旧意见的范围与历史保留', async () => {
     const onSelect = vi.fn();
     render(<CandidateCards
       candidates={THREE} findingCount={5} selecting={false} onSelect={onSelect}
@@ -134,9 +134,10 @@ describe('换稿会丢弃审校结论', () => {
 
     await userEvent.click(screen.getAllByRole('button', { name: '选用这一稿' })[0]!);
 
-    expect(screen.getByText(/会丢掉当前这 5 条审校问题/)).toBeTruthy();
-    // 说清为什么，不只是警告。
-    expect(screen.getByText(/换了稿就不再适用/)).toBeTruthy();
+    expect(screen.getByText(/当前这 5 条审校问题与修订补丁不再适用于新稿/)).toBeTruthy();
+    expect(screen.getByText(/历史记录仍会保留/)).toBeTruthy();
+    // 说明接下来的真实流程，不只提示旧结果失效。
+    expect(screen.getByText(/换稿后将重新审校，再由你决定是否接受/)).toBeTruthy();
     // 没确认之前不该真的换。
     expect(onSelect).not.toHaveBeenCalled();
   });
@@ -161,7 +162,7 @@ describe('换稿会丢弃审校结论', () => {
     await userEvent.click(screen.getByRole('button', { name: '取消' }));
 
     expect(onSelect).not.toHaveBeenCalled();
-    expect(screen.queryByText(/会丢掉当前这/)).toBeNull();
+    expect(screen.queryByText(/不再适用于新稿/)).toBeNull();
   });
 
   it('没有审校结论可丢时不多问一步', async () => {
@@ -176,7 +177,7 @@ describe('换稿会丢弃审校结论', () => {
     await userEvent.click(screen.getAllByRole('button', { name: '选用这一稿' })[0]!);
 
     expect(onSelect).toHaveBeenCalledWith('c-1');
-    expect(screen.queryByText(/会丢掉/)).toBeNull();
+    expect(screen.queryByText(/不再适用于新稿/)).toBeNull();
   });
 });
 

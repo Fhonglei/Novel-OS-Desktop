@@ -35,7 +35,8 @@ export type ModelCenterPage =
   | 'api'
   | 'usage'
   | 'memory'
-  | 'redline';
+  | 'redline'
+  | 'consent';
 
 export interface ModelCenterPageMeta {
   id: ModelCenterPage;
@@ -65,15 +66,10 @@ export const MODEL_CENTER_PAGES: ModelCenterPageMeta[] = [
   {
     id: 'verify',
     label: '模型验真',
-    hint: '确认上游给的是不是它声称的那个模型',
+    hint: '模型身份验证尚未开放',
     pending:
-      '这一项还没做，因为最直观的做法是错的。'
-      + '按「发九种探针看支持哪些能力」来验真，测的是能力而不是身份——'
-      + '一个换了壳的模型能全部通过，于是给出虚假安心。'
-      + '真正可判的是分词器差分：发两次正文长短不同、其余相同的请求，'
-      + '上游返回的 input_tokens 差值必须等于该分词器算出的差值。'
-      + '这条通路只能单边判定（明显偏离是硬证据，落在容差内不能证明是真的），'
-      + '工作量独立，所以单独做。',
+      '模型身份验证尚未开放。当前可以测试连接并登记服务商声明的能力，'
+      + '这些结果不能证明上游模型的真实身份。',
   },
   {
     id: 'fallback',
@@ -94,6 +90,11 @@ export const MODEL_CENTER_PAGES: ModelCenterPageMeta[] = [
     id: 'memory',
     label: '记忆系统',
     hint: '向量化用哪个模型，语义检索是否可用',
+  },
+  {
+    id: 'consent',
+    label: '云端传输告知',
+    hint: '了解正文与设定发送范围，管理云端传输同意',
   },
   {
     /*

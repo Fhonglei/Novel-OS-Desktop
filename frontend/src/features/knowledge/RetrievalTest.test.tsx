@@ -96,7 +96,7 @@ describe('未绑定 embedding 时的降级', () => {
 
     expect(screen.getByText(/语义检索还没启用，所以测不了/)).toBeTruthy();
     // 这一句是阶段 6 的验收项：未绑定不该让人以为整个知识库废了。
-    expect(screen.getByText(/导入资料、按标签检索、全文检索都不受影响/)).toBeTruthy();
+    expect(screen.getByText(/仍可导入、按分类浏览和打开原文/)).toBeTruthy();
   });
 
   it('用警示黄而非错误红——未配置不是坏了', () => {
@@ -124,7 +124,29 @@ describe('未绑定 embedding 时的降级', () => {
 });
 
 describe('三种结果各自可辨', () => {
-  it('命中若干条时逐条给类型、相关度、片段', async () => {
+  it('命中后能打开原文，引用传递真实片段及出处', async () => {
+    const user = userEvent.setup();
+    const onOpenDocument = vi.fn();
+    const onReference = vi.fn();
+    const hit = {
+      source_type: 'knowledge_chunk', source_id: 'chunk-7', document_id: 'doc-2',
+      title: '山门志.md', library_name: '外部资料', chunk_seq: 2,
+      snippet: '山门只在清晨开启。', distance: 0.1, relevance: 0.9,
+      source_url: 'https://example.com/gate',
+    };
+    mockedSearch.mockResolvedValue(resultStub({ hits: [hit], message: '命中 1 条。' }));
+    render(<RetrievalTest projectId="p1" semanticEnabled degradedReason={null}
+      onOpenDocument={onOpenDocument} onReference={onReference} canReferenceChapter />);
+    await user.type(screen.getByLabelText('检索查询词'), '山门{Enter}');
+    await user.click(await screen.findByRole('button', { name: '打开原文' }));
+    expect(onOpenDocument).toHaveBeenCalledWith(hit);
+    await user.click(screen.getByRole('button', { name: '引用到对话' }));
+    expect(onReference).toHaveBeenCalledWith({ title: hit.title, text: hit.snippet,
+      source_type: hit.source_type, source_id: hit.source_id, document_id: hit.document_id,
+      source_url: hit.source_url }, 'chat');
+  });
+
+  it('命中后展示真实片段，排序数值不包装成准确率', async () => {
     mockedSearch.mockResolvedValue(resultStub({
       hits: [{
         source_type: 'knowledge_chunk',
@@ -143,7 +165,9 @@ describe('三种结果各自可辨', () => {
 
     await waitFor(() => expect(screen.getByText(/命中 1 条/)).toBeTruthy());
     expect(screen.getByText('知识库切块')).toBeTruthy();
-    expect(screen.getByText('相关度 92%')).toBeTruthy();
+    expect(screen.queryByText(/相关度 \d+%/)).toBeNull();
+    await user.click(screen.getByText('检索细节'));
+    expect(screen.getByText(/排序参考值 0.922/)).toBeTruthy();
     expect(screen.getByText(/云长老是苏尘的授业恩师/)).toBeTruthy();
     // 原始距离挂在 title 上供排查——相关度是加工后的数。
     expect(screen.getByTitle('原始距离 0.0842')).toBeTruthy();

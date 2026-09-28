@@ -80,6 +80,8 @@ interface UseLastPlaceOptions {
   knownProjectIds: string[];
   /** 项目列表是否仍在加载。加载中不做判断——那时列表为空不代表项目不存在。 */
   projectsLoading: boolean;
+  /** 项目列表读取失败。失败时也不能把空列表当成「项目不存在」。 */
+  projectsError?: string | null;
   /** 恢复时调用。参数是校验过的项目与章节 id。 */
   onRestore: (projectId: string, chapterId: string) => void;
   /**
@@ -100,6 +102,7 @@ interface UseLastPlaceOptions {
 export function useLastPlace({
   place, projectId, chapterId,
   knownProjectIds, projectsLoading,
+  projectsError = null,
   onRestore,
   disabled = false,
 }: UseLastPlaceOptions): void {
@@ -126,6 +129,9 @@ export function useLastPlace({
     // 列表还没回来时不能判断：那时 knownProjectIds 是空的，
     // 会把每一个存值都当成悬空 id 丢掉。
     if (projectsLoading) return;
+    // 请求失败时同样不能判断：失败态通常也会给出空列表，
+    // 这时清掉 pending 会把一次暂时的网络故障变成永久丢失恢复位置。
+    if (projectsError !== null) return;
 
     restoredRef.current = true;
     if (pending.projectId !== '' && knownProjectIds.includes(pending.projectId)) {
@@ -134,7 +140,7 @@ export function useLastPlace({
     // 校验不过就什么都不做，留在首页。这是安全的降级方向：
     // 用户看到首页会自己点进项目，而看到空工作区会以为书稿没了。
     setPending(NOWHERE);
-  }, [pending, projectsLoading, knownProjectIds, onRestore]);
+  }, [pending, projectsLoading, projectsError, knownProjectIds, onRestore]);
 
   useEffect(() => {
     if (disabled) return;

@@ -74,6 +74,7 @@ describe('useLastPlace', () => {
     stored?: unknown;
     knownProjectIds?: string[];
     projectsLoading?: boolean;
+    projectsError?: string | null;
     disabled?: boolean;
     place?: 'home' | 'workspace';
     projectId?: string;
@@ -90,6 +91,7 @@ describe('useLastPlace', () => {
       chapterId: options.chapterId ?? '',
       knownProjectIds: options.knownProjectIds ?? [],
       projectsLoading: options.projectsLoading ?? false,
+      projectsError: options.projectsError ?? null,
       onRestore,
       disabled: options.disabled ?? false,
     }));
@@ -153,6 +155,31 @@ describe('useLastPlace', () => {
     );
     expect(onRestore).not.toHaveBeenCalled();
     rerender({ ids: ['p1'], loading: false });
+    expect(onRestore).toHaveBeenCalledWith('p1', 'c9');
+  });
+
+  it('项目列表读取失败后恢复成功，仍能恢复上次位置', () => {
+    const onRestore = vi.fn();
+    window.localStorage.setItem(
+      LAST_PLACE_STORAGE_KEY,
+      JSON.stringify({ place: 'workspace', projectId: 'p1', chapterId: 'c9' }),
+    );
+    const initialProps: { ids: string[]; loading: boolean; error: string | null } = {
+      ids: [] as string[], loading: false, error: '项目列表读取失败',
+    };
+    const { rerender } = renderHook(
+      (props: { ids: string[]; loading: boolean; error: string | null }) => useLastPlace({
+        place: 'home', projectId: '', chapterId: '',
+        knownProjectIds: props.ids,
+        projectsLoading: props.loading,
+        projectsError: props.error,
+        onRestore,
+      }),
+      { initialProps },
+    );
+    expect(onRestore).not.toHaveBeenCalled();
+
+    rerender({ ids: ['p1'], loading: false, error: null });
     expect(onRestore).toHaveBeenCalledWith('p1', 'c9');
   });
 

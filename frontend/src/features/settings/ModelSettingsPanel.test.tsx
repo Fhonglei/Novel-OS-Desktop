@@ -18,11 +18,12 @@ import { ModelSettingsPanel } from '@/features/settings/ModelSettingsPanel';
 // 槽位的中文标签从这一份取，不在测试里抄一遍：抄了就会各自漂。
 import { SLOT_LABELS } from '@/features/settings/slots';
 import type {
-  AgentModelStatus, CapabilitySlot, DiscoveredModel, ModelConfig,
+  AgentModelStatus, CapabilitySlot, ConnectionTestResult, DiscoveredModel, ModelConfig,
   ProviderView, ReadinessReport,
 } from '@/types/models';
 import type { SettingsFocus } from '@/types/ui';
 import * as modelsClient from '@/services/modelsClient';
+import * as inspectorClient from '@/services/inspectorClient';
 
 vi.mock('@/services/modelsClient', () => ({
   listProviders: vi.fn(), listModels: vi.fn(), listCapabilityBindings: vi.fn(), listAgents: vi.fn(),
@@ -97,6 +98,15 @@ function modelStub(overrides: Partial<ModelConfig> = {}): ModelConfig {
     price_input_per_1m: null, price_output_per_1m: null,
     enabled: true, created_at: null, updated_at: null,
     ...overrides,
+  };
+}
+
+function connectionResult(overrides: Partial<ConnectionTestResult> = {}): ConnectionTestResult {
+  return {
+    success: true, provider_id: 'p1', model_config_id: null, latency_ms: 25,
+    request_url: 'https://example.test/v1/chat/completions', http_status: 200,
+    error_type: null, protocol: 'chat/completions', message: '上游返回了有内容的响应。',
+    tested_at: '2026-09-11T00:00:00+00:00', ...overrides,
   };
 }
 
@@ -236,7 +246,8 @@ function embeddingSection(): HTMLElement {
  * 被测行为一条没变，变的只是「先点哪个菜单项」。
  */
 async function goToPage(label: string): Promise<void> {
-  const item = await screen.findByRole('button', { name: new RegExp(`^${label}`) });
+  const item = await within(screen.getByRole('navigation', { name: '模型配置导航' }))
+    .findByRole('button', { name: new RegExp(`^${label}`) });
   await act(async () => { item.click(); });
 }
 
@@ -299,6 +310,7 @@ describe('密钥纪律', () => {
     baseline({ providers: [providerStub()] });
     renderPanel();
     await goToPage('API 管理');
+    fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
     const keyInput = await screen.findByLabelText('API Key（仅本次提交）') as HTMLInputElement;
     expect(keyInput.type).toBe('password');
     expect(keyInput.value).toBe('');
@@ -320,7 +332,7 @@ describe('Base URL 三种写法的实时说明', () => {
     fireEvent.change(input, { target: { value } });
     // 实时说明是一个 aria-live 区域，读屏会播报它；测试也用它定位，
     // 避免和分段说明里同样的词撞车。
-    return within(screen.getByRole('region', { name: 'Provider 与凭据' }))
+    return within(screen.getByRole('region', { name: '服务商与凭据' }))
       .getByRole('status');
   }
 
@@ -369,9 +381,9 @@ describe('Base URL 三种写法的实时说明', () => {
     baseline();
     renderPanel();
     await goToPage('API 管理');
-    const section = await screen.findByRole('region', { name: 'Provider 与凭据' });
-    expect(section.textContent).toContain('三种写法');
-    expect(section.textContent).toContain('不补版本号');
+    const section = await screen.findByRole('region', { name: '服务商与凭据' });
+    expect(section.textContent).toContain('地址格式说明');
+    expect(section.textContent).toContain('保留 API 根路径');
     expect(section.textContent).toContain('原样使用');
   });
 });
@@ -659,6 +671,51 @@ describe('一个 Key 下多个模型', () => {
 });
 
 describe('连接测试', () => {
+  it('跨服务商模型卡使用模型自身的服务商，并把结果留在对应模型卡上', async () => {
+    baseline({
+      providers: [providerStub(), providerStub({ provider_id: 'p2', display_name: '另一服务商' })],
+      models: [modelStub(), modelStub({ model_config_id: 'm2', provider_id: 'p2', wire_model_id: 'other-wire' })],
+    });
+    client.testProvider.mockResolvedValue(connectionResult({ provider_id: 'p2', model_config_id: 'm2' }));
+    renderPanel(); await ready();
+    const button = screen.getByRole('button', { name: '测试模型 other-wire 的连接' });
+    fireEvent.click(button);
+    await waitFor(() => expect(client.testProvider).toHaveBeenCalledWith('p2', { modelConfigId: 'm2' }));
+    const card = within(button.closest('article')!);
+    expect(await card.findByText('最近连接测试 · 另一服务商')).toBeTruthy();
+    const otherCard = screen.getByRole('button', { name: '测试模型 real-wire-id 的连接' }).closest('article')!;
+    expect(within(otherCard).queryByText(/最近连接测试/)).toBeNull();
+  });
+
+  it.each(['wire', 'provider'] as const)('迟到的测试结果不沿用到已更换的 %s', async changed => {
+    baseline({ providers: [providerStub(), providerStub({ provider_id: 'p2', display_name: '另一服务商' })] });
+    let complete!: (result: ConnectionTestResult) => void;
+    client.testProvider.mockReturnValue(new Promise(resolve => { complete = resolve; }));
+    renderPanel(); await ready();
+    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: 'shared-wire' } });
+    fireEvent.click(screen.getByRole('button', { name: '先验证这个模型' }));
+    await waitFor(() => expect(client.testProvider).toHaveBeenCalledWith('p1', { wireModelId: 'shared-wire' }));
+    if (changed === 'provider') {
+      fireEvent.change(screen.getByRole('combobox', { name: '选择要往哪个 Provider 里加模型' }), { target: { value: 'p2' } });
+      await waitFor(() => expect((screen.getByLabelText('手动填写 wire model ID') as HTMLInputElement).value).toBe(''));
+    }
+    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: changed === 'wire' ? 'another-wire' : 'shared-wire' } });
+    await act(async () => { complete(connectionResult()); });
+    expect(screen.queryByText('这个模型可用')).toBeNull();
+    expect(screen.queryByText(/点「添加模型配置」把它留下来/)).toBeNull();
+  });
+
+  it('连接请求失败在当前验证区域保留原因，重新读取配置不会吞掉错误', async () => {
+    baseline({ providers: [providerStub()] });
+    client.testProvider.mockRejectedValue(new Error('测试网络暂时不可用，请重试。'));
+    renderPanel(); await ready();
+    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: 'manual-wire' } });
+    fireEvent.click(screen.getByRole('button', { name: '先验证这个模型' }));
+    await waitFor(() => expect(client.listProviders).toHaveBeenCalledTimes(2));
+    expect(await findAlertContaining('测试网络暂时不可用，请重试。')).toBeTruthy();
+    expect(screen.queryByText('读不到模型配置')).toBeNull();
+  });
+
   it('显式传 model_config_id，并在界面上说明测的是哪个模型', async () => {
     baseline({ providers: [providerStub()], models: [modelStub()] });
     client.testProvider.mockResolvedValue({
@@ -1410,7 +1467,7 @@ describe('配置检查卡的 readiness 五态', () => {
    * 分工不同：横幅是**告警**（现在能不能用），卡是**诊断**（哪一项不合格）。
    * 这一组守的就是这个分工，以及抽出去换来的三件事。
    */
-  describe('顶部就绪自检横幅', () => {
+  describe('顶部生成准备清单', () => {
     it('加载中不画横幅，只有配置检查卡说正在读', async () => {
       baseline();
       renderPanel(false, { readiness: null, readinessLoading: true });
@@ -1425,7 +1482,8 @@ describe('配置检查卡的 readiness 五态', () => {
     it('读不到状态时只说不要假设正常，失败原因交给配置检查卡', async () => {
       baseline();
       renderPanel(false, { readiness: null, readinessError: 'HTTP 401' });
-      expect(await screen.findByText(/不要假设 AI 功能正常/)).toBeTruthy();
+      expect(await screen.findByText('暂时无法确认生成准备')).toBeTruthy();
+      expect(screen.queryByText('生成准备已完成')).toBeNull();
       /*
         同一句话在一屏里出现两遍，用户会去找两者的差别——而并没有差别。
         失败原因归 ConfigCheck 一处，这里只留告警。
@@ -1456,22 +1514,15 @@ describe('配置检查卡的 readiness 五态', () => {
       expect(note.className).toContain('error-note');
     });
 
-    it('未绑定槽位报中文标签加技术名，不只报数量', async () => {
+    it('未绑定用途给出数量和可到达的配置入口', async () => {
       baseline({ models: [modelStub()] });
       renderPanel();
-      /*
-        取外层那个 `<p>`：`findByText` 命中的是里面的 `<b>`（「就绪自检：N 个
-        必需槽位未绑定。」），而槽位名在它的兄弟节点里。查 `<b>` 的
-        textContent 会永远看不到槽位名，于是这条用例会守不住任何东西。
-      */
-      const bold = await screen.findByText(/个必需槽位未绑定/);
-      const note = bold.closest('p');
-      /*
-        原先直接 join 出的是 `extraction_structured、continuity_check`——
-        用户在这一屏读不懂，而他要据此去路由表里找。中文给人读，
-        括号里的技术名是他在路由表与报错里会看到的那个词。
-      */
-      expect(note?.textContent).toMatch(/（[a-z_]+）/);
+      const step = await within(screen.getByRole('region', { name: '生成准备清单' }))
+        .findByRole('button', { name: /绑定必需用途/ });
+      await waitFor(() => expect(step.textContent).toContain('1 项未绑定'));
+      fireEvent.click(step);
+      expect(await screen.findByRole('heading', { name: '模型路由' })).toBeTruthy();
+      expect(screen.getAllByText(SLOT_LABELS.setting_structuring).length).toBeGreaterThan(0);
     });
 
     it('一个模型都没有时走首次启动那一档', async () => {
@@ -1481,8 +1532,11 @@ describe('配置检查卡的 readiness 五态', () => {
         判据是模型数，不是「未绑定数 == 7」：写死那个数字会在槽位数变化时
         变成一条永不出现的分支，而那时它恰恰最该出现。
       */
-      expect(await screen.findByText(/全部未绑定/)).toBeTruthy();
-      expect(screen.getByText(/新装后所有槽位的 model_config_id 都是 NULL/)).toBeTruthy();
+      expect(await screen.findByText('下一步：添加服务商')).toBeTruthy();
+      const checklist = within(screen.getByRole('region', { name: '生成准备清单' }));
+      expect(checklist.getByRole('button', { name: /选择模型/ }).textContent).toContain('待添加');
+      fireEvent.click(checklist.getByRole('button', { name: '继续配置' }));
+      expect(await screen.findByLabelText('Provider 名称')).toBeTruthy();
     });
   });
 
@@ -1559,6 +1613,7 @@ describe('云端传输告知', () => {
   it('未同意时给出同意按钮并说明后果', async () => {
     baseline();
     renderPanel(false);
+    await goToPage('云端传输告知');
     expect(await screen.findByRole('button', { name: '我已知悉并同意云端传输' })).toBeTruthy();
     expect(screen.getByText(/不会静默发送/)).toBeTruthy();
   });
@@ -1566,6 +1621,7 @@ describe('云端传输告知', () => {
   it('已同意时给出撤回按钮', async () => {
     baseline();
     renderPanel(true);
+    await goToPage('云端传输告知');
     expect(await screen.findByRole('button', { name: '撤回云端传输同意' })).toBeTruthy();
   });
 
@@ -1601,6 +1657,9 @@ describe('云端传输告知', () => {
     baseline();
     renderPanel(false);
 
+    expect(await screen.findByRole('heading', { name: '模型管理' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '我已知悉并同意云端传输' })).toBeNull();
+    await goToPage('云端传输告知');
     const grant = await screen.findByRole('button', { name: '我已知悉并同意云端传输' });
     /*
       反向守卫：顶栏那枚齿轮进来的用户没有被任何东西拦住，
@@ -1618,6 +1677,38 @@ describe('云端传输告知', () => {
       两页都在设置里，但点「去设置」的人要的是后者。
     */
     expect(await screen.findByRole('heading', { name: '模型路由' })).toBeTruthy();
+  });
+});
+
+describe('缺价定位', () => {
+  it('从调用统计直接打开指定模型价格，保留跨服务商归属并允许明确免费', async () => {
+    const missing = modelStub({ model_config_id: 'm2', provider_id: 'p2', display_name: '待补价模型', price_output_per_1m: 2 });
+    baseline({
+      providers: [providerStub(), providerStub({ provider_id: 'p2', display_name: '另一服务商' })],
+      models: [modelStub({ price_input_per_1m: 1, price_output_per_1m: 1 }), missing],
+    });
+    client.updateModel.mockResolvedValue({ ...missing, price_input_per_1m: 0 });
+    const usageSpy = vi.spyOn(inspectorClient, 'fetchUsageSummary').mockResolvedValue({
+      project_id: null, run_count: 1, input_tokens: 100, output_tokens: 40, total_tokens: 140,
+      cached_tokens: 0, cost: 0, cost_is_partial: true, runs_without_cost: 1,
+      retry_count: 0, failed_runs: 0, first_run_at: null, last_run_at: null,
+      by_agent: [], by_day: [], recent_runs: [], message: '有一次调用未计价。',
+    });
+    try {
+      renderPanel(true, { focus: 'usage' });
+      fireEvent.click(await screen.findByRole('button', { name: '配置 待补价模型 的价格' }));
+      const input = await screen.findByRole('spinbutton', { name: '输入价格' });
+      await waitFor(() => expect(document.activeElement).toBe(input));
+      expect((screen.getByLabelText('显示名称（仅界面显示，不参与请求）') as HTMLInputElement).value).toBe('待补价模型');
+      fireEvent.change(input, { target: { value: '0' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
+      await waitFor(() => expect(client.updateModel).toHaveBeenCalledWith('m2', expect.objectContaining({
+        price_input_per_1m: 0, price_output_per_1m: 2,
+      })));
+      expect(client.createModel).not.toHaveBeenCalled();
+    } finally {
+      usageSpy.mockRestore();
+    }
   });
 });
 

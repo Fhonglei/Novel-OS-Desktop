@@ -16,7 +16,7 @@ import { DesktopShell } from '@/layouts/DesktopShell';
 import { navMetaOf, type NavDestination } from '@/layouts/navDestinations';
 import { TopBar } from '@/layouts/TopBar';
 import { useSidecarStore } from '@/stores/sidecarStore';
-import type { OverlayView, Place } from '@/types/ui';
+import type { OverlayView, Place, SettingsFocus } from '@/types/ui';
 
 /*
  * `Place` 搬到了 types/ui.ts：`useLastPlace` 要用它，而本文件又要用那个 hook，
@@ -48,6 +48,10 @@ export function App(props: AppProps = {}) {
   const [projectId, setProjectId] = useState('');
   const [chapterId, setChapterId] = useState('');
   const [overlay, setOverlay] = useState<OverlayView | null>(null);
+  const [initialWorkflowTarget, setInitialWorkflowTarget] = useState<{
+    projectId: string; chapterId: string; jobId: string;
+  } | null>(null);
+  const [initialSettingsFocus, setInitialSettingsFocus] = useState<SettingsFocus | null>(null);
   const [createProjectRequested, setCreateProjectRequested] = useState(false);
   // 首页点放大镜要「进工作区并开面板」，面板 state 在壳内，所以请求由这里持有。
   const [paletteRequested, setPaletteRequested] = useState(false);
@@ -77,6 +81,11 @@ export function App(props: AppProps = {}) {
     onSelectProject: selectProject,
     onSelectChapter: selectChapter,
   });
+  const currentHomeProjectId = novelTree.projects.some(item => item.project_id === projectId) ? projectId : '';
+  const currentHomeChapter = currentHomeProjectId ? novelTree.tree
+    .filter(group => group.volume.project_id === currentHomeProjectId)
+    .flatMap(group => group.chapters)
+    .find(item => item.chapter_id === chapterId) : undefined;
 
   /*
    * 「上次停在哪」。
@@ -106,6 +115,7 @@ export function App(props: AppProps = {}) {
     chapterId,
     knownProjectIds: projectIds,
     projectsLoading: novelTree.projectsLoading,
+    projectsError: novelTree.projectsError,
     onRestore: restoreLastPlace,
     disabled: injectedPlace !== undefined,
   });
@@ -133,15 +143,43 @@ export function App(props: AppProps = {}) {
 
   useEffect(() => { void checkHealth(); }, [checkHealth]);
 
-  const enterWorkspace = useCallback((nextProject: string, nextChapter: string) => {
-    // 项目为空串时不清掉已有选择：驾驶舱的任务行可能没带 project_id，
-    // 清空会让用户落到一个空工作区，比保留上次的位置更差。
+  /**
+   * 项目与章节当一件事切。
+   *
+   * 换项目时章节必须跟着换或清掉。留着上个项目的章节，手稿会读那一章的正文
+   * 摆在新项目下——顶栏、卷章树、字数、AI 上下文全指着新项目，纸上是旧项目的
+   * 字，而写入通路（保存、AI 命令）落回旧项目那一章。没有任何一处会报错。
+   *
+   * 项目为空串时不动已有选择：驾驶舱的任务行可能没带 project_id，
+   * 清空会让用户落到一个空工作区，比保留上次的位置更差。
+   */
+  const selectPlace = useCallback((nextProject: string, nextChapter: string) => {
+    if (nextProject && nextProject !== projectId) {
+      setProjectId(nextProject);
+      // 可能是空串：那正是「进这个项目但不指定章节」，此时旧章节必须走。
+      setChapterId(nextChapter);
+      return;
+    }
     if (nextProject) setProjectId(nextProject);
     if (nextChapter) setChapterId(nextChapter);
+  }, [projectId]);
+
+  const enterWorkspace = useCallback((nextProject: string, nextChapter: string, jobId?: string) => {
+    selectPlace(nextProject, nextChapter);
+    const target = jobId && nextProject && nextChapter
+      ? { projectId: nextProject, chapterId: nextChapter, jobId } : null;
+    setInitialWorkflowTarget(target);
+    setOverlay(target ? 'wizard' : null);
     setPlace('workspace');
+  }, [selectPlace]);
+
+  const goHome = useCallback(() => {
+    setInitialWorkflowTarget(null);
+    setPlace('home');
   }, []);
 
-  const openOverlayInWorkspace = useCallback((view: OverlayView) => {
+  const openOverlayInWorkspace = useCallback((view: OverlayView, focus: SettingsFocus | null = null) => {
+    setInitialSettingsFocus(focus);
     setPlace('workspace');
     setOverlay(view);
   }, []);
@@ -193,7 +231,9 @@ export function App(props: AppProps = {}) {
         readinessLoading={readiness.loading}
         readinessError={readiness.error}
         onOpenSettings={() => openOverlayInWorkspace('settings')}
+        onOpenUsage={() => openOverlayInWorkspace('settings', 'usage')}
         onOpenPrefs={() => openOverlayInWorkspace('prefs')}
+        onOpenProjectSettings={() => openOverlayInWorkspace('project-settings')}
         operation={operation.operation}
         theme={theme.theme}
         onToggleTheme={theme.toggleTheme}
@@ -217,10 +257,16 @@ export function App(props: AppProps = {}) {
       />
       <HomeDashboard
         onEnterWorkspace={enterWorkspace}
+        currentProjectId={currentHomeProjectId}
+        currentChapter={currentHomeChapter ? {
+          chapterId: currentHomeChapter.chapter_id,
+          label: `第 ${currentHomeChapter.chapter_number} 章 ${currentHomeChapter.title}`,
+        } : null}
         onOpenSettings={() => openOverlayInWorkspace('settings')}
         onCreateProject={() => setCreateProjectRequested(true)}
         onOpenInProject={(nextProject, view) => {
-          setProjectId(nextProject);
+          // 同样经 selectPlace：这条路也会换项目，章节不能留在旧项目里。
+          selectPlace(nextProject, '');
           setPlace('workspace');
           setOverlay(view);
         }}
@@ -252,13 +298,15 @@ export function App(props: AppProps = {}) {
       operation={operation}
       readiness={readiness}
       overlay={overlay}
+      initialSettingsFocus={initialSettingsFocus}
+      initialWorkflowTarget={initialWorkflowTarget}
       onOverlayChange={setOverlay}
       cloudTransmission={cloudTransmission}
       studioProviderType={activeModel.providerType}
       onRefreshStudioProvider={activeModel.refresh}
       activeModelName={activeModel.wireModelId}
       topBarStats={topBarStats}
-      onGoHome={() => setPlace('home')}
+      onGoHome={goHome}
       createProjectRequested={createProjectRequested}
       onCreateProjectHandled={() => setCreateProjectRequested(false)}
       onRequestCreateProject={() => setCreateProjectRequested(true)}

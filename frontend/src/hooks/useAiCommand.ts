@@ -62,6 +62,13 @@ export interface UseAiCommandOptions {
    * 而这个 hook 不该知道手稿怎么存它的。
    */
   onCompleted: () => void;
+  /**
+   * 当前命令所属的业务对象，例如「项目 ID:章节 ID」。
+   *
+   * 手稿组件切章时不会卸载；没有这层身份，上一章尚未返回的 POST / 轮询
+   * 会继续写这一份 hook 状态，甚至调用新章节的 `onCompleted`。
+   */
+  scopeKey?: string;
 }
 
 export interface UseAiCommandResult extends AiCommandState {
@@ -111,7 +118,7 @@ export interface UseAiCommandResult extends AiCommandState {
   dismiss: () => void;
 }
 
-export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommandResult {
+export function useAiCommand({ onCompleted, scopeKey }: UseAiCommandOptions): UseAiCommandResult {
   const [state, setState] = useState<AiCommandState>(IDLE);
   const [summary, setSummary] = useState<ChapterSummaryResult | null>(null);
   /**
@@ -143,6 +150,20 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
    * 所以占位标记必须在 await 之前**同步**置上。
    */
   const busyRef = useRef(false);
+  /**
+   * 作用域代次。
+   *
+   * 只比较 scopeKey 不够：A → B → A 后，第一段 A 的迟到回调会再次匹配。
+   * 每次身份变化都递增，旧回调必须同时匹配代次和 job_id 才能落状态。
+   * 这里在渲染阶段先递增，是为了堵住新章节已经渲染、清理 effect 尚未执行
+   * 的窄窗口；那时旧 Promise 也不能再被视为当前任务。
+   */
+  const scopeRef = useRef(scopeKey);
+  const generationRef = useRef(0);
+  if (scopeRef.current !== scopeKey) {
+    scopeRef.current = scopeKey;
+    generationRef.current += 1;
+  }
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -151,10 +172,28 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
     }
   }, []);
 
-  useEffect(() => () => { aliveRef.current = false; clearTimer(); }, [clearTimer]);
+  const isCurrent = useCallback((generation: number, jobId?: string) => (
+    aliveRef.current
+    && generationRef.current === generation
+    && (jobId === undefined || jobIdRef.current === jobId)
+  ), []);
 
-  const poll = useCallback(async (jobId: string) => {
-    if (!aliveRef.current) return;
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; clearTimer(); };
+  }, [clearTimer]);
+
+  useEffect(() => {
+    clearTimer();
+    jobIdRef.current = null;
+    busyRef.current = false;
+    isSummarizeRef.current = false;
+    setState(IDLE);
+    setSummary(null);
+  }, [clearTimer, scopeKey]);
+
+  const poll = useCallback(async (jobId: string, generation: number) => {
+    if (!isCurrent(generation, jobId)) return;
     let next: JobView;
     try {
       next = await getJob(jobId);
@@ -177,6 +216,8 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
        * 补丁要用户逐条确认，且 offset 对不上时不会标红；而上面的错误文案已经
        * 告诉用户去控制台看那个任务。
        */
+      // 旧章节的查询返回时不能清掉新章节已经占用的任务。
+      if (!isCurrent(generation, jobId)) return;
       jobIdRef.current = null;
       busyRef.current = false;
       setState(current => ({
@@ -188,16 +229,17 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
       }));
       return;
     }
-    if (!aliveRef.current) return;
+    if (!isCurrent(generation, jobId)) return;
 
     if (!TERMINAL.has(next.status)) {
       setState(current => ({ ...current, job: next, running: true }));
-      timerRef.current = window.setTimeout(() => void poll(jobId), POLL_MS);
+      if (!isCurrent(generation, jobId)) return;
+      timerRef.current = window.setTimeout(
+        () => void poll(jobId, generation), POLL_MS,
+      );
       return;
     }
 
-    jobIdRef.current = null;
-    busyRef.current = false;
     if (next.status === 'completed') {
       if (isSummarizeRef.current) {
         /*
@@ -209,7 +251,9 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
          */
         try {
           const fetched = await fetchChapterSummary(jobId);
-          if (!aliveRef.current) return;
+          if (!isCurrent(generation, jobId)) return;
+          jobIdRef.current = null;
+          busyRef.current = false;
           setSummary(fetched.summary);
           setState({
             job: next,
@@ -220,7 +264,9 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
               : null,
           });
         } catch (caught) {
-          if (!aliveRef.current) return;
+          if (!isCurrent(generation, jobId)) return;
+          jobIdRef.current = null;
+          busyRef.current = false;
           setState({
             job: next,
             running: false,
@@ -232,6 +278,9 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
         }
         return;
       }
+      if (!isCurrent(generation, jobId)) return;
+      jobIdRef.current = null;
+      busyRef.current = false;
       setState({
         job: next,
         running: false,
@@ -239,9 +288,15 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
         // 说清结果在哪、要做什么：补丁不会自动进正文（规格 25.1）。
         notice: '改动已生成，在正文里标出来了。逐条确认后才会写进草稿。',
       });
+      // setState 可能同步触发父组件切章；回调前再验一次，避免迟到的旧章
+      // 结果调用新章节的补丁重载。
+      if (!isCurrent(generation)) return;
       onCompleted();
       return;
     }
+    if (!isCurrent(generation, jobId)) return;
+    jobIdRef.current = null;
+    busyRef.current = false;
     if (next.status === 'cancelled') {
       setState({ job: next, running: false, error: null, notice: '已取消。' });
       return;
@@ -262,7 +317,7 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
         ?? next.progress_note
         ?? '任务失败，后端没有给出原因。可到控制台查看运行日志。',
     });
-  }, [onCompleted]);
+  }, [isCurrent, onCompleted]);
 
   /**
    * 三种发起共用的那一半：占位、发请求、开始轮询、失败时放开占位。
@@ -279,24 +334,26 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
     // 之后，后一条的 offset 就指到别的字上了。
     // 判据用 busyRef 而不是 jobIdRef——后者要等 POST 回来才有值，见它的说明。
     if (busyRef.current) return;
+    const generation = generationRef.current;
     busyRef.current = true;
     isSummarizeRef.current = options.summarize;
 
     setState({ job: null, running: true, error: null, notice: null });
     try {
       const accepted = await send();
-      if (!aliveRef.current) return;
+      if (!isCurrent(generation)) return;
       jobIdRef.current = accepted.job.job_id;
       setState({ job: accepted.job, running: true, error: null, notice: null });
+      if (!isCurrent(generation, accepted.job.job_id)) return;
       timerRef.current = window.setTimeout(
-        () => void poll(accepted.job.job_id), POLL_MS,
+        () => void poll(accepted.job.job_id, generation), POLL_MS,
       );
     } catch (caught) {
       // 发不出去就没有占住任何东西，占位必须放开——否则一次失败之后
       // 这一栏永久不能再发起，而界面上看不出为什么。
+      if (!isCurrent(generation)) return;
       jobIdRef.current = null;
       busyRef.current = false;
-      if (!aliveRef.current) return;
       setState({
         job: null,
         running: false,
@@ -304,7 +361,7 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
         error: caught instanceof Error ? caught.message : '发起操作失败。',
       });
     }
-  }, [poll]);
+  }, [isCurrent, poll]);
 
   const run = useCallback((
     operation: SelectionOperation,
@@ -356,6 +413,8 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
   const cancel = useCallback(async () => {
     const jobId = jobIdRef.current;
     if (jobId === null) return;
+    const generation = generationRef.current;
+    if (!isCurrent(generation, jobId)) return;
     /*
      * 先落「正在取消」再发请求。
      *
@@ -366,7 +425,7 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
     try {
       await cancelJob(jobId);
     } catch (caught) {
-      if (!aliveRef.current) return;
+      if (!isCurrent(generation, jobId)) return;
       setState(current => ({
         ...current,
         notice: null,
@@ -374,7 +433,7 @@ export function useAiCommand({ onCompleted }: UseAiCommandOptions): UseAiCommand
       }));
     }
     // 不在这里清 jobIdRef：取消是否真的生效由下一次轮询确认。
-  }, []);
+  }, [isCurrent]);
 
   const dismiss = useCallback(() => {
     setState(current => ({ ...current, error: null, notice: null }));

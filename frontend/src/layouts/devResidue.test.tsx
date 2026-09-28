@@ -18,7 +18,7 @@
  *
  * 现在从 `DesktopShell` 进：那是安装态真正渲染的那棵树。覆盖面按用户能
  * 走到的位置铺开——常驻三栏与状态线、顶栏两个浮层、右坞两种模式（审阅模式
- * 里七块面板逐个展开）、命令面板，以及 `OverlayView` 十一个覆盖层各一次。
+ * 里八块面板逐个展开）、命令面板，以及 `OverlayView` 十一个覆盖层各一次。
  */
 
 import { render, screen, waitFor, within } from '@testing-library/react';
@@ -35,6 +35,7 @@ import { chapterContextStub } from '@/test/chapterContextFixture';
 import { chapterStub, novelTreeStub, projectStub, volumeStub } from '@/test/novelTreeFixture';
 import { topBarStatsStub } from '@/test/topBarStatsFixture';
 import { OVERLAY_TITLES, type OverlayView } from '@/types/ui';
+vi.mock('@/services/chapterTaskClient', () => ({ findLatestChapterTask: vi.fn(async () => null) }));
 
 /**
  * 面板都会真发请求，测试环境里没有 sidecar。
@@ -57,6 +58,14 @@ vi.mock('@/services/inspectorClient', () => ({
   fetchChapterFindings: vi.fn(async () => ({
     chapter_id: 'c1', items: [], by_severity: {}, by_category: {},
     has_any_run: false, message: '这一章还没有跑过审校，因此没有意见可显示。',
+  })),
+  fetchChapterFindingMatrix: vi.fn(async (chapterId: string) => ({
+    chapter_id: chapterId, cells: [], severities: ['blocker', 'major', 'minor'],
+    categories: ['naming', 'ai_style'],
+    category_status: ['naming', 'ai_style'].map(category => ({
+      category, checked: false, reason: '负责这一类的审校这一章还没跑过。',
+    })),
+    has_any_run: false, message: '这一章还没跑过任何审校，所以每一格都是「没查过」。',
   })),
   fetchThreePerspectiveReview: vi.fn(async () => ({
     chapter_id: 'c1', perspectives: [], message: '三个审校视角都还没跑过。',
@@ -305,22 +314,28 @@ describe('生产 UI 无开发残留文案', () => {
     assertClean(container, 'AI 坞菜单');
   });
 
-  it('右坞审阅模式七块面板全部展开后', async () => {
+  it('右坞审阅模式八块面板全部展开后', async () => {
     const user = userEvent.setup();
     const { container } = renderShell({ dockMode: 'inspector' });
-    await waitFor(() => expect(screen.getByText('事实冲突')).toBeTruthy());
+    await screen.findByRole('button', { name: '确认本章正文与设定' });
 
-    // 默认只展开两块（本章审校意见、三视角审校），其余五块要点开才渲染。
+    // 默认仅展开本章审校意见，其余七块必须真实点开，才能扫描到正常内容。
     const dock = container.querySelector('.right-pane') as HTMLElement;
+    expect(within(dock).getByRole('button', { name: /本章审校意见/ })
+      .getAttribute('aria-expanded')).toBe('true');
     for (const label of [
-      'AI 味整改', '伏笔提醒', '叙事线状态', '上下文来源', '故事健康',
+      '三视角审校', 'AI 味整改', '伏笔提醒', '叙事线状态', '上下文来源', '故事健康', '状态矩阵',
     ]) {
-      await user.click(within(dock).getByRole('button', { name: new RegExp(label) }));
+      const toggle = within(dock).getByRole('button', { name: new RegExp(label) });
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      await user.click(toggle);
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
     }
     // 等异步取数落地，否则断言的是加载态而不是最终文案。
     await waitFor(() => expect(
       screen.getByText('还没有已提交的章节，健康统计暂时只能反映设定与提案。'),
     ).toBeTruthy());
+    await within(dock).findByRole('table', { name: /按严重度与类别统计的审校意见/ });
     assertClean(container, '右坞审阅模式');
   });
 

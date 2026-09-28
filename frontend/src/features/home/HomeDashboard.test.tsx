@@ -16,21 +16,24 @@
  * 5. **后端断连整页换成说明**，且要说清「数据没有丢」。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { HomeDashboard } from '@/features/home/HomeDashboard';
 import { fetchDashboard } from '@/services/dashboardClient';
 import { dismissJob } from '@/services/inspectorClient';
+import { getJob, type JobView } from '@/services/wizardClient';
 import type { DashboardProjectCard, DashboardResponse, DashboardTask } from '@/types/dashboard';
 import type { ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 
 vi.mock('@/services/dashboardClient', () => ({ fetchDashboard: vi.fn() }));
 vi.mock('@/services/inspectorClient', () => ({ dismissJob: vi.fn() }));
+vi.mock('@/services/wizardClient', () => ({ getJob: vi.fn() }));
 
 const mockedFetch = vi.mocked(fetchDashboard);
 const mockedDismiss = vi.mocked(dismissJob);
+const mockedGetJob = vi.mocked(getJob);
 
 function cardStub(overrides: Partial<DashboardProjectCard> = {}): DashboardProjectCard {
   return {
@@ -89,6 +92,8 @@ function renderHome(
     sidecarStatus?: SidecarStatus;
     sidecarError?: string | null;
     readiness?: ReadinessReport | null;
+    currentProjectId?: string;
+    currentChapter?: { chapterId: string; label: string } | null;
   } = {},
 ) {
   mockedFetch.mockResolvedValue(response);
@@ -100,6 +105,8 @@ function renderHome(
   const onRecheck = vi.fn();
   const rendered = render(<HomeDashboard
     onEnterWorkspace={onEnterWorkspace}
+    currentProjectId={options.currentProjectId ?? ''}
+    currentChapter={options.currentChapter ?? null}
     onOpenSettings={onOpenSettings}
     onCreateProject={onCreateProject}
     onOpenInProject={onOpenInProject}
@@ -135,6 +142,10 @@ beforeEach(() => {
   mockedFetch.mockReset();
   mockedDismiss.mockReset();
   mockedDismiss.mockResolvedValue(undefined);
+  mockedGetJob.mockReset().mockImplementation(async jobId => ({
+    job_id: jobId, project_id: 'p1', chapter_id: 'c35', job_type: 'chapter_generate',
+    status: 'failed', current_node: null, progress_note: null,
+  }));
 });
 
 describe('驾驶舱（有项目）', () => {
@@ -226,14 +237,59 @@ describe('驾驶舱（有项目）', () => {
     expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35');
   });
 
-  it('没有建议章节时主按钮是写第一章，进向导', async () => {
+  it('空项目没有建议章节时主按钮是写第一章，进向导', async () => {
     const { onOpenInProject } = renderHome(responseStub({
+      projects: [cardStub({ chapter_count: 0 })],
       suggested_chapter_id: null,
       suggested_chapter_label: null,
     }));
 
     fireEvent.click(await screen.findByRole('button', { name: '写第一章' }));
     expect(onOpenInProject).toHaveBeenCalledWith('p1', 'wizard');
+  });
+
+  it('继续创作与打开编辑器优先恢复当前有效章节，提示也对应该章', async () => {
+    const { onEnterWorkspace } = renderHome(responseStub(), {
+      currentProjectId: 'p1', currentChapter: { chapterId: 'c5', label: '第 5 章 刚编辑的章节' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '继续创作' }));
+    fireEvent.click(screen.getByRole('button', { name: '打开编辑器' }));
+    expect(onEnterWorkspace.mock.calls).toEqual([['p1', 'c5'], ['p1', 'c5']]);
+    expect(screen.getByText(/继续编辑:.*第 5 章 刚编辑的章节/)).toBeTruthy();
+    expect(screen.queryByText(/下一步:.*第 35 章/)).toBeNull();
+  });
+
+  it('当前作品与建议作品不同时，主卡与恢复章节保持同一作品', async () => {
+    const { onEnterWorkspace } = renderHome(responseStub({
+      projects: [cardStub(), cardStub({ project_id: 'p2', title: '魔女收容所' })],
+    }), { currentProjectId: 'p2', currentChapter: { chapterId: 'c-p2', label: '第 2 章 入城' } });
+    expect(await screen.findByText('《魔女收容所》')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '继续创作' }));
+    expect(onEnterWorkspace).toHaveBeenCalledWith('p2', 'c-p2');
+  });
+
+  it('当前作品没有已选章节时，不借用另一作品的建议章节', async () => {
+    const { onEnterWorkspace } = renderHome(responseStub({
+      projects: [cardStub(), cardStub({ project_id: 'p2', title: '魔女收容所' })],
+    }), { currentProjectId: 'p2' });
+    fireEvent.click(await screen.findByRole('button', { name: '打开工作区' }));
+    expect(onEnterWorkspace).toHaveBeenCalledWith('p2', '');
+    expect(screen.queryByText(/第 35 章 血月之夜/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '写第一章' })).toBeNull();
+  });
+
+  it('当前作品失效时回到后端建议，也不会沿用失效作品的章节', async () => {
+    const { onEnterWorkspace } = renderHome(responseStub(), {
+      currentProjectId: 'deleted-project', currentChapter: { chapterId: 'deleted-chapter', label: '已删除章节' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '继续创作' }));
+    expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35');
+  });
+
+  it('当前章无效时采用同作品的后端建议章节', async () => {
+    const { onEnterWorkspace } = renderHome(responseStub(), { currentProjectId: 'p1', currentChapter: null });
+    fireEvent.click(await screen.findByRole('button', { name: '继续创作' }));
+    expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35');
   });
 
   it('查看设定带着项目打开设定页', async () => {
@@ -290,18 +346,18 @@ describe('驾驶舱（有项目）', () => {
     expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35');
   });
 
-  it('Canon 待确认从待你处理直达确认页', async () => {
+  it('作品设定待确认直达完整候选列表，涵盖手工与导入来源', async () => {
     const { onOpenInProject } = renderHome(responseStub({
       projects: [cardStub({ pending_proposal_count: 2 })],
     }));
 
     await screen.findByText('《九天剑主》');
-    fireEvent.click(screen.getByText(/2 条 Canon 变更待确认/));
-    expect(onOpenInProject).toHaveBeenCalledWith('p1', 'canon');
+    fireEvent.click(screen.getByText(/2 条设定待确认/));
+    expect(onOpenInProject).toHaveBeenCalledWith('p1', 'asset-proposals');
   });
 
   it('历史未应用的记忆更新出现在待你处理里', async () => {
-    // 这是它唯一的出口：章提交面板只列当前章，早先没勾的更新在别处看不见。
+    // 历史补丁仍由正文与设定确认页的作品积压列表处理。
     const { onOpenInProject } = renderHome(responseStub({
       projects: [cardStub({ unapplied_memory_patch_count: 7 })],
     }));
@@ -657,12 +713,124 @@ describe('待办：把已结束的任务划掉', () => {
     expect(alert.textContent).toContain('不能从待办里划掉');
   });
 
-  it('「处理」仍然进工作区，没被划掉钮抢掉', async () => {
+  it('「处理」携带所点任务，没被划掉钮抢掉', async () => {
     const { onEnterWorkspace } = renderHome(responseStub({ tasks: [taskStub()] }));
     const row = await screen.findByText(/续写 · 已失败/);
 
     fireEvent.click(row);
 
-    expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35');
+    await waitFor(() => expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35', 'job-1'));
+    expect(mockedDismiss).not.toHaveBeenCalled();
+  });
+});
+
+describe('待办：定位具体任务并核对归属', () => {
+  it.each(['awaiting_user', 'failed', 'paused', 'running', 'pending'])(
+    '%s 的整章任务带精确 jobId 打开向导', async status => {
+      const task = taskStub({ status, needs_user: !['running', 'pending'].includes(status) });
+      const { onEnterWorkspace } = renderHome(responseStub({ tasks: [task] }));
+      fireEvent.click(await screen.findByText(task.label));
+      await waitFor(() => expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35', 'job-1'));
+      expect(mockedGetJob).toHaveBeenCalledWith('job-1');
+    },
+  );
+
+  it('同一章的两个任务分别打开自己的记录', async () => {
+    const first = taskStub({ ref_id: 'job-older', label: '旧任务 · 等你确认', status: 'awaiting_user' });
+    const second = taskStub({ ref_id: 'job-newer', label: '新任务 · 已失败' });
+    const { onEnterWorkspace } = renderHome(responseStub({ tasks: [first, second] }));
+    fireEvent.click(await screen.findByText(first.label));
+    await waitFor(() => expect(onEnterWorkspace).toHaveBeenLastCalledWith('p1', 'c35', 'job-older'));
+    fireEvent.click(screen.getByText(second.label));
+    await waitFor(() => expect(onEnterWorkspace).toHaveBeenLastCalledWith('p1', 'c35', 'job-newer'));
+  });
+
+  it.each(['selection_rewrite', 'setting_import', 'chapter_summarize'])(
+    '%s 进入所属作品的后台任务，不误进整章向导', async jobType => {
+      mockedGetJob.mockResolvedValue({
+        job_id: 'job-1', project_id: 'p1', chapter_id: null, job_type: jobType,
+        status: 'running', current_node: null, progress_note: null,
+      });
+      const task = taskStub({ chapter_id: null });
+      const { onEnterWorkspace, onOpenInProject } = renderHome(responseStub({ tasks: [task] }));
+      fireEvent.click(await screen.findByText(task.label));
+      await waitFor(() => expect(onOpenInProject).toHaveBeenCalledWith('p1', 'console'));
+      expect(onEnterWorkspace).not.toHaveBeenCalled();
+    },
+  );
+
+  it('待办缺少位置时按实际任务归属恢复，不借用当前作品与章节', async () => {
+    const task = taskStub({ project_id: null, chapter_id: null });
+    const { onEnterWorkspace } = renderHome(responseStub({ tasks: [task] }), {
+      currentProjectId: 'p2', currentChapter: { chapterId: 'c-p2', label: '另一作品的章节' },
+    });
+    fireEvent.click(await screen.findByText(task.label));
+    await waitFor(() => expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35', 'job-1'));
+  });
+
+  it('任务归属与待办不符时留在首页并显示错误', async () => {
+    mockedGetJob.mockResolvedValue({
+      job_id: 'job-1', project_id: 'other-project', chapter_id: 'c35', job_type: 'chapter_generate',
+      status: 'failed', current_node: null, progress_note: null,
+    });
+    const task = taskStub();
+    const { onEnterWorkspace, onOpenInProject } = renderHome(responseStub({ tasks: [task] }));
+    fireEvent.click(await screen.findByText(task.label));
+    expect((await screen.findByRole('alert')).textContent).toContain('任务位置已变化');
+    expect(onEnterWorkspace).not.toHaveBeenCalled();
+    expect(onOpenInProject).not.toHaveBeenCalled();
+  });
+
+  it('缺少位置的章节待办不打开当前章节', async () => {
+    const task = taskStub({ kind: 'chapter', project_id: null, chapter_id: null });
+    const { onEnterWorkspace } = renderHome(responseStub({ tasks: [task] }));
+    fireEvent.click(await screen.findByText(task.label));
+    expect((await screen.findByRole('alert')).textContent).toContain('缺少章节位置');
+    expect(onEnterWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('读取任务失败后可重试，不悄悄回到正文', async () => {
+    mockedGetJob.mockRejectedValueOnce(new Error('任务读取失败，请重试。'));
+    const task = taskStub();
+    const { onEnterWorkspace } = renderHome(responseStub({ tasks: [task] }));
+    fireEvent.click(await screen.findByText(task.label));
+    expect((await screen.findByRole('alert')).textContent).toContain('任务读取失败');
+    expect(onEnterWorkspace).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText(task.label));
+    await waitFor(() => expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35', 'job-1'));
+  });
+
+  it('后点击的任务先返回时，旧查询不能覆盖新落点', async () => {
+    let resolveFirst!: (job: JobView) => void;
+    mockedGetJob.mockImplementation(jobId => jobId === 'job-first'
+      ? new Promise(resolve => { resolveFirst = resolve; })
+      : Promise.resolve({ job_id: jobId, project_id: 'p1', chapter_id: 'c35', job_type: 'chapter_generate',
+        status: 'failed', current_node: null, progress_note: null }));
+    const first = taskStub({ ref_id: 'job-first', label: '第一个任务' });
+    const next = taskStub({ ref_id: 'job-next', label: '后点击的任务' });
+    const { onEnterWorkspace } = renderHome(responseStub({ tasks: [first, next] }));
+    fireEvent.click(await screen.findByText(first.label));
+    expect(screen.getByRole('status').textContent).toContain('正在打开任务');
+    fireEvent.click(screen.getByText(next.label));
+    await waitFor(() => expect(onEnterWorkspace).toHaveBeenCalledWith('p1', 'c35', 'job-next'));
+    await act(async () => resolveFirst({
+      job_id: 'job-first', project_id: 'p1', chapter_id: 'c35', job_type: 'chapter_generate',
+      status: 'failed', current_node: null, progress_note: null,
+    }));
+    expect(onEnterWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it('离开首页后迟到的任务响应不再触发跳转', async () => {
+    let resolveJob!: (job: JobView) => void;
+    mockedGetJob.mockReturnValue(new Promise(resolve => { resolveJob = resolve; }));
+    const task = taskStub();
+    const { onEnterWorkspace, unmount } = renderHome(responseStub({ tasks: [task] }));
+    fireEvent.click(await screen.findByText(task.label));
+    unmount();
+    await act(async () => resolveJob({
+      job_id: task.ref_id, project_id: 'p1', chapter_id: 'c35', job_type: 'chapter_generate',
+      status: 'failed', current_node: null, progress_note: null,
+    }));
+    expect(onEnterWorkspace).not.toHaveBeenCalled();
   });
 });

@@ -132,7 +132,7 @@ describe('四种状态', () => {
 
     await user.click(await screen.findByRole('button', { name: '重试' }));
     await waitFor(() => expect(mockedFetch).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText('完整注入')).toBeTruthy();
+    expect(await screen.findByText('上下文为空')).toBeTruthy();
   });
 });
 
@@ -160,6 +160,8 @@ describe('裁剪必须可见（规格 11.4）', () => {
     renderReport();
 
     expect(await screen.findByText('没有内容被注入')).toBeTruthy();
+    expect(screen.getByText('上下文为空')).toBeTruthy();
+    expect(screen.queryByText('完整注入')).toBeNull();
     expect(screen.queryByText('没有内容被裁剪')).toBeNull();
     // 别只报坏消息，给出下一步该去查什么。
     expect(screen.getByText(/标签与 Canon 绑定是否为空/)).toBeTruthy();

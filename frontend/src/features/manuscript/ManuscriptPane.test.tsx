@@ -32,12 +32,14 @@
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
+import { StrictMode, useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChapterContextProvider, useChapterContext } from '@/features/chapter/ChapterContextProvider';
+import { persistCursor, readCursors } from '@/features/chapter/cursorStorage';
+import type { FindingLocationRequest } from '@/features/inspector/findingLocation';
 import { ManuscriptPane } from '@/features/manuscript/ManuscriptPane';
-import type { SaveState } from '@/features/manuscript/useAutoSave';
+import { AUTOSAVE_IDLE_MS, type SaveState } from '@/features/manuscript/useAutoSave';
 import { StatusLine } from '@/layouts/StatusLine';
 import { ApiError } from '@/services/sidecarClient';
 import { chapterContextStub } from '@/test/chapterContextFixture';
@@ -104,8 +106,17 @@ vi.mock('@/services/selectionClient', () => ({
 }));
 
 const getJob = vi.fn();
+const getWorkflowState = vi.fn();
+const getCandidates = vi.fn();
 const cancelJob = vi.fn();
 const listUnfinishedJobs = vi.fn(async () => []);
+const findLatestChapterTask = vi.fn<(
+  projectId: string, chapterId: string, signal?: AbortSignal,
+) => Promise<unknown>>();
+vi.mock('@/services/chapterTaskClient', () => ({
+  findLatestChapterTask: (projectId: string, chapterId: string, signal?: AbortSignal) =>
+    findLatestChapterTask(projectId, chapterId, signal),
+}));
 vi.mock('@/services/wizardClient', async () => {
   // VERSION_SOURCE_LABELS 那一类常量不在这个模块里，但 chapterVersionClient
   // 的真实实现会连带引入它。只替掉取数函数，其余保留。
@@ -113,6 +124,8 @@ vi.mock('@/services/wizardClient', async () => {
   return {
     ...real,
     getJob: (...args: unknown[]) => getJob(...args),
+    getWorkflowState: (...args: unknown[]) => getWorkflowState(...args),
+    getCandidates: (...args: unknown[]) => getCandidates(...args),
     cancelJob: (...args: unknown[]) => cancelJob(...args),
     /*
      * 候选条挂在纸面上方，会自己查一次未完成任务。默认回空数组
@@ -222,6 +235,12 @@ beforeEach(() => {
   fetchChapterSummary.mockReset();
   fetchChapterSummary.mockResolvedValue({ summary: null });
   getJob.mockReset();
+  getWorkflowState.mockReset();
+  getWorkflowState.mockResolvedValue(null);
+  getCandidates.mockReset();
+  getCandidates.mockResolvedValue({ items: [], message: null });
+  findLatestChapterTask.mockReset();
+  findLatestChapterTask.mockResolvedValue(null);
   cancelJob.mockReset();
   cancelJob.mockResolvedValue({});
   fetchAssets.mockReset();
@@ -249,7 +268,13 @@ function SwitchControls({ target, home }: { target: string; home: string }) {
       只切走的话 recallCursor 永远不会被调用。
     */}
     <button type="button" onClick={() => void chapter.open(home)}>回到起始章</button>
+    {/*
+      不在这里加「退出预览」：预览条上本来就有一个（`sheet-preview-bar`），
+      测试台再加一个会让 getByRole 命中两个，而那个失败信息指向查询写法，
+      不是被测行为。退出走生产的那个按钮，顺带覆盖了它。
+    */}
     <span data-testid="display-chapter">{chapter.displayChapterId}</span>
+    <span data-testid="active-chapter">{chapter.activeChapterId}</span>
   </>;
 }
 
@@ -263,8 +288,10 @@ function Bench({
   onCreateChapter = vi.fn(),
   onAskAboutSelection = vi.fn(),
   onOpenReview = vi.fn(),
+  onOpenWorkflow = vi.fn(),
   notReady = null,
   chapterSummary,
+  findingLocation,
 }: {
   initialChapterId?: string;
   projectId?: string;
@@ -272,12 +299,14 @@ function Bench({
   target?: string;
   /** 「有章节但没选中」那一档要的两样。省略即「树里没有章节」。 */
   chapterSummary?: { count: number; resume: { chapterId: string; label: string } | null };
+  findingLocation?: FindingLocationRequest;
   onCreateProject?: () => void;
   onCreateVolume?: () => void;
   onCreateChapter?: () => void;
   /** 「问一句」走的对话通路。与 AI 命令通路刻意分开，见 SelectionBar。 */
   onAskAboutSelection?: (intent: string, selection: unknown) => void;
   onOpenReview?: () => void;
+  onOpenWorkflow?: (jobId: string) => void;
   /** 必需槽位未绑定的原因。默认 null（已就绪）。 */
   notReady?: string | null;
 }) {
@@ -317,10 +346,19 @@ function Bench({
       patchesChangedAt={patchTick}
       notReady={notReady}
       onOpenReview={onOpenReview}
+      onOpenWorkflow={onOpenWorkflow}
+      findingLocation={findingLocation ?? null}
     />
     <button type="button" onClick={() => setPatchTick(count => count + 1)}>
       模拟确认补丁
     </button>
+    {/*
+      不经 `chapter.open()` 直接改选中章。这不是为了绕过测试台的便利写法，
+      而是真实存在的几条路：切项目（章节被清空）、新建项目后跳过去、
+      章节向导开在另一章上、恢复的章节已被删。它们都不 await flush。
+      按钮放在 Bench 里而不是 SwitchControls，因为 setChapterId 在这一层。
+    */}
+    <button type="button" onClick={() => setChapterId('')}>清空章节选择</button>
     <StatusLine
       draftWords={words}
       todayDelta={null}
@@ -354,7 +392,7 @@ describe('保存失败不能丢字（自 ProseEditor.test.tsx:88 迁入）', () 
     // 空闲 1.2 秒 + 失焦 + Ctrl+S 三条路径。守的东西完全一样。
     blurProse();
 
-    await waitFor(() => expect(screen.getByText('保存失败，内容仍在')).toBeTruthy());
+await waitFor(() => expect(screen.getAllByText('保存失败，内容仍在')).toHaveLength(2));
     // 写作软件里最不能原谅的事就是弄丢用户刚写的字。
     expect(proseValue()).toBe('不该被丢掉的一段');
     // 原始错误要能查到，否则用户只知道「失败了」。
@@ -383,7 +421,7 @@ describe('保存失败不能丢字（自 ProseEditor.test.tsx:88 迁入）', () 
     expect(screen.getByRole('button', { name: '先不管' })).toBeTruthy();
     // 状态线同时如实说「没存上」，不能一边横幅报冲突一边写着已保存。
     // 横幅（setStaleDraft）比 failed 状态早一个渲染批次，所以要等。
-    await waitFor(() => expect(screen.getByText('保存失败，内容仍在')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('保存失败，内容仍在')).toHaveLength(2));
   });
 
   it('空闲超时触发的自动保存失败时同样不回滚内容', async () => {
@@ -397,7 +435,7 @@ describe('保存失败不能丢字（自 ProseEditor.test.tsx:88 迁入）', () 
       // AUTOSAVE_IDLE_MS = 1200。用假定时器而不是真等 1.2 秒。
       await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
 
-      expect(screen.getByText('保存失败，内容仍在')).toBeTruthy();
+      expect(screen.getAllByText('保存失败，内容仍在')).toHaveLength(2);
       expect(proseValue()).toBe('空闲保存也不能丢');
     } finally {
       vi.useRealTimers();
@@ -442,16 +480,16 @@ describe('自动保存状态流转', () => {
 
     render(<Bench />);
     await ready();
-    expect(screen.getByText('与已保存内容一致')).toBeTruthy();
+    expect(screen.getAllByText('与已保存内容一致')).toHaveLength(2);
 
     setProse('改了一句');
-    expect(screen.getByText('有改动，即将自动保存')).toBeTruthy();
+    expect(screen.getAllByText('有改动，即将自动保存')).toHaveLength(2);
 
     blurProse();
-    await waitFor(() => expect(screen.getByText('正在保存…')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('正在保存…')).toHaveLength(2));
 
     await act(async () => { resolveSave?.(chapterResponse()); });
-    await waitFor(() => expect(screen.getByText(/^已保存 /)).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText(/^已保存 /)).toHaveLength(2));
   });
 
   it('载入章节后状态是「与已保存内容一致」，不是「有改动」（回归锁）', async () => {
@@ -467,7 +505,7 @@ describe('自动保存状态流转', () => {
     try {
       render(<Bench />);
       await vi.waitFor(() => expect(proseReadOnly()).toBe(false));
-      await vi.waitFor(() => expect(screen.getByText('与已保存内容一致')).toBeTruthy());
+      await vi.waitFor(() => expect(screen.getAllByText('与已保存内容一致')).toHaveLength(2));
 
       // 等过自动保存的空闲窗口，确认没有凭空发出一次保存。
       await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
@@ -522,6 +560,36 @@ describe('自动保存状态流转', () => {
     expect(screen.getByTestId('display-chapter').textContent).toBe('c1');
     expect(screen.getByText(/草稿没保存成功，已停在这一章/)).toBeTruthy();
     expect(proseValue()).toBe('还没存住的一段');
+  });
+
+  it('打开当前任务前会等待进行中的正文保存', async () => {
+    const task = {
+      job_id: 'job-1', project_id: 'p1', chapter_id: 'c1', job_type: 'chapter_generate',
+      status: 'running', current_node: 'draft', progress_note: '正在生成',
+    };
+    findLatestChapterTask.mockResolvedValue(task);
+    getJob.mockResolvedValue(task);
+    getWorkflowState.mockResolvedValue({
+      job_id: 'job-1', prose_draft: null, draft_hash: null, completed_nodes: [],
+      awaiting_explicit_commit: false, operation: 'chapter_generate', prose_committed: false,
+    });
+    let resolveSave: ((value: unknown) => void) | null = null;
+    saveChapterDraft.mockImplementation(() => new Promise(resolve => { resolveSave = resolve; }));
+    const onOpenWorkflow = vi.fn();
+
+    render(<Bench onOpenWorkflow={onOpenWorkflow} />);
+    await ready();
+    await waitFor(() => expect(screen.getByRole('button', { name: '继续当前任务' })).toBeTruthy());
+
+    setProse('任务入口点击时仍在保存的正文');
+    blurProse();
+    await waitFor(() => expect(screen.getAllByText('正在保存…')).toHaveLength(2));
+
+    await userEvent.click(screen.getByRole('button', { name: '继续当前任务' }));
+    expect(onOpenWorkflow).not.toHaveBeenCalled();
+
+    await act(async () => { resolveSave?.(chapterResponse()); });
+    await waitFor(() => expect(onOpenWorkflow).toHaveBeenCalledWith('job-1'));
   });
 });
 
@@ -876,6 +944,75 @@ describe('预览态', () => {
     expect(tab?.textContent).toContain('已提交');
   });
 
+  it('单击预览不吃掉编辑中还没落盘的字', async () => {
+    /*
+     * 09-08 评审第 2 条的预览分支。触发门槛极低：单击章节行就是预览，
+     * 而自动保存要空闲 1.2 秒才动，所以「敲几个字、顺手点一下别章」
+     * 是日常写作里每天都会发生的操作。
+     *
+     * 曾经的形状：手稿区认的是 `displayChapterId`，预览把这个值换掉，
+     * 于是读章节那个 effect 整套跑一遍——`updateDraft` 覆盖缓冲、
+     * `autoSave.reset()` 清掉待触发的定时器。那几个字既没进库、也不在
+     * 内存里，退出预览后彻底消失，且刷新也回不来。
+     *
+     * 这条用例不用假定时器：要守的恰恰是「定时器还没到点就被预览打断」，
+     * 推进时间会把这个场景绕过去。
+     */
+    render(<Bench />);
+    await ready();
+
+    setProse('刚敲下的一段，还没到自动保存的点');
+
+    await act(async () => {
+      screen.getByRole('button', { name: '预览另一章' }).click();
+    });
+    await waitFor(() => expect(screen.getByTestId('display-chapter').textContent).toBe('c2'));
+    // 预览的是另一章，纸上本就该显示那一章的内容。
+    expect(proseReadOnly()).toBe(true);
+
+    await act(async () => {
+      screen.getByRole('button', { name: '退出预览' }).click();
+    });
+    await waitFor(() => expect(proseReadOnly()).toBe(false));
+
+    // 写作软件里最不能原谅的事就是弄丢用户刚写的字。
+    expect(proseValue()).toBe('刚敲下的一段，还没到自动保存的点');
+  });
+
+  it('预览期间编辑中那一章的自动保存照常落盘', async () => {
+    /*
+     * 上一条守「字还在」，这条守「字进了库」。两者缺一不可：
+     * 只把内容留在内存里的话，用户在预览态停留时关掉页面（或断电）
+     * 仍然丢字，而他看到的界面是只读的，不会意识到有东西悬着。
+     *
+     * 断言落在真实发出的请求上，且必须带编辑中那一章的 id——
+     * 存到被预览那一章去是更坏的结果（把别章的正文覆盖了）。
+     */
+    // 假定时器下必须用 vi.waitFor：`@testing-library` 那个靠真定时器轮询，
+    // 时间被接管后它永远等不到下一次重试，表现为 5 秒超时而不是断言失败。
+    vi.useFakeTimers();
+    try {
+      render(<Bench />);
+      await vi.waitFor(() => expect(proseReadOnly()).toBe(false));
+
+      setProse('预览期间也要落盘的一段');
+
+      await act(async () => {
+        screen.getByRole('button', { name: '预览另一章' }).click();
+      });
+      await vi.waitFor(() =>
+        expect(screen.getByTestId('display-chapter').textContent).toBe('c2'));
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(AUTOSAVE_IDLE_MS + 50); });
+
+      expect(saveChapterDraft).toHaveBeenCalledWith(
+        'c1', '预览期间也要落盘的一段', BASE_UPDATED_AT,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('选区操作栏在编辑态出现、进预览态后消失', async () => {
     /*
      * 必须先在编辑态把操作栏弄出来。只断言「预览态里没有改写按钮」是空的：
@@ -904,7 +1041,210 @@ describe('预览态', () => {
   });
 });
 
+/**
+ * 09-08 评审第 4 条。读新章失败时，旧正文留在缓冲区而只读条件不含「载入失败」，
+ * 于是上一章的内容挂在新章的身份下继续接受输入。
+ *
+ * 为什么这不只是「多给一条提示」：`expected_updated_at` 在后端是可选的
+ * （`projects_router.update_chapter`），不传就不启乐观锁。所以
+ *   之前打开过别章 → 带着旧章的 base → 保存撞 409，用户看到「被别处更新过」，
+ *                    而真实原因是读取失败，文案指错方向
+ *   首次打开就读失败 → base 是 null → 不带 base 直接写 → 用户在旧缓冲上敲的字
+ *                    **覆盖掉那一章真实的 draft_content**
+ * 后者是真数据丢失，所以判据必须是「当前显示的内容」与「可写入的章节身份」一致。
+ */
+describe('章节读取失败后的写入边界', () => {
+  it('读新章失败时纸面不再可写，也不把上一章的正文摆成这一章', async () => {
+    render(<Bench />);
+    await ready();
+    expect(proseValue()).toBe('草稿内容');
+
+    getChapter.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    await act(async () => {
+      screen.getByRole('button', { name: '打开另一章' }).click();
+    });
+    await waitFor(() => expect(screen.getByText(/HTTP 503/)).toBeTruthy());
+
+    // 可写的前提是「知道自己在写哪一章」。这一章没读出来，就不该收字。
+    expect(proseReadOnly()).toBe(true);
+    // 也不能把上一章的正文留在纸上冒充这一章。
+    expect(proseValue()).not.toBe('草稿内容');
+  });
+
+  it('读取失败后不会把内容写到读失败的那一章上', async () => {
+    /*
+     * 必须让用户真的打一次字，否则这条用例是空的：不打字的话内容与
+     * `savedContentRef` 相同，请求在自动保存的去重那一步就短路了——
+     * 缺陷在不在都不会发请求，断言两种情况下都通过。
+     * 差值是「用户以为自己在写这一章」之后有没有请求飞出去。
+     */
+    render(<Bench />);
+    await ready();
+
+    getChapter.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    await act(async () => {
+      screen.getByRole('button', { name: '打开另一章' }).click();
+    });
+    await waitFor(() => expect(screen.getByText(/HTTP 503/)).toBeTruthy());
+
+    saveChapterDraft.mockClear();
+    setProse('用户以为自己在写这一章');
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    });
+
+    // c2 的正文没读出来，这边手上那份不属于它。一个字都不能写过去——
+    // 后端缺 base 时不启乐观锁，写过去就是覆盖 c2 真实的草稿。
+    expect(saveChapterDraft).not.toHaveBeenCalled();
+  });
+
+  it('给得出重试入口，重试成功后恢复可写', async () => {
+    /*
+     * 只拦住写入是不够的：用户此刻在一张读不出来的纸前面，没有出路。
+     * 503 是瞬时故障的常见形状，重试是最直接的解法，不该让人靠切走再切回。
+     */
+    render(<Bench />);
+    await ready();
+
+    getChapter.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    await act(async () => {
+      screen.getByRole('button', { name: '打开另一章' }).click();
+    });
+    await waitFor(() => expect(screen.getByText(/HTTP 503/)).toBeTruthy());
+
+    getChapter.mockImplementation(async (id: string) => chapterResponse({
+      chapter_id: id, draft_content: '这一章真正的正文',
+    }));
+    await act(async () => {
+      screen.getByRole('button', { name: '重试' }).click();
+    });
+
+    await waitFor(() => expect(proseReadOnly()).toBe(false));
+    expect(proseValue()).toBe('这一章真正的正文');
+  });
+});
+
+describe('切章载入途中不能收字', () => {
+  it('纸面刚变可写就打字，正文不会被随后落地的载入换掉', async () => {
+    /*
+     * 守的是一帧时序。`setLoading(true)` 写在读章节 effect 体里，而 effect 在
+     * 渲染提交之后才跑，于是切章后存在一个窗口：章号已经换成新的、loading
+     * 还是 false、缓冲区里还没有这一章的内容——那一刻纸面可写且内容不对。
+     *
+     * 这个窗口不是理论上的：`open()` 在换章号之前 await flush，那个 await
+     * 让出微任务队列，等「纸可写了」的轮询正好能落在里面。用户这一刻打的字
+     * 会在载入落地时被 documentKey 重建掉，现象是「刚写的一句凭空消失」，
+     * 而且不留痕迹——`draftRef` 里那份还在，保存请求带的内容是对的，
+     * 只有屏幕上那份被换掉了。所以它不表现为保存失败，只表现为「我明明写了」。
+     *
+     * 断言「打的字还在」而不是断言只读：只读只是当前的实现手段，而这一条
+     * 无论用哪种手段修都必须成立。同时它也避开了 `setProse` 走
+     * `view.dispatch`、绕得过 CM6 只读闸门这件事——那会让用例变空。
+     */
+    render(<Bench />);
+    await ready();
+    getChapter.mockImplementation(async (id: string) => chapterResponse({
+      chapter_id: id, draft_content: id === 'c2' ? 'c2 库里那份' : '草稿内容',
+    }));
+
+    /*
+     * 走「单击预览、再双击打开」这条真实路径，而不是直接 open()。
+     * 纸面要先因为预览变成只读，才会在 open() 的 await flush 之后翻回可写
+     * ——那一翻就是被测的窗口。少了预览这一步，只读态从头到尾没变过，
+     * 轮询没有可落进去的缝，用例会变空。
+     */
+    await act(async () => {
+      screen.getByRole('button', { name: '预览另一章' }).click();
+    });
+    await waitFor(() => expect(proseReadOnly()).toBe(true));
+
+    // 用 fireEvent 而不是 await act：同步 act 只冲掉同步更新，
+    // open() 里 await flush 之后那半段留在外面继续跑，窗口才打得开。
+    fireEvent.click(screen.getByRole('button', { name: '打开另一章' }));
+
+    // 等纸面可写。有缺陷时这里会在「c2 正文还没到」的那一刻就放行。
+    await waitFor(() => expect(proseReadOnly()).toBe(false));
+    setProse('刚变可写就打下的一句');
+
+    // 给载入落地的机会：有缺陷时它会在此刻重建编辑面。
+    await waitFor(() => expect(screen.getByTestId('active-chapter').textContent).toBe('c2'));
+    await act(async () => { await Promise.resolve(); });
+
+    expect(proseValue()).toBe('刚变可写就打下的一句');
+  });
+});
+
+/**
+ * 不经 `chapter.open()` 的那几条路上，待保存的字也不能丢。
+ *
+ * 正路是 `open()`：await flush，保存失败还拦住切换。但「章节选择被别的动作
+ * 带着变了」的几条路不经过它——切项目、新建项目后跳过去、章节向导、
+ * 恢复的章节已被删。自动保存要空闲 1.2 秒才动，而换 id 会让读章 effect
+ * 清掉缓冲与定时器，于是那几个字既没进库也不在内存里。
+ *
+ * 与「单击预览吃掉未落盘的字」是同一条缝，只是入口不同。
+ */
+describe('章节选择被带着改掉时的兜底落盘', () => {
+  it('清空章节选择时，未落盘的字仍然写回原来那一章', async () => {
+    render(<Bench />);
+    await ready();
+
+    saveChapterDraft.mockClear();
+    // 只打字、不失焦、不等 1.2 秒——这正是最容易丢的那一瞬。
+    setProse('刚敲下的半句还没落盘');
+    await act(async () => {
+      screen.getByRole('button', { name: '清空章节选择' }).click();
+    });
+
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledWith(
+      'c1', '刚敲下的半句还没落盘', BASE_UPDATED_AT,
+    ));
+  });
+
+  it('走 open() 的正路不会因此多发一次请求', async () => {
+    /*
+     * 兜底不能变成「每次切章发两次」：两个请求带同一个乐观锁 base，
+     * 后一个必然 409，于是什么都没做错却弹出冲突横幅。
+     */
+    render(<Bench />);
+    await ready();
+
+    saveChapterDraft.mockClear();
+    setProse('正常切章前写的一段');
+    await act(async () => {
+      screen.getByRole('button', { name: '打开另一章' }).click();
+    });
+    await waitFor(() => expect(screen.getByTestId('active-chapter').textContent).toBe('c2'));
+
+    expect(saveChapterDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('读取失败的那一章不写：手上那份不属于它', async () => {
+    render(<Bench />);
+    await ready();
+
+    getChapter.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    await act(async () => {
+      screen.getByRole('button', { name: '打开另一章' }).click();
+    });
+    await waitFor(() => expect(screen.getByText(/HTTP 503/)).toBeTruthy());
+
+    saveChapterDraft.mockClear();
+    await act(async () => {
+      screen.getByRole('button', { name: '清空章节选择' }).click();
+    });
+
+    expect(saveChapterDraft).not.toHaveBeenCalled();
+  });
+});
+
 describe('切章记住光标与滚动位置', () => {
+  function pageScroller(): HTMLElement {
+    const scroller = proseBox().closest<HTMLElement>('.manuscript');
+    if (scroller === null) throw new Error('没有找到正文页滚动容器。');
+    return scroller;
+  }
+
   it('切走再切回时光标与滚动位置都落在离开时的值上', async () => {
     // 长草稿：滚动位置要有意义，内容得比一屏长。
     getChapter.mockImplementation(async (id: string) => chapterResponse({
@@ -917,13 +1257,11 @@ describe('切章记住光标与滚动位置', () => {
 
     selectProse(2, 3);
     /*
-     * 滚动容器换了：textarea 时代真正滚的是外层 `.manuscript`，
-     * 现在是 CM6 自己的 `.cm-scroller`。快照与恢复都走它
-     * （ProseSurfaceHandle.snapshot / restore）。
-     *
+     * 正文页主要滚动外层 `.manuscript`，CM6 内部的滚动位置也要保留。
      * jsdom 不做布局，scrollTop 是个普通可写属性；赋值再读回即可。
      */
     proseScroller().scrollTop = 240;
+    pageScroller().scrollTop = 920;
 
     // 切走。位置在手稿卸载 chapterId 副作用时被记进 Provider 的 cursorsRef。
     await act(async () => {
@@ -939,6 +1277,7 @@ describe('切章记住光标与滚动位置', () => {
      * 真实浏览器里用户在 c2 里滚一下就等价于这一步。
      */
     proseScroller().scrollTop = 810;
+    pageScroller().scrollTop = 1600;
 
     // 切回。
     await act(async () => {
@@ -957,8 +1296,80 @@ describe('切章记住光标与滚动位置', () => {
     // 赋值测试仍会全绿，等于掏空三分之一。
     // 240 而不是上面刚设的 810 —— 差值就是恢复动作本身。
     await waitFor(() => expect(proseScroller().scrollTop).toBe(240));
+    expect(pageScroller().scrollTop).toBe(920);
   });
 
+  it('回首页卸载后重挂时，StrictMode 不用空编辑器覆盖已记住的位置', async () => {
+    const content = '月光照着城门。\n'.repeat(400);
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: content }));
+    const position = { selectionStart: 1190, selectionEnd: 1200, scrollTop: 240, pageScrollTop: 1863.2 };
+    const first = render(<StrictMode><Bench /></StrictMode>);
+    await ready();
+    selectProse(position.selectionStart, position.selectionEnd);
+    proseScroller().scrollTop = position.scrollTop;
+    pageScroller().scrollTop = position.pageScrollTop;
+
+    first.unmount();
+    expect(readCursors().get('c1')).toEqual(position);
+
+    // 重建 Provider，位置必须来自持久化记录，不能只靠上一屏的内存。
+    render(<StrictMode><Bench /></StrictMode>);
+    await ready();
+    await waitFor(() => expect(proseSelection()).toEqual({ from: 1190, to: 1200 }));
+    expect(proseScroller().scrollTop).toBe(position.scrollTop);
+    expect(pageScroller().scrollTop).toBe(position.pageScrollTop);
+    expect(readCursors().get('c1')).toEqual(position);
+    expect(proseValue()).toBe(content);
+    expect(saveChapterDraft).not.toHaveBeenCalled();
+  });
+
+  it('退出预览和在预览中卸载都不覆盖编辑章的位置', async () => {
+    const original = '编辑中的正文。\n'.repeat(200);
+    const preview = '只供查看的前章。\n'.repeat(200);
+    getChapter.mockImplementation(async (id: string) => chapterResponse({
+      chapter_id: id, draft_content: id === 'c1' ? original : preview,
+    }));
+    const position = { selectionStart: 110, selectionEnd: 120, scrollTop: 180, pageScrollTop: 1100 };
+    const mounted = render(<StrictMode><Bench /></StrictMode>);
+    await ready();
+    selectProse(position.selectionStart, position.selectionEnd);
+    proseScroller().scrollTop = position.scrollTop;
+    pageScroller().scrollTop = position.pageScrollTop;
+
+    fireEvent.click(screen.getByRole('button', { name: '预览另一章' }));
+    await waitFor(() => expect(proseValue()).toBe(preview));
+    selectProse(8, 12);
+    proseScroller().scrollTop = 600;
+    pageScroller().scrollTop = 1500;
+    fireEvent.click(screen.getByRole('button', { name: '退出预览' }));
+    await ready();
+    await waitFor(() => expect(proseSelection()).toEqual({ from: 110, to: 120 }));
+    expect(proseScroller().scrollTop).toBe(position.scrollTop);
+    expect(pageScroller().scrollTop).toBe(position.pageScrollTop);
+
+    fireEvent.click(screen.getByRole('button', { name: '预览另一章' }));
+    await waitFor(() => expect(proseValue()).toBe(preview));
+    selectProse(20, 24);
+    proseScroller().scrollTop = 700;
+    pageScroller().scrollTop = 1700;
+    mounted.unmount();
+    expect(readCursors().get('c1')).toEqual(position);
+    expect(readCursors().has('c2')).toBe(false);
+  });
+
+  it('读取失败时关闭页面或卸载都保留此前成功记录的位置', async () => {
+    const position = { selectionStart: 110, selectionEnd: 120, scrollTop: 180, pageScrollTop: 1100 };
+    persistCursor(new Map(), 'c1', position);
+    getChapter.mockRejectedValue(new Error('调用后端接口失败：HTTP 503'));
+    const mounted = render(<StrictMode><Bench /></StrictMode>);
+    await waitFor(() => expect(screen.getByText(/HTTP 503/)).toBeTruthy());
+    expect(proseReadOnly()).toBe(true);
+
+    fireEvent(window, new Event('pagehide'));
+    mounted.unmount();
+    expect(readCursors().get('c1')).toEqual(position);
+    expect(saveChapterDraft).not.toHaveBeenCalled();
+  });
 });
 
 describe('章节目标清单', () => {
@@ -1315,6 +1726,22 @@ describe('回滚到历史版本', () => {
     };
   }
 
+  /**
+   * 让 `getChapter` 如实反映回滚已经落库。
+   *
+   * 回滚后组件走 `reloadChapter()` 重新读章，而不是拿回滚响应里的 `content`
+   * 自己拼状态——`ChapterRestoreResult` 没有 `updated_at`，手动拼会让乐观锁基线
+   * 停在回滚前，之后每次存草稿都 409。所以这里必须把服务端侧也设成回滚后的样子，
+   * 并给出新的 `updated_at`，否则测的就不是真实时序。
+   */
+  function serverAfterRestore(content = '取回来的旧正文') {
+    getChapter.mockResolvedValue({
+      ...chapterResponse(),
+      draft_content: content,
+      updated_at: '2026-08-21T15:00:00Z',
+    });
+  }
+
   async function openMenu() {
     fetchChapterVersions.mockResolvedValue([versionRow]);
     render(<Bench />);
@@ -1345,6 +1772,7 @@ describe('回滚到历史版本', () => {
 
   it('确认后正文换成该版本，并说清原内容存到了哪', async () => {
     restoreChapterVersion.mockResolvedValue(restoreResult());
+    serverAfterRestore();
     await openMenu();
     await userEvent.click(screen.getByRole('button', { name: '回滚到 v2' }));
     await userEvent.click(screen.getByRole('button', { name: '确认回滚' }));
@@ -1352,6 +1780,28 @@ describe('回滚到历史版本', () => {
     await waitFor(() => expect(proseValue()).toBe('取回来的旧正文'));
     // 「原来的东西去哪了」必须显示出来。
     expect(screen.getByText(/已存为第 3 版/)).toBeTruthy();
+  });
+
+  it('回滚后乐观锁基线跟着换，此后存草稿不会被判成冲突', async () => {
+    /*
+     * 回滚经后端 `save_chapter_draft` 落盘，`updated_at` 必然变，而
+     * `ChapterRestoreResult` 里没有这个字段。所以回滚后必须重新读章拿新基线，
+     * 不能拿回滚响应自己拼状态——否则基线停在回滚前，之后每次保存都 409，
+     * 用户按「重新载入」会把回滚后写的字一起吃掉。
+     */
+    restoreChapterVersion.mockResolvedValue(restoreResult());
+    serverAfterRestore();
+    await openMenu();
+    await userEvent.click(screen.getByRole('button', { name: '回滚到 v2' }));
+    await userEvent.click(screen.getByRole('button', { name: '确认回滚' }));
+    await waitFor(() => expect(proseValue()).toBe('取回来的旧正文'));
+
+    saveChapterDraft.mockClear();
+    setProse('回滚后继续写');
+    blurProse();
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledWith(
+      'c1', '回滚后继续写', '2026-08-21T15:00:00Z',
+    ));
   });
 
   it('回滚前先把草稿落盘，否则没存住的内容会真的丢掉', async () => {
@@ -1485,12 +1935,80 @@ describe('修订记录里确认补丁之后', () => {
     await waitFor(() => expect(proseValue()).toBe('服务端那份'));
   });
 
+  it('保存进行中时确认补丁也不覆盖本地内容', async () => {
+    /*
+     * `saving` 不是「已经安全」：请求还在路上时，编辑器里的字仍可能只是
+     * 内存内容。补丁确认会让服务端正文变化，此刻若直接 reloadChapter，
+     * 就会在保存返回前把本地草稿静默换掉。
+     */
+    let resolveSave: ((value: unknown) => void) | null = null;
+    saveChapterDraft.mockImplementation(
+      () => new Promise(resolve => { resolveSave = resolve; }),
+    );
+
+    render(<Bench />);
+    await ready();
+    setProse('请求还没返回时的本地内容');
+    blurProse();
+    await waitFor(() => expect(screen.getAllByText('正在保存…')).toHaveLength(2));
+
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '补丁确认后的服务端内容' }));
+    await userEvent.click(screen.getByRole('button', { name: '模拟确认补丁' }));
+
+    await waitFor(() => expect(screen.getByText(/还有未保存的内容/)).toBeTruthy());
+    expect(proseValue()).toBe('请求还没返回时的本地内容');
+    // `saving` 分支不应再发起一次读章节请求。
+    expect(getChapter).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveSave?.(chapterResponse()); });
+  });
+
   it('挂载时不因为这个信号白重载一次章节', async () => {
     // patchesChangedAt 初值是 0，表示「本会话还没发生过」。
     render(<Bench />);
     await ready();
     await act(async () => {});
     expect(getChapter).toHaveBeenCalledTimes(1);
+  });
+
+  it('旧章主动重载迟到时不覆盖新章正文与保存基线', async () => {
+    let finishOldReload!: (value: unknown) => void;
+    const c2Base = '2026-09-11T12:00:00+00:00';
+    render(<Bench />);
+    await ready();
+
+    // 下一次 c1 请求是补丁确认触发的主动重载，刻意让它卡住；此后的 c2
+    // 正常返回。真实环境里网络抖动就会形成这个顺序。
+    getChapter.mockImplementation(async (id: string) => chapterResponse({
+      chapter_id: id,
+      title: id === 'c2' ? '第二章' : '第一章',
+      draft_content: id === 'c2' ? '新章正文' : '旧章普通正文',
+      updated_at: id === 'c2' ? c2Base : BASE_UPDATED_AT,
+    }));
+    getChapter.mockImplementationOnce(() => new Promise(resolve => { finishOldReload = resolve; }));
+
+    await userEvent.click(screen.getByRole('button', { name: '模拟确认补丁' }));
+    await waitFor(() => expect(getChapter).toHaveBeenCalledTimes(2));
+    await userEvent.click(screen.getByRole('button', { name: '打开另一章' }));
+    await waitFor(() => expect(screen.getByTestId('active-chapter').textContent).toBe('c2'));
+    await waitFor(() => expect(proseValue()).toBe('新章正文'));
+
+    await act(async () => {
+      finishOldReload(chapterResponse({
+        title: '第一章的迟到标题',
+        draft_content: '第一章的迟到正文',
+        updated_at: '2026-09-11T13:00:00+00:00',
+      }));
+    });
+    expect(proseValue()).toBe('新章正文');
+    expect((screen.getByLabelText('章节标题') as HTMLInputElement).value).toBe('第二章');
+
+    saveChapterDraft.mockClear();
+    setProse('新章继续写');
+    blurProse();
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledWith(
+      'c2', '新章继续写', c2Base,
+    ));
   });
 });
 
@@ -1506,6 +2024,33 @@ describe('章节标题内联编辑', () => {
 
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('HTTP 500'));
     expect((screen.getByLabelText('章节标题') as HTMLInputElement).value).toBe('改过的标题');
+  });
+
+  it('改标题后乐观锁基线跟着换，此后存草稿不会被判成冲突', async () => {
+    /*
+     * 改标题走同一张 chapters 行，后端会推进 `updated_at`。基线不跟着换，
+     * 之后每一次存草稿都带着过期 base，后端一律判 409：横幅谎称「服务端的
+     * 这一章刚被别处更新过」，用户照提示点「重新载入」，刚写的字就真的没了。
+     * 断言落在「下一次保存带的是新 base」，而不是「标题存成了」。
+     */
+    const afterTitle = '2026-08-21T16:30:00Z';
+    saveChapterTitle.mockResolvedValue(chapterResponse({
+      title: '改过的标题', updated_at: afterTitle,
+    }));
+    render(<Bench />);
+    await ready();
+
+    const titleBox = screen.getByLabelText('章节标题') as HTMLInputElement;
+    fireEvent.change(titleBox, { target: { value: '改过的标题' } });
+    fireEvent.blur(titleBox);
+    await waitFor(() => expect(saveChapterTitle).toHaveBeenCalled());
+
+    saveChapterDraft.mockClear();
+    setProse('改完标题继续写');
+    blurProse();
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledWith(
+      'c1', '改完标题继续写', afterTitle,
+    ));
   });
 });
 
@@ -2007,5 +2552,42 @@ describe('AI 检查打开右坞审阅', () => {
 
     expect(onOpenReview).toHaveBeenCalledTimes(1);
     expect(startSelectionOperation).not.toHaveBeenCalled();
+  });
+});
+
+describe('审阅定位核对真实来源稿', () => {
+  const request: FindingLocationRequest = { sequence: 1, finding: {
+    finding_id: 'f-source', job_id: 'j-source', chapter_id: 'c1', source_agent: 'reviewer_reader',
+    category: 'logic', severity: 'major', finding_kind: 'defect', span_start: 3, span_end: 5,
+    description: '核对铜印去向', evidence: null, suggestion: null, auto_fixable: false,
+    resolved: false, revision_round: 1, source_draft_hash: 'a'.repeat(64),
+    created_at: '2026-09-11T00:00:00Z',
+  } };
+
+  it('相同来源哈希的意见可以使用原稿偏移', async () => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '雪夜藏铜印' }));
+    getWorkflowState.mockResolvedValue({ prose_draft: '雪夜藏铜印', draft_hash: 'a'.repeat(64), revision_round: 1 });
+    render(<Bench findingLocation={request} />);
+    await waitFor(() => expect(screen.getByText('已定位这条审阅意见的原文。')).toBeTruthy());
+    expect(proseSelection()).toEqual({ from: 3, to: 5 });
+    expect(saveChapterDraft).not.toHaveBeenCalled();
+  });
+
+  it.each(['b'.repeat(64), null])('同轮次换稿或缺少来源版本时不套用当前稿偏移（%s）', async sourceHash => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '雪夜藏银针' }));
+    getWorkflowState.mockResolvedValue({ prose_draft: '雪夜藏银针', draft_hash: 'a'.repeat(64), revision_round: 1 });
+    render(<Bench findingLocation={{ ...request, finding: { ...request.finding, source_draft_hash: sourceHash } }} />);
+    await waitFor(() => expect(screen.getByText(/无法在当前稿中确认这条意见的位置/)).toBeTruthy());
+    expect(proseSelection()).toEqual({ from: 0, to: 0 });
+    expect(saveChapterDraft).not.toHaveBeenCalled();
+  });
+
+  it('旧意见缺版本元数据时仍可按唯一依据片段定位', async () => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '雪夜藏铜印' }));
+    getWorkflowState.mockResolvedValue({ prose_draft: '雪夜藏银针', draft_hash: 'b'.repeat(64), revision_round: 1 });
+    render(<Bench findingLocation={{ ...request, finding: { ...request.finding, source_draft_hash: null, evidence: '铜印' } }} />);
+    await waitFor(() => expect(screen.getByText(/已根据原文片段重新定位/)).toBeTruthy());
+    expect(proseSelection()).toEqual({ from: 3, to: 5 });
+    expect(saveChapterDraft).not.toHaveBeenCalled();
   });
 });

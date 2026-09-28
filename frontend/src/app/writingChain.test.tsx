@@ -68,6 +68,9 @@ vi.mock('@/services/chapterClient', () => ({
 vi.mock('@/services/chapterContextClient', () => ({
   fetchChapterContext: vi.fn(),
 }));
+vi.mock('@/services/chapterTaskClient', () => ({
+  findLatestChapterTask: vi.fn(async () => null),
+}));
 /*
  * 手稿区现在还会取版本列表与修订补丁（版本下拉 + 正文标红）。
  * 不 mock 会走到真实 callSidecar，本文件的前提是服务层全部被替掉。
@@ -354,10 +357,14 @@ describe('写作链路：选项目 → 看卷章树 → 点开一章 → 编辑�
       .toHaveBeenCalledWith('c1', '风从城门灌进来。', '2026-09-08T00:00:00+00:00'));
     /*
      * 原断言是「草稿已保存；未写入正式正文。」这句提示随手动保存按钮一起下线，
-     * 保存状态改由底部状态线承载。「草稿不是事实」这条原则没有变，
-     * 但它不再靠每次保存后弹一句话来传达——这里锁住状态线真的走到了已保存态。
+     * 保存状态由纸顶与底部状态线同步承载。「草稿不是事实」这条原则没有变，
+     * 这里同时锁住两处的已保存态和保存时间，不能让其中一处显示过期状态。
      */
-    expect(await screen.findByText(/^已保存 \d{2}:\d{2}$/)).toBeTruthy();
+    await waitFor(() => {
+      const statuses = screen.getAllByText(/^已保存 \d{2}:\d{2}$/);
+      expect(statuses).toHaveLength(2);
+      expect(new Set(statuses.map(status => status.textContent)).size).toBe(1);
+    });
   });
 
   it('换章时按新章的 id 重新读取', async () => {
@@ -619,7 +626,11 @@ describe('写作链路的失败路径', () => {
     setProse('不该被丢掉的一段');
     await user.tab();
 
-    await waitFor(() => expect(screen.getByText('保存失败，内容仍在')).toBeTruthy());
+    await waitFor(() => {
+      const statuses = screen.getAllByText('保存失败，内容仍在');
+      expect(statuses).toHaveLength(2);
+      expect(new Set(statuses.map(status => status.textContent)).size).toBe(1);
+    });
     // 写作软件里最不能原谅的事就是弄丢用户刚写的字。
     expect(proseValue()).toBe('不该被丢掉的一段');
     // 原始错误要能查到，否则用户只知道「失败了」。

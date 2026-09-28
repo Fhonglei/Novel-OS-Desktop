@@ -1,3 +1,4 @@
+import { displayTime } from '@/utils/displayTime';
 /**
  * 右侧 AI 坞。
  *
@@ -19,15 +20,15 @@ import { gateIntercept } from '@/components/InterceptBar';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { Composer, type SendIntent } from '@/features/dock/Composer';
 import { ContextBar } from '@/features/dock/ContextBar';
-import { ProposalCard, type Proposal } from '@/features/dock/ProposalCard';
+import { ProposalCard, proposalFromCard } from '@/features/dock/ProposalCard';
 import { isRunActive, RUN_STATES, type RunState } from '@/features/dock/runStates';
 import {
-  confirmAction, createSession, deleteSession, executeAction,
+  cancelAgenticMessage, confirmAction, createSession, deleteSession, editAction, executeAction,
   listMessages, listSessions, rejectAction, sendMessageAgentic, streamMessage,
   structureMessage,
 } from '@/services/chatClient';
 import type { MessageSendResponse } from '@/types/chat';
-import type { ChatMessage, ChatSession, ClarifyingOption } from '@/types/chat';
+import type { ActionCard, ChatMessage, ChatMessageFocus, ChatSession, ClarifyingOption } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 import type { SettingsFocus } from '@/types/ui';
 
@@ -92,7 +93,7 @@ const STARTERS: { label: string; intent: SendIntent }[] = [
     换成如实描述会发生什么的说法。整章生成走向导那条链是刻意的
     （规格 18.3：不允许一键黑盒生成后直接入库）。
   */
-  { label: '开始写这一章', intent: 'prose' },
+  { label: '开始写这一章', intent: 'workflow' },
   { label: '检查这段有没有 AI 味', intent: 'answer' },
   { label: '这一章和前情有没有矛盾', intent: 'answer' },
 ];
@@ -111,7 +112,7 @@ interface Props {
    * 与 `hasSelection` 并存而不是合并：那个布尔在没有选区时也要用来禁用
    * 「选区」提及项，合并成可空对象会让每个用点都要先判空。
    */
-  selection: { start: number; end: number } | null;
+  selection: { start: number; end: number; text?: string; chapterId?: string } | null;
   /** 选中即问送进来的种子内容。 */
   seed: { content: string; tags: string[] } | null;
   onSeedConsumed: () => void;
@@ -147,24 +148,33 @@ interface Props {
    * （min_length=1），所以这只会出现在极旧的历史消息上。
    */
   onOpenCharacters: (assetId: string | null) => void;
+  onActionResult?: (result: Record<string, unknown>) => void;
 }
 
 export function AiDock({
   projectId, readiness, consented, providerType, hasSelection, selection,
   seed, onSeedConsumed, onPendingCountChange, onOpenSettings, onOpenContext,
-  onOpenWizard, onOpenCharacters,
+  onOpenWizard, onOpenCharacters, onActionResult,
 }: Props) {
   const chapter = useChapterContext();
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [session, setSession] = useState<ChatSession | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [confirmedRequests, setConfirmedRequests] = useState<Set<string>>(new Set());
+  const [actionStates, setActionStates] = useState<Record<string, Partial<ActionCard>>>({});
   const [notice, setNotice] = useState('');
   const [isError, setIsError] = useState(false);
   const [runState, setRunState] = useState<RunState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [composerSeed, setComposerSeed] = useState<{ content: string; tags: string[] } | null>(null);
-  /** 每条消息发出时所在的章节。会话是项目级的，章节是消息级的。 */
+  /**
+   * 每条消息发出时所在的章节。会话是项目级的，章节是消息级的。
+   *
+   * 本轮发出的消息记在这里；**历史消息的归属来自后端**
+   * （`context_chapter_id`，由 chat_messages.packet_id JOIN context_packets
+   * 得来）。原先只有这份内存映射，刷新或换会话后历史消息的章节标签集体消失
+   * ——标签不显示不会张冠李戴，但「这句话是对哪一章说的」是读旧对话时的关键
+   * 线索，尤其在同一个会话里跨了好几章之后。
+   */
   const [messageChapters, setMessageChapters] = useState<Record<string, string>>({});
   /**
    * 正在流式显示的那段字。
@@ -175,6 +185,9 @@ export function AiDock({
    * 于是每条回复显示两次。
    */
   const [streamingText, setStreamingText] = useState('');
+  const [stopping, setStopping] = useState(false);
+  const effectiveSelection = selection && (!selection.chapterId || selection.chapterId === chapter.contextChapterId)
+    ? selection : null;
   /**
    * 助手模式：让 AI 自己查设定、提问、提交提案（后端 `POST .../agentic`）。
    *
@@ -196,11 +209,22 @@ export function AiDock({
    */
   const [pendingAsk, setPendingAsk] = useState<{
     messageId: string; question: string; options: ClarifyingOption[];
+    intent: SendIntent; tags: string[]; focus: ChatMessageFocus;
   } | null>(null);
   /** 用于中断进行中的流。停止按钮要真的能停，不能只改本地状态。 */
   const abortRef = useRef<AbortController | null>(null);
+  const agenticTurnRef = useRef<{ sessionId: string; turnId: string; cancelled: boolean } | null>(null);
+  const sendGateRef = useRef(false);
   /** ⋯ 菜单的锚。菜单挂在它下面，不用魔数 top。 */
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => () => {
+    const turn = agenticTurnRef.current;
+    if (turn && !turn.cancelled) {
+      void cancelAgenticMessage(turn.sessionId, turn.turnId).catch(() => {});
+    }
+    abortRef.current?.abort();
+  }, []);
 
   const needsConsent = requiresCloudConsent(providerType);
   const intercept = gateIntercept({
@@ -248,12 +272,10 @@ export function AiDock({
     if (seed !== null) { setComposerSeed(seed); onSeedConsumed(); }
   }, [seed, onSeedConsumed]);
 
-  const pendingCount = useMemo(() => messages.reduce(
-    (total, message) => total + message.cards.filter(
-      card => typeof card.request_id === 'string' && !confirmedRequests.has(card.request_id),
-    ).length,
-    0,
-  ), [messages, confirmedRequests]);
+  const pendingCount = useMemo(() => new Set(messages.flatMap(message => message.cards.filter(card =>
+    typeof card.request_id === 'string'
+    && (actionStates[card.request_id]?.request_status ?? card.request_status ?? 'pending') === 'pending',
+  ).map(card => card.request_id))).size, [messages, actionStates]);
 
   useEffect(() => { onPendingCountChange(pendingCount); }, [pendingCount, onPendingCountChange]);
 
@@ -298,19 +320,31 @@ export function AiDock({
    * 把不完整的答复当成完整的显示出来。
    */
   async function submitAgentic(
-    target: ChatSession, content: string,
+    target: ChatSession, content: string, tags: string[], intent: SendIntent, focus: ChatMessageFocus,
   ): Promise<boolean> {
+    const controller = new AbortController();
+    const turn = { sessionId: target.session_id, turnId: crypto.randomUUID(), cancelled: false };
+    abortRef.current = controller;
+    agenticTurnRef.current = turn;
+    setStopping(false);
     setRunState('thinking');
     try {
-      const result = await sendMessageAgentic(target.session_id, content);
+      const result = await sendMessageAgentic(target.session_id, content, {
+        tags, requested_action: intent === 'answer' ? 'answer' : 'prose', ...focus, turn_id: turn.turnId, signal: controller.signal,
+      });
 
       // 历史是唯一来源：后端已经把 assistant 消息与卡片落库了。
       // 与流式那条同一纪律 —— 不把响应内容自己拼进 messages。
       const updated = await listMessages(target.session_id);
       setMessages(updated);
+      if (result.stop_reason === 'cancelled') {
+        setRunState('stopped');
+        report('服务端已停止本轮，未保存新的助手回复或提案。已发出的模型调用仍按实际用量记账。');
+        return false;
+      }
       setMessageChapters(current => ({
         ...current,
-        [result.message_id]: chapter.contextChapterId,
+        [result.message_id]: focus.chapter_id ?? '',
       }));
 
       const steps = result.tools_used.length > 0
@@ -322,6 +356,7 @@ export function AiDock({
           messageId: result.message_id,
           question: result.pending_question,
           options: result.pending_options,
+          intent, tags, focus,
         });
         report(`需要你定一下${steps}`);
         setRunState('awaiting-input');
@@ -343,27 +378,40 @@ export function AiDock({
           不完整。两处都说不算重复：一处是记录，一处是当下的警示。
         */
         report(`这次步骤较多，上面的答复可能不完整${steps}`, true);
-        setRunState('succeeded');
+        setRunState('partial');
         return true;
       }
 
       if (result.stop_reason === 'cost_limit') {
         // 与撞轮数分开提示：这个要去改配置，那个是拆开问。
         report('达到成本上限，答复可能不完整。可在模型设置里调整上限。', true);
-        setRunState('succeeded');
+        setRunState('partial');
         return true;
       }
 
-      report(steps);
+      if (result.stop_reason === 'failed') {
+        report('这轮未完成，输入内容已保留，请查看原因后重试。', true);
+        setRunState('failed');
+        return false;
+      }
+
+      report(turn.cancelled ? `回复已在停止生效前完成，请核对上方结果。${steps}` : steps);
       setRunState('succeeded');
       return true;
     } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') return false;
       report(
         error instanceof Error ? error.message : '发送失败，输入内容已保留，可重试。',
         true,
       );
       setRunState('failed');
       return false;
+    } finally {
+      if (agenticTurnRef.current === turn) {
+        agenticTurnRef.current = null;
+        abortRef.current = null;
+        setStopping(false);
+      }
     }
   }
 
@@ -374,8 +422,9 @@ export function AiDock({
    * 用户点一次转一圈回到同一个问题（见后端 `ClarifyingOption` 的说明）。
    */
   async function chooseOption(option: ClarifyingOption): Promise<void> {
+    const previous = pendingAsk;
     setPendingAsk(null);
-    await submit(option.fills, [], 'answer');
+    await submit(option.fills, previous?.tags ?? [], previous?.intent ?? 'answer', previous?.focus);
   }
 
   /**
@@ -390,6 +439,17 @@ export function AiDock({
    */
   async function submit(
     content: string, tags: string[], intent: SendIntent,
+    focusOverride?: ChatMessageFocus,
+  ): Promise<boolean> {
+    if (sendGateRef.current || blocked) return false;
+    sendGateRef.current = true;
+    try { return await performSubmit(content, tags, intent, focusOverride); }
+    finally { sendGateRef.current = false; }
+  }
+
+  async function performSubmit(
+    content: string, tags: string[], intent: SendIntent,
+    focusOverride?: ChatMessageFocus,
   ): Promise<boolean> {
     /*
      * 门禁检查必须排在建会话**之前**（规格 18.5）。
@@ -413,7 +473,13 @@ export function AiDock({
     */
     setPendingAsk(null);
 
-    if (agenticMode) return submitAgentic(target, content);
+    const focus: ChatMessageFocus = focusOverride ?? {
+      ...(chapter.contextChapterId ? { chapter_id: chapter.contextChapterId } : {}),
+      ...(effectiveSelection ? { span_start: effectiveSelection.start, span_end: effectiveSelection.end } : {}),
+      ...(effectiveSelection?.text !== undefined ? { selection_text: effectiveSelection.text } : {}),
+    };
+    // 写作操作复用完整意图分发；协作提案继续保留工具循环的自主查询与提案能力。
+    if (agenticMode && intent !== 'workflow') return submitAgentic(target, content, tags, intent, focus);
 
     setRunState('thinking');
     try {
@@ -460,9 +526,9 @@ export function AiDock({
         },
         {
           ...(chapter.contextChapterId ? { chapter_id: chapter.contextChapterId } : {}),
-          ...(selection ? { span_start: selection.start, span_end: selection.end } : {}),
+          ...(effectiveSelection ? { span_start: effectiveSelection.start, span_end: effectiveSelection.end } : {}),
         },
-        intent,
+        intent === 'answer' ? 'answer' : 'prose',
         controller.signal,
       );
 
@@ -526,7 +592,25 @@ export function AiDock({
    * 同步调用，abort 只断本地等待，上游那一次生成会跑完。如实说明，
    * 不假装停住了。
    */
-  function stop() {
+  async function stop() {
+    const turn = agenticTurnRef.current;
+    if (turn !== null) {
+      if (turn.cancelled) return;
+      turn.cancelled = true;
+      setStopping(true);
+      report('已请求停止，正在等待服务端确认。在途模型调用返回后结束，不再继续下一步。');
+      try {
+        const result = await cancelAgenticMessage(turn.sessionId, turn.turnId);
+        if (agenticTurnRef.current !== turn) return;
+        if (result.status === 'completed') report('这轮已完成，正在读取最终结果。');
+      } catch (error) {
+        if (agenticTurnRef.current !== turn) return;
+        turn.cancelled = false;
+        setStopping(false);
+        report(error instanceof Error ? error.message : '停止请求未送达，请重试。', true);
+      }
+      return;
+    }
     const inflight = abortRef.current;
     abortRef.current = null;
     setStreamingText('');
@@ -536,12 +620,12 @@ export function AiDock({
       return;
     }
     inflight.abort();
-    report('已停止生成。这一轮没有存入历史。');
+    report('已停止接收回复。已发出的模型调用可能仍在结束，可重新打开会话核对最终记录。');
   }
 
-  const currentChapterLabel = chapter.context === null
+  const currentChapterLabel = chapter.aiContext === null
     ? null
-    : `第 ${chapter.context.identity.chapter_number} 章`;
+    : `第 ${chapter.aiContext.identity.chapter_number} 章`;
 
   /*
     ⋯ 菜单的内容。
@@ -569,6 +653,7 @@ export function AiDock({
     */}
     <button
       type="button"
+      disabled={isRunActive(runState)}
       onClick={() => {
         setAgenticMode(current => !current);
         setPendingAsk(null);
@@ -580,7 +665,7 @@ export function AiDock({
     >{agenticMode ? '关闭助手模式（AI 自己查设定）' : '开启助手模式（AI 自己查设定）'}</button>
     <button
       type="button"
-      disabled={!session}
+      disabled={!session || isRunActive(runState)}
       onClick={() => {
         if (!session) return;
         const blob = new Blob([JSON.stringify(messages, null, 2)], { type: 'application/json' });
@@ -594,7 +679,7 @@ export function AiDock({
     <button
       type="button"
       className="btn-danger"
-      disabled={!session}
+      disabled={!session || isRunActive(runState)}
       onClick={() => {
         if (!session) return;
         // 破坏性动作要确认，且文案讲后果而不是「确定吗」。
@@ -633,7 +718,7 @@ export function AiDock({
         type="button"
         className="btn small"
         onClick={() => void start()}
-        disabled={!projectId}
+        disabled={!projectId || running}
       >新建会话</button>
       {/*
         ⋯ 与它的菜单包在同一个定位锚里。
@@ -680,11 +765,12 @@ export function AiDock({
           key={item.session_id}
           aria-current={session?.session_id === item.session_id ? 'true' : undefined}
           // 标题被截断时鼠标悬停能看全，同时给出时间——列表里只显示日期时分。
-          title={`${name}\n${item.created_at.slice(0, 16).replace('T', ' ')}`}
+          title={`${name}\n${displayTime(item.created_at, true)}`}
+          disabled={running}
           onClick={() => void choose(item)}
         >
           <span className="session-name">{name}</span>
-          <span className="session-time">{item.created_at.slice(5, 16)}</span>
+          <span className="session-time">{displayTime(item.created_at)}</span>
         </button>;
       })}
     </div>}
@@ -695,7 +781,7 @@ export function AiDock({
         失败 / 等待审批走回执行，不走这里。
       */}
       <span className="dock-run-dot" aria-hidden="true" />
-      <span className="dock-run-label">{RUN_STATES[runState].label}</span>
+      <span className="dock-run-label">{stopping ? '正在停止，等待服务端确认' : RUN_STATES[runState].label}</span>
       {/*
         停止在栏头再放一次：Composer 里也有，但滚动对话时输入区可能被键盘
         顶出视口。运行中必须随时能停（token 按量计费），不能只靠滚到底。
@@ -706,6 +792,7 @@ export function AiDock({
         type="button"
         className="btn danger small"
         aria-label="停止生成"
+        disabled={stopping}
         onClick={stop}
       >停止</button>
     </div>}
@@ -723,7 +810,7 @@ export function AiDock({
               {STARTERS.map(item => <button
                 key={item.label}
                 type="button"
-                disabled={blocked !== '' || !projectId}
+                disabled={blocked !== '' || !projectId || running}
                 title={blocked || undefined}
                 onClick={() => void submit(item.label, [], item.intent)}
               >{item.label}</button>)}
@@ -741,20 +828,36 @@ export function AiDock({
             {messages.map(message => <RunStep
               key={message.message_id}
               message={message}
-              chapterLabel={messageChapters[message.message_id] === chapter.contextChapterId
-                ? currentChapterLabel
-                : null}
-              confirmed={confirmedRequests}
+              chapterLabel={stepChapterLabel(message, messageChapters, chapter.contextChapterId, currentChapterLabel)}
+              actionStates={actionStates}
               onConfirm={async requestId => {
                 try {
-                  await confirmAction(requestId);
-                  setConfirmedRequests(current => new Set([...current, requestId]));
+                  const card = messages.flatMap(item => item.cards).find(item => item.request_id === requestId);
+                  const status = actionStates[requestId]?.request_status ?? card?.request_status ?? 'pending';
+                  if (status === 'pending') {
+                    await confirmAction(requestId);
+                    setActionStates(current => ({ ...current, [requestId]: { request_status: 'confirmed' } }));
+                  }
                   const result = await executeAction(requestId);
-                  report(
-                    result.status === 'completed' ? '操作已执行。' : result.error ?? '操作失败。',
-                    result.status !== 'completed',
-                  );
+                  const succeeded = result.status === 'completed';
+                  const resultData = result.result && typeof result.result === 'object'
+                    ? result.result as Record<string, unknown> : null;
+                  setActionStates(current => ({ ...current, [requestId]: {
+                    request_status: succeeded ? 'executed' : 'confirmed',
+                    ...(succeeded ? {
+                      ...(typeof resultData?.result_note === 'string' ? { result_note: resultData.result_note } : {}),
+                      ...(typeof resultData?.result_ref === 'string' ? { result_ref: resultData.result_ref } : {}),
+                    } : { result_note: result.error ?? '操作失败，请修复后重试。' }),
+                  } }));
+                  // 执行失败落在对应提案旁，保留重试入口，不在页尾重复报同一个错误。
+                  report(succeeded ? '操作已执行。' : '');
                   if (session) setMessages(await listMessages(session.session_id));
+                  if (succeeded && resultData) {
+                    const targetChapterId = typeof resultData.chapter_id === 'string'
+                      ? resultData.chapter_id : card?.chapter_id;
+                    if (typeof targetChapterId === 'string' && !await chapter.open(targetChapterId)) return;
+                    onActionResult?.({ ...resultData, card_type: card?.card_type, chapter_id: targetChapterId });
+                  }
                 } catch (error) {
                   report(error instanceof Error ? error.message : '确认操作失败。', true);
                 }
@@ -762,12 +865,24 @@ export function AiDock({
               onReject={async requestId => {
                 try {
                   await rejectAction(requestId);
+                  setActionStates(current => ({ ...current, [requestId]: { request_status: 'rejected', reject_reason: '用户拒绝' } }));
+                  if (session) setMessages(await listMessages(session.session_id));
                   report('已拒绝该操作。');
                 } catch (error) {
                   report(error instanceof Error ? error.message : '拒绝操作失败。', true);
                 }
               }}
-              onEdit={content => setComposerSeed({ content, tags: [] })}
+              onEdit={async (requestId, changes) => {
+                try {
+                  await editAction(requestId, changes);
+                  if (session) setMessages(await listMessages(session.session_id));
+                  report('提案修改已保存，仍需批准后才执行。');
+                  return true;
+                } catch (error) {
+                  report(error instanceof Error ? error.message : '修改未保存，请重试。', true);
+                  return false;
+                }
+              }}
               onStructure={async messageId => {
                 try {
                   await structureMessage(messageId);
@@ -777,7 +892,11 @@ export function AiDock({
                   report(error instanceof Error ? error.message : '整理设定失败。', true);
                 }
               }}
-              onOpenWizard={onOpenWizard}
+              onOpenWizard={target => {
+                void chapter.open(target).then(opened => {
+                  if (opened) onOpenWizard(target);
+                }).catch(error => report(error instanceof Error ? error.message : '未能打开对应章节。', true));
+              }}
               onOpenCharacters={onOpenCharacters}
             />)}
             {/*
@@ -804,7 +923,7 @@ export function AiDock({
 
     {/* 回执一行等宽小字。后端不返回 token 与费用就如实说不可用。 */}
     <p className="receipt">
-      {runState !== null && <span>{RUN_STATES[runState].glyph} {RUN_STATES[runState].label}</span>}
+      {runState !== null && <span>{RUN_STATES[runState].glyph} {stopping ? '正在停止' : pendingAsk ? '等待回答' : RUN_STATES[runState].label}</span>}
       <span>待确认 {pendingCount}</span>
       <span>token 与费用暂不可用</span>
     </p>
@@ -855,9 +974,12 @@ export function AiDock({
     <ContextBar onOpenDetail={onOpenContext} />
 
     <Composer
-      context={chapter.context}
-      hasSelection={hasSelection}
+      draftKey={`novel-os:chat-draft:${projectId}`}
+      context={chapter.aiContext}
+      hasSelection={hasSelection && effectiveSelection !== null}
+      selectionText={effectiveSelection?.text}
       running={running}
+      stopping={stopping}
       intercept={intercept}
       onOpenSettings={onOpenSettings}
       onSend={submit}
@@ -868,24 +990,50 @@ export function AiDock({
   </div>;
 }
 
+/**
+ * 这一步是对哪一章说的。
+ *
+ * 两个来源，本轮内存映射优先：它记的是「发出时纸面停在哪」，比后端那条更贴近
+ * 用户当时的意图。后端 `context_chapter_id` 由 `chat_messages.packet_id` JOIN
+ * `context_packets` 得来，管的是刷新之后——原先只有内存映射，刷新一次历史消息
+ * 的章节标签全部消失。
+ *
+ * 归属不是当前章时只说「其他章节」，不编章号：这个坞拿不到章节树，
+ * 由 id 猜章号会显示错的数字，而错的章号比没有标签更坏。
+ */
+function stepChapterLabel(
+  message: ChatMessage,
+  inMemory: Record<string, string>,
+  currentChapterId: string,
+  currentLabel: string | null,
+): string | null {
+  const fromBackend = typeof message.context_chapter_id === 'string'
+    ? message.context_chapter_id : '';
+  const owner = inMemory[message.message_id] ?? fromBackend;
+  if (!owner) return null;
+  return owner === currentChapterId ? currentLabel : '其他章节';
+}
+
 /** 运行流的一行。一条消息就是一步。 */
 function RunStep({
-  message, chapterLabel, confirmed, onConfirm, onReject, onEdit, onStructure,
+  message, chapterLabel, actionStates, onConfirm, onReject, onEdit, onStructure,
   onOpenWizard, onOpenCharacters,
 }: {
   message: ChatMessage;
   chapterLabel: string | null;
-  confirmed: Set<string>;
+  actionStates: Record<string, Partial<ActionCard>>;
   onConfirm: (requestId: string) => Promise<void>;
   onReject: (requestId: string) => Promise<void>;
-  onEdit: (content: string) => void;
+  onEdit: (requestId: string, changes: Record<string, unknown>) => Promise<boolean>;
   onStructure: (messageId: string) => Promise<void>;
   onOpenWizard: (chapterId: string) => void;
   onOpenCharacters: (assetId: string | null) => void;
 }) {
-  const pendingCards = message.cards.filter(card => typeof card.request_id === 'string');
+  const [structuring, setStructuring] = useState(false);
+  const cards = message.cards.map(card => ({ ...card, ...(card.request_id ? actionStates[card.request_id] : {}) }));
+  const pendingCards = cards.filter(card => typeof card.request_id === 'string');
   const hasPending = pendingCards.some(
-    card => !confirmed.has(card.request_id as string),
+    card => (card.request_status ?? 'pending') === 'pending',
   );
   const stateClass = message.role === 'user' ? 'is-user' : hasPending ? 'is-needs' : '';
 
@@ -900,22 +1048,10 @@ function RunStep({
     `CARD_TO_ACTION` 里映射 `None` 的卡都归这里——它们拿不到 request_id，
     留在提案里必然是死钮。
   */
-  const jumpCards = message.cards.filter(card => isJumpCard(card.card_type));
-  const proposals: Proposal[] = message.cards
+  const jumpCards = cards.filter(card => isJumpCard(card.card_type));
+  const proposals = cards
     .filter(card => !isJumpCard(card.card_type))
-    .map(card => ({
-    id: `${message.message_id}-${card.title}`,
-    title: card.title,
-    //: 卡片自己的说明。没有 note 时留空，**不再回落到 message.content** ——
-    //: 回复正文已经在卡片上方渲染了（见下方注释），再灌进卡片就是同一段话
-    //: 出现两次。
-    body: card.note ?? '',
-    segments: [],
-    basis: null,
-    requestId: typeof card.request_id === 'string' ? card.request_id : null,
-    impact: null,
-    cost: null,
-  }));
+    .map(card => proposalFromCard(card, message.message_id));
 
   return <article className={`run-step ${stateClass}`}>
     <span className="step-dot" aria-hidden="true" />
@@ -953,24 +1089,24 @@ function RunStep({
       裸 `.btn` 就是次要档：这套按钮只有 primary / subtle / danger 三个变体，
       没有 `secondary`。写了它不报错，只是那个类名永远没样式——样式守卫会红。
     */}
-    {message.role === 'assistant' && message.content.trim() !== '' && <div className="step-jump">
+    {canStructureMessage(message) && <div className="step-jump">
       <button
         type="button"
         className="btn small"
-        onClick={() => { void onStructure(message.message_id); }}
-      >整理为设定</button>
+        disabled={structuring}
+        onClick={() => {
+          setStructuring(true);
+          void onStructure(message.message_id).finally(() => setStructuring(false));
+        }}
+      >{structuring ? '正在整理…' : '整理为设定'}</button>
     </div>}
 
     {proposals.map(proposal => <ProposalCard
       key={proposal.id}
       proposal={proposal}
-      confirmed={proposal.requestId !== null && confirmed.has(proposal.requestId)}
-      onAccept={() => { if (proposal.requestId !== null) void onConfirm(proposal.requestId); }}
-      onReject={() => { if (proposal.requestId !== null) void onReject(proposal.requestId); }}
-      onAcceptSegment={() => {
-        if (proposal.requestId !== null) void onConfirm(proposal.requestId);
-      }}
-      onEdit={() => onEdit(proposal.body)}
+      onAccept={async () => { if (proposal.requestId !== null) await onConfirm(proposal.requestId); }}
+      onReject={async () => { if (proposal.requestId !== null) await onReject(proposal.requestId); }}
+      onEdit={changes => proposal.requestId !== null ? onEdit(proposal.requestId, changes) : Promise.resolve(false)}
     />)}
 
     {/*
@@ -1006,6 +1142,15 @@ function RunStep({
       </div>;
     })}
   </article>;
+}
+
+/** 系统进度、澄清和已附设定提案无需再次调用模型整理。历史回复仍可按正文判断。 */
+export function canStructureMessage(message: ChatMessage): boolean {
+  if (message.role !== 'assistant' || !message.content.trim()) return false;
+  if (message.clarifying_question || message.intent === 'unknown') return false;
+  if (message.cards.some(card => card.card_type.startsWith('structure_as_') || Array.isArray(card.items))) return false;
+  if (message.cards.some(card => isJumpCard(card.card_type)) && message.content.trim().length < 100) return false;
+  return !/^(准备创作|已开始|已停止|已取消|正在|请先|要审校|将此|我整理了一批设定|已从这段话里整理出|已整理为|这段话里没有可整理)/.test(message.content.trim());
 }
 
 /**

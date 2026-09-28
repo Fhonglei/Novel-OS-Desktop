@@ -77,7 +77,7 @@ function Fact(
 
 export function MemorySection({ disabled = false, projectId }: MemorySectionProps) {
   const { data, loading, error, reload } = usePanelData(
-    () => fetchMemoryStatus(), [], '读取记忆系统状态失败。',
+    () => fetchMemoryStatus(projectId), [projectId], '读取记忆系统状态失败。',
   );
 
   const [busy, setBusy] = useState('');
@@ -111,8 +111,7 @@ export function MemorySection({ disabled = false, projectId }: MemorySectionProp
   */
   return <section className="sec" aria-label="记忆系统">
     <p className="sec-desc">
-      Embedding 模型单独配置，不和聊天模型混在一起。
-      它决定语义检索能不能用；向量库是可删除、可重建的索引，不是事实源。
+      先查看当前作品的记忆与待处理内容。嵌入模型是所有作品共用的全局配置。
     </p>
 
     <div className="section-body">
@@ -130,6 +129,24 @@ export function MemorySection({ disabled = false, projectId }: MemorySectionProp
       >{notice}</p>}
 
       {data !== null && <>
+        {data.project && data.project.project_id === projectId && <div className="memory-block" aria-label="当前作品记忆">
+          <p className="memory-block-title">《{data.project.project_title}》的记忆</p>
+          <p className="hint">已确认设定和章节摘要是可供检索的来源，实际是否被 AI 采用以本次上下文报告为准。</p>
+          <Fact label="已索引条目"><span className="set-val">{data.project.indexed_count === null ? '尚无法读取' : formatCount(data.project.indexed_count)}</span></Fact>
+          <Fact label="待处理索引"><span className="set-val">{formatCount(data.project.pending_count)}</span></Fact>
+          <Fact label="失败索引"><span className="set-val">{formatCount(data.project.failed_count)}</span></Fact>
+          {data.project.knowledge.filter(item => item.count > 0).map(item => <Fact key={item.key} label={item.label}>
+            <span className="set-val">{formatCount(item.count)}</span>
+          </Fact>)}
+          {!data.project.knowledge.some(item => item.count > 0) && <p className="hint">本作品还没有已确认设定或章节摘要。确认正文和设定后，记忆来源会出现在这里。</p>}
+          <button type="button" className="btn small" disabled={disabled || busy !== '' || !data.slot_bound}
+            onClick={() => void run('rebuild', async () => {
+              const result = await rebuildProjectIndex(data.project!.project_id);
+              await reload(); report(result.message, result.failed > 0);
+            })}>{busy === 'rebuild' ? '重建中…' : '重建本作品索引'}</button>
+          <p className="hint">重建会调用全局嵌入模型处理本作品的已确认内容，正文与设定保留。</p>
+        </div>}
+        <details open={!data.project}><summary>全工作台配置与索引诊断</summary>
         <StatusLine status={data} />
 
         {/* ---------------- Embedding 模型 ---------------- */}
@@ -304,7 +321,7 @@ export function MemorySection({ disabled = false, projectId }: MemorySectionProp
             不在同一个空间里，检索结果会是错的。
           </p>}
 
-          {projectId !== undefined && <div className="actions">
+          {projectId && !data.project && <div className="actions">
             <button
               type="button"
               className="btn small"
@@ -350,6 +367,7 @@ export function MemorySection({ disabled = false, projectId }: MemorySectionProp
             <span className="set-val">{formatCount(item.count)}</span>
           </Fact>)}
         </div>
+        </details>
       </>}
     </div>
   </section>;

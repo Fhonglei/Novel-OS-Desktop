@@ -6,16 +6,6 @@
  * 但它们原先依赖的类名要在新令牌下继续可用。
  */
 
-.panel-block {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  padding: var(--s3);
-  border: 1px solid var(--border);
-  border-radius: var(--r);
-  background: var(--bg);
-}
-
 /*
  * `.panel-list` / `.finding-item` / `.finding-quote` 已删——注意 `.finding-item`
  * 不是「没人用了」，是**同一个东西在本文件里有两份实现**：
@@ -73,7 +63,7 @@
 
 .finding-group h4 {
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: .04em;
 }
@@ -84,7 +74,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.55;
 }
 
@@ -104,7 +94,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-3);
   color: var(--ink-2);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-weight: 600;
 }
 
@@ -127,11 +117,13 @@
  * 挤得下的前提是格子只放数字——所以列名用两字中文、数字用等宽。
  * ========================================================================= */
 
+.finding-matrix-scroll { max-width: 100%; overflow-x: auto; margin-bottom: var(--s2); }
 .finding-matrix {
   width: 100%;
+  min-width: 360px;
   border-collapse: collapse;
   margin-bottom: var(--s2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   table-layout: fixed;
 }
 
@@ -148,7 +140,7 @@
 
 .matrix-col {
   color: var(--ink-2);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -161,7 +153,7 @@
 
 .matrix-row-head {
   color: var(--ink-2);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-weight: 500;
   text-align: right;
   white-space: nowrap;
@@ -195,13 +187,13 @@
 
 .matrix-count {
   min-width: 100%;
-  min-height: 20px;
+  min-height: 32px;
   padding: 0 2px;
   border-color: transparent;
   border-radius: var(--r-sm);
   background: transparent;
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
@@ -220,7 +212,7 @@
 .matrix-kind {
   display: block;
   color: var(--ink-2);
-  font-size: 8.5px;
+  font-size: var(--fs-1);
   font-weight: 400;
 }
 
@@ -234,7 +226,7 @@
   gap: 2px var(--s2);
   margin-bottom: var(--s2);
   color: var(--ink-2);
-  font-size: 10px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -251,20 +243,20 @@
   gap: var(--s2);
   margin-bottom: var(--s1);
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .matrix-detail-head strong { flex: 1; }
 
 .finding-category {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 .finding-desc {
   margin-top: 2px;
   color: var(--ink-1);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.55;
 }
 
@@ -284,7 +276,7 @@
 .finding-evidence,
 .finding-suggestion {
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -306,7 +298,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .job-line b {
@@ -319,14 +311,14 @@
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .data-table th {
   padding: var(--s1) var(--s2);
   border-bottom: 1px solid var(--border);
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
   text-align: left;
 }
@@ -364,10 +356,10 @@
   display: grid;
   grid-template-columns: 96px minmax(0, 1fr);
   gap: 3px var(--s2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
-.kv dt { color: var(--ink-3); font-size: 10.5px; }
+.kv dt { color: var(--ink-3); font-size: var(--fs-1); }
 .kv dd { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
 
 /*
@@ -411,7 +403,7 @@
   gap: var(--s2);
   padding: 2px 0;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 /* 时间与标记都不折行；只有中间的内容允许在任意位置断开。 */
@@ -464,7 +456,7 @@
   align-items: center;
   gap: var(--s2);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -476,7 +468,7 @@
 .rail-title {
   padding-top: var(--s1);
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: .06em;
 }
@@ -495,7 +487,7 @@
   border-radius: 8px;
   background: var(--warn-soft);
   color: var(--warn);
-  font-size: 10px;
+  font-size: var(--fs-1);
   white-space: nowrap;
 }
 
@@ -522,7 +514,7 @@
   flex: 1;
   min-width: 0;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
 }
 
@@ -588,7 +580,7 @@
   gap: var(--s2);
   padding: 2px 0;
   border-bottom: 1px solid var(--border);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .source-list li:last-child { border-bottom: 0; }
@@ -610,7 +602,7 @@
 .source-count,
 .source-tokens {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -627,7 +619,7 @@
   border-radius: 0 var(--r-sm) var(--r-sm) 0;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -647,13 +639,13 @@
 
 .health-grid dt {
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 .health-grid dd {
   margin: 0;
   color: var(--ink-1);
-  font-size: 12.5px;
+  font-size: var(--fs-2);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
@@ -702,7 +694,7 @@
   border-radius: var(--r);
   background: var(--accent-soft);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.75;
 }
 
@@ -718,7 +710,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
 
@@ -729,7 +721,7 @@
 .canon-bulk-hash {
   margin-left: auto;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--fs-1);
   overflow-wrap: anywhere;
 }
 
@@ -774,7 +766,7 @@
   gap: var(--s2);
   min-width: 0;
   color: var(--ink-1);
-  font-size: 12px;
+  font-size: var(--fs-2);
 }
 
 .canon-check input { flex: none; margin: 2px 0 0; }
@@ -787,7 +779,7 @@
   border: 1px solid var(--border);
   border-radius: var(--r-sm);
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -815,7 +807,7 @@
   border-radius: var(--r-sm);
   background: var(--warn-soft);
   color: var(--warn);
-  font-size: 10px;
+  font-size: var(--fs-1);
   font-weight: 600;
 }
 
@@ -848,7 +840,7 @@
   display: block;
   margin-bottom: 3px;
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
   letter-spacing: .03em;
 }
 
@@ -861,7 +853,7 @@
   border-left: 2px solid var(--border);
   border-radius: 0 var(--r-sm) var(--r-sm) 0;
   background: var(--panel-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
@@ -881,7 +873,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.7;
 }
 
@@ -890,7 +882,7 @@
 .canon-src {
   margin: 0;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   overflow-wrap: anywhere;
 }
 
@@ -921,14 +913,14 @@
 
 .canon-foot-path {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 .canon-foot-blocked {
   flex: 1;
   min-width: 200px;
   color: var(--warn);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.6;
 }
 
@@ -950,7 +942,7 @@
 .canon-tasks h3 {
   margin: 0;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
 }
 
@@ -982,12 +974,12 @@
   display: flex;
   align-items: baseline;
   gap: var(--s2);
-  font-size: 12px;
+  font-size: var(--fs-2);
 }
 
 .canon-backlog-since {
   color: var(--warn);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .canon-backlog-list {
@@ -1003,7 +995,7 @@
   gap: var(--s2);
   padding: 2px 0;
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .canon-backlog-ch {
@@ -1022,7 +1014,7 @@
 .canon-backlog-error {
   margin: 0;
   color: var(--warn);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.6;
 }
 
@@ -1036,7 +1028,7 @@
   padding: 3px 0;
   border-bottom: 1px solid var(--border);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .task-row:last-child { border-bottom: 0; }
@@ -1054,7 +1046,7 @@
   background: var(--panel-3);
   color: var(--ink-2);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 .task-status.task-failed { background: var(--down-soft); color: var(--down); }
@@ -1065,7 +1057,7 @@
 .task-error {
   flex: 1 0 100%;
   color: var(--down);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -1260,19 +1252,6 @@
  * 这条只加 `line-height: 1.75` 和 `b` 的颜色——都是 `.note` 不声明的属性，
  * 所以不存在被压掉的问题。
  */
-.style-rule {
-  margin: 0;
-  padding: var(--s2) var(--s3);
-  border: 1px solid var(--warn-line);
-  border-radius: var(--r);
-  background: var(--warn-soft);
-  color: var(--ink-2);
-  font-size: 11.5px;
-  line-height: 1.75;
-}
-
-.style-rule b { color: var(--warn); }
-
 /*
  * `.style-distill textarea` 也一起删了，这条要多说一句，因为它不是纯换名：
  *
@@ -1329,7 +1308,7 @@
   background: var(--panel-2);
   color: var(--ink-2);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 /* 当前版本与「正在看的版本」是两件事，各有各的标记。 */
@@ -1354,7 +1333,7 @@
   grid-template-columns: 14px 78px minmax(0, 1fr);
   gap: var(--s2);
   align-items: baseline;
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .prompts-section-mark {
@@ -1369,7 +1348,7 @@
 .prompts-section-name {
   color: var(--ink-1);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 .prompts-sections li.is-missing .prompts-section-name { color: var(--warn); }
@@ -1389,7 +1368,7 @@
   border-radius: var(--r);
   background: var(--down-soft);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.7;
 }
 

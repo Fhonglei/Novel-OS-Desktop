@@ -114,18 +114,26 @@ describe('受阻 ≠ 禁用', () => {
     expect(onRunJob).not.toHaveBeenCalled();
   });
 
-  it('同屏上受阻与禁用是两种外观', () => {
+  it('同屏上受阻与禁用是两种外观', async () => {
     /*
      * 两者都灰的话，用户会以为可用的那个也永久坏了。差别必须看得见：
      * 受阻带标记且可点，禁用无标记且点不动。
      */
-    const { container } = setup({ hasSelection: false });
+    // 选区命令只在有选区时出现；只读状态使其禁用，功能受阻命令仍可展开说明。
+    const { container, onRunJob } = setup({ hasSelection: true, readOnly: true });
     const disabled = screen.getByRole('button', { name: /可用命令/ });
 
     expect(probe().hasAttribute('disabled')).toBe(false);
     expect(disabled.hasAttribute('disabled')).toBe(true);
+    expect(disabled.title).toContain('预览或只读状态');
     expect(disabled.className).not.toContain('is-blocked');
     // 只有受阻那一个带「未通」标记。
     expect(container.querySelectorAll('.ai-tool-tag')).toHaveLength(1);
+    await userEvent.click(disabled);
+    expect(onRunJob).not.toHaveBeenCalled();
+    expect(container.querySelector('.ai-tool-why')).toBeNull();
+    await userEvent.click(probe());
+    expect(container.querySelector('.ai-tool-why')?.textContent).toContain('这里说明具体卡点');
+    expect(onRunJob).not.toHaveBeenCalled();
   });
 });

@@ -44,6 +44,7 @@ beforeEach(() => {
 function job(overrides: Partial<JobView> = {}): JobView {
   return {
     job_id: 'j1', project_id: 'p1', chapter_id: 'c1',
+    project_title: '星海来信', chapter_title: '雨夜来客', chapter_number: 3,
     job_type: 'chapter_generate', status: 'running', current_node: 'prose_writer',
     thread_id: 't1', progress_note: null, error_type: null, error_detail: null,
     tokens_used: 0, cost_used: 0, revision_round: 0,
@@ -82,6 +83,98 @@ describe('后台任务分区', () => {
     mockedFetchJobs.mockResolvedValue(jobList([]));
     render(<JobsTab projectId="p1" />);
     await waitFor(() => expect(mockedFetchJobs).toHaveBeenCalledWith({ projectId: 'p1' }));
+  });
+
+  it('主行显示中文任务与真实作品章节，原始标识和用量可在详情中查看', async () => {
+    mockedFetchJobs.mockResolvedValue(jobList([job({
+      revision_round: 2, tokens_used: 1234, cost_used: 0.025,
+      progress_note: '已生成两份候选，正在完成审校。',
+    })]));
+    render(<JobsTab projectId="p1" />);
+
+    expect(await screen.findByText('章节生成')).toBeTruthy();
+    expect(screen.getByText('星海来信 · 第 3 章 · 雨夜来客')).toBeTruthy();
+    expect(screen.getByText('撰写正文')).toBeTruthy();
+    expect(screen.getByText('第 2 轮修订')).toBeTruthy();
+    for (const value of ['j1', 'p1', 'c1', 't1', 'chapter_generate', 'prose_writer']) {
+      expect(screen.queryByText(value)).toBeNull();
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: '展开任务详情' }));
+    const details = screen.getByRole('region', { name: '任务详情' });
+    for (const value of ['j1', 'p1', 'c1', 't1', 'chapter_generate', 'prose_writer']) {
+      expect(within(details).getByText(value)).toBeTruthy();
+    }
+    expect(within(details).getByText('已生成两份候选，正在完成审校。')).toBeTruthy();
+    expect(within(details).getByText('1,234 token')).toBeTruthy();
+    expect(within(details).getByText('0.0250')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '收起任务详情' }).getAttribute('aria-controls'))
+      .toBe(details.id);
+  });
+
+  it('已结束任务按真实结束时间计算总历时，不把更新时间当作结束', async () => {
+    mockedFetchJobs.mockResolvedValue(jobList([job({
+      status: 'completed', finished_at: '2026-08-19T10:02:05+00:00',
+    })]));
+    render(<JobsTab projectId="p1" />);
+
+    expect(await screen.findByText('2 分 5 秒')).toBeTruthy();
+    expect(screen.queryByText('1 分 0 秒')).toBeNull();
+    expect(screen.getByText(/包含排队、暂停与等待确认/)).toBeTruthy();
+  });
+
+  it.each<Partial<JobView>>([
+    { finished_at: null },
+    { finished_at: '无有效结束时间' },
+    { finished_at: '2026-08-19T09:59:59+00:00' },
+    { created_at: '无有效创建时间', finished_at: '2026-08-19T10:02:05+00:00' },
+  ])('时间记录缺失或不合理时不生成误导性的耗时：%j', async values => {
+    mockedFetchJobs.mockResolvedValue(jobList([job({ status: 'completed', ...values })]));
+    render(<JobsTab projectId="p1" />);
+
+    expect(await screen.findByText(values.finished_at === null ? '结束时间未记录' : '时间不可用')).toBeTruthy();
+    expect(screen.queryByText('0 秒')).toBeNull();
+  });
+
+  it('未结束任务的总历时包含暂停时间，按当前时刻计算', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-08-19T10:05:00+00:00'));
+    try {
+      mockedFetchJobs.mockResolvedValue(jobList([job({ status: 'paused' })]));
+      render(<JobsTab projectId="p1" />);
+      expect(await screen.findByText('5 分 0 秒')).toBeTruthy();
+      expect(screen.getByText('已暂停')).toBeTruthy();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('旧响应缺少作品章节名、遇到未知类型或节点时，说明缺口并保留诊断原值', async () => {
+    const oldJob = job({ job_type: 'new_job_type', current_node: 'new_node' });
+    delete oldJob.project_title;
+    delete oldJob.chapter_title;
+    delete oldJob.chapter_number;
+    mockedFetchJobs.mockResolvedValue(jobList([oldJob]));
+    render(<JobsTab projectId="p1" />);
+
+    expect(await screen.findByText('任务类型待核对')).toBeTruthy();
+    expect(screen.getByText('作品名称暂不可用 · 章节名称暂不可用')).toBeTruthy();
+    expect(screen.getByText('阶段待核对')).toBeTruthy();
+    expect(screen.queryByText('new_job_type')).toBeNull();
+    expect(screen.queryByText('new_node')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '展开任务详情' }));
+    expect(screen.getByText('new_job_type')).toBeTruthy();
+    expect(screen.getByText('new_node')).toBeTruthy();
+  });
+
+  it('未关联章节的项目任务不冒充缺失或第一章任务', async () => {
+    mockedFetchJobs.mockResolvedValue(jobList([job({
+      chapter_id: null, chapter_title: null, chapter_number: null, job_type: 'import',
+      current_node: null, status: 'pending',
+    })]));
+    render(<JobsTab projectId="p1" />);
+    expect(await screen.findByText('内容导入')).toBeTruthy();
+    expect(screen.getByText('星海来信 · 未关联章节')).toBeTruthy();
+    expect(screen.getByText('等待开始')).toBeTruthy();
   });
 
   /**
@@ -130,6 +223,19 @@ describe('后台任务分区', () => {
     await waitFor(() => expect(screen.getByText('已暂停该任务。')).toBeTruthy());
   });
 
+  it.each([
+    ['paused', '继续'], ['pending', '取消'], ['awaiting_user', '取消'],
+  ] as const)('%s 任务仍可通过主行执行%s', async (status, action) => {
+    const request = action === '继续' ? mockedResume : mockedCancel;
+    request.mockResolvedValue({});
+    mockedFetchJobs.mockResolvedValue(jobList([job({ status })]));
+    render(<JobsTab projectId="p1" />);
+    fireEvent.click(await screen.findByRole('button', { name: action }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith('j1'));
+    await waitFor(() => expect(mockedFetchJobs).toHaveBeenCalledTimes(2));
+    expect(screen.getByText(`已${action}该任务。`)).toBeTruthy();
+  });
+
   it('控制失败时显示中文错误，不静默', async () => {
     mockedFetchJobs.mockResolvedValue(jobList([job({ status: 'running' })]));
     mockedPause.mockRejectedValue(new Error('调用后端接口失败：任务已结束，不能暂停'));
@@ -147,6 +253,23 @@ describe('后台任务分区', () => {
     ]));
     render(<JobsTab projectId="p1" />);
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('模型返回了空内容'));
+  });
+
+  it('收起时显示简短失败原因，展开后完整错误、类型和控制入口都保留', async () => {
+    const detail = '模型返回了空内容，无法完成生成。\n尝试 3 次后停止；请核对当前模型的响应内容。';
+    mockedFetchJobs.mockResolvedValue(jobList([job({
+      status: 'failed', error_type: 'empty_response', error_detail: detail,
+    })]));
+    render(<JobsTab projectId="p1" />);
+    expect((await screen.findByRole('alert')).textContent).toContain('模型返回了空内容');
+    expect(screen.queryByText(/尝试 3 次后停止/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '查看详情' }));
+    const details = screen.getByRole('region', { name: '任务详情' });
+    expect(details.textContent).toContain(detail);
+    expect(within(details).getByText('empty_response')).toBeTruthy();
+    for (const name of ['暂停', '继续', '取消']) {
+      expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+    }
   });
 
   it('读取失败时给出重试', async () => {
@@ -176,7 +299,8 @@ describe('token 用量分区', () => {
     });
     render(<UsageTab projectId="" />);
 
-    await waitFor(() => expect(screen.getByText('不完整')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('费用未完整计价')).toBeTruthy());
+    expect(screen.getByText(/已知费用 0.0300 · 2 次未计价/)).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toContain('金额被低估');
   });
 

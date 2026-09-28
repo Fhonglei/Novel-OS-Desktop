@@ -11,7 +11,7 @@
  * 3. **不可重试时不给按钮。** 给一个点了没用的按钮，用户会以为是自己操作不对。
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -71,6 +71,42 @@ beforeEach(() => {
   fetchFallbackOffer.mockReset();
   fetchFallbackOffer.mockResolvedValue(offer());
   retryWithFallback.mockReset();
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(yes => { resolve = yes; });
+  return { promise, resolve };
+}
+
+describe('任务隔离与迟到响应', () => {
+  it('切换任务清掉已选候选，旧读取结果不能覆盖新任务', async () => {
+    const old = deferred<FallbackOffer>();
+    fetchFallbackOffer.mockReturnValueOnce(old.promise).mockResolvedValueOnce(offer({ job_id: 'job-2', candidates: [option({ wire_model_id: 'new-wire' })] }));
+    const view = render(<FallbackGate jobId="job-1" />);
+    view.rerender(<FallbackGate jobId="job-2" />);
+    await screen.findByText('new-wire');
+    await act(async () => old.resolve(offer()));
+    expect(screen.queryByText('wire-model-b')).toBeNull();
+    expect((screen.getByRole('radio') as HTMLInputElement).checked).toBe(false);
+    expect(retryWithFallback).not.toHaveBeenCalled();
+  });
+
+  it('旧任务的迟到成功不会通知新任务，重复点击只提交一次', async () => {
+    const pending = deferred<any>();
+    retryWithFallback.mockReturnValue(pending.promise);
+    const onRetried = vi.fn();
+    const view = render(<FallbackGate jobId="job-1" onRetried={onRetried} />);
+    await userEvent.click(await screen.findByRole('radio'));
+    await userEvent.dblClick(screen.getByRole('button', { name: '用选中的模型重试本节点' }));
+    expect(retryWithFallback).toHaveBeenCalledTimes(1);
+    fetchFallbackOffer.mockResolvedValue(offer({ job_id: 'job-2' }));
+    view.rerender(<FallbackGate jobId="job-2" onRetried={onRetried} />);
+    await screen.findByRole('radio');
+    await act(async () => pending.resolve({ job: { job_id: 'job-1' }, message: '旧任务已重试' }));
+    expect(onRetried).not.toHaveBeenCalled();
+    expect(screen.queryByText('旧任务已重试')).toBeNull();
+  });
 });
 
 describe('打开闸门不等于换模型', () => {
@@ -236,10 +272,14 @@ describe('失败路径', () => {
 
   it('查询失败时说出原因', async () => {
     fetchFallbackOffer.mockRejectedValue(new Error('调用后端接口失败：HTTP 500'));
-    render(<FallbackGate jobId="job-1" />);
-    // 查不到候选时整块不渲染，但错误要能被外层看到——这里用 offer 为 null
-    // 的分支，所以断言「没有崩」且没有渲染出误导性的空闸门。
-    await waitFor(() => expect(screen.queryByText('模型调用失败')).toBeNull());
+    render(<FallbackGate jobId="job-1" failureDetail="原写手服务连接失败" />);
+    expect(await screen.findByText(/HTTP 500/)).toBeTruthy();
+    expect(screen.getByText('模型调用失败')).toBeTruthy();
+    expect(screen.getByText('原写手服务连接失败')).toBeTruthy();
+    fetchFallbackOffer.mockResolvedValue(offer());
+    await userEvent.click(screen.getByRole('button', { name: '重新读取备用方案' }));
+    expect(await screen.findByRole('radio')).toBeTruthy();
+    expect(retryWithFallback).not.toHaveBeenCalled();
   });
 
   it('重试失败时说出原因，且不假称已在重跑', async () => {

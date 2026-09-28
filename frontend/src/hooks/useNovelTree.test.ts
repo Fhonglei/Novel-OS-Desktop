@@ -102,6 +102,28 @@ describe('useNovelTree 项目列表', () => {
 });
 
 describe('useNovelTree 卷章树', () => {
+  it('切换项目加载失败也不再暴露旧项目目录', async () => {
+    mockedLoadTree.mockResolvedValueOnce([volumeStub({ volume_id: 'old-volume' })]);
+    const { result, rerender } = setup('p1');
+    await waitFor(() => expect(result.current.tree).toHaveLength(1));
+    mockedLoadTree.mockRejectedValueOnce(new Error('新项目目录加载失败'));
+    rerender({ projectId: 'p2' });
+    expect(result.current.tree).toEqual([]);
+    await waitFor(() => expect(result.current.treeError).toBe('新项目目录加载失败'));
+    expect(result.current.tree).toEqual([]);
+  });
+
+  it('清空项目后迟到的旧目录响应不能重新出现', async () => {
+    let resolveTree!: (value: ReturnType<typeof volumeStub>[]) => void;
+    mockedLoadTree.mockImplementationOnce(() => new Promise(resolve => { resolveTree = resolve; }));
+    const { result, rerender } = setup('p1');
+    await waitFor(() => expect(mockedLoadTree).toHaveBeenCalledWith('p1'));
+    rerender({ projectId: '' });
+    await act(async () => { resolveTree([volumeStub({ volume_id: 'old-volume' })]); });
+    expect(result.current.tree).toEqual([]);
+    expect(result.current.treeLoading).toBe(false);
+  });
+
   it('未选项目时不请求卷章树', async () => {
     const { result } = setup('');
     await waitFor(() => expect(result.current.projectsLoading).toBe(false));

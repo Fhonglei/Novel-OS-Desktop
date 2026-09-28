@@ -210,7 +210,7 @@ describe('未处理不能提交', () => {
       conflicts: [conflictStub({ conflict_id: 'conflict-1', severity: 'blocker' })],
     }));
 
-    const submit = screen.getByRole('button', { name: /确认写入 Canon/ }) as HTMLButtonElement;
+    const submit = screen.getByRole('button', { name: /确认正文与|只确认正文/ }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
     // 置灰但不说为什么，等于让用户去猜（规格 18.5）。
     expect(screen.getByText(/有 1 条阻断级冲突未处理/)).toBeTruthy();
@@ -219,24 +219,37 @@ describe('未处理不能提交', () => {
   it('人审闸门未通过时不能提交', async () => {
     await load(response({ awaiting_explicit_commit: false }));
 
-    const submit = screen.getByRole('button', { name: /确认写入 Canon/ }) as HTMLButtonElement;
+    const submit = screen.getByRole('button', { name: /确认正文与|只确认正文/ }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
     expect(screen.getByText(/还没通过人审闸门/)).toBeTruthy();
   });
 
-  it('没勾任何项时不能提交', async () => {
+  it('通过人审后取消全部设定变化仍可只确认正文', async () => {
     const user = await load();
     await user.click(screen.getByRole('button', { name: '取消全选' }));
 
-    const submit = screen.getByRole('button', { name: /确认写入 Canon/ }) as HTMLButtonElement;
-    expect(submit.disabled).toBe(true);
+    const submit = screen.getByRole('button', { name: /确认正文与|只确认正文/ }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(false);
+    expect(submit.textContent).toBe('只确认正文');
+  });
+
+  it('没有设定提案时允许显式确认正文，并发送空提案列表', async () => {
+    prepareCommit.mockResolvedValue(response({ proposals: [], conflicts: [], blocker_count: 0, awaiting_explicit_commit: true }));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    commitChapter.mockResolvedValue({ message: '正文已确认', postcommit: null, postcommit_tasks_scheduled: 0 });
+    renderPanel();
+    await userEvent.click(screen.getByRole('button', { name: '读取确认清单' }));
+    const submit = await screen.findByRole('button', { name: '只确认正文' });
+    expect((submit as HTMLButtonElement).disabled).toBe(false);
+    await userEvent.click(submit);
+    await waitFor(() => expect(commitChapter).toHaveBeenCalledWith('chapter-1', expect.any(String), []));
   });
 
   it('提交前必须二次确认，取消则不发请求', async () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
     const user = await load();
 
-    await user.click(screen.getByRole('button', { name: /确认写入 Canon/ }));
+    await user.click(screen.getByRole('button', { name: /确认正文与|只确认正文/ }));
     expect(confirmSpy).toHaveBeenCalled();
     expect(commitChapter).not.toHaveBeenCalled();
     confirmSpy.mockRestore();
@@ -251,7 +264,7 @@ describe('未处理不能提交', () => {
     });
     const user = await load();
 
-    await user.click(screen.getByRole('button', { name: /确认写入 Canon/ }));
+    await user.click(screen.getByRole('button', { name: /确认正文与|只确认正文/ }));
     await waitFor(() => expect(commitChapter).toHaveBeenCalled());
 
     const [, , ids] = commitChapter.mock.calls[0] as [string, string, string[]];
@@ -262,11 +275,11 @@ describe('未处理不能提交', () => {
 });
 
 describe('闸门措辞', () => {
-  it('顶部常驻「草稿不是事实」，并写明写入要经 State Manager', async () => {
+  it('顶部常驻「草稿不是事实」，并说明设定变化需要作者确认', async () => {
     await load();
     expect(screen.getByText(/草稿不是事实/)).toBeTruthy();
-    expect(screen.getByText(/经 State Manager 写入 Canon/)).toBeTruthy();
-    expect(screen.getByText(/Agent 提案 → 你确认 → State Manager → Canon/)).toBeTruthy();
+    expect(screen.getByText(/只有你在这里接受的变化才会成为已确认设定/)).toBeTruthy();
+    expect(screen.getByText(/Agent 提案 → 你确认 → 已确认设定/)).toBeTruthy();
   });
 
   it('Canon 状态只用四种措辞，不出现绕开 Canon 概念的说法', async () => {
@@ -510,6 +523,6 @@ describe('历史遗留的记忆更新', () => {
     expect(await screen.findByText(/没能读取历史未应用的记忆更新/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '读取确认清单' }));
     await waitFor(() => expect(screen.getByRole('checkbox', { name: /林烬/ })).toBeTruthy());
-    expect(screen.getByRole('button', { name: /确认写入 Canon/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /确认正文与|只确认正文/ })).toBeTruthy();
   });
 });

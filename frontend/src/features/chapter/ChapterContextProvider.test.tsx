@@ -39,6 +39,7 @@ vi.mock('@/services/chapterContextClient', () => ({
 let signals: (AbortSignal | undefined)[] = [];
 
 beforeEach(() => {
+  localStorage.removeItem('novel-os:chapter-cursors:v1');
   signals = [];
   fetchChapterContext.mockReset();
   fetchChapterContext.mockImplementation(async (id: string, signal?: AbortSignal) => {
@@ -61,9 +62,10 @@ function ctx(): ChapterContextValue {
 }
 
 /** onChapterIdChange 真的接到一个 state 上，才能测出乐观更新有没有生效。 */
-function Harness({ initial = 'c1' }: { initial?: string }) {
+function Harness({ initial = 'c1', projectId }: { initial?: string; projectId?: string }) {
   const [chapterId, setChapterId] = useState(initial);
-  return <ChapterContextProvider chapterId={chapterId} onChapterIdChange={setChapterId}>
+  const scope = projectId === undefined ? {} : { projectId };
+  return <ChapterContextProvider chapterId={chapterId} {...scope} onChapterIdChange={setChapterId}>
     <Probe />
   </ChapterContextProvider>;
 }
@@ -138,6 +140,18 @@ describe('open()：双击 / 回车打开编辑', () => {
 });
 
 describe('flush 失败时拦住切章', () => {
+  it('离开前保存失败保留当前章，重试成功清除阻断提示', async () => {
+    await mount('c1');
+    const flush = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    act(() => { ctx().registerFlush(flush); });
+    await act(async () => { expect(await ctx().prepareToLeave()).toBe(false); });
+    expect(ctx().activeChapterId).toBe('c1');
+    expect(ctx().switchBlockedReason).toContain('再离开');
+    await act(async () => { expect(await ctx().prepareToLeave()).toBe(true); });
+    expect(ctx().switchBlockedReason).toBeNull();
+    expect(ctx().activeChapterId).toBe('c1');
+  });
+
   it('displayChapterId 不变，并给出中文原因', async () => {
     await mount('c1');
     act(() => { ctx().registerFlush(vi.fn(async () => false)); });
@@ -278,7 +292,7 @@ describe('切章竞态：旧请求必须被取消', () => {
 });
 
 describe('context 请求失败', () => {
-  it('不清掉已有 context：上一章的数据仍比空白有用，错误单独说', async () => {
+  it('切章失败时清掉旧章上下文，不能把旧章设定展示为当前章事实', async () => {
     await mount('c1');
     expect(ctx().context?.identity.chapter_id).toBe('c1');
 
@@ -286,7 +300,16 @@ describe('context 请求失败', () => {
     await act(async () => { await ctx().open('c2'); });
 
     expect(ctx().contextError).toContain('HTTP 500');
-    expect(ctx().context).not.toBeNull();
+    expect(ctx().context).toBeNull();
+    expect(ctx().displayChapterId).toBe('c2');
+  });
+
+  it('同章刷新失败时保留当前章数据并显示错误', async () => {
+    await mount('c1');
+    fetchChapterContext.mockRejectedValue(new Error('暂时无法刷新'));
+    await act(async () => { await ctx().refresh(); });
+    expect(ctx().context?.identity.chapter_id).toBe('c1');
+    expect(ctx().contextError).toBe('暂时无法刷新');
   });
 
   it('章节清空时 context 归零且不发请求', async () => {
@@ -302,6 +325,7 @@ describe('AI 上下文钉住', () => {
   it('钉住后切章，contextChapterId 停在钉住那一刻的章', async () => {
     await mount('c1');
     expect(ctx().contextChapterId).toBe('c1');
+    expect(ctx().aiContext?.identity.chapter_id).toBe('c1');
 
     act(() => { ctx().togglePinned(); });
     expect(ctx().pinned).toBe(true);
@@ -311,6 +335,9 @@ describe('AI 上下文钉住', () => {
     // 纸跟着走，AI 引用的章节不跟着走——这正是「锁定」按钮的意义。
     expect(ctx().displayChapterId).toBe('c2');
     expect(ctx().contextChapterId).toBe('c1');
+    // 不能只锁章节 ID：AI 面板实际拿到的内容也必须仍然来自被钉住的章节。
+    expect(ctx().aiContext?.identity.chapter_id).toBe('c1');
+    expect(ctx().context?.identity.chapter_id).toBe('c2');
   });
 
   it('解锁后回到跟随当前章', async () => {
@@ -318,15 +345,75 @@ describe('AI 上下文钉住', () => {
     act(() => { ctx().togglePinned(); });
     await act(async () => { await ctx().open('c2'); });
     expect(ctx().contextChapterId).toBe('c1');
+    expect(ctx().aiContext?.identity.chapter_id).toBe('c1');
 
     act(() => { ctx().togglePinned(); });
 
     expect(ctx().pinned).toBe(false);
     expect(ctx().contextChapterId).toBe('c2');
+    expect(ctx().aiContext?.identity.chapter_id).toBe('c2');
+  });
+
+  it('锁定后的显示章刷新不会替换 AI 快照内容', async () => {
+    const original = chapterContextStub({
+      identity: { ...chapterContextStub().identity, chapter_id: 'c1' },
+      entities: [{
+        asset_id: 'old', asset_type: 'character', name: '旧稿角色',
+        source: 'truth_event', mentions: 1,
+      }],
+    });
+    fetchChapterContext.mockImplementation(async (id: string) => id === 'c1'
+      ? original
+      : chapterContextStub({ identity: { ...chapterContextStub().identity, chapter_id: id } }));
+    await mount('c1');
+    // 首次读取已落地，锁定时应把这份内容冻结下来。
+    act(() => { ctx().togglePinned(); });
+
+    fetchChapterContext.mockImplementation(async (id: string) => chapterContextStub({
+      identity: { ...chapterContextStub().identity, chapter_id: id },
+      entities: [{
+        asset_id: 'new', asset_type: 'character', name: '新稿角色',
+        source: 'truth_event', mentions: 2,
+      }],
+    }));
+
+    await act(async () => { await ctx().open('c2'); });
+    await act(async () => { await ctx().open('c1'); });
+
+    expect(ctx().context?.entities[0]?.name).toBe('新稿角色');
+    expect(ctx().aiContext?.entities[0]?.name).toBe('旧稿角色');
+  });
+
+  it('切换项目时清掉旧项目的锁定快照，不把旧章发给新项目', async () => {
+    const view = await mount('c1');
+    act(() => { ctx().togglePinned(); });
+    expect(ctx().pinned).toBe(true);
+
+    view.rerender(<Harness initial="c1" projectId="project-2" />);
+    await act(async () => {});
+
+    expect(ctx().pinned).toBe(false);
+    expect(ctx().aiContext).toBeNull();
+    expect(ctx().contextChapterId).toBe('c1');
   });
 });
 
 describe('光标与滚动位置', () => {
+  it('回首页卸载再打开时恢复同一章的位置', async () => {
+    const view = await mount('c1');
+    const position = { selectionStart: 30, selectionEnd: 35, scrollTop: 240, pageScrollTop: 560 };
+    act(() => { ctx().rememberCursor('c1', position); });
+    view.unmount();
+    await mount('c1');
+    expect(ctx().recallCursor('c1')).toEqual(position);
+    expect(ctx().recallCursor('c2')).toBeNull();
+  });
+
+  it('损坏的持久位置不阻止编辑器打开', async () => {
+    localStorage.setItem('novel-os:chapter-cursors:v1', '{broken');
+    await mount('c1');
+    expect(ctx().recallCursor('c1')).toBeNull();
+  });
   it('未访问过的章节返回 null，不返回一个 0 位置冒充', async () => {
     await mount('c1');
     // 返回 {0,0,0} 的话，手稿区会把光标强设到开头——那不是「没有记录」，

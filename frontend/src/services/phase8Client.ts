@@ -1,5 +1,5 @@
 import type { RevisionPatch, RevisionPatchListResponse } from '@/types/phase8';
-import type { CraftReferenceResponse, StyleProfileResponse } from '@/types/phase8';
+import type { CraftReferenceResponse, StyleProfileResponse, StyleProfileVersionsResponse } from '@/types/phase8';
 import { callSidecar } from '@/services/sidecarClient';
 
 /**
@@ -26,9 +26,19 @@ export function fetchStyleProfile(projectId: string, signal?: AbortSignal): Prom
   return callSidecar<StyleProfileResponse>(`/api/projects/${encodeURIComponent(projectId)}/style-profile`, withSignal({}, signal));
 }
 
-export function distillStyleProfile(projectId: string, sampleText: string, signal?: AbortSignal): Promise<StyleProfileResponse> {
+export function fetchStyleProfileVersions(projectId: string, signal?: AbortSignal): Promise<StyleProfileVersionsResponse> {
+  return callSidecar<StyleProfileVersionsResponse>(`/api/projects/${encodeURIComponent(projectId)}/style-profile/versions`, withSignal({}, signal));
+}
+
+export function previewStyleProfile(projectId: string, sampleText: string, sourceNote: string, signal?: AbortSignal): Promise<StyleProfileResponse> {
+  return callSidecar<StyleProfileResponse>(`/api/projects/${encodeURIComponent(projectId)}/style-profile/preview`, withSignal({
+    method: 'POST', body: JSON.stringify({ source_type: 'self_written', sample_text: sampleText, source_note: sourceNote.trim() || null }),
+  }, signal));
+}
+
+export function distillStyleProfile(projectId: string, sampleText: string, signal?: AbortSignal, sourceNote = ''): Promise<StyleProfileResponse> {
   return callSidecar<StyleProfileResponse>(`/api/projects/${encodeURIComponent(projectId)}/style-profile/distill`, withSignal({
-    method: 'POST', body: JSON.stringify({ source_type: 'self_written', sample_text: sampleText }),
+    method: 'POST', body: JSON.stringify({ source_type: 'self_written', sample_text: sampleText, source_note: sourceNote.trim() || null }),
   }, signal));
 }
 

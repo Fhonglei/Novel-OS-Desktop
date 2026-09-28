@@ -73,6 +73,7 @@ const VIEW_ICONS: Record<OverlayView, IconName> = {
   patches: 'diff',     // #scrPatches
   archive: 'restore',  // #scrArchive
   bible: 'globe',      // #scrBible
+  'asset-proposals': 'shield',
   context: 'layers',   // #scrContext
   console: 'file',     // #scrConsole
   agents: 'users',     // #scrAgents
@@ -80,6 +81,7 @@ const VIEW_ICONS: Record<OverlayView, IconName> = {
   knowledge: 'db',     // #scrKnowledge
   settings: 'cpu',     // #scrModels
   prefs: 'settings',   // #scrSet
+  'project-settings': 'book',
   /*
    * Canon 确认在设计稿里是手稿区内的确认流，没有独立屏，所以没有现成图标。
    * 取盾牌：这一屏的作用就是拦住未经确认的设定写入。
@@ -107,24 +109,47 @@ interface Props {
    * 「31 个 Agent · 9 个槽位」）。所以是插槽而不是字符串。
    */
   status?: React.ReactNode;
+  /** 跨页处理配置后返回原任务，不必重新寻找入口。 */
+  back?: { label: string; onBack: () => void } | null;
   children: React.ReactNode;
 }
 
 export function OverlayHost({
-  view, onClose, width = 'default', work = null, status, children,
+  view, onClose, width = 'default', work = null, status, back = null, children,
 }: Props) {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  // 父组件更新时 onClose 闭包会变化，不能因此重新夺取输入框焦点。
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
 
   useEffect(() => {
     if (view === null) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') onClose();
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') { event.preventDefault(); onCloseRef.current(); return; }
+      if (event.key !== 'Tab') return;
+      const panel = panelRef.current;
+      if (!panel) return;
+      const controls = [...panel.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], summary, [tabindex="0"]')]
+        .filter(el => {
+          for (let parent: HTMLElement | null = el; parent && parent !== panel; parent = parent.parentElement) {
+            const style = getComputedStyle(parent);
+            if (parent.hidden || style.display === 'none' || style.visibility === 'hidden') return false;
+            if (parent.tagName === 'DETAILS' && !parent.hasAttribute('open') && !parent.querySelector('summary')?.contains(el)) return false;
+          }
+          return true;
+        });
+      const first = controls[0], last = controls.at(-1);
+      if (!first || !last) { event.preventDefault(); panel.focus(); return; }
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === panel)) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) { event.preventDefault(); first.focus(); }
     }
     window.addEventListener('keydown', handleKeyDown);
     // 打开时把焦点移进面板，否则键盘用户还留在下面的手稿里。
     panelRef.current?.focus();
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [view, onClose]);
+    return () => { window.removeEventListener('keydown', handleKeyDown); if (previous?.isConnected) previous.focus(); };
+  }, [view]);
 
   if (view === null) return null;
 
@@ -144,6 +169,9 @@ export function OverlayHost({
       ref={panelRef}
     >
       <MkScope><div className="ov-h">
+        {back !== null && <button type="button" className="btn small" onClick={back.onBack}>
+          ← {back.label}
+        </button>}
         {/* 图标是装饰：页名紧跟在后面，读屏再读一遍图标名是噪音。 */}
         <Icon name={VIEW_ICONS[view]} small style={{ color: 'var(--muted)' }} />
         <h2>{OVERLAY_TITLES[view]}</h2>

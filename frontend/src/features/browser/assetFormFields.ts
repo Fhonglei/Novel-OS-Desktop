@@ -325,6 +325,23 @@ const REDLINE_FIELDS: FormField[] = [
 
 /** asset_type → 录入字段。大纲（`assetType` 为 null）走独立组件，不在这里。 */
 export const FORM_FIELDS: Record<string, FormField[]> = {
+  character_relation: [
+    { key: 'from_asset_id', label: '关系起点人物', kind: 'text', required: true },
+    { key: 'to_asset_id', label: '关系终点人物', kind: 'text', required: true },
+    { key: 'relation_type', label: '关系类型', kind: 'enum', required: true, options: [
+      { value: 'family', label: '血亲' }, { value: 'master_disciple', label: '师徒' },
+      { value: 'ally', label: '结盟' }, { value: 'friend', label: '友人' }, { value: 'romance', label: '情感' },
+      { value: 'rival', label: '竞争' }, { value: 'enemy', label: '敌对' }, { value: 'superior', label: '上下级' },
+      { value: 'stranger', label: '陌生' }, { value: 'other', label: '其他' },
+    ] },
+    { key: 'current_state', label: '关系现状', kind: 'textarea' },
+    { key: 'description', label: '关系与变化原因', kind: 'textarea' },
+    { key: 'is_mutual', label: '双向关系', kind: 'bool' },
+    { key: 'established_in_chapter', label: '建立关系的章节', kind: 'chapter' },
+    { key: 'last_changed_in_chapter', label: '最近变化章节', kind: 'chapter' },
+    { key: 'known_to_from', label: '起点人物知情', kind: 'bool' },
+    { key: 'known_to_to', label: '终点人物知情', kind: 'bool' },
+  ],
   character: CHARACTER_FIELDS,
   location: LOCATION_FIELDS,
   faction: FACTION_FIELDS,
@@ -459,6 +476,9 @@ export const NAME_ERROR_KEY = '__name__';
  */
 export function validate(assetType: string, name: string, values: FormValues): FormErrors {
   const errors: FormErrors = {};
+  if (assetType === 'character_relation' && values.from_asset_id && values.from_asset_id === values.to_asset_id) {
+    errors.to_asset_id = '关系双方必须是不同的人物。';
+  }
 
   if (name.trim() === '') {
     errors[NAME_ERROR_KEY] = '名称必填：设定库里靠它找到这一条。';

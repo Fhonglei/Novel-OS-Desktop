@@ -12,18 +12,23 @@
  * 当前无数据的面板不占垂直空间。
  */
 
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { FindingMatrixPanel } from '@/features/inspector/FindingMatrixPanel';
 import { AiStylePanel, FindingsPanel, ReviewPanel } from '@/features/inspector/ReviewPanels';
+import { DEFAULT_REVIEW_SCOPE } from '@/features/inspector/reviewScope';
 import {
   ContextSourcePanel, ForeshadowPanel, HealthPanel, NarrativeLinePanel,
 } from '@/features/inspector/StatusPanels';
+import type { Finding } from '@/types/inspector';
 
 interface Props {
   projectId: string;
   onOpenCanon: () => void;
+  onOpenPatches?: (finding?: Finding) => void;
+  onLocateFinding?: (finding: Finding) => void;
+  refreshKey?: number;
 }
 
 type PanelId = 'findings' | 'review' | 'aiStyle' | 'foreshadow' | 'lines' | 'context'
@@ -41,12 +46,41 @@ const PANEL_LABELS: Record<PanelId, string> = {
 };
 
 /** 默认展开的两个：写完一章最先要看的是「有没有问题」。 */
-const DEFAULT_OPEN: PanelId[] = ['findings', 'review'];
+const DEFAULT_OPEN: PanelId[] = ['findings'];
 
-export function ReviewDock({ projectId, onOpenCanon }: Props) {
+export function ReviewDock({ projectId, onOpenCanon, onOpenPatches, onLocateFinding, refreshKey = 0 }: Props) {
   const chapter = useChapterContext();
   const [open, setOpen] = useState<Set<PanelId>>(new Set(DEFAULT_OPEN));
   const chapterId = chapter.displayChapterId;
+  const [reviewScope, setReviewScope] = useState(DEFAULT_REVIEW_SCOPE);
+  useEffect(() => { setReviewScope(DEFAULT_REVIEW_SCOPE); }, [chapterId]);
+  const [summary, setSummary] = useState<{ chapterId: string; total: number; blockers: number; checked: boolean } | null>(null);
+  const onSummary = useCallback((next: { total: number; blockers: number; checked: boolean }) => {
+    setSummary({ ...next, chapterId });
+  }, [chapterId]);
+  const currentSummary = summary?.chapterId === chapterId ? summary : null;
+  /**
+   * 为审阅动作打开目标章节。
+   *
+   * `ChapterContextProvider.open()` 在目标就是当前编辑章时只负责退出预览，
+   * 不会调用 flush。审阅入口随后会打开覆盖层，手稿的自动保存可能在这段时间
+   * 被卸载或被服务端改写；因此同章也要先显式保存。目标是别章时则交给 open()
+   * 完成切章与保存，避免重复写入。
+   */
+  async function openChapterForAction(targetId: string, action: (() => void) | undefined) {
+    if (!action || !targetId) return;
+    if (targetId === chapter.activeChapterId && !await chapter.prepareToLeave()) return;
+    if (await chapter.open(targetId)) action();
+  }
+
+  async function openFinding(finding: Finding, action: (() => void) | undefined) {
+    if (!action || !finding.chapter_id) return;
+    await openChapterForAction(finding.chapter_id, action);
+  }
+  const actions = {
+    onLocate: onLocateFinding ? (finding: Finding) => void openFinding(finding, () => onLocateFinding(finding)) : undefined,
+    onRevise: onOpenPatches ? (finding: Finding) => void openFinding(finding, () => onOpenPatches(finding)) : undefined,
+  };
 
   function toggle(id: PanelId) {
     setOpen(current => {
@@ -68,6 +102,7 @@ export function ReviewDock({ projectId, onOpenCanon }: Props) {
       >
         <span className="volume-caret" aria-hidden="true">{expanded ? '▾' : '▸'}</span>
         <span className="volume-name">{PANEL_LABELS[id]}</span>
+        {id === 'findings' && currentSummary && <span className="round-tag">{currentSummary.total}</span>}
       </button>
       {expanded && <div style={{ padding: '0 var(--s2) var(--s2)' }}>{content}</div>}
     </div>;
@@ -91,16 +126,22 @@ export function ReviewDock({ projectId, onOpenCanon }: Props) {
       </span>
     </div>}
 
-    <section className="panel-block" style={{ margin: '0 var(--s2)' }}>
-      <h3>事实冲突</h3>
-      <p className="hint">
-        章节写完后在这里确认哪些变更能成为正式事实。冲突项默认不勾选，也不会自动提交。
+    <section className="review-next-step">
+      <p aria-live="polite">{currentSummary
+        ? `${currentSummary.total} 条待处理意见 · ${currentSummary.blockers} 条阻塞`
+        : chapterId ? '正在读取本章审阅状态…' : '先选择要审阅的章节'}
       </p>
-      {/* dock 是窄栏，取 `.btn small` 档（29px）而不是 34px：与同处 dock 的
-          提案卡、编辑部面板保持同一档，稿里 dock 内的钮也都是 small。 */}
-      <button type="button" className="btn small primary" onClick={onOpenCanon}>
-        打开 Canon 变更确认
-      </button>
+      {currentSummary && !currentSummary.checked && <p className="hint">尚未审校，不代表已经通过。</p>}
+      <div className="actions">
+        {onOpenPatches && <button type="button" className="btn small" disabled={!chapterId}
+          onClick={() => { void openChapterForAction(chapterId, onOpenPatches); }}>
+          修订与候选
+        </button>}
+        <button type="button" className="btn small primary" disabled={!chapterId}
+          onClick={() => { void openChapterForAction(chapterId, onOpenCanon); }}>
+          确认本章正文与设定
+        </button>
+      </div>
     </section>
 
     {chapterId === ''
@@ -108,9 +149,10 @@ export function ReviewDock({ projectId, onOpenCanon }: Props) {
           选一章之后这里会显示它的审校意见。
         </p>
       : <>
-          {section('findings', <FindingsPanel chapterId={chapterId} />)}
-          {section('review', <ReviewPanel chapterId={chapterId} />)}
-          {section('aiStyle', <AiStylePanel chapterId={chapterId} />)}
+          {section('findings', <FindingsPanel chapterId={chapterId} refreshKey={refreshKey} onSummary={onSummary}
+            scope={reviewScope} onScopeChange={setReviewScope} {...actions} />)}
+          {section('review', <ReviewPanel chapterId={chapterId} {...actions} />)}
+          {section('aiStyle', <AiStylePanel chapterId={chapterId} {...actions} />)}
           {section('foreshadow', <ForeshadowPanel projectId={projectId} />)}
           {section('lines', <NarrativeLinePanel projectId={projectId} />)}
           {section('context', <ContextSourcePanel chapterId={chapterId} />)}
@@ -121,7 +163,8 @@ export function ReviewDock({ projectId, onOpenCanon }: Props) {
             上面几块是「有什么问题」，矩阵回答「哪些查过、哪些还没查」——
             后者是看完前面几块之后才会问的问题。
           */}
-          {section('matrix', <FindingMatrixPanel chapterId={chapterId} />)}
+          {section('matrix', <FindingMatrixPanel chapterId={chapterId} refreshKey={refreshKey}
+            scope={reviewScope} onScopeChange={setReviewScope} {...actions} />)}
         </>}
   </div>;
 }

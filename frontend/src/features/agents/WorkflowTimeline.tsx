@@ -74,8 +74,8 @@ export function WorkflowTimeline({ workflow, onRetry }: {
       size="mini"
       type="empty"
       title="还没有跑过工作流"
-      description={<>工作流由章节生成发起。开始写第一章时，这里会显示每个节点的
-        执行顺序与耗时。</>}
+      description="工作流由章节生成发起，这里显示每个节点的执行顺序与耗时。"
+      nextStep="在写作区点「生成本章」跑一次，回到这里就能看到节点链路。"
     />;
   }
 

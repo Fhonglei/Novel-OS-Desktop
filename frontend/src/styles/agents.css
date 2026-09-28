@@ -32,7 +32,7 @@
   align-items: center;
   padding: 0 8px 8px;
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
   letter-spacing: .09em;
   text-transform: uppercase;
 }
@@ -55,7 +55,7 @@
   padding: 8px;
   border-top: 1px solid var(--ac-line);
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -138,4 +138,67 @@
 .ac-aistyle {
   display: flex;
   flex-direction: column;
+}
+
+/* ä¸‰æ åœ¨çª„çª—å£ä¸èƒ½æŠŠä¸­æ åŽ‹æˆé›¶å®½ï¼›æ”¹ä¸ºçºµå‘é˜…è¯»ï¼Œä¸‰ä¸ªåŒºåŸŸä»å…¨éƒ¨å¯è¾¾ã€‚ */
+@media (max-width: 900px) {
+  .agent-center-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    height: auto;
+    min-height: 100%;
+    overflow: auto;
+  }
+
+  .agent-center-workspace > .ov-nav,
+  .agent-center-workspace > .ov-main,
+  .agent-center-workspace > .ov-side {
+    min-width: 0;
+    min-height: 0;
+    border-left: 0;
+    border-top: 1px solid var(--ac-line);
+  }
+
+  .agent-center-workspace > .ov-nav {
+    border-top: 0;
+    max-height: 230px;
+    overflow: auto;
+  }
+
+  .agent-center-workspace > .ov-main {
+    min-height: 420px;
+  }
+
+  .agent-center-workspace > .ov-side {
+    min-height: 300px;
+  }
+}
+
+/* Agent ÖÐÐÄÕ­ÆÁ²¼¾Ö£º¸²¸ÇÉè¼Æ¸åÈýÀ¸Ä¬ÈÏÖµ£¬±ÜÃâÖÐÀ¸±»Ñ¹³É 0¡£ */
+@media (max-width: 900px) {
+  .mk .ov-split.agent-center-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    height: auto;
+    min-height: 100%;
+    overflow: auto;
+  }
+
+  .mk .ov-split.agent-center-workspace > .ov-nav,
+  .mk .ov-split.agent-center-workspace > .ov-main,
+  .mk .ov-split.agent-center-workspace > .ov-side {
+    min-width: 0;
+    min-height: 0;
+    border-left: 0;
+    border-top: 1px solid var(--ac-line);
+  }
+
+  .mk .ov-split.agent-center-workspace > .ov-nav {
+    border-top: 0;
+    max-height: 230px;
+    overflow: auto;
+  }
+
+  .mk .ov-split.agent-center-workspace > .ov-main { min-height: 420px; }
+  .mk .ov-split.agent-center-workspace > .ov-side { min-height: 300px; }
 }

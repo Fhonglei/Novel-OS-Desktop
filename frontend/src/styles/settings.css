@@ -111,7 +111,7 @@
 
 .section-desc {
   color: var(--ink-3);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.55;
 }
 
@@ -120,7 +120,7 @@
   border-radius: var(--r-sm);
   background: var(--input);
   color: var(--ink-2);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 .section-body {
@@ -149,7 +149,7 @@
   gap: 2px;
   min-width: 0;
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -180,7 +180,7 @@
   padding-top: var(--s3);
   border-top: 1px solid var(--border);
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 /* 窄屏交回 auto-fit：三列各 200px 以下就该换行了。 */
@@ -211,7 +211,7 @@
 .provider-url {
   overflow-wrap: anywhere;
   /* 表格行的字号由 `.rrow` 给（11px），这里只收一点：它是长串标识符。 */
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -267,7 +267,7 @@
 /* provider_type 是枚举值，等宽显示，与显示名区分开。 */
 .tag-mono {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 /* ------------------------------------------------ 模型行 */
@@ -290,7 +290,7 @@
 .model-wire {
   color: var(--ink-3);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   overflow-wrap: anywhere;
 }
 
@@ -410,7 +410,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 /* ------------------------------------------------ 连接测试结果 */
@@ -427,7 +427,7 @@
   border: 1px solid var(--border);
   border-radius: var(--r);
   background: var(--bg);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .test-result.is-ok { border-color: var(--up); }
@@ -446,7 +446,7 @@
   align-items: baseline;
   gap: var(--s1);
   color: var(--ink-1);
-  font-size: 12px;
+  font-size: var(--fs-2);
   font-weight: 600;
 }
 
@@ -455,7 +455,7 @@
 
 .test-reason {
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.55;
 }
 
@@ -467,13 +467,13 @@
   margin: 0;
 }
 
-.test-facts dt { color: var(--ink-3); font-size: 10.5px; }
+.test-facts dt { color: var(--ink-3); font-size: var(--fs-1); }
 
 .test-facts dd {
   margin: 0;
   color: var(--ink-2);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   overflow-wrap: anywhere;
 }
 
@@ -524,7 +524,7 @@
 /* 可选槽位留空时的降级说明。不能静默降级（规格 3.2）。 */
 .slot-note {
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -559,7 +559,7 @@
   gap: var(--s2);
   padding: 3px 0;
   border-bottom: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 .check-row:last-child { border-bottom: 0; }
@@ -605,7 +605,7 @@
 .tpl-caveat,
 .tpl-why {
   display: block;
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -622,7 +622,7 @@
 /* 留空的行要看得出是刻意留空，不是渲染失败。 */
 .tpl-skip {
   color: var(--warn);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 /* ------------------------------------------------ 添加模型区的 Provider 上下文 */
@@ -648,7 +648,7 @@
 
 .provider-context .lbl {
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .provider-context-name {
@@ -669,7 +669,7 @@
   flex: 1 1 220px;
   min-width: 0;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   overflow-wrap: anywhere;
 }
 
@@ -698,21 +698,21 @@
 
 .picker-chosen-label {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 /* ID 本身是这一条的主角：等宽、正常字色、可整串换行不截断。 */
 .picker-chosen-id {
   color: var(--ink-1);
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-2);
   font-weight: 650;
   overflow-wrap: anywhere;
 }
 
 .picker-chosen-note {
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 /* ------------------------------------------------ 模型选择器 */
@@ -740,7 +740,7 @@
   min-width: 0;
   flex-direction: column;
   gap: 2px;
-  font-size: 11.5px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -832,7 +832,7 @@
 .picker-wire {
   color: var(--ink-1);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-1);
   overflow-wrap: anywhere;
 }
 
@@ -840,7 +840,7 @@
 
 .picker-meta {
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -852,7 +852,7 @@
   border: 1px dashed var(--border);
   border-radius: var(--r-sm);
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -873,7 +873,7 @@
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: var(--fs-2);
 }
 
 .memory-verdict.is-ready { background: var(--up-soft); }
@@ -891,7 +891,7 @@
 .memory-block-title {
   margin: 0;
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   font-weight: 600;
   letter-spacing: .06em;
   text-transform: uppercase;
@@ -912,7 +912,7 @@
 .memory-wire {
   color: var(--ink-2);
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   word-break: break-all;
 }
 
@@ -960,13 +960,13 @@
 
 .mc-usage-totals dt {
   color: var(--ink-3);
-  font-size: 10px;
+  font-size: var(--fs-1);
 }
 
 .mc-usage-totals dd {
   margin: 0;
   color: var(--ink-1);
-  font-size: 13px;
+  font-size: var(--fs-3);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
 }
@@ -982,7 +982,7 @@
 .mc-table-caption {
   padding-bottom: var(--s1);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   font-weight: 600;
   text-align: left;
 }
@@ -1031,7 +1031,7 @@
   flex: 0 0 auto;
   min-width: 1.4em;
   color: var(--accent);
-  font-size: 11px;
+  font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   text-align: center;
@@ -1050,14 +1050,14 @@
   flex-wrap: wrap;
   gap: var(--s1);
   color: var(--ink-3);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 .fb-off-tag { color: var(--warn); }
 
 .fb-note {
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }
 
@@ -1074,7 +1074,7 @@
   border-color: transparent;
   background: transparent;
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--fs-1);
 }
 
 .fb-actions .btn-icon:hover:not(:disabled) {
@@ -1125,7 +1125,7 @@ kbd {
   border-radius: var(--r-sm);
   background: var(--panel-2);
   color: var(--ink-3);
-  font: 10.5px var(--mono);
+  font: var(--fs-1) var(--mono);
 }
 
 /*
@@ -1158,7 +1158,7 @@ kbd {
   border-radius: var(--r);
   background: var(--accent-soft);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: var(--fs-1);
   line-height: 1.75;
 }
 
@@ -1170,7 +1170,7 @@ kbd {
   margin: 4px 0;
   color: var(--ink-1);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
 }
 
 /*
@@ -1229,7 +1229,7 @@ kbd {
   gap: 5px;
   flex: none;
   min-width: 44px;
-  font-size: 10px;
+  font-size: var(--fs-1);
   white-space: nowrap;
 }
 
@@ -1237,7 +1237,7 @@ kbd {
 .batch-test-list .wire {
   flex: 1;
   min-width: 0;
-  font: 10px var(--mono);
+  font: var(--fs-1) var(--mono);
   color: var(--ink-3);
   word-break: break-all;
 }
@@ -1251,6 +1251,6 @@ kbd {
 .batch-test-list .batch-test-why {
   flex: 0 0 100%;
   color: var(--down);
-  font-size: 10.5px;
+  font-size: var(--fs-1);
   line-height: 1.5;
 }

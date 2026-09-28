@@ -25,12 +25,13 @@
  * 3. **「等你处理」用强调色，机器自己在跑的用灰调**（--needs / --auto 分工）。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
 import { usePanelData } from '@/hooks/usePanelData';
 import { fetchDashboard } from '@/services/dashboardClient';
 import { dismissJob } from '@/services/inspectorClient';
+import { getJob } from '@/services/wizardClient';
 import type { DashboardProjectCard, DashboardTask } from '@/types/dashboard';
 import type { CapabilitySlot, ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
@@ -38,7 +39,10 @@ import type { OverlayView } from '@/types/ui';
 
 interface HomeDashboardProps {
   /** 进工作区。带上项目与章节，让用户落地即在正确的位置。 */
-  onEnterWorkspace: (projectId: string, chapterId: string) => void;
+  onEnterWorkspace: (projectId: string, chapterId: string, jobId?: string) => void;
+  /** App 已核对仍存在的作品与章节；章节仅属于 currentProjectId。 */
+  currentProjectId?: string;
+  currentChapter?: { chapterId: string; label: string } | null;
   /** 打开模型与设置覆盖层。未就绪时的出路。 */
   onOpenSettings: () => void;
   /** 新建项目：请求顶栏弹出新建浮层。 */
@@ -175,6 +179,61 @@ export function HomeDashboard(props: HomeDashboardProps) {
   /** 正在划掉的 job_id。用来把那个按钮置为进行中，避免连点发两次请求。 */
   const [dismissingJobId, setDismissingJobId] = useState<string | null>(null);
   const [dismissError, setDismissError] = useState<string | null>(null);
+  const [openingJobId, setOpeningJobId] = useState<string | null>(null);
+  const [openTaskError, setOpenTaskError] = useState<string | null>(null);
+  const taskNavigation = useRef(0);
+  const previousLocation = useRef({ projectId: props.currentProjectId, chapterId: props.currentChapter?.chapterId });
+
+  // 首页首次读到推荐作品时会补齐空位置，不能把刚点击的任务误当成过期请求。
+  // 只有已有位置发生切换才取消导航；卸载时仍拒绝所有迟到响应。
+  useEffect(() => {
+    const previous = previousLocation.current;
+    if ((previous.projectId && previous.projectId !== props.currentProjectId)
+      || (previous.chapterId && previous.chapterId !== props.currentChapter?.chapterId)) {
+      taskNavigation.current += 1;
+      setOpeningJobId(null);
+    }
+    previousLocation.current = { projectId: props.currentProjectId, chapterId: props.currentChapter?.chapterId };
+  }, [props.currentProjectId, props.currentChapter?.chapterId]);
+  useEffect(() => () => { taskNavigation.current += 1; }, []);
+
+  const openTask = async (task: DashboardTask) => {
+    const intent = ++taskNavigation.current;
+    setOpenTaskError(null);
+    setOpeningJobId(null);
+    if (task.kind === 'chapter') {
+      if (!task.project_id || !task.chapter_id) {
+        setOpenTaskError('这条待办缺少章节位置，请刷新首页后重试。');
+        return;
+      }
+      props.onEnterWorkspace(task.project_id, task.chapter_id);
+      return;
+    }
+
+    setOpeningJobId(task.ref_id);
+    try {
+      // 待办不含任务类型，须读真实任务再决定入口，不能把导入或选区任务当整章流程。
+      const job = await getJob(task.ref_id);
+      if (intent !== taskNavigation.current) return;
+      if (job.job_id !== task.ref_id
+        || (task.project_id && job.project_id !== task.project_id)
+        || (task.chapter_id && job.chapter_id !== task.chapter_id)) {
+        throw new Error('任务位置已变化，请刷新首页后重试。');
+      }
+      if (!job.project_id) throw new Error('该任务缺少作品位置，请在后台任务中核对。');
+      if (job.chapter_id && ['chapter_generate', 'chapter_review', 'chapter_revise'].includes(job.job_type ?? '')) {
+        props.onEnterWorkspace(job.project_id, job.chapter_id, job.job_id);
+      } else {
+        props.onOpenInProject(job.project_id, 'console');
+      }
+    } catch (caught) {
+      if (intent === taskNavigation.current) {
+        setOpenTaskError(caught instanceof Error ? caught.message : '打开任务失败，请重试。');
+      }
+    } finally {
+      if (intent === taskNavigation.current) setOpeningJobId(null);
+    }
+  };
 
   /**
    * 划掉一条已结束的任务，然后重新拉一次驾驶舱数据。
@@ -268,9 +327,15 @@ export function HomeDashboard(props: HomeDashboardProps) {
     />;
   }
 
-  const card = data.projects.find(
+  const card = data.projects.find(item => item.project_id === props.currentProjectId)
+    ?? data.projects.find(
     item => item.project_id === data.suggested_project_id,
   ) ?? data.projects[0] as DashboardProjectCard;
+  const currentChapter = card.project_id === props.currentProjectId ? props.currentChapter : null;
+  const nextChapterId = currentChapter?.chapterId
+    ?? (card.project_id === data.suggested_project_id ? data.suggested_chapter_id : null);
+  const nextChapterLabel = currentChapter?.label
+    ?? (card.project_id === data.suggested_project_id ? data.suggested_chapter_label : null);
   const others = data.projects.filter(item => item.project_id !== card.project_id);
   // 只在 others 范围内判重：当前项目不在这个列表里，把它算进去会让「只跟当前
   // 项目同名」的那一行凭空多出标记，而它在列表里本来就是独一份。
@@ -308,7 +373,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
           进工作区不设模型门禁：手打正文不依赖任何模型（规格 18.5 的
           「编辑器本身可用」）。AI 门禁在工作区内部的每个 AI 入口上。
         */}
-        {data.suggested_chapter_id === null
+        {nextChapterId === null && isEmptyProject
           ? <button
               type="button"
               className="btn primary small"
@@ -317,13 +382,13 @@ export function HomeDashboard(props: HomeDashboardProps) {
           : <button
               type="button"
               className="btn primary small"
-              onClick={() => props.onEnterWorkspace(card.project_id, data.suggested_chapter_id ?? '')}
-            >继续创作</button>}
+              onClick={() => props.onEnterWorkspace(card.project_id, nextChapterId ?? '')}
+            >{nextChapterId ? '继续创作' : '打开工作区'}</button>}
       </div>
     </header>
 
-    {data.suggested_chapter_label !== null && <p className="home-next">
-      下一步:{' '}{data.suggested_chapter_label}
+    {nextChapterLabel !== null && <p className="home-next">
+      {currentChapter ? '继续编辑:' : '下一步:'}{' '}{nextChapterLabel}
     </p>}
 
     <section className="metric-grid">
@@ -343,7 +408,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
           ? <p className="metric-value is-empty">暂不可用</p>
           : <p className="metric-value">{formatDelta(data.today_words_total)}</p>}
         <p className="metric-note">
-          {formatNumber(data.today_run_count)} 次模型调用 · {data.today_cost >= 1
+          {formatNumber(data.today_run_count)} 次模型调用 · {data.today_cost_is_partial ? '费用未完整计价' : data.today_cost >= 1
             ? `$${data.today_cost.toFixed(2)}`
             : `$${data.today_cost.toFixed(4)}`}
         </p>
@@ -428,7 +493,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
             <button
               type="button"
               className="btn primary small"
-              onClick={() => props.onEnterWorkspace(card.project_id, data.suggested_chapter_id ?? '')}
+              onClick={() => props.onEnterWorkspace(card.project_id, nextChapterId ?? '')}
             >打开编辑器</button>
             <button
               type="button"
@@ -445,6 +510,8 @@ export function HomeDashboard(props: HomeDashboardProps) {
           {/* 划掉失败了必须说出来：点了没反应用户只会一直点。
               放在列表上方而不是那一行里——重新拉数据后行的身份可能已经变了。 */}
           {dismissError !== null && <p className="helper is-error" role="alert">{dismissError}</p>}
+          {openTaskError !== null && <p className="helper is-error" role="alert">{openTaskError}</p>}
+          {openingJobId !== null && <p className="hint" role="status">正在打开任务…</p>}
           <PendingList
             card={card}
             tasks={data.tasks}
@@ -453,7 +520,8 @@ export function HomeDashboard(props: HomeDashboardProps) {
             unboundRequiredCount={data.readiness.unbound_required_count}
             onOpenSettings={props.onOpenSettings}
             onOpenInProject={props.onOpenInProject}
-            onEnterWorkspace={props.onEnterWorkspace}
+            onOpenTask={task => { void openTask(task); }}
+            openingJobId={openingJobId}
             onDismissTask={dismissTask}
             dismissingJobId={dismissingJobId}
           />
@@ -538,7 +606,8 @@ function PendingList(props: {
   unboundRequiredCount: number;
   onOpenSettings: () => void;
   onOpenInProject: (projectId: string, view: OverlayView) => void;
-  onEnterWorkspace: (projectId: string, chapterId: string) => void;
+  onOpenTask: (task: DashboardTask) => void;
+  openingJobId: string | null;
   /** 划掉一条任务。完成后由上层重新拉一次驾驶舱数据。 */
   onDismissTask: (jobId: string) => Promise<void>;
   /** 正在划掉的那条 job_id，用来把按钮置为进行中。 */
@@ -590,7 +659,8 @@ function PendingList(props: {
           <button
             type="button"
             className="home-task-row is-needs"
-            onClick={() => props.onEnterWorkspace(task.project_id ?? '', task.chapter_id ?? '')}
+            disabled={props.openingJobId === task.ref_id}
+            onClick={() => props.onOpenTask(task)}
           >{row}</button>
         </li>;
       }
@@ -601,7 +671,8 @@ function PendingList(props: {
           <button
             type="button"
             className="home-task-row is-needs"
-            onClick={() => props.onEnterWorkspace(task.project_id ?? '', task.chapter_id ?? '')}
+            disabled={props.openingJobId === task.ref_id}
+            onClick={() => props.onOpenTask(task)}
           >{row}</button>
           <button
             type="button"
@@ -632,11 +703,11 @@ function PendingList(props: {
       <button
         type="button"
         className="home-task-row is-needs"
-        onClick={() => props.onOpenInProject(card.project_id, 'canon')}
+        onClick={() => props.onOpenInProject(card.project_id, 'asset-proposals')}
       >
         <span className="home-task-ico" aria-hidden="true">◈</span>
         <span className="home-task-main">
-          <b>{card.pending_proposal_count} 条 Canon 变更待确认</b>
+          <b>{card.pending_proposal_count} 条设定待确认</b>
           <span>确认后才会写入正式设定</span>
         </span>
         <span className="home-task-act">确认</span>
@@ -644,9 +715,7 @@ function PendingList(props: {
     </li>}
 
     {/*
-      与上一条不同：那是「这一章等你确认」，这是「以前那些章你没勾的更新」。
-      补丁的确认入口只在章提交面板里且只列该章，所以历史遗留的更新在别处
-      看不见——首屏这一行是它唯一的出口。
+      设定候选按作品查看；历史记忆补丁仍走正文与设定确认页里的作品积压列表。
     */}
     {card.unapplied_memory_patch_count > 0 && <li>
       <button
@@ -682,7 +751,8 @@ function PendingList(props: {
       <button
         type="button"
         className="home-task-row"
-        onClick={() => props.onEnterWorkspace(task.project_id ?? '', task.chapter_id ?? '')}
+        disabled={props.openingJobId === task.ref_id}
+        onClick={() => props.onOpenTask(task)}
       >
         <span className="home-task-ico is-auto" aria-hidden="true">●</span>
         <span className="home-task-main">

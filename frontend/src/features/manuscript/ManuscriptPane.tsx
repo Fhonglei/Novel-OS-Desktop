@@ -20,7 +20,7 @@
  * （最高原则 13）。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { MkScope } from '@/components/MkScope';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
@@ -32,6 +32,7 @@ import { GoalChecklist } from '@/features/manuscript/GoalChecklist';
 import { InsertPicker } from '@/features/manuscript/InsertPicker';
 import { ProseSurface, type ProseMark, type ProseSurfaceHandle } from '@/features/manuscript/ProseSurface';
 import { useAutoSave, type SaveState } from '@/features/manuscript/useAutoSave';
+import { saveStatusText } from '@/features/manuscript/saveStatusText';
 import { countWords } from '@/features/manuscript/wordCount';
 import { VersionMenu } from '@/features/manuscript/VersionMenu';
 import { TypePopover } from '@/features/manuscript/TypePopover';
@@ -49,6 +50,8 @@ import {
   fetchChapterDiff, fetchChapterVersions, restoreChapterVersion,
 } from '@/services/chapterVersionClient';
 import { fetchRevisionPatches } from '@/services/phase8Client';
+import { getWorkflowState } from '@/services/wizardClient';
+import { locateFinding, locatePassage, type FindingLocationRequest, type PassageLocationRequest } from '@/features/inspector/findingLocation';
 import type { ChapterDiff, ChapterVersion } from '@/types/chapterVersion';
 import type { RevisionPatch } from '@/types/phase8';
 
@@ -56,6 +59,7 @@ export interface ManuscriptSelection {
   start: number;
   end: number;
   text: string;
+  chapterId?: string;
 }
 
 interface Props {
@@ -141,6 +145,10 @@ interface Props {
   notReady?: string | null;
   /** AI 工具栏的「AI 检查」：打开右坞审阅。 */
   onOpenReview?: () => void;
+  onOpenWizard?: () => void;
+  onOpenWorkflow?: ((jobId: string) => void) | undefined;
+  findingLocation?: FindingLocationRequest | null;
+  passageLocation?: PassageLocationRequest | null;
 }
 
 /** 纸面当前显示什么。对比视图不是「另一个工作区」，是同一章的另一种看法。 */
@@ -168,13 +176,37 @@ export function ManuscriptPane({
   onCreateProject, onCreateVolume, onCreateChapter, onSelectionChange, onAskAboutSelection,
   hasVolumes, chapterSummary, projectId, prose, onProseChange, onWordsChange,
   onSaveStateChange, patchesChangedAt,
-  display, onDisplayChange, notReady = null, onOpenReview,
+  display, onDisplayChange, notReady = null, onOpenReview, onOpenWizard, onOpenWorkflow, findingLocation = null, passageLocation = null,
 }: Props) {
   const chapter = useChapterContext();
   const [draft, setDraft] = useState('');
   const [title, setTitle] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  /**
+   * 这一章的正文**没读出来**。与 `loadError` 分开：那个还承载标题保存失败、
+   * 回滚失败这些「读到了但别的事没成」的错误，用它当只读判据会把
+   * 「改标题失败」也变成「不能写正文」。
+   *
+   * 置位时纸面只读且清空。留着上一章的正文更糟：它会挂在新章的身份下接受
+   * 输入，而后端的 `expected_updated_at` 是可选的——首次打开就读失败时
+   * 本地没有 base，保存不带 base 就不启乐观锁，那些字会直接覆盖掉这一章
+   * 真实的 draft_content。
+   */
+  const [loadFailed, setLoadFailed] = useState(false);
+  /** 重试计数。递增即重跑读章节 effect。 */
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  /**
+   * 缓冲区里这份内容属于哪一章。只在读取/重载/清空时写，用户打字不动它。
+   *
+   * 存在的理由是时序：`setLoading(true)` 写在 effect 体里，而 effect 在渲染
+   * 提交之后才跑。于是切章后必然有一帧「章号已经是新的、loading 还是 false、
+   * 缓冲区还是上一章的内容」——那一帧纸面可写且内容不对，这时打的字会在载入
+   * 落地时被 documentKey 重建掉，用户看到的是「刚写的一句话凭空消失」。
+   *
+   * 有了它，「这份内容还不是这一章的」在渲染期就能算出来，不必等 effect 补状态。
+   */
+  const [bufferChapterId, setBufferChapterId] = useState('');
   const [typeOpen, setTypeOpen] = useState(false);
   const [selection, setSelection] = useState<ManuscriptSelection | null>(null);
   /** 行号取自共享的显示偏好，不再是组件内 state。 */
@@ -205,6 +237,8 @@ export function ManuscriptPane({
   const [restoring, setRestoring] = useState(false);
   /** 回滚 / 补丁应用后的一句说明。与 loadError 分开：这些不是错误。 */
   const [notice, setNotice] = useState<string | null>(null);
+  const [locationMessage, setLocationMessage] = useState<string | null>(null);
+  const locatedRequestRef = useRef<FindingLocationRequest | null>(null);
   /**
    * 服务端草稿已被改动、但本地有未保存内容，不能自动覆盖。
    *
@@ -213,6 +247,24 @@ export function ManuscriptPane({
    * 所以必须让用户来选。
    */
   const [staleDraft, setStaleDraft] = useState(false);
+
+  /**
+   * 被预览那一章的只读快照。
+   *
+   * 独立于 `draft` / `title` / `loadedContentRef` / `baseUpdatedAtRef`：
+   * 预览只是「临时把纸换成只读的另一章」，不该碰编辑器手上的任何东西
+   * （那正是 09-08 评审第 2 条那个丢字缺陷）。所以另开一份状态，
+   * 退出预览时整份丢掉即可，不必回滚什么。
+   *
+   * `chapterId` 一并存着：请求是异步的，回来时用户可能已经换了预览目标
+   * 或退出了预览，对不上就不采纳（异步竞态的判据，与 loadTick 同一类）。
+   */
+  const [previewDoc, setPreviewDoc] = useState<{
+    chapterId: string; content: string; title: string;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  /** 预览读取失败的中文原因。与 loadError 分开：那条属于编辑中那一章。 */
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const surfaceRef = useRef<ProseSurfaceHandle | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -233,9 +285,103 @@ export function ManuscriptPane({
    * （另一个标签页、修订确认、AI 生成）被改过，静默覆盖会吃掉那边的字。
    */
   const baseUpdatedAtRef = useRef<string | null>(null);
+  /**
+   * 当前编辑章的 ref 镜像。
+   *
+   * 章节切换不会卸载手稿组件；旧章节的保存/重载请求可能在新章载入后才
+   * 返回。异步回调不能只相信它创建时捕获的 id，否则迟到结果会把旧正文、
+   * 标题或乐观锁基线写进新章。
+   */
+  const editChapterIdRef = useRef(chapter.activeChapterId);
+  editChapterIdRef.current = chapter.activeChapterId;
+  /** 主动重载的序号，同一章连续重载时也只接受最后一次结果。 */
+  const reloadIntentRef = useRef(0);
+  /** 补丁读取序号；切章或重复刷新时只接受当前章最后一次请求。 */
+  const patchLoadIntentRef = useRef(0);
+  /**
+   * 回滚序号。
+   *
+   * `restoring` 只挡住重复点回滚，挡不住卷章树换章：回滚请求在飞的那几百毫秒里
+   * 切走，迟到的响应会把旧章的历史正文写进新章的缓冲区，而此时基线是新章的
+   * 合法值，乐观锁拦不住——下一个键击就把旧稿存进新章的 draft_content。
+   */
+  const restoreIntentRef = useRef(0);
+  /** 已消费过的补丁变更 tick。切章不算变更，见下面那个 effect 的说明。 */
+  const seenPatchTickRef = useRef(patchesChangedAt);
 
-  const chapterId = chapter.displayChapterId;
+  /*
+   * 两个章节身份，刻意分开。合成一个是 09-08 评审第 2 条那个丢字缺陷的根。
+   *
+   * `editChapterId`   编辑器**拥有**的那一章：草稿缓冲、自动保存、关页保护、
+   *                   在场探测、标题、版本、补丁、AI 命令、光标记忆全跟它。
+   * `displayChapterId` 纸上**显示**的那一章：预览时是被预览的那一章。
+   *
+   * 曾经两者都取 `displayChapterId`，于是单击预览（卷章树里最高频的操作）
+   * 会把整套编辑机制搬到别章上：读章节 effect 跑一遍覆盖缓冲区、
+   * `autoSave.reset()` 清掉待触发的定时器。自动保存要空闲 1.2 秒才动，
+   * 所以「敲几个字、顺手点一下别章」就会丢——那几个字既没进库也不在内存，
+   * 退出预览后刷新也回不来。
+   *
+   * 现在预览只换纸，不碰编辑器：被预览那一章的正文进 `previewDoc`（另一份
+   * 只读状态），编辑中那一章的草稿、脏标记、定时器全部原样留着，
+   * 预览期间自动保存照常落盘。
+   */
+  const editChapterId = chapter.activeChapterId;
+  const displayChapterId = chapter.displayChapterId;
   const readOnly = chapter.isPreview;
+
+  /*
+   * 纸面这一侧的取值：预览态取只读快照，编辑态取草稿。
+   *
+   * 集中在这里而不是散在 JSX 里各写一遍三元：纸上的内容、标题、字数、
+   * 载入态必须同时来自同一章，混着取会造出「预览章的章号配编辑章的标题」
+   * 这种自相矛盾的一行——本仓库已经为这类事故付过一次代价（首页那条
+   * 「最近活动 未记录」与标记里的时间互相打脸）。
+   *
+   * 预览快照还没回来时纸面为空且只读，不回落到草稿：把编辑中那一章的正文
+   * 摆在「预览中 · 第 N 章」的标题下，比空白危险得多。
+   */
+  const previewReady = previewDoc !== null && previewDoc.chapterId === displayChapterId;
+  /**
+   * 缓冲区里还不是这一章的内容。等价于「这一章正在载入」，但它在渲染期就成立，
+   * 不像 `loading` 要等 effect 跑完才置位（见 `bufferChapterId`）。
+   */
+  const bufferPending = bufferChapterId !== editChapterId;
+  /*
+   * 编辑态载入期同样不回落到上一章的内容——与上面预览那条是同一条规矩。
+   *
+   * 章号跟着 `chapter.context` 先变，而 `draft`/`title` 要等 GET 的 `.then`
+   * 才换，中间那几百毫秒纸上是上一章的正文、标题和字数，配着新章的章号。
+   * 写入侧本就安全（`bufferPending` → `sheetReadOnly` 拦住打字、标题、AI 命令），
+   * 但 `countWords(sheetContent)` 报的是上一章的数值，用户会读成「这一章已经
+   * 写了 2800 字」。
+   */
+  const sheetContent = readOnly
+    ? (previewReady ? previewDoc.content : '')
+    : (bufferPending ? '' : draft);
+  const sheetTitle = readOnly
+    ? (previewReady ? previewDoc.title : '')
+    : (bufferPending ? '' : title);
+  const sheetLoading = readOnly ? (previewLoading || !previewReady) : (loading || bufferPending);
+  const sheetError = readOnly ? previewError : loadError;
+  /**
+   * 整条写入通路是否该关掉。两种情形：预览（要写的是别人的章）、
+   * 载入失败（不知道自己在写哪一章）。
+   *
+   * 「可写」的前提是**纸上这份内容与可写入的章节身份同源**。载入失败时这个
+   * 前提不成立：缓冲区已清空，而库里那一章的正文还在，此时任何写入通路
+   * （打字、标题、AI 命令、候选应用）都是拿来源不明的内容去覆盖它。
+   * 缺 base 的保存不启乐观锁（`expected_updated_at` 在后端是可选的），
+   * 所以这里不拦就没有第二道。
+   */
+  const writeBlocked = readOnly || loadFailed;
+  /**
+   * 纸面能不能收字。比 `writeBlocked` 多算一种「载入中」——还不知道内容。
+   *
+   * 两者分开是为了不让工具栏按钮跟着载入闪：载入通常只有一瞬，那一瞬里
+   * 按钮本来也点不着，让它们消失再出现只是抖动。
+   */
+  const sheetReadOnly = writeBlocked || sheetLoading;
 
   /**
    * 草稿保存（自动保存与关页保护共用的语义）。
@@ -247,7 +393,8 @@ export function ManuscriptPane({
   const saveDraftWithBase = useCallback(async (id: string, content: string) => {
     try {
       const saved = await saveChapterDraft(id, content, baseUpdatedAtRef.current ?? undefined);
-      baseUpdatedAtRef.current = saved.updated_at;
+      // 保存响应可能在切章之后才回来；旧章的时间戳不能污染新章的 base。
+      if (editChapterIdRef.current === id) baseUpdatedAtRef.current = saved.updated_at;
       return saved;
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === 'chapter_conflict') {
@@ -257,11 +404,18 @@ export function ManuscriptPane({
     }
   }, []);
 
+  /*
+   * 自动保存认编辑中那一章，且**不因预览而停**。
+   *
+   * `disabled` 曾经是 `readOnly`（预览态就停表）。配上「预览会覆盖缓冲区」
+   * 那半边，结果是最坏的组合：字被换掉了，而本该抢救它的自动保存正好关着。
+   * 现在预览不碰缓冲区，编辑中那一章的待保存内容在预览期间照常落盘——
+   * 用户停在预览态里关掉页面也不丢。
+   */
   const autoSave = useAutoSave({
-    chapterId,
+    chapterId: editChapterId,
     getContent: () => draftRef.current,
     save: saveDraftWithBase,
-    disabled: readOnly,
     // 见 useAutoSave 里 doSave 的说明：载入时有正文的章节被清空是异常信号
     // （撤销撤过头了），不能把空串落盘去遮住 content。
     hadContentOnLoad: () => loadedContentRef.current !== '',
@@ -307,26 +461,43 @@ export function ManuscriptPane({
 
   /**
    * 同一章在另一个标签页打开时的在场警告（预防层；后端乐观锁是兜底）。
-   * 预览态传空串：只读的纸不参与互踩，也不该吓到只是开着预览的用户。
+   *
+   * 认编辑中那一章，且预览期间继续宣告在场：那一章的编辑权确实还在这边
+   * 手上（缓冲区、脏标记、自动保存都还挂着它），此刻对外说「我没开着它」
+   * 会让另一个标签页以为可以放心编辑，而两边其实都在写同一章。
+   * 只读的纸本身不参与互踩——被预览那一章没有进入这个探测。
    */
-  const duplicateTab = useChapterPresence(readOnly ? '' : chapterId);
+  const duplicateTab = useChapterPresence(editChapterId);
 
   /**
    * 关页保护（浏览器模式）：自动保存是「空闲 1.2 秒 + 失焦」触发的，
    * Ctrl+W / 关机不保证先失焦，最后一段字可能只在内存里。
    * failed 也算未落盘——失败恰恰意味着内容还没到服务端。
+   *
+   * 预览态同样要保护：纸只读不代表编辑中那一章没有悬着的字，而用户看到的
+   * 是一张只读的纸，更不会想到有东西没存。
    */
+  /*
+   * 载入失败态的 ref 镜像。关页那条回调在 effect 里注册，读 state 会抓到
+   * 注册那一刻的旧值，而「读失败」恰恰是注册之后才发生的。
+   */
+  const loadFailedRef = useRef(loadFailed);
+  loadFailedRef.current = loadFailed;
+
   useUnloadGuard({
-    hasPendingWork: () => !readOnly && chapterId !== ''
+    hasPendingWork: () => editChapterId !== ''
       && (autoSaveStateRef.current === 'dirty'
         || autoSaveStateRef.current === 'saving'
         || autoSaveStateRef.current === 'failed'),
     onLeave: () => {
+      // 读失败的那一章一个字都不写。这条通路用 sendBeacon，发出去就没有
+      // 回执，而它带的 base 是 null（不启乐观锁）——写错了没人会知道。
+      if (loadFailedRef.current) return;
       const content = draftRef.current;
       // 清空闸门与 useAutoSave.doSave 同款：载入时有字、现在空了，是撤销
       // 过头的形状，最后一搏也不能把空串写上去遮住正文。
       if (content === '' && loadedContentRef.current !== '') return;
-      saveChapterDraftOnUnload(chapterId, content, baseUpdatedAtRef.current ?? undefined);
+      saveChapterDraftOnUnload(editChapterId, content, baseUpdatedAtRef.current ?? undefined);
     },
   });
 
@@ -337,9 +508,13 @@ export function ManuscriptPane({
    * 那个是切章。两者都要递增 loadTick，否则编辑面会把新内容当成回声忽略。
    */
   const reloadChapter = useCallback(async (): Promise<boolean> => {
-    if (!chapterId) return false;
+    const targetId = editChapterId;
+    if (!targetId) return false;
+    const intent = ++reloadIntentRef.current;
     try {
-      const loaded = await getChapter(chapterId);
+      const loaded = await getChapter(targetId);
+      // 章节已切换，或同一章又发起了更新的重载：迟到结果一律丢弃。
+      if (editChapterIdRef.current !== targetId || intent !== reloadIntentRef.current) return false;
       const reloaded = loaded.draft_content ?? loaded.content ?? '';
       loadedContentRef.current = reloaded;
       baseUpdatedAtRef.current = loaded.updated_at;
@@ -348,16 +523,27 @@ export function ManuscriptPane({
       autoSave.reset();
       setLoadTick(tick => tick + 1);
       setStaleDraft(false);
+      // 主动重载成功也算「这一章读出来了」：它与切章走的是两条路，
+      // 但恢复可写的条件是同一个——手上这份内容确实来自这一章。
+      setLoadFailed(false);
+      setLoadError(null);
       return true;
     } catch (caught) {
+      if (editChapterIdRef.current !== targetId || intent !== reloadIntentRef.current) return false;
       setLoadError(caught instanceof Error ? caught.message : '重新读取章节失败。');
       return false;
     }
     // autoSave 的方法引用每次渲染都会变。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId, updateDraft]);
+  }, [editChapterId, updateDraft]);
 
-  /** 读章节。 */
+  /**
+   * 读章节。认 `editChapterId`——预览换纸不该触发它。
+   *
+   * 曾经认 `displayChapterId`，于是单击预览会跑完整套：覆盖缓冲区、
+   * 清掉自动保存定时器。被预览那一章的正文现在走下面 `previewDoc` 那条
+   * 独立通路，与这里互不相干。
+   */
   useEffect(() => {
     let active = true;
     // 切章要把版本、对比、补丁一并清掉。留着上一章的会让用户看到
@@ -372,7 +558,8 @@ export function ManuscriptPane({
     setPatches([]);
     setNotice(null);
     setStaleDraft(false);
-    if (!chapterId) {
+    setLoadFailed(false);
+    if (!editChapterId) {
       loadedContentRef.current = '';
       baseUpdatedAtRef.current = null;
       updateDraft('');
@@ -380,11 +567,17 @@ export function ManuscriptPane({
       setLoadError(null);
       autoSave.reset();
       setLoadTick(tick => tick + 1);
-      return () => { active = false; };
+      // 没有章节可编辑：空缓冲区确实就是「这个身份」的内容，不算待载入。
+      setBufferChapterId('');
+      return () => {
+        active = false;
+        // 切章（包括离开后又迅速切回同一章）时使旧的主动重载失效。
+        reloadIntentRef.current += 1;
+      };
     }
     setLoading(true);
     setLoadError(null);
-    void getChapter(chapterId).then(loaded => {
+    void getChapter(editChapterId).then(loaded => {
       if (!active) return;
       const value = loaded.draft_content ?? loaded.content ?? '';
       loadedContentRef.current = value;
@@ -394,15 +587,74 @@ export function ManuscriptPane({
       autoSave.reset();
       // 与 updateDraft 同一批：编辑面要在拿到这一章正文的同时采纳它。
       setLoadTick(tick => tick + 1);
-      pendingRecallRef.current = chapterId;
+      // 缓冲区从这一刻起属于这一章，纸面可以收字了。
+      setBufferChapterId(editChapterId);
+      pendingRecallRef.current = editChapterId;
     }).catch(caught => {
       if (!active) return;
       setLoadError(caught instanceof Error ? caught.message : '读取章节失败。');
+      setLoadFailed(true);
+      /*
+       * 清空缓冲区与基线。留着上一章的正文会让它挂在这一章的身份下接受输入，
+       * 而缺 base 的保存不启乐观锁，那些字会覆盖掉这一章真实的草稿。
+       *
+       * 清掉不丢东西：切章走 `open()`，它在换 id 之前已经把上一章 flush 落盘
+       * 了（flush 的契约见 useAutoSave）。`autoSave.reset()` 让 savedContentRef
+       * 跟着变空，这样即使有别的路径绕过只读闸门，也不会拿旧内容去发请求。
+       */
+      loadedContentRef.current = '';
+      baseUpdatedAtRef.current = null;
+      updateDraft('');
+      setTitle('');
+      autoSave.reset();
+      setLoadTick(tick => tick + 1);
+      // 读失败也要结束「待载入」，否则纸面会一直转圈而不是给出错误提示与重试。
+      // 此时禁止写入靠的是 `loadFailed`，不是这个标记——两者管的不是一件事。
+      setBufferChapterId(editChapterId);
     }).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      // 切章（包括离开后又迅速切回同一章）时使旧的主动重载失效。
+      reloadIntentRef.current += 1;
+    };
     // autoSave 的方法引用每次渲染都会变，放进依赖会让这个 effect 反复触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId, updateDraft]);
+  }, [editChapterId, updateDraft, loadAttempt]);
+
+  /**
+   * 读被预览那一章。整条通路与上面读章节那个 effect 平行且互不相干：
+   * 只写 `previewDoc`，一个字都不碰编辑器的缓冲、脏标记、基线、定时器。
+   *
+   * 退出预览时清掉快照。留着的话，下一次预览别章的瞬间纸上会先闪一下
+   * 上一次预览的正文——用户会以为点错了章。
+   */
+  useEffect(() => {
+    if (!readOnly) {
+      setPreviewDoc(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+    const target = displayChapterId;
+    let active = true;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    void getChapter(target).then(loaded => {
+      if (!active) return;
+      setPreviewDoc({
+        chapterId: target,
+        // 与编辑态同一口径：草稿优先，没有草稿看已提交正文。
+        content: loaded.draft_content ?? loaded.content ?? '',
+        title: loaded.title,
+      });
+    }).catch(caught => {
+      if (!active) return;
+      // 预览读不出来就说读不出来，不能把纸留在上一份内容上冒充这一章。
+      setPreviewDoc(null);
+      setPreviewError(caught instanceof Error ? caught.message : '读取预览章节失败。');
+    }).finally(() => { if (active) setPreviewLoading(false); });
+    return () => { active = false; };
+  }, [readOnly, displayChapterId]);
 
   /**
    * 读本章的修订补丁，用于正文标红。
@@ -411,16 +663,26 @@ export function ManuscriptPane({
    * 会让「补丁接口挂了」变成「这一章写不了」。
    */
   const loadPatches = useCallback(async () => {
-    if (!chapterId) return;
+    const targetId = editChapterId;
+    // 旧任务的完成回调可能仍持有上一章的 loadPatches；不要让它发起旧章读取，
+    // 更不能用那次结果覆盖当前章的标红。
+    if (targetId !== editChapterIdRef.current) return;
+    const intent = ++patchLoadIntentRef.current;
+    if (!targetId) {
+      setPatches([]);
+      return;
+    }
     try {
-      const result = await fetchRevisionPatches(chapterId);
+      const result = await fetchRevisionPatches(targetId);
+      if (editChapterIdRef.current !== targetId || intent !== patchLoadIntentRef.current) return;
       // `?? []` 不是防御性冗余：标红只是辅助信息，响应形状不对时应该
       // 「不标」而不是让整个手稿区崩掉——写作界面挂掉的代价远高于少一层标记。
       setPatches(result?.items ?? []);
     } catch {
+      if (editChapterIdRef.current !== targetId || intent !== patchLoadIntentRef.current) return;
       setPatches([]);
     }
-  }, [chapterId]);
+  }, [editChapterId]);
 
   useEffect(() => { void loadPatches(); }, [loadPatches]);
 
@@ -438,18 +700,33 @@ export function ManuscriptPane({
    * 此时置 staleDraft，把选择交给用户。
    */
   useEffect(() => {
-    if (patchesChangedAt === 0 || !chapterId) return;
+    if (patchesChangedAt === 0 || !editChapterId) return;
+    /*
+     * 只在 tick **递增**时消费。
+     *
+     * `editChapterId` 必须留在依赖里（要拿到新的 reloadChapter 引用），但它同时
+     * 把「换章」也变成了触发源：本次会话确认过任意一条补丁后 `patchesChangedAt`
+     * 恒不为 0，于是之后每次切章都会重跑这段。两个后果都是假的——不走 flush 的
+     * 换章路径（左栏新建章节）会带着旧章的 dirty/saving 状态，在刚建好的空章上
+     * 弹「服务端的这一章刚被别处更新过，而你这里还有未保存的内容」；状态干净时
+     * 则对新章多发一次 reloadChapter()，报「已应用修订记录里的改动」——那一章
+     * 一条补丁都没应用过，而这次 GET 还会与读章 effect 的 GET 争着写缓冲区。
+     */
+    if (patchesChangedAt === seenPatchTickRef.current) return;
+    seenPatchTickRef.current = patchesChangedAt;
     void loadPatches();
-    if (autoSaveStateRef.current === 'dirty' || autoSaveStateRef.current === 'failed') {
+    if (autoSaveStateRef.current === 'dirty'
+      || autoSaveStateRef.current === 'saving'
+      || autoSaveStateRef.current === 'failed') {
       setStaleDraft(true);
       return;
     }
     void reloadChapter().then(ok => {
       if (ok) setNotice('已应用修订记录里的改动，正文已重新载入。');
     });
-    // reloadChapter / loadPatches 的引用随 chapterId 变化，已在依赖里。
+    // reloadChapter / loadPatches 的引用随 editChapterId 变化，已在依赖里。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [patchesChangedAt, chapterId]);
+  }, [patchesChangedAt, editChapterId]);
 
   /**
    * AI 命令（改写 / 扩写 / 润色）的任务生命周期。
@@ -461,7 +738,10 @@ export function ManuscriptPane({
    * 在这里顺手重载正文会白丢用户刚打的字——他在等改写结果的这几十秒里
    * 完全可以继续写别的段落。
    */
-  const aiCommand = useAiCommand({ onCompleted: () => { void loadPatches(); } });
+  const aiCommand = useAiCommand({
+    scopeKey: `${projectId}:${editChapterId}`,
+    onCompleted: () => { void loadPatches(); },
+  });
 
   /**
    * 执行一个 job 类命令。
@@ -472,7 +752,15 @@ export function ManuscriptPane({
    * `selected_text` 就是别的字——而这个错误不会报，只会让改写结果对不上。
    */
   const runAiCommand = useCallback(async (command: AiCommand) => {
-    if (!chapterId) return;
+    /*
+     * 认编辑章：AI 命令按 offset 切库里那份正文，对象必须是编辑器手上这一章。
+     * 预览态本来就不给入口（选区栏与工具栏都吃 readOnly），这里是第二道。
+     *
+     * 取 `sheetReadOnly` 而不是 `readOnly`：读取失败时缓冲区是空的，
+     * 但库里那一章的正文还在。此时 job 会先 `flush()` 把空串写下去，
+     * 再拿着空缓冲区的 offset 去切库里的原文——两步都错，且都不报错。
+     */
+    if (!editChapterId || sheetReadOnly) return;
     /*
      * 三类 job 命令的对象不同，所以先按 id 分派再各自校验：
      * 改写类要选区，续写要光标位置，总结两者都不强求（没选区就整章）。
@@ -499,13 +787,15 @@ export function ManuscriptPane({
        */
       const snapshot = surfaceRef.current?.snapshot();
       const cursor = selection?.end ?? snapshot?.selectionEnd ?? draft.length;
-      await aiCommand.runContinue({ projectId, chapterId, cursorOffset: cursor });
+      await aiCommand.runContinue({
+        projectId, chapterId: editChapterId, cursorOffset: cursor,
+      });
       return;
     }
     if (command.id === 'summarize') {
       await aiCommand.runSummarize({
         projectId,
-        chapterId,
+        chapterId: editChapterId,
         ...(selection !== null
           ? { selectionStart: selection.start, selectionEnd: selection.end }
           : {}),
@@ -515,11 +805,11 @@ export function ManuscriptPane({
     if (command.operation === undefined || selection === null) return;
     await aiCommand.run(command.operation, {
       projectId,
-      chapterId,
+      chapterId: editChapterId,
       selectionStart: selection.start,
       selectionEnd: selection.end,
     });
-  }, [aiCommand, autoSave, chapterId, projectId, selection, draft.length]);
+  }, [aiCommand, autoSave, editChapterId, sheetReadOnly, projectId, selection, draft.length]);
 
   /** 正在用哪个插入选择器。null 表示没开。 */
   const [inserting, setInserting] = useState<string | null>(null);
@@ -554,28 +844,99 @@ export function ManuscriptPane({
     && draft.slice(patch.start_offset, patch.end_offset) !== patch.original_text,
   ).length, [patches, draft]);
 
-  /** 恢复该章的光标与滚动位置。 */
+  /** 退出预览时先排队，再由下面的恢复副作用落回编辑章。 */
+  const wasPreviewRef = useRef(readOnly);
+  useEffect(() => {
+    const leaving = wasPreviewRef.current && !readOnly;
+    wasPreviewRef.current = readOnly;
+    if (leaving && editChapterId) pendingRecallRef.current = editChapterId;
+  }, [readOnly, editChapterId]);
+
+  /** 恢复该章的光标与滚动位置，只能落在已经载入的编辑正文上。 */
   useEffect(() => {
     const target = pendingRecallRef.current;
-    if (target === null || loading) return;
+    if (target === null || target !== editChapterId || sheetReadOnly || mode !== 'edit') return;
+    const surface = surfaceRef.current;
+    if (surface === null) return;
     pendingRecallRef.current = null;
     const cursor = chapter.recallCursor(target);
     if (cursor === null) return;
-    surfaceRef.current?.restore(cursor);
-  }, [chapter, loading, draft]);
+    surface.restore(cursor);
+    if (scrollRef.current && cursor.pageScrollTop !== undefined) {
+      scrollRef.current.scrollTop = cursor.pageScrollTop;
+    }
+    // 依赖 sheetContent 而不是 draft：退出预览时纸面内容从预览快照切回草稿，
+    // 而草稿本身一个字没变。只认 draft 的话这一轮不重跑，光标恢复就落空。
+  }, [chapter, editChapterId, sheetReadOnly, sheetContent, mode]);
 
-  /** 离开这一章之前记下位置。 */
+  /**
+   * 记下编辑章的光标位置，在「纸面即将不再显示这一章的草稿」那一刻。
+   *
+   * 几种时机共用这一个 cleanup，因为要防的是同一件事：
+   *   切去别章   editChapterId 变
+   *   进入预览   readOnly 变 false → true（编辑面被换成只读快照）
+   *   回到首页   手稿区卸载
+   *
+   * 只有本章成功载入后才注册。StrictMode 重放挂载副作用时正文尚未读入，
+   * 若也记下空编辑器的位置，重挂时就会先用 0 覆盖离开前的记录。
+   * 读取失败、预览和对比视图同样不能覆盖编辑章的位置。
+   *
+   * 有效性取注册时的状态：切章或进入预览的 cleanup 仍要记下旧正文的位置，
+   * 不能读取渲染时已变成新章或预览态的 ref。
+   */
+  useLayoutEffect(() => {
+    const id = editChapterId;
+    if (!id || sheetReadOnly || mode !== 'edit') return;
+    function remember() {
+      const snapshot = surfaceRef.current?.snapshot();
+      // 编辑面销毁前读取位置，不能用空快照覆盖已记住的位置。
+      if (snapshot) chapter.rememberCursor(id, {
+        ...snapshot, pageScrollTop: scrollRef.current?.scrollTop ?? 0,
+      });
+    }
+    window.addEventListener('pagehide', remember);
+    return () => {
+      remember();
+      window.removeEventListener('pagehide', remember);
+    };
+  }, [chapter.rememberCursor, editChapterId, sheetReadOnly, mode]);
+
+  /**
+   * 离开这一章时的兜底落盘。
+   *
+   * 正路是 `chapter.open()`：它 await flush，保存失败还会拦住切换。但有几条
+   * 路不经过它，因为它们不是「切章」而是「章节选择被别的动作带着变了」：
+   *   清空章节选择（切项目、恢复的章节已被删）
+   *   新建项目后跳过去
+   *   章节向导开在另一章上
+   *   整个手稿区卸载（回首页、关掉工作区）
+   * 这些路径上自动保存的定时器会随读章 effect 一起被清掉，那几个字既没进库
+   * 也不在内存里——与单击预览那个缺陷同形。
+   *
+   * 这里只能 fire-and-forget（cleanup 不能 await），所以它是兜底而不是正路：
+   * 失败了没人能重试。但「发一次可能失败的请求」严格优于「确定丢掉」。
+   *
+   * 正路走过时这里不会重复发请求：`open()` 已经 flush 过，
+   * `autoSave.state` 此刻是 saved / clean，下面第一个条件就挡住了。
+   */
   useEffect(() => {
-    const id = chapterId;
+    const id = editChapterId;
     if (!id) return;
     return () => {
-      const snapshot = surfaceRef.current?.snapshot();
-      chapter.rememberCursor(id, snapshot ?? {
-        selectionStart: 0, selectionEnd: 0, scrollTop: 0,
-      });
+      const pending = autoSaveStateRef.current;
+      if (pending !== 'dirty' && pending !== 'saving' && pending !== 'failed') return;
+      // 读失败的那一章一个字都不写，理由同关页那条。
+      if (loadFailedRef.current) return;
+      const content = draftRef.current;
+      // 清空闸门：与 useAutoSave.doSave 同款，别把空串写上去遮住正文。
+      if (content === '' && loadedContentRef.current !== '') return;
+      void saveChapterDraft(id, content, baseUpdatedAtRef.current ?? undefined)
+        // 兜底路径没有重试机会，也没有可显示的位置（这一章已经不在纸上了）。
+        // 咽掉是为了不产生一个没人处理的 unhandled rejection。
+        .catch(() => undefined);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId]);
+  }, [editChapterId]);
 
   /** Ctrl+S 保留给肌肉记忆。不阻止浏览器默认之外的任何东西。 */
   useEffect(() => {
@@ -590,16 +951,84 @@ export function ManuscriptPane({
   }, [autoSave]);
 
   const pushSelection = useCallback((next: ManuscriptSelection | null) => {
-    setSelection(next);
-    onSelectionChange(next);
-  }, [onSelectionChange]);
+    const scoped = next === null ? null : { ...next, chapterId: displayChapterId };
+    setSelection(scoped);
+    onSelectionChange(scoped);
+  }, [onSelectionChange, displayChapterId]);
+
+  useEffect(() => {
+    if (!findingLocation || findingLocation === locatedRequestRef.current || sheetLoading
+      || readOnly || findingLocation.finding.chapter_id !== displayChapterId) return;
+    let active = true;
+    const request = findingLocation;
+    setLocationMessage('正在核对审阅来源稿…');
+    void getWorkflowState(request.finding.job_id).catch(() => null).then(snapshot => {
+      if (!active) return;
+      locatedRequestRef.current = request;
+      // 同一修订轮也可能换过候选，只能使用哈希一致的来源稿解释偏移。
+      // 旧意见没有来源版本时，交给唯一 evidence 片段定位，不能借用当前稿。
+      const source = request.finding.source_draft_hash
+        && snapshot?.draft_hash === request.finding.source_draft_hash
+        ? snapshot.prose_draft : null;
+      const range = locateFinding(draftRef.current, request.finding, source);
+      if (range === null) {
+        setLocationMessage('无法在当前稿中确认这条意见的位置。原文可能已修改，请查看依据或重新审阅。');
+        return;
+      }
+      setMode('edit');
+      // 对比视图切回正文后，等编辑面完成挂载再选中原文。
+      requestAnimationFrame(() => {
+        if (!active) return;
+        surfaceRef.current?.revealRange(range.from, range.to);
+        setLocationMessage(range.moved ? '已根据原文片段重新定位，请结合当前稿核对意见。' : '已定位这条审阅意见的原文。');
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [findingLocation, displayChapterId, sheetLoading, readOnly]);
+
+  useEffect(() => { setLocationMessage(null); }, [displayChapterId]);
+
+  const locatedPassage = useRef<PassageLocationRequest | null>(null);
+  useEffect(() => {
+    if (!passageLocation || passageLocation === locatedPassage.current || sheetLoading
+      || passageLocation.chapterId !== bufferChapterId || readOnly) return;
+    locatedPassage.current = passageLocation;
+    const range = locatePassage(draftRef.current, passageLocation.excerpt);
+    if (!range) {
+      setLocationMessage('已打开埋设章节，但线索描述未能唯一匹配当前原文。请在本章核对，未自动选择任何段落。');
+      return;
+    }
+    setMode('edit');
+    const frame = requestAnimationFrame(() => {
+      surfaceRef.current?.revealRange(range.from, range.to);
+      setLocationMessage('已定位伏笔埋设原文。');
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [passageLocation, bufferChapterId, sheetLoading, readOnly]);
 
   async function commitTitle() {
     const next = title.trim();
     const identity = chapter.context?.identity;
-    if (!chapterId || readOnly || !identity || next === '' || next === identity.title) return;
+    // 认编辑章。预览态与读取失败态标题框都是只读的，走不到这里；真走到了
+    // 也绝不能拿编辑章的标题去改被预览那一章，或把空标题写给读失败的那一章。
+    if (!editChapterId || sheetReadOnly || !identity || next === '' || next === identity.title) return;
     try {
-      await saveChapterTitle(chapterId, next);
+      /*
+       * 改标题走的是同一张 chapters 行，后端 update_chapter_meta 会推进
+       * `updated_at`（state_manager.py:2526）。基线不跟着换，之后每一次存草稿
+       * 都带着过期 base，后端一律判 409：横幅会谎称「被别处更新过」，而改它的
+       * 是我们自己；用户照提示点「重新载入」，刚写的字就真的没了。
+       *
+       * `chapter.refresh()` 补不上这个洞——它读的是聚合上下文接口，不带
+       * `updated_at`。这里认 saveChapterTitle 返回的整行。
+       */
+      const saved = await saveChapterTitle(editChapterId, next);
+      // 迟到的标题响应不能把别章的 updated_at 写成当前章的基线。
+      if (editChapterIdRef.current === editChapterId) {
+        baseUpdatedAtRef.current = saved.updated_at;
+      }
       await chapter.refresh();
     } catch (caught) {
       // 标题保存失败要说出来，但不回滚输入框：用户刚打的字不能丢。
@@ -608,17 +1037,17 @@ export function ManuscriptPane({
   }
 
   const loadVersions = useCallback(async () => {
-    if (!chapterId) return;
+    if (!editChapterId) return;
     setVersionsLoading(true);
     setVersionsError(null);
     try {
-      setVersions(await fetchChapterVersions(chapterId));
+      setVersions(await fetchChapterVersions(editChapterId));
     } catch (caught) {
       setVersionsError(caught instanceof Error ? caught.message : '读取版本列表失败。');
     } finally {
       setVersionsLoading(false);
     }
-  }, [chapterId]);
+  }, [editChapterId]);
 
   function openVersions() {
     if (versionsOpen) { setVersionsOpen(false); return; }
@@ -627,11 +1056,11 @@ export function ManuscriptPane({
   }
 
   const loadDiff = useCallback(async (versionId: string, rightKind: 'draft' | 'content') => {
-    if (!chapterId) return;
+    if (!editChapterId) return;
     setDiffError(null);
     try {
       setDiff(await fetchChapterDiff(
-        chapterId,
+        editChapterId,
         { kind: 'version', version_id: versionId },
         { kind: rightKind },
       ));
@@ -639,7 +1068,7 @@ export function ManuscriptPane({
       setDiff(null);
       setDiffError(caught instanceof Error ? caught.message : '比对版本失败。');
     }
-  }, [chapterId]);
+  }, [editChapterId]);
 
   async function startCompare(versionId: string) {
     // 先把待保存内容落盘，否则「和当前草稿比」比的是服务端的旧草稿，
@@ -668,7 +1097,9 @@ export function ManuscriptPane({
    * 那些字就会真的丢掉——这正是回滚最危险的地方。flush 失败就整个中止。
    */
   async function restore(versionId: string) {
-    if (!chapterId || restoring) return;
+    if (!editChapterId || restoring) return;
+    const targetId = editChapterId;
+    const intent = ++restoreIntentRef.current;
     setRestoring(true);
     setLoadError(null);
     setNotice(null);
@@ -678,13 +1109,19 @@ export function ManuscriptPane({
         setLoadError('草稿没保存成功，已取消回滚——否则没存住的内容会真的丢掉。');
         return;
       }
-      const result = await restoreChapterVersion(chapterId, versionId);
-      // 回滚也是一次载入：基线要换成回滚后的内容，否则清空保护会拿旧基线判断。
-      loadedContentRef.current = result.content;
-      updateDraft(result.content);
-      autoSave.reset();
-      // 换文档身份，编辑面才会采纳这份内容（见 ProseSurface 的 documentKey）。
-      setLoadTick(tick => tick + 1);
+      const result = await restoreChapterVersion(targetId, versionId);
+      // 章节已切换，或同一章又发起了更新的回滚：迟到结果一律丢弃。
+      if (editChapterIdRef.current !== targetId || intent !== restoreIntentRef.current) return;
+      /*
+       * 不自己拼状态，改走 reloadChapter()。
+       *
+       * 回滚经后端 save_chapter_draft 落盘（project_service.py:648），
+       * `updated_at` 必然变，而 ChapterRestoreResult 里没有这个字段——手动赋值
+       * 取不到值，基线就会停在回滚前，之后每次存草稿都 409。reloadChapter 会把
+       * 基线、`loadFailed`、`loadError` 三样一起归位，也带着它自己的竞态守卫。
+       */
+      const reloaded = await reloadChapter();
+      if (!reloaded) return;
       setVersionsOpen(false);
       setMode('edit');
       setNotice(result.message);
@@ -692,6 +1129,7 @@ export function ManuscriptPane({
       await loadVersions();
       await loadPatches();
     } catch (caught) {
+      if (editChapterIdRef.current !== targetId || intent !== restoreIntentRef.current) return;
       setLoadError(caught instanceof Error ? caught.message : '回滚失败，编辑器内容未改动。');
     } finally {
       setRestoring(false);
@@ -707,32 +1145,30 @@ export function ManuscriptPane({
       常驻在手稿区顶部，与正文一起滚出去是不行的——「有没有存上」这个问题
       用户在写的过程中随时会问，答案必须一直在视线里。
     */}
-    {chapterId !== '' && <MkScope><div className="ed-tab">
+    {displayChapterId !== '' && <MkScope><div className="ed-tab">
+      {/*
+        标题取 `sheetTitle`：与章号同源。取编辑态的 `title` 会在预览时
+        拼出「预览章的章号 + 编辑章的标题」，而 identity 跟着显示章走。
+      */}
       <span>{identity
-        ? `第 ${identity.chapter_number} 章 ${title || '未命名'}`
-        : title || '未命名章节'}</span>
+        ? `第 ${identity.chapter_number} 章 ${sheetTitle || '未命名'}`
+        : sheetTitle || '未命名章节'}</span>
       {readOnly
         ? <span className="tag">只读</span>
         : <span className="tag purple">创作中</span>}
       {/*
-        只读预览这一格不谈保存，因为没有可保存的东西。
+        只读预览这一格谈的是「被预览那一章走到哪一步了」，不谈保存——
+        纸上这一章没有可保存的东西。
 
-        预览态 `disabled: readOnly` 关掉了自动保存，于是 `savedAt` 恒为 null，
-        下面那条三元链永远落到最后一档「尚未保存」——而库里这一章有正文，
-        这句话是假的，同时底部状态线还在说「与已保存内容一致」，两处互相矛盾。
-
-        换成章节状态：只读时用户真正想知道的是「这一章走到哪一步了」。
-        状态取自已经在手上的聚合上下文，不额外发请求。
+        编辑中那一章的保存状态在预览期间仍然在跑（自动保存不再因预览停表），
+        它由底部状态线如实报告，那里认的是编辑章。这一格只说纸面。
       */}
-      <span className="sp hint">
+      <span className="sp hint" role="status" aria-live="polite" title={readOnly ? undefined : autoSave.error ?? undefined}>
         {readOnly
           ? (identity === null
               ? '只读预览'
               : CHAPTER_STATUS_LABEL[identity.status] ?? identity.status)
-          : autoSave.state === 'saving' ? '保存中…'
-          : autoSave.state === 'failed' ? '未保存'
-          : autoSave.savedAt !== null ? `自动保存 ${autoSave.savedAt}`
-          : '尚未保存'}
+          : saveStatusText(autoSave.state, autoSave.savedAt)}
       </span>
 
       {/*
@@ -778,11 +1214,32 @@ export function ManuscriptPane({
       >
         {readOnly && <div className="sheet-preview-bar">
           <span>预览中 · 第 {identity?.volume_number ?? '—'} 卷第 {identity?.chapter_number ?? '—'} 章</span>
-          <button type="button" onClick={() => void chapter.open(chapterId)}>开始编辑</button>
+          {/* 「开始编辑」打开纸上这一章，所以认显示章。 */}
+          <button type="button" onClick={() => void chapter.open(displayChapterId)}>
+            开始编辑
+          </button>
           <button type="button" onClick={chapter.cancelPreview}>退出预览</button>
         </div>}
 
-        {loadError !== null && <p className="op-error" role="alert">{loadError}</p>}
+        {/*
+          纸面这一条错误也认纸面：预览读失败时报预览的错，编辑态报编辑章的错。
+          两者分开存（previewError / loadError），否则退出预览后会残留一条
+          指着别章的报错。
+        */}
+        {sheetError !== null && <p className="op-error" role="alert">
+          {sheetError}
+          {/*
+            正文没读出来时必须给出路。只拦住写入的话，用户面对一张读不出来
+            又不能写的纸，唯一的办法是切走再切回——而 503 这类瞬时故障，
+            重试一次就好了。
+          */}
+          {loadFailed && !readOnly && <>
+            {' '}
+            <button type="button" onClick={() => setLoadAttempt(count => count + 1)}>
+              重试
+            </button>
+          </>}
+        </p>}
 
         {/*
           同一章开在多个标签页里（预防层，配合后端乐观锁的兜底）。
@@ -811,8 +1268,12 @@ export function ManuscriptPane({
         </div>}
 
         {notice !== null && <p className="sheet-notice" role="status">{notice}</p>}
+        {locationMessage !== null && <div className="sheet-notice finding-location-note" role="status">
+          <span>{locationMessage}</span>
+          <button type="button" className="btn small" onClick={() => setLocationMessage(null)}>知道了</button>
+        </div>}
 
-        {chapterId === ''
+        {displayChapterId === ''
           ? <EmptySheet
               hasProject={projectId !== ''}
               hasVolumes={hasVolumes}
@@ -824,18 +1285,20 @@ export function ManuscriptPane({
               onResume={id => { void chapter.open(id); }}
             />
           : <>
-              <p className="sheet-eyebrow">
-                {identity
-                  ? `第 ${identity.volume_number} 卷 · 第 ${identity.chapter_number} 章`
-                  : '　'}
-              </p>
+              <div className="sheet-heading">
               <input
                 className="sheet-title"
                 aria-label="章节标题"
-                value={title}
-                disabled={readOnly || loading}
+                value={sheetTitle}
+                disabled={sheetReadOnly}
                 placeholder="给这一章起个标题"
-                onChange={event => setTitle(event.target.value)}
+                /*
+                  不可写时不写回 state：预览态那会把被预览那一章的标题写进
+                  编辑章的 `title`，退出预览后标题框里就是别章的名字，而下一次
+                  失焦会把它当成用户的修改提交上去。载入失败时同理，那个身份
+                  下的标题不属于我们。
+                */
+                onChange={event => { if (!sheetReadOnly) setTitle(event.target.value); }}
                 onBlur={() => void commitTitle()}
                 onKeyDown={event => { if (event.key === 'Enter') void commitTitle(); }}
               />
@@ -845,10 +1308,12 @@ export function ManuscriptPane({
                 「预计字数 / 预计时长」不做——后端没有这两个数据源，
                 编一个出来会被当成计划值。只显示真有的那个。
               */}
+              {/* 字数认纸面：预览时数的是被预览那一章，与标题、章号同源。 */}
               <p className="sheet-meta">
-                <span>当前字数 {countWords(draft).toLocaleString('zh-CN')}</span>
+                <span>当前字数 {countWords(sheetContent).toLocaleString('zh-CN')}</span>
                 {readOnly && <span className="sheet-meta-flag">只读</span>}
               </p>
+              </div>
 
               {/*
                 章节目标清单（设计稿 `.chapter-goals`），挂在标题与字数下面、
@@ -860,7 +1325,11 @@ export function ManuscriptPane({
 
                 可以在「设置 · 编辑器 · 显示」里关掉。
               */}
-              {display.goal && <GoalChecklist chapterId={chapterId} readOnly={readOnly} />}
+              {/*
+                目标清单认显示章：预览时用户看的是那一章，问「这一章要交代
+                什么」问的也是那一章。`readOnly` 已经让它不可改。
+              */}
+              {display.goal && <GoalChecklist chapterId={displayChapterId} readOnly={readOnly} />}
 
               {mode === 'diff'
                 ? (diff !== null
@@ -884,11 +1353,12 @@ export function ManuscriptPane({
                           : <p className="helper" role="status">正在比对……</p>}
                       </div>)
                 : <>
+                    <div className="sheet-controls">
                     <SheetToolbar
                       versionsOpen={versionsOpen}
                       latestVersion={versions[0] ?? null}
                       showLineNumbers={showLineNumbers}
-                      readOnly={readOnly}
+                      readOnly={writeBlocked}
                       /*
                         关掉「AI 修改标记」时这里传 0，于是工具条上那个
                         「跳到下一处改动」的入口一并消失。只藏高亮、留着跳转钮
@@ -911,26 +1381,52 @@ export function ManuscriptPane({
                       所以「改写」在两处点下去得到的是同一个东西——改版前这两处
                       通路不同，是这一块要修的主要缺陷。
                     */}
+                    {/* hasChapter 认编辑章：命令的对象是编辑器手上这一章。 */}
+                    {/*
+                      readOnly 取 `writeBlocked`：AI 命令会先 flush 再按 offset
+                      切库里那份正文，载入失败时两步都错（见 runAiCommand）。
+                      入口在那时必须看得出来是关着的，否则用户点了没反应。
+                    */}
                     <AiToolbar
-                      hasChapter={chapterId !== ''}
+                      hasChapter={editChapterId !== ''}
                       hasSelection={selection !== null}
-                      readOnly={readOnly}
+                      readOnly={writeBlocked}
                       running={aiCommand.running}
                       notReady={notReady}
                       onRunJob={command => runAiCommand(command)}
                       onInsert={command => setInserting(command.id)}
                       onOpenPanel={() => onOpenReview?.()}
+                      onGenerate={onOpenWizard ? () => {
+                        void chapter.prepareToLeave().then(saved => { if (saved) onOpenWizard(); });
+                      } : undefined}
                     />
+                    </div>
 
                     {/*
                       候选条（设计稿 `.cand-bar`）。本章有活跃生成任务且已产出
                       候选时出现，否则整条不渲染。数据流与暂缓解除的理由见
                       CandBar.tsx 文件头。
                     */}
+                    {/*
+                      认编辑章。它的 `onJobFinished` 会去重载正文、动编辑缓冲，
+                      喂显示章的话预览别章时可能拿别章的任务去覆盖用户正在写的
+                      这一章——它的取数 effect 不看 readOnly，所以这里必须钉死。
+                    */}
                     <CandBar
                       projectId={projectId}
-                      chapterId={chapterId}
-                      readOnly={readOnly}
+                      chapterId={editChapterId}
+                      onOpenWorkflow={onOpenWorkflow ? jobId => {
+                        /*
+                          同章 `chapter.open()` 只退出预览，不会 flush。任务入口
+                          虽然不切章，也会把用户带离正文；必须显式等当前草稿落盘，
+                          保存失败时留在原处。
+                        */
+                        void chapter.prepareToLeave().then(saved => {
+                          if (saved) onOpenWorkflow(jobId);
+                        });
+                      } : undefined}
+                      /* 应用候选是写入通路，载入失败时一并关掉。 */
+                      readOnly={writeBlocked}
                       /*
                         生成跑完时重载：后端在人审批准后把定稿写进
                         `chapters.draft_content`，而这一条在任务离开活跃状态的
@@ -941,6 +1437,7 @@ export function ManuscriptPane({
                       */
                       onJobFinished={() => {
                         if (autoSaveStateRef.current === 'dirty'
+                          || autoSaveStateRef.current === 'saving'
                           || autoSaveStateRef.current === 'failed') {
                           setStaleDraft(true);
                           return;
@@ -1047,18 +1544,52 @@ export function ManuscriptPane({
                       onRetry={() => void loadVersions()}
                     />}
 
+                    {/*
+                      编辑与预览共用这一个编辑面，靠 `documentKey` 换文档。
+
+                      为什么不给预览另挂一个 ProseSurface：那样编辑面得在预览
+                      期间保持挂载才能留住撤销栈，而 CM6 在 `display:none` 容器里
+                      量不准尺寸，恢复显示时要额外补 requestMeasure，风险高于收益。
+                      代价说清楚：进出一次预览，编辑章的**撤销栈**会重建
+                      （正文、光标、滚动都不丢——光标由下面那个 effect 接回来）。
+                      撤销栈重建不是数据丢失，与「整段字消失」不是一个量级。
+
+                      `documentKey` 带 `preview:` 前缀：预览别章与编辑本章可能
+                      是同一个 loadTick，不区分前缀会让编辑面把预览内容当成
+                      「同一份文档的回声」而不采纳。
+                    */}
                     <ProseSurface
                       ref={surfaceRef}
-                      value={draft}
-                      documentKey={`${chapterId}:${loadTick}`}
-                      readOnly={readOnly || loading}
+                      value={sheetContent}
+                      documentKey={readOnly
+                        ? `preview:${displayChapterId}:${previewReady ? 'ready' : 'loading'}`
+                        // 待载入期带 `loading` 段，与预览那条对称：`sheetContent`
+                        // 此时是空串，key 不变 CM6 会当成同一份文档而不重绘，
+                        // 上一章的正文就留在纸上。
+                        : `edit:${editChapterId}:${bufferPending ? 'loading' : loadTick}`}
+                      readOnly={sheetReadOnly}
                       ariaLabel="章节草稿"
-                      placeholder={loading ? '' : '在这里写这一章。'}
+                      placeholder={sheetLoading || loadFailed
+                        ? ''
+                        : '在这里写这一章。'}
                       showLineNumbers={showLineNumbers}
-                      /* 关掉显示开关时不下发标记，正文里就没有高亮。 */
-                      marks={display.aiMarks ? marks : []}
-                      onChange={next => { updateDraft(next); autoSave.markDirty(); }}
-                      onBlur={() => { void autoSave.flush(); }}
+                      /*
+                        标记只在编辑态下发：补丁的 offset 是按编辑章的正文算的，
+                        套到被预览那一章上会把红色标在无关的字上。
+                      */
+                      marks={!writeBlocked && display.aiMarks ? marks : []}
+                      /*
+                        不可写时一律不写回：CM6 的 readOnly 已经拦住键盘输入，
+                        但程序化 dispatch 仍会触发 onChange，那时把预览内容
+                        写进 draftRef 就等于用别章的正文覆盖了用户的草稿。
+                        载入失败时同理——那份内容不属于这个章节身份。
+                      */
+                      onChange={next => {
+                        if (sheetReadOnly) return;
+                        updateDraft(next);
+                        autoSave.markDirty();
+                      }}
+                      onBlur={() => { if (!sheetReadOnly) void autoSave.flush(); }}
                       onSelectionChange={pushSelection}
                     />
 
@@ -1068,7 +1599,8 @@ export function ManuscriptPane({
       </div>
     </div>
 
-    {selection !== null && !readOnly && mode === 'edit' && <SelectionBar
+    {/* 浮动栏也认 writeBlocked：它上面全是改写类命令，与 AI 工具栏同一条通路。 */}
+    {selection !== null && !writeBlocked && mode === 'edit' && <SelectionBar
       onRunCommand={command => void runAiCommand(command)}
       onAsk={intent => onAskAboutSelection(intent, selection)}
       running={aiCommand.running}

@@ -53,7 +53,7 @@ describe('八项菜单', () => {
    */
   const EXPECTED_ORDER = [
     '模型管理', '模型路由', '模型验真', '备用策略',
-    'API 管理', '调用统计', '记忆系统', '红线管理',
+    'API 管理', '调用统计', '记忆系统', '云端传输告知', '红线管理',
   ];
 
   it('八项全部列出，顺序与设计稿一致', () => {
@@ -62,8 +62,8 @@ describe('八项菜单', () => {
 
   it('八项全部列出，每项的说明都能拿到', () => {
     renderRail();
-    expect(MODEL_CENTER_PAGES).toHaveLength(8);
-    for (const item of MODEL_CENTER_PAGES) {
+    expect(MODEL_CENTER_PAGES).toHaveLength(9);
+    for (const item of MODEL_CENTER_PAGES.filter(page => page.pending === undefined)) {
       const button = screen.getByRole('button', { name: new RegExp(`^${item.label}`) });
       expect(button).toBeTruthy();
       /*
@@ -91,22 +91,15 @@ describe('八项菜单', () => {
     expect(onPageChange).toHaveBeenCalledWith('usage');
   });
 
-  it('未实现的项标出来，但仍然可点', async () => {
-    /*
-     * 一个点不动的灰字，用户会当成功能坏了。所以标记 + 可点 + 点开有解释，
-     * 三者缺一不可。解释文案本身在 modelCenterPages.ts 里，
-     * 由下面「未实现的页面」那一组断言。
-     *
-     * 设计稿这一项写的是 `disabled`（ui-mockup-redesign.html:2157）。
-     * 这里刻意不照抄，理由如上；这条断言就是那个决定的记录。
-     */
+  it('未实现的验真折叠为说明，不再占用可操作页面入口', async () => {
     const { onPageChange } = renderRail();
-    const verify = screen.getByRole('button', { name: /^模型验真/ });
-    expect((verify as HTMLButtonElement).disabled).toBe(false);
-    expect(verify.textContent).toContain('未做');
-
-    await userEvent.click(verify);
-    expect(onPageChange).toHaveBeenCalledWith('verify');
+    expect(screen.queryByRole('button', { name: /^模型验真/ })).toBeNull();
+    const summary = screen.getByText('尚未开放', { selector: 'summary' });
+    expect(summary.closest('details')?.open).toBe(false);
+    await userEvent.click(summary);
+    expect(summary.closest('details')?.open).toBe(true);
+    expect(screen.getByText(/这些结果不能证明上游模型的真实身份/)).toBeTruthy();
+    expect(onPageChange).not.toHaveBeenCalled();
   });
 
   it('备用策略已经落地，菜单上不再标未做', () => {
@@ -188,7 +181,7 @@ describe('未实现的页面必须给出理由', () => {
     const reason = pageMetaOf('verify').pending ?? '';
     expect(reason).toContain('能力');
     expect(reason).toContain('身份');
-    expect(reason).toContain('分词器');
+    expect(reason).toContain('不能证明');
   });
 
   it('只有模型验真一项标为未做', () => {

@@ -33,6 +33,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Icon } from '@/components/IconSprite';
 import { StateBlock } from '@/components/StateBlock';
 import { SettingImportProgress } from '@/features/browser/SettingImportProgress';
+import { SettingImportHistory } from '@/features/browser/SettingImportHistory';
 import {
   cancelSettingImport,
   planSettingImport,
@@ -57,10 +58,11 @@ interface Props {
   /** 有新提案落库。调用方据此刷新中栏列表与左栏计数。 */
   onExtracted: (created: AssetView[]) => void;
   onClose: () => void;
+  onOpenProposals?: ((sessionId: string) => void) | undefined;
 }
 
 export function SettingImportPanel({
-  projectId, targetAssetType, label, onExtracted, onClose,
+  projectId, targetAssetType, label, onExtracted, onClose, onOpenProposals,
 }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -72,6 +74,9 @@ export function SettingImportPanel({
 
   const [session, setSession] = useState<SettingImportSession | null>(null);
   const [planning, setPlanning] = useState(false);
+  const [historyRestoring, setHistoryRestoring] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const runLockRef = useRef(false);
   const [failure, setFailure] = useState<string | null>(null);
 
   /**
@@ -92,7 +97,10 @@ export function SettingImportPanel({
 
   /** 组件卸载后不再 setState，也不再继续循环。 */
   const aliveRef = useRef(true);
-  useEffect(() => () => { aliveRef.current = false; stopRef.current = true; }, []);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; stopRef.current = true; };
+  }, []);
 
   async function readFile(file: File) {
     setFailure(null);
@@ -126,7 +134,7 @@ export function SettingImportPanel({
   }
 
   async function plan() {
-    if (sourceText.trim() === '' || planning) return;
+    if (sourceText.trim() === '' || planning || historyRestoring) return;
     setPlanning(true);
     setFailure(null);
     try {
@@ -156,6 +164,8 @@ export function SettingImportPanel({
    * 那时每一块都会失败，继续跑只是白耗时间和钱。
    */
   async function runAll(current: SettingImportSession) {
+    if (runLockRef.current) return;
+    runLockRef.current = true;
     stopRef.current = false;
     let state = current;
     const collected: AssetView[] = [];
@@ -198,6 +208,7 @@ export function SettingImportPanel({
       if (!aliveRef.current) return;
       setFailure(caught instanceof Error ? caught.message : '导入中断，原因未知。');
     } finally {
+      runLockRef.current = false;
       if (aliveRef.current) setRunningSeq(null);
     }
 
@@ -219,20 +230,25 @@ export function SettingImportPanel({
   }
 
   async function retryFailed() {
-    if (session === null) return;
+    if (session === null || retrying || runLockRef.current) return;
+    setRetrying(true);
+    stopRef.current = false;
     try {
       const reset = await retrySettingImportFailures(session.session_id);
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || stopRef.current) return;
       setSession(reset);
       await runAll(reset);
     } catch (caught: unknown) {
       if (aliveRef.current) {
         setFailure(caught instanceof Error ? caught.message : '重跑失败。');
       }
+    } finally {
+      if (aliveRef.current) setRetrying(false);
     }
   }
 
-  const running = runningSeq !== null;
+  const running = runningSeq !== null || retrying;
+  const preparing = planning || historyRestoring;
 
   if (!projectId) {
     return <StateBlock
@@ -253,6 +269,9 @@ export function SettingImportPanel({
     </p>
 
     {session === null ? <>
+      <SettingImportHistory projectId={projectId} disabled={planning} onBusyChange={setHistoryRestoring} onResume={restored => {
+        setSession(restored); setFailure(null);
+      }} />
       <div className="acts" style={{ marginTop: 12 }}>
         <label className="btn small" style={{ cursor: 'pointer' }}>
           <Icon name="plus" small />选择文件
@@ -261,7 +280,7 @@ export function SettingImportPanel({
             type="file"
             accept={ACCEPT}
             aria-label="选择要导入的设定文档"
-            disabled={planning}
+            disabled={preparing}
             style={{ display: 'none' }}
             onChange={event => {
               const file = event.target.files?.[0];
@@ -289,7 +308,7 @@ export function SettingImportPanel({
           value={title}
           onChange={event => setTitle(event.target.value)}
           placeholder="例如：文明档案"
-          disabled={planning}
+          disabled={preparing}
           aria-describedby="setting-import-title-help"
         />
         <span className="helper" id="setting-import-title-help">
@@ -305,7 +324,7 @@ export function SettingImportPanel({
           onChange={event => setSourceText(event.target.value)}
           rows={8}
           placeholder="选文件后这里会填上文件内容，也可以直接粘贴。"
-          disabled={planning}
+          disabled={preparing}
           aria-describedby="setting-import-text-help"
         />
         <span className="helper" id="setting-import-text-help">
@@ -321,7 +340,7 @@ export function SettingImportPanel({
             type="checkbox"
             checked={onlyThisType}
             onChange={event => setOnlyThisType(event.target.checked)}
-            disabled={planning}
+            disabled={preparing}
             aria-describedby="setting-import-scope-help"
           />
           <span>只抽{label}</span>
@@ -339,11 +358,11 @@ export function SettingImportPanel({
           type="button"
           className="btn primary small"
           onClick={() => void plan()}
-          disabled={planning || sourceText.trim() === ''}
+          disabled={preparing || sourceText.trim() === ''}
         >
           {planning ? '正在切块……' : '算一下要跑多少块'}
         </button>
-        <button type="button" className="btn small" onClick={onClose} disabled={planning}>
+        <button type="button" className="btn small" onClick={onClose} disabled={preparing}>
           取消
         </button>
       </div>
@@ -366,6 +385,7 @@ export function SettingImportPanel({
         setFailure(null);
       }}
       onClose={onClose}
+      onOpenProposals={onOpenProposals === undefined ? undefined : () => onOpenProposals(session.session_id)}
       busy={running}
     />}
   </div>;

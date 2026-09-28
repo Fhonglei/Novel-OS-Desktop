@@ -1,3 +1,4 @@
+import { displayTime } from '@/utils/displayTime';
 /**
  * 设定详情（设定页右栏，mockup `#scrBible` 的 `.ov-side`）。
  *
@@ -51,6 +52,8 @@
 import { useEffect, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
+import { AssetSourceLink } from './AssetSourceLink';
+import type { OutlineChapterNavigation } from './outlineChapters';
 import { fieldsFor, formatFieldValue, ENUM_LABELS } from '@/features/browser/assetFields';
 import { assetTypeLabel } from '@/features/browser/bibleSections';
 import { fetchAssetHistory, fetchAssets } from '@/services/inspectorClient';
@@ -66,6 +69,8 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 interface Props {
+  onOpenChapter?: OutlineChapterNavigation | undefined;
+  onEditRelation?: ((asset: AssetView) => void) | undefined;
   /** 选中的资产。null 表示还没选——右栏给出「选一条」的空态。 */
   asset: AssetView | null;
   /** 当前分类的中文名，用于空态文案。 */
@@ -84,7 +89,7 @@ interface Props {
 }
 
 export function AssetDetailPane({
-  asset, sectionLabel, onOpenKnowledge, onOpenCanon, onEdit,
+  asset, sectionLabel, onOpenKnowledge, onOpenCanon, onEdit, onEditRelation, onOpenChapter,
 }: Props) {
   if (asset === null) {
     return <StateBlock
@@ -143,7 +148,7 @@ export function AssetDetailPane({
       </p>
       {/* 稿 3632 / 3890 的这个钮原句就是 `class="btn small"`。 */}
       {onOpenCanon !== undefined && <button type="button" className="btn small" onClick={onOpenCanon}>
-        去 Canon 确认
+        确认这条设定
       </button>}
     </div>}
 
@@ -164,11 +169,12 @@ export function AssetDetailPane({
     </p>}
 
     {/* 关系只对角色有意义：关系资产两端都是角色 asset_id。 */}
-    {asset.asset_type === 'character' && <RelationGroup asset={asset} />}
+    {asset.asset_type === 'character' && <RelationGroup asset={asset} onEdit={onEditRelation} />}
 
     <KnowledgeGroup asset={asset} onOpenKnowledge={onOpenKnowledge} />
 
     <HistoryGroup asset={asset} />
+    <AssetSourceLink asset={asset} onOpenChapter={onOpenChapter} />
   </div>;
 }
 
@@ -212,7 +218,7 @@ function FieldGroup(
  * 没有「按角色查关系」的端点（`bible_router` 只有按类型列全部），
  * 而为一个只读面板加端点属于改后端契约，交接文档说明不要动。
  */
-function RelationGroup({ asset }: { asset: AssetView }) {
+function RelationGroup({ asset, onEdit }: { asset: AssetView; onEdit?: ((asset: AssetView) => void) | undefined }) {
   const [relations, setRelations] = useState<AssetView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -251,14 +257,18 @@ function RelationGroup({ asset }: { asset: AssetView }) {
                   const type = item.payload['relation_type'];
                   const label = typeof type === 'string' ? ENUM_LABELS[type] ?? type : '关系';
                   const stateText = item.payload['current_state'];
-                  return <div className="bb-rel" key={item.asset_id}>
+                  return <details key={item.asset_id}><summary className="bb-rel">
                     <span className="bb-rel-who">{item.name}</span>
                     <span className="bb-rel-type">{label}</span>
                     {typeof stateText === 'string' && stateText !== ''
                       && <span className="bb-rel-state">{stateText}</span>}
                     {item.status === 'candidate'
                       && <span className="tag asset-status-candidate">待确认</span>}
-                  </div>;
+                  </summary>
+                    <p className="bb-prose">{String(item.payload.description ?? item.summary ?? '还没有补充关系说明。')}</p>
+                    <p className="hint">建立：{String(item.payload.established_in_chapter ?? '未记录')} 章 · 最近变化：{String(item.payload.last_changed_in_chapter ?? '未记录')} 章</p>
+                    {onEdit && <button className="btn small" type="button" onClick={() => onEdit(item)}>编辑关系</button>}
+                  </details>;
                 })}
               </div>}
     </div>
@@ -460,7 +470,7 @@ function HistoryGroup({ asset }: { asset: AssetView }) {
             : <div className="bb-srcs">
                 {entries.map(entry => <div className="bb-src" key={entry.history_id}>
                   <span className="bb-src-when">
-                    {entry.chapter_id !== null ? `章节 ${entry.chapter_id}` : entry.changed_at.slice(0, 10)}
+                    {entry.chapter_id !== null ? `章节 ${entry.chapter_id}` : displayTime(entry.changed_at)}
                   </span>
                   <span className="bb-src-what">
                     {CHANGE_TYPE[entry.change_type] ?? entry.change_type}

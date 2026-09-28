@@ -55,6 +55,8 @@ export type Place = 'home' | 'workspace';
  * 所以拦截提示传的不是「打开设置」而是「打开设置并落在这个控件上」：
  *   - `consent`    云端传输告知那一段（未同意时的落点）
  *   - `assignment` 模型路由页（必需槽位未绑定时的落点）
+ *   - `usage`      调用统计页（token 与费用入口）
+ *   - `memory`     记忆系统页（参考资料的嵌入模型入口）
  *
  * 两种成因的落点必须分开：缺绑定的用户被送到同意区段、或缺授权的用户
  * 被送到模型路由页，都是把他丢在一个与刚点的按钮无关的地方。
@@ -62,7 +64,7 @@ export type Place = 'home' | 'workspace';
  * `null` 表示「没有特定目标」——顶栏那枚齿轮、命令面板进来的用户没有被
  * 任何东西拦住，不该被抢走焦点。
  */
-export type SettingsFocus = 'consent' | 'assignment';
+export type SettingsFocus = 'consent' | 'assignment' | 'usage' | 'memory';
 
 export type OverlayView =
   | 'wizard'
@@ -74,6 +76,7 @@ export type OverlayView =
   | 'archive'
   | 'settings'
   | 'bible'
+  | 'asset-proposals'
   | 'context'
   | 'console'
   /*
@@ -89,6 +92,8 @@ export type OverlayView =
   | 'stats'
   /* 通用设置：主题、排版、默认行为。与「模型与设置」分开——那边管用哪个模型。 */
   | 'prefs'
+  /* 当前作品的创作参数、文风与导出入口。 */
+  | 'project-settings'
   /*
    * 冷启动向导：新建项目并一次填完创作参数（规格 29.1）。
    *
@@ -104,19 +109,21 @@ export const OVERLAY_TITLES: Record<OverlayView, string> = {
   prompts: 'Prompt 编辑器',
   // 三个英文名改中文：CraftReference / StyleProfile / RevisionPatch
   // 夹在中文标签里，用户读到的是三个不知道是什么的词。
-  craft: '写作手法参考',
+  craft: '创作基线',
   style: '文风档案',
   patches: '修订记录',
   canon: 'Canon 变更确认',
   archive: '导出与还原点',
   settings: '模型与设置',
   bible: '设定',
+  'asset-proposals': '待确认设定',
   context: '上下文明细',
   console: '运行日志与任务',
   knowledge: '知识库',
   agents: 'Agent 中心',
   stats: '数据统计',
   prefs: '设置',
+  'project-settings': '作品设置',
   coldstart: '新建项目',
 };
 

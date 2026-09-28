@@ -48,6 +48,27 @@ export interface KnowledgeCategoryCount {
   document_count: number;
 }
 
+/** 按需读取一份资料的原文，列表接口仍只返回元数据。 */
+export interface KnowledgeDocumentContent {
+  document_id: string;
+  project_id: string;
+  title: string;
+  text: string;
+  source_url: string | null;
+}
+
+/** 引用进入输入框供作者核对，不直接写入正文或正式设定。 */
+export interface KnowledgeReference {
+  title: string;
+  text: string;
+  source_type: string;
+  source_id: string;
+  document_id?: string | undefined;
+  source_url?: string | null | undefined;
+}
+
+export type KnowledgeReferenceTarget = 'chat' | 'chapter';
+
 /**
  * 一个命名知识库（后端迁移 021）。
  *
@@ -175,6 +196,11 @@ export interface KnowledgeReindexResult {
 export interface KnowledgeSearchHit {
   source_type: string;
   source_id: string;
+  document_id?: string | null;
+  title?: string | null;
+  library_name?: string | null;
+  chunk_seq?: number | null;
+  source_url?: string | null;
   snippet: string;
   distance: number;
   relevance: number;

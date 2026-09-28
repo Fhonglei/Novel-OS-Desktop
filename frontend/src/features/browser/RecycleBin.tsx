@@ -18,15 +18,18 @@
  * 原因。这个界面只列已经在回收站里的章节。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { listRecycleBin, restoreChapter } from '@/services/novelClient';
 import type { RecycledChapter } from '@/types/novel';
 
+import '@/styles/recycle-bin.css';
+
 interface Props {
   projectId: string;
   /** 恢复成功后通知外层重取卷章树——恢复的章节要回到树里。 */
-  onRestored: () => void;
+  onRestored: (chapterId: string) => void;
+  onOpenChapter?: (chapterId: string) => void;
 }
 
 /** 把 ISO 时间说成「几天前」。回收站里「多久以前删的」比精确时刻有用。 */
@@ -40,44 +43,65 @@ function agoOf(iso: string): string {
   return `${Math.floor(days / 30)} 个月前`;
 }
 
-export function RecycleBin({ projectId, onRestored }: Props) {
+export function RecycleBin({ projectId, onRestored, onOpenChapter }: Props) {
   const [items, setItems] = useState<RecycledChapter[]>([]);
   const [message, setMessage] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** 正在恢复的那一章。恢复期间禁用它的按钮，避免连点两次。 */
   const [restoring, setRestoring] = useState<string | null>(null);
+  const [restored, setRestored] = useState<RecycledChapter | null>(null);
+  const activeProject = useRef<string | null>(projectId);
+  const requestVersion = useRef(0);
 
   const reload = useCallback(async () => {
+    const version = ++requestVersion.current;
     if (!projectId) { setItems([]); return; }
     setLoading(true);
     try {
       const body = await listRecycleBin(projectId);
+      if (version !== requestVersion.current || activeProject.current !== projectId) return;
       setItems(body.items);
       setMessage(body.message);
       setError(null);
     } catch (caught) {
+      if (version !== requestVersion.current || activeProject.current !== projectId) return;
       // 不清空已有列表：上次取到的内容仍然比空列表有用，而空列表会被当成
       // 「回收站是空的」——那是一个错误的事实。
       setError(caught instanceof Error ? caught.message : '读取回收站失败。');
     } finally {
-      setLoading(false);
+      if (version === requestVersion.current && activeProject.current === projectId) setLoading(false);
     }
   }, [projectId]);
 
-  useEffect(() => { void reload(); }, [reload]);
+  useEffect(() => {
+    activeProject.current = projectId;
+    setItems([]);
+    setRestored(null);
+    setMessage('');
+    setError(null);
+    setRestoring(null);
+    void reload();
+    return () => { activeProject.current = null; requestVersion.current += 1; };
+  }, [projectId, reload]);
 
-  async function restore(chapterId: string) {
+  async function restore(item: RecycledChapter) {
+    const chapterId = item.chapter_id;
     setRestoring(chapterId);
     setError(null);
     try {
       await restoreChapter(chapterId);
+      if (activeProject.current !== projectId) return;
+      setRestored(item);
+      setItems(current => current.filter(chapter => chapter.chapter_id !== chapterId));
+      onRestored(chapterId);
       await reload();
-      onRestored();
+      if (activeProject.current === projectId) onOpenChapter?.(chapterId);
     } catch (caught) {
+      if (activeProject.current !== projectId) return;
       setError(caught instanceof Error ? caught.message : '恢复失败。');
     } finally {
-      setRestoring(null);
+      if (activeProject.current === projectId) setRestoring(null);
     }
   }
 
@@ -86,7 +110,16 @@ export function RecycleBin({ projectId, onRestored }: Props) {
   }
 
   return <div className="recycle-bin">
-    {error !== null && <p className="tree-error" role="alert">{error}</p>}
+    {error !== null && <div className="tree-error" role="alert">
+      <p>{error}</p>
+      <button type="button" className="btn small" aria-label="重新读取回收站"
+        disabled={loading || restoring !== null} onClick={() => void reload()}>重试读取</button>
+    </div>}
+    {restored !== null && <div className="recycle-restored" role="status">
+      <p>已恢复《{restored.title}》，回到原卷的第 {restored.chapter_number} 章。</p>
+      {onOpenChapter && <button type="button" className="btn small"
+        onClick={() => onOpenChapter(restored.chapter_id)}>打开已恢复章节</button>}
+    </div>}
     {loading && items.length === 0 && <p className="hint">正在读取……</p>}
 
     {!loading && items.length === 0 && error === null && <p className="tree-empty">
@@ -102,8 +135,11 @@ export function RecycleBin({ projectId, onRestored }: Props) {
               第 {item.chapter_number} 章 {item.title}
             </span>
             <span className="recycle-item-meta">
-              {item.word_count} 字 · {agoOf(item.changed_at)}删除
+              {item.word_count} 字 · <time dateTime={item.changed_at} title={new Date(item.changed_at).toLocaleString('zh-CN')}>
+                {agoOf(item.changed_at)}删除
+              </time>
             </span>
+            <span className="recycle-item-location">恢复到原卷 · 第 {item.chapter_number} 章</span>
             {/* 有原因就显示：几天后回头判断该不该恢复时，这句话是唯一线索。 */}
             {item.reason !== null && item.reason !== '' && <span className="recycle-item-reason">
               {item.reason}
@@ -115,7 +151,7 @@ export function RecycleBin({ projectId, onRestored }: Props) {
             className="btn small"
             disabled={restoring !== null}
             aria-label={`恢复第 ${item.chapter_number} 章`}
-            onClick={() => void restore(item.chapter_id)}
+            onClick={() => void restore(item)}
           >{restoring === item.chapter_id ? '恢复中…' : '恢复'}</button>
         </li>)}
       </ul>

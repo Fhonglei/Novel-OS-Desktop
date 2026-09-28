@@ -8,7 +8,7 @@
  * 置灰并说明原因；点下去在服务端才失败，对用户是「这软件坏了」。
  *
  * 各屏自己的测试已经逐个断言过门禁（AiToolbar、AiDock、ChapterWizard、
- * HomeDashboard、Phase8Workspace 都有）。这个文件补的是另一件事：
+ * HomeDashboard 都有）。这个文件补的是另一件事：
  * **将来新加一个 AI 入口时，有没有人拦。** 逐屏断言覆盖的是今天存在的按钮，
  * 明天新加的那个按钮不会让任何现有断言变红。
  *
@@ -27,7 +27,7 @@
  *
  * - 静态扫描只回答「这个文件调了生成接口吗」，不回答「它拦得对不对」。
  *   拦得对不对由该组件自己的测试负责，这里只保证**有人在看**。
- * - 命令表之外的 AI 入口（AI 坞、向导、文风蒸馏）不在表驱动那部分里，
+ * - 命令表之外的 AI 入口（AI 坞、向导）不在表驱动那部分里，
  *   它们由静态扫描那部分点名，门禁断言在各自的测试文件里。
  */
 
@@ -162,6 +162,8 @@ describe('门禁不吃掉更具体的原因（用户要知道先做哪件事）'
  *   关键词索引降级运行并在 UI 明示（规格 3.1），这是降级不是静默失败。
  * - `runPostcommitTasks` / `retryPostcommitTask` 不在里面——提交后处理是
  *   数据库侧的聚合，不依赖 Provider。
+ * - `distillStyleProfile` 不在里面——后端 style_profile_distiller 只计算
+ *   本人样章的本地统计并保存版本，不调用 Provider 或网络，也不消耗 token。
  */
 const AI_TRIGGERS = [
   'sendMessage',
@@ -173,7 +175,6 @@ const AI_TRIGGERS = [
   'generateBlueprint',
   'generateChapter',
   'rerunNode',
-  'distillStyleProfile',
   'startSelectionOperation',
   'startContinueProse',
   'startSummarize',
@@ -193,8 +194,6 @@ const GATED: Record<string, string> = {
   'features/dock/AiDock.tsx': 'AiDock.test.tsx「未就绪不得发起 AI 工作」',
   // 生成 Blueprint / 开始生成 / 重跑节点。门禁：ChapterWizard.tsx 的 blocked。
   'features/wizard/ChapterWizard.tsx': 'ChapterWizard.test.tsx + FallbackGate.test.tsx',
-  // 文风蒸馏。门禁：Phase8Workspace.tsx 的 blockedReason（含云端告知同意）。
-  'features/phase8/Phase8Workspace.tsx': 'Phase8Workspace.test.tsx',
   /*
    * 用备用模型重试。它的前提是「已经有一个跑失败的任务」，而未就绪时任务
    * 根本发不出去，所以这里不再重复判 readiness；备选清单由后端下发，

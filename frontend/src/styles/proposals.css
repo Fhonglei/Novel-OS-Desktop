@@ -1,0 +1,20 @@
+.proposal .proposal-title { font-size: var(--fs-3); }
+.proposal .proposal-basis,
+.proposal .proposal-preview { font-size: var(--fs-2); line-height: 1.6; color: var(--ink-2); }
+.proposal-content > summary,
+.proposal-source > summary { cursor: pointer; padding: 8px; font-size: var(--fs-2); color: var(--ink-1); }
+.proposal-content > summary:focus-visible,
+.proposal-source > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.proposal .proposal-diff { grid-template-columns: 1fr; }
+.proposal .proposal-diff > div { font-size: var(--fs-2); min-width: 0; }
+.proposal .proposal-diff .diff-label { font-size: var(--fs-2); color: var(--ink-2); }
+.proposal .diff-old,
+.proposal .diff-new { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
+.proposal-source > p,
+.proposal-result { padding: 0 8px 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-2); line-height: 1.6; color: var(--ink-2); }
+.proposal-editor { display: grid; gap: 12px; padding: 12px; border-top: 1px solid var(--border); }
+.proposal-editor label { display: grid; gap: 4px; font-size: var(--fs-2); color: var(--ink-1); }
+.proposal-editor textarea { width: 100%; min-width: 0; box-sizing: border-box; resize: vertical; line-height: 1.6; }
+.proposal-editor-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.proposal .proposal-actions .btn,
+.proposal-editor-actions .btn { min-height: 32px; }

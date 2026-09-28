@@ -16,6 +16,9 @@
 import { Icon } from '@/components/IconSprite';
 import { ModelPicker } from '@/components/ModelPicker';
 import { StateBlock } from '@/components/StateBlock';
+import { ModelConnectionResult } from '@/features/settings/ModelConnectionResult';
+import { modelTestKey } from '@/features/settings/modelConnectionTests';
+import type { ModelConnectionTest } from '@/features/settings/modelConnectionTests';
 import type {
   AgentModelStatus, CapabilityBinding, ConnectionTestResult, DiscoveredModel, ModelConfig,
   ProviderView,
@@ -32,12 +35,14 @@ export interface ModelFormState {
   supportsStreaming: boolean;
   supportsEmbedding: boolean;
   embeddingDimensions: string;
+  priceInput: string;
+  priceOutput: string;
 }
 
 export const EMPTY_MODEL_FORM: ModelFormState = {
   wireModelId: '', manualWireModelId: '', displayName: '', contextWindow: '',
   maxOutputTokens: '', supportsStructured: false, supportsStreaming: false,
-  supportsEmbedding: false, embeddingDimensions: '',
+  supportsEmbedding: false, embeddingDimensions: '', priceInput: '', priceOutput: '',
 };
 
 interface ModelSectionProps {
@@ -57,6 +62,8 @@ interface ModelSectionProps {
   onVerifyBeforeSave: (wireModelId: string) => void;
   /** 上一次验证结果，用来就地给出结论。 */
   verifyResult: ConnectionTestResult | null;
+  verifyError?: string | null;
+  connectionTests?: Record<string, ModelConnectionTest>;
   /**
    * 要显示的模型配置。
    *
@@ -112,7 +119,7 @@ interface ModelSectionProps {
   onSelectProvider?: (providerId: string) => void;
   onToggleEnabled: (model: ModelConfig, enabled: boolean) => void;
   onDelete: (model: ModelConfig) => void;
-  /** 测这一条已保存的配置能不能通。结果回到 `verifyResult`。 */
+  /** 测这一条已保存的配置能不能通，结果按模型保留。 */
   onTest: (model: ModelConfig) => void;
   /** 把这一条读回表单改。 */
   onEdit: (model: ModelConfig) => void;
@@ -138,8 +145,9 @@ interface ModelSectionProps {
 export function ModelSection({
   hasProvider, discovered, discoverLoading, discoverError, discoverFetched, onDiscover,
   form, onFormChange, onSubmit, disabled, testing, onVerifyBeforeSave, verifyResult,
+  verifyError = null,
   models, providers = [], onToggleEnabled, onDelete, onTest, onEdit, editingId, onCancelEdit,
-  bindings = [], agents = [],
+  bindings = [], agents = [], connectionTests = {},
   loading = false, error = null, onRetry, onGotoProviders,
   selectedProvider = null, onSelectProvider,
 }: ModelSectionProps) {
@@ -163,7 +171,6 @@ export function ModelSection({
   // 只有验的就是当前选中的这一个，结论才算数。
   const verifiedThis = verifyResult !== null
     && effectiveWireId !== ''
-    && (verifyResult.request_url ?? '').length >= 0
     && verifyResult.model_config_id === null;
 
   /*
@@ -418,34 +425,8 @@ export function ModelSection({
                   </button>
                 </div>
 
-                {/*
-                  这张卡刚测出来的结论。
-
-                  必须就地显示：把结果只放在下面「添加模型」那一段里，用户点的是
-                  第三张卡上的钮，答案却出现在别处——他会以为没反应，然后再点一次，
-                  于是又发一次上游请求。
-
-                  只认 `model_config_id` 严格相等的那一条：`testResult` 是面板级的
-                  单个状态，三张卡共用它。不比对就会三张卡一起显示同一个结论，
-                  而其中两张是假的。
-                */}
-                {verifyResult?.model_config_id === model.model_config_id && <div
-                  className={`mcard-test ${verifyResult.success ? 'is-ok' : 'is-bad'}`}
-                  role={verifyResult.success ? 'status' : 'alert'}
-                >
-                  <b>
-                    <i className={`dot ${verifyResult.success ? '' : 'err'}`} aria-hidden="true" />
-                    {verifyResult.success ? '可用' : '不可用'}
-                    {verifyResult.latency_ms !== null && <span className="slug">
-                      {verifyResult.latency_ms}ms
-                    </span>}
-                  </b>
-                  {/*
-                    失败原因照实显示，不截断：这一串就是排查的全部线索
-                    （最高频的那个是两边都带 /v1 拼出 /v1/v1）。
-                  */}
-                  {!verifyResult.success && <span className="why">{verifyResult.message}</span>}
-                </div>}
+                {/* 切换测试对象后仍保留这张卡自己的结果，避免把别的模型结论带过来。 */}
+                <ModelConnectionResult test={connectionTests[modelTestKey(model.provider_id, model.model_config_id, model.wire_model_id)]} />
               </article>)}
 
               {/*
@@ -515,7 +496,7 @@ export function ModelSection({
       agents={agents}
       disabled={disabled}
       testing={testing}
-      verifyResult={verifyResult}
+      connectionTests={connectionTests}
       onToggleEnabled={onToggleEnabled}
       onTest={onTest}
       onEdit={onEdit}
@@ -670,6 +651,21 @@ export function ModelSection({
             不给这个信息。猜错的代价是两头的——猜成支持会让 Schema 校验在正式
             生成时才崩，猜成不支持会白挂警告。所以照实问用户，默认不勾。
           */}
+          <fieldset className="model-price-fields" id="model-prices">
+            <legend>调用价格（美元 / 百万 token）</legend>
+            <p className="hint">按服务商的实际报价填写。留空表示未计价，填 0 表示已确认免费；不会追溯改写已有调用记录。</p>
+            <div className="model-price-inputs">
+              <label>输入价格
+                <input id="model-price-input" type="number" min="0" step="any" value={form.priceInput}
+                  placeholder="未填写" disabled={disabled}
+                  onChange={event => onFormChange({ ...form, priceInput: event.target.value })} />
+              </label>
+              <label>输出价格
+                <input type="number" min="0" step="any" value={form.priceOutput} placeholder="未填写" disabled={disabled}
+                  onChange={event => onFormChange({ ...form, priceOutput: event.target.value })} />
+              </label>
+            </div>
+          </fieldset>
           <fieldset className="cap-set" style={{ gridColumn: '1 / -1' }}>
             <legend>模型能力（照服务商文档勾，勾错会在生成时才报错）</legend>
             <label className="cap-line">
@@ -778,6 +774,7 @@ export function ModelSection({
             {effectiveWireId === '' && <span className="hint">还没有确定 wire model ID，按钮暂不可用。</span>}
           </div>
 
+          {!editing && verifyError && <p className="error-note" role="alert" style={{ gridColumn: '1 / -1' }}>{verifyError}</p>}
           {verifiedThis && <div
             className={`test-result ${verifyResult.success ? 'is-ok' : 'is-bad'}`}
             style={{ gridColumn: '1 / -1' }}
@@ -886,7 +883,7 @@ function SkeletonCards() {
  * 差别是用户会不会为了一个可选功能停下手里的事去配它。
  */
 function EmbeddingGroup({
-  models, providerNames, bindings, agents, disabled, testing, verifyResult,
+  models, providerNames, bindings, agents, disabled, testing, connectionTests,
   onToggleEnabled, onTest, onEdit, onDelete, onAdd,
 }: {
   models: ModelConfig[];
@@ -895,7 +892,7 @@ function EmbeddingGroup({
   agents: AgentModelStatus[];
   disabled: boolean;
   testing: boolean;
-  verifyResult: ConnectionTestResult | null;
+  connectionTests: Record<string, ModelConnectionTest>;
   onToggleEnabled: (model: ModelConfig, enabled: boolean) => void;
   onTest: (model: ModelConfig) => void;
   onEdit: (model: ModelConfig) => void;
@@ -1092,19 +1089,7 @@ function EmbeddingGroup({
               <Icon name="trash" small />
             </button>
           </div>
-          {verifyResult?.model_config_id === model.model_config_id && <div
-            className={`mcard-test ${verifyResult.success ? 'is-ok' : 'is-bad'}`}
-            role={verifyResult.success ? 'status' : 'alert'}
-          >
-            <b>
-              <i className={`dot ${verifyResult.success ? '' : 'err'}`} aria-hidden="true" />
-              {verifyResult.success ? '可用' : '不可用'}
-              {verifyResult.latency_ms !== null && <span className="slug">
-                {verifyResult.latency_ms}ms
-              </span>}
-            </b>
-            {!verifyResult.success && <span className="why">{verifyResult.message}</span>}
-          </div>}
+          <ModelConnectionResult test={connectionTests[modelTestKey(model.provider_id, model.model_config_id, model.wire_model_id)]} />
         </article>)}
         {/*
           虚线「添加嵌入模型」卡（稿 2316-2317）。

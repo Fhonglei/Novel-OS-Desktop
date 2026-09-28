@@ -35,6 +35,8 @@ export interface SettingImportChunkView {
   was_force_split: boolean;
   status: SettingImportChunkStatus;
   created_count: number;
+  /** 本块实际落库的设定编号，用于恢复后定位本批候选。旧服务可不返回。 */
+  created_asset_ids?: string[];
   skipped_count: number;
   error: string | null;
   open_questions: string[];

@@ -29,13 +29,15 @@
  * 的结论。而这不是边缘情况，`ai_style_detection` 是刻意的可选槽位（规格 3.1），
  * 用户没绑定时它本来就不跑，未绑定时必须在 UI 明示、不得静默跳过。
  *
- * 判据来自后端的 `category_status.checked`，它查的是 `agent_runs` 有没有该
- * Agent 的记录——不是「有没有意见」。审校通过时意见为空，那时两种判据的答案相反。
+ * 判据来自后端的 `category_status.checked`，它只读所选稿件和轮次的成功来源。
+ * 旧记录缺少来源时保留未知；审校通过时即使没有意见，也有独立完成记录。
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
-import { FindingItem, PanelShell } from '@/features/inspector/FindingItem';
+import { FindingItem, PanelShell, type FindingActions } from '@/features/inspector/FindingItem';
+import { ReviewScopeFilters } from '@/features/inspector/ReviewScopeFilters';
+import { DEFAULT_REVIEW_SCOPE, reviewScopeQuery, type ReviewScopeProps } from '@/features/inspector/reviewScope';
 /*
  * 表头与行名的文案来自共用表。这一屏原来自己写的两份取值是对的（与后端一致），
  * 但另两处组件各写了一份不同的——统一到一处，别处改了这里才不会漂。
@@ -49,15 +51,22 @@ import {
 } from '@/features/inspector/findingLabels';
 import { usePanelData } from '@/hooks/usePanelData';
 import { fetchChapterFindingMatrix, fetchChapterFindings } from '@/services/inspectorClient';
-import type { ChapterFindingMatrix, Finding } from '@/types/inspector';
+import type { ChapterFindingMatrix, FindingsByChapter } from '@/types/inspector';
 
 /** 选中的那一格。null 表示没展开。 */
 type Picked = { severity: string; category: string } | null;
 
-export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
+export function FindingMatrixPanel({ chapterId, refreshKey = 0, scope: sharedScope, onScopeChange, ...actions }: {
+  chapterId: string;
+  refreshKey?: number;
+} & FindingActions & ReviewScopeProps) {
+  const [localScope, setLocalScope] = useState(DEFAULT_REVIEW_SCOPE);
+  const scope = sharedScope ?? localScope;
+  const setScope = onScopeChange ?? setLocalScope;
+  const query = reviewScopeQuery(scope);
   const { data, loading, error, reload } = usePanelData<ChapterFindingMatrix>(
-    () => (chapterId ? fetchChapterFindingMatrix(chapterId) : null),
-    [chapterId],
+    () => (chapterId ? fetchChapterFindingMatrix(chapterId, query) : null),
+    [chapterId, refreshKey, scope.history, scope.source, scope.round, scope.version],
     '读取状态矩阵失败。',
   );
   /*
@@ -66,12 +75,15 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
    * 矩阵只给 finding_id，点开某一格时要按 id 过滤出那几条。让矩阵端点直接返回
    * 全部意见正文会让它变成第二个 findings 端点——那两个响应就得同步维护。
    */
-  const findings = usePanelData<{ items: Finding[] }>(
-    () => (chapterId ? fetchChapterFindings(chapterId) : null),
-    [chapterId],
+  const findings = usePanelData<FindingsByChapter>(
+    () => (chapterId ? scope.history
+      ? fetchChapterFindings(chapterId, { includeResolved: true }) : fetchChapterFindings(chapterId) : null),
+    [chapterId, refreshKey, scope.history],
     '读取审校意见失败。',
   );
   const [picked, setPicked] = useState<Picked>(null);
+  useEffect(() => { setLocalScope(DEFAULT_REVIEW_SCOPE); }, [chapterId]);
+  useEffect(() => { setPicked(null); }, [chapterId, refreshKey, scope.history, scope.source, scope.round, scope.version]);
 
   const cellIndex = useMemo(() => {
     const index = new Map<string, ChapterFindingMatrix['cells'][number]>();
@@ -103,16 +115,18 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
   return <PanelShell
     title="状态矩阵"
     loading={loading}
-    error={error}
-    onRetry={() => void reload()}
+    error={error ?? findings.error}
+    onRetry={() => { void reload(); void findings.reload(); }}
     blockedHint={chapterId ? null : '选一章之后这里会显示它的状态矩阵。'}
-    badge={blockers > 0
+    controls={chapterId ? <ReviewScopeFilters scope={scope} onChange={setScope} data={findings.data} /> : null}
+    badge={scope.history ? <span className="round-tag">只读</span> : blockers > 0
       ? <span className="status-chip status-error">{blockers} 阻塞</span>
       : null}
   >
     {data && <>
       <p className="hint">{data.message}</p>
 
+      <div className="finding-matrix-scroll" tabIndex={0} role="region" aria-label="审校覆盖矩阵，可横向滚动">
       <table className="finding-matrix">
         <caption className="sr-only">
           按严重度与类别统计的审校意见。空格分「查过没问题」与「没查过」两种。
@@ -128,7 +142,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
                 key={category}
                 scope="col"
                 className={`matrix-col${status?.checked ? '' : ' is-unchecked'}`}
-                title={status?.reason ?? undefined}
+                title={status?.reason ?? status?.scope_note ?? undefined}
               >
                 {findingCategoryLabel(category)}
               </th>;
@@ -147,14 +161,13 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
                 && picked?.category === category;
 
               /*
-               * 三态。没查过优先于「没问题」：即使这一格没有意见，
-               * 只要这一类没查过，就不能显示成「查过没问题」。
+               * 空格先判断覆盖状态；已有历史意见仍能点开，来源未知也不能隐藏意见。
                */
-              if (status !== undefined && !status.checked) {
+              if (!status?.checked && !cell?.count) {
                 return <td
                   key={category}
                   className="matrix-cell is-unchecked"
-                  title={status.reason ?? '没查过'}
+                  title={status?.reason ?? '没查过'}
                 >
                   <span aria-hidden="true">—</span>
                   {/*
@@ -164,7 +177,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
                   */}
                   <span className="sr-only">
                     {findingSeverityLabel(severity)}/{findingCategoryLabel(category)}：
-                    没查过。{status.reason ?? ''}
+                    没查过。{status?.reason ?? ''}
                   </span>
                 </td>;
               }
@@ -177,7 +190,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
                   </span>
                 </td>;
               }
-              return <td key={category} className="matrix-cell">
+              return <td key={category} className="matrix-cell" title={status?.checked ? undefined : status?.reason ?? '覆盖来源未记录'}>
                 <button
                   type="button"
                   className={`matrix-count severity-${severity}${isPicked ? ' is-picked' : ''}`}
@@ -204,6 +217,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
           </tr>)}
         </tbody>
       </table>
+      </div>
 
       {/* 图例。三种空格看起来只差一个字符，不解释用户分不出来。 */}
       <p className="matrix-legend">
@@ -211,6 +225,9 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
         <span className="is-unchecked"><b>—</b> 没查过</span>
         <span><b>平</b> 平庸项（无错但未达效果）</span>
       </p>
+      {data.category_status.filter(status => status.scope_note).map(status => <p key={status.category} className="hint">
+        {findingCategoryLabel(status.category)}：{status.scope_note}
+      </p>)}
 
       {pickedCell !== null && <div className="matrix-detail">
         <p className="matrix-detail-head">
@@ -229,7 +246,7 @@ export function FindingMatrixPanel({ chapterId }: { chapterId: string }) {
         {pickedFindings.length > 0
           ? <ul className="finding-group">
               {pickedFindings.map(item => (
-                <FindingItem key={item.finding_id} finding={item} />
+                <FindingItem key={item.finding_id} finding={item} {...actions} readOnly={scope.history} />
               ))}
             </ul>
           : !findings.loading && <p className="hint">

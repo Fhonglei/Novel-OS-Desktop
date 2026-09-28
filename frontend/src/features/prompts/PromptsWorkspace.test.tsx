@@ -44,6 +44,8 @@ vi.mock('@/services/modelsClient', () => ({
   }]),
 }));
 
+const VALID_PROMPT = '## ROLE\n角色\n## INPUT\n输入\n## RULES\n规则\n## OUTPUT\n输出\n## EXAMPLES\n示例';
+
 /** 载入正文：textarea 的可访问名是「Prompt 正文」。 */
 async function typeContent(value: string) {
   const area = await screen.findByLabelText('Prompt 正文');
@@ -56,16 +58,16 @@ describe('版本永不覆盖', () => {
     const input = await screen.findByLabelText('新版本号') as HTMLInputElement;
     await waitFor(() => expect(input.value).toBe('v2'));
 
-    await typeContent('内容');
+    await typeContent(VALID_PROMPT);
     fireEvent.click(screen.getByRole('button', { name: '新建版本' }));
     await waitFor(() => expect(createVersion)
-      .toHaveBeenCalledWith('demo_agent', 'v2', '内容', '前端新建版本'));
+      .toHaveBeenCalledWith('demo_agent', 'v2', VALID_PROMPT, '前端新建版本', 'v1'));
   });
 
   it('保存后明确旧版本没被覆盖', async () => {
     render(<PromptsWorkspace />);
     await screen.findByLabelText('新版本号');
-    await typeContent('内容');
+    await typeContent(VALID_PROMPT);
     fireEvent.click(screen.getByRole('button', { name: '新建版本' }));
 
     const notice = await screen.findByRole('status');
@@ -75,7 +77,7 @@ describe('版本永不覆盖', () => {
   it('非法版本号禁用保存并说明格式', async () => {
     render(<PromptsWorkspace />);
     const input = await screen.findByLabelText('新版本号');
-    await typeContent('内容');
+    await typeContent(VALID_PROMPT);
     fireEvent.change(input, { target: { value: 'next' } });
 
     expect((screen.getByRole('button', { name: '新建版本' }) as HTMLButtonElement).disabled).toBe(true);
@@ -93,7 +95,7 @@ describe('版本永不覆盖', () => {
     const input = await screen.findByLabelText('新版本号');
     // 载入 v1 之后当前版本就是 v1，切换按钮应禁用；先造一个非当前版本。
     fireEvent.change(input, { target: { value: 'v2' } });
-    await typeContent('内容');
+    await typeContent(VALID_PROMPT);
     fireEvent.click(screen.getByRole('button', { name: '新建版本' }));
     await waitFor(() => expect(createVersion).toHaveBeenCalled());
 
@@ -126,15 +128,15 @@ describe('五段结构检查（规格 28）', () => {
 
   it('五段齐全时不再告警', async () => {
     render(<PromptsWorkspace />);
-    await typeContent('ROLE:\na\nINPUT:\nb\nRULES:\nc\nOUTPUT:\nd\nEXAMPLES:\ne');
+    await typeContent(VALID_PROMPT);
     expect(screen.queryByText(/^缺 /)).toBeNull();
   });
 
-  it('缺段不阻断保存——格式检查不该拦住一个正确的 Prompt', async () => {
+  it('缺段时拒绝创建，避免前端允许而服务端拒绝', async () => {
     render(<PromptsWorkspace />);
     await screen.findByLabelText('新版本号');
     await typeContent('只有一句话');
-    expect((screen.getByRole('button', { name: '新建版本' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: '新建版本' }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
 
@@ -160,12 +162,12 @@ describe('禁止写死凭据与服务地址（规格 28.5）', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('写死的服务地址');
   });
 
-  it('是告警不是阻断，保存按钮仍可用', async () => {
+  it('凭据不能创建为可发往模型的模板', async () => {
     render(<PromptsWorkspace />);
     await screen.findByLabelText('新版本号');
     await typeContent('api_key: x');
-    expect((screen.getByRole('button', { name: '新建版本' }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByText(/模式匹配会误判/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: '新建版本' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/请移除凭据或写死的服务地址后再保存/)).toBeTruthy();
   });
 
   it('干净的正文不告警', async () => {
@@ -178,7 +180,7 @@ describe('禁止写死凭据与服务地址（规格 28.5）', () => {
 describe('不做没实跑过的对比', () => {
   it('明说这里比的是模板差异，不是模型输出差异', async () => {
     render(<PromptsWorkspace />);
-    await typeContent('内容');
+    await typeContent(VALID_PROMPT);
     expect(screen.getByText(/不是模型输出差异/)).toBeTruthy();
   });
 });

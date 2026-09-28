@@ -1,0 +1,111 @@
+/* 模型配置以准备步骤与当前操作对象组织，统一使用已有深浅主题变量。 */
+.model-center .ov-main { container: model-settings / inline-size; }
+
+.model-setup {
+  margin-bottom: 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink-1);
+}
+
+.model-setup-header,
+.model-setup-next {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.model-setup-header strong { font-size: var(--fs-3); }
+.model-setup-header p {
+  margin: 4px 0 0;
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+  line-height: 1.6;
+}
+
+.model-setup-steps {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 14px 0;
+}
+
+.model-setup-steps button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 58px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--ink-1);
+  text-align: left;
+  cursor: pointer;
+}
+
+.model-setup-steps button:hover { background: var(--hover); }
+.model-setup-steps button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.model-setup-steps b { display: block; font-size: var(--fs-2); font-weight: 500; }
+.model-setup-steps small { display: block; margin-top: 3px; font-size: var(--fs-1); color: var(--ink-2); }
+.model-setup-number { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.model-setup-steps .is-done .model-setup-number { color: var(--green); }
+.model-setup-next { font-size: var(--fs-2); }
+
+.model-center-pending {
+  margin-top: 16px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+  line-height: 1.6;
+}
+.model-center-pending summary { cursor: pointer; min-height: 30px; }
+.model-center-pending p { margin: 8px 0 0; }
+
+.provider-table .rrow {
+  grid-template-columns: minmax(100px, 1fr) minmax(120px, 1.3fr) 70px 62px 94px minmax(216px, auto);
+}
+.provider-section { min-width: 0; }
+.connection-test-detail { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.provider-form { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.provider-test-model { max-width: 100%; font-size: var(--fs-1); overflow-wrap: anywhere; white-space: normal; }
+.provider-address-help { grid-column: 1 / -1; color: var(--ink-2); font-size: var(--fs-2); line-height: 1.6; }
+.provider-address-help summary { min-height: 30px; cursor: pointer; }
+
+.model-price-fields {
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.model-price-fields legend { padding: 0 6px; color: var(--ink-1); font-size: var(--fs-3); }
+.model-price-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 10px; }
+.model-missing-prices p { margin: 6px 0; }
+.model-missing-prices ul { list-style: none; padding: 0; margin: 12px 0; }
+.model-missing-prices li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 10px 0; }
+
+@container model-settings (max-width: 840px) {
+  .model-setup-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .provider-table .rrow.head { display: none; }
+  .provider-table .rrow:not(.head) { grid-template-columns: minmax(0, 1fr) 100px 100px; }
+  .provider-table .rrow > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  .provider-table .rrow > :last-child { grid-column: 1 / -1; justify-content: flex-start; }
+}
+
+@container model-settings (max-width: 520px) {
+  .model-setup-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .model-setup-header { align-items: flex-start; }
+  .model-price-inputs { grid-template-columns: minmax(0, 1fr); }
+  .provider-table .rrow:not(.head) { grid-template-columns: minmax(0, 1fr) 100px; }
+}

@@ -34,8 +34,27 @@ export interface Finding {
   suggestion: string | null;
   auto_fixable: boolean;
   resolved: boolean;
+  /** 换稿后失效的历史意见，与用户已解决的状态分开。 */
+  superseded_at?: string | null;
+  superseded_reason?: string | null;
   revision_round: number;
+  review_id?: string | null;
+  review_batch_id?: string | null;
+  source_candidate_id?: string | null;
+  source_draft_hash?: string | null;
   created_at: string;
+}
+
+export interface FindingReviewRound {
+  review_id: string;
+  job_id: string;
+  completed_at: string;
+  review_batch_id: string | null;
+  source_candidate_id: string | null;
+  source_draft_hash: string | null;
+  revision_round: number | null;
+  checked_sources: string[];
+  superseded_at: string | null;
 }
 
 export interface FindingsByChapter {
@@ -45,6 +64,7 @@ export interface FindingsByChapter {
   by_category: Record<string, number>;
   /** 区分「审校过没问题」与「还没审校过」。 */
   has_any_run: boolean;
+  review_rounds?: FindingReviewRound[];
   message: string;
 }
 
@@ -75,6 +95,7 @@ export interface FindingCategoryStatus {
   checked: boolean;
   /** 没查过的原因，直接显示。checked 为真时是 null。 */
   reason: string | null;
+  scope_note?: string | null;
 }
 
 /** 章节维度状态矩阵。刻意不含任何分数（规格 17.2）。 */
@@ -388,6 +409,10 @@ export interface JobView {
   job_id: string;
   project_id: string;
   chapter_id: string | null;
+  /** 列表查询补充的展示信息，兼容单条任务与较早的响应。 */
+  project_title?: string | null;
+  chapter_title?: string | null;
+  chapter_number?: number | null;
   job_type: string;
   status: JobStatus;
   current_node: string | null;
@@ -498,8 +523,15 @@ export interface AssetHistoryEntry {
 
 export interface OutlineProjection {
   outline_id?: string;
+  asset_id?: string;
   level: string;
   status: string;
+  volume_id?: string | null;
+  chapter_id?: string | null;
+  covers_from?: number | null;
+  covers_to?: number | null;
+  content?: string | null;
+  payload?: string | Record<string, unknown> | null;
   title?: string | null;
   summary?: string | null;
   chapter_from?: number | null;
@@ -544,6 +576,12 @@ export interface ArchiveManifest {
 export interface InspectArchiveResult {
   manifest: ArchiveManifest;
   message: string;
+}
+
+export interface UploadArchiveResult extends InspectArchiveResult {
+  upload_id: string;
+  bytes: number;
+  expires_at: string;
 }
 
 export interface ProjectImportResult {
