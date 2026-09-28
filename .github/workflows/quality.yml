@@ -24,8 +24,11 @@ jobs:
       - run: npm run typecheck
       - run: npm test -- --run
 
+  # 后端与 e2e 必须跑在 Windows 上：密钥按规格 19.1 用 DPAPI 加密（services/secret_store.py），
+  # 在 Linux 上直接报「DPAPI 仅在 Windows 上可用」。第一次在 ubuntu 上跑时还撞上
+  # pytest.ini 写死的 `--basetemp=D:/...`，被当成相对路径，2512 个用例 setup 失败。
   backend:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,10 +38,12 @@ jobs:
       - run: pip install -r backend/requirements.txt
       - name: Run backend tests
         working-directory: backend
-        run: python -m pytest
+        # 命令行的 --basetemp 排在 ini 的 addopts 之后，覆盖本机那条 D 盘路径
+        # （本机规格 25.2 要求落 D 盘；runner 上没有这个目录，也不该有）。
+        run: python -m pytest --basetemp="${{ runner.temp }}/pytest"
 
   e2e-stub:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     needs: [frontend, backend]
     steps:
       - uses: actions/checkout@v4
