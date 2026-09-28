@@ -113,6 +113,7 @@ EXCLUDED_ENTITIES: dict[str, str] = {
     # 表集合守卫抓出来。它们分别挂在 model_configs 与 model_providers 上，
     # 与主表同属全局配置。
     "model_config_identity": "模型 wire ID 与来源属于全局模型配置，不属于项目数据",
+    "model_request_options": "模型的额外请求参数属于全局模型配置，不属于项目数据",
     "provider_model_listings": "上游模型列表缓存属于本机运行态，可重新拉取",
     "capability_bindings": "全局能力槽位字典由迁移提供，不属于项目数据",
     "capability_fallbacks": "备用候选属于全局模型配置，不属于项目数据",

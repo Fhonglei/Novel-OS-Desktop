@@ -70,6 +70,12 @@ export interface ModelConfig {
   price_input_per_1m: number | null;
   price_output_per_1m: number | null;
   enabled: boolean;
+  /**
+   * 额外请求体参数（迁移 026），按服务商文档填写、原样合并进每次请求。
+   * 例：`{"thinking": {"type": "disabled"}}` 关掉默认思考——不关的话思考 token
+   * 会吃掉输出额度，上游回空正文。
+   */
+  extra_body: Record<string, unknown> | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -207,6 +213,7 @@ export interface ModelConfigCreateRequest {
   price_input_per_1m?: number | null;
   price_output_per_1m?: number | null;
   enabled: boolean;
+  extra_body?: Record<string, unknown> | null;
 }
 
 /** 改模型配置（PATCH /api/models/{id}）。全部字段可选，只传要改的。 */
@@ -223,6 +230,8 @@ export interface ModelConfigUpdateRequest {
   price_input_per_1m?: number | null;
   price_output_per_1m?: number | null;
   enabled?: boolean;
+  /** `null` 表示清除。 */
+  extra_body?: Record<string, unknown> | null;
 }
 
 /** 上游模型列表里的一项。这是上游真实存在的 model id。 */

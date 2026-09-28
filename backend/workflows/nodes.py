@@ -98,6 +98,43 @@ def _mark_done(state: ChapterWorkflowState, node_name: str) -> list[str]:
     return [*state.completed_nodes, node_name]
 
 
+def _usable_truth_events(
+    raw_events: list[Any], *, chapter_id: str, prose: str, job_id: str
+) -> list[Any]:
+    """把连续性检查器提取的事实转成 TruthEvent，坏的逐条丢弃而不是整章失败。
+
+    ## chapter_id 由编排层盖章
+
+    检查器的上下文里**没有** chapter_id（见 `check_continuity` 组装的 context），
+    模型只能编一个。编错了，`persist_and_check` 就抛「chapter_id 必须与当前草稿
+    章节一致」，异常一路冒到工作流顶层——已经写好的正文随任务失败一起丢掉。
+    桩上游会造出一致的 id，所以测试一直绿；首页待办的测试注释记着真实数据里
+    这条踩过 7 次，2026-09-29 的真实整章实测也死在这里。
+    事件属于哪一章是编排层确定的事实，不该由模型声明。
+
+    ## 单条无效只丢这一条
+
+    结构不合法、引用区间越出正文，都是「这一条事实提取错了」，不是「这一章
+    写坏了」。整章失败的代价（正文丢失、重跑整条链的费用）远大于少一条候选
+    事实——候选事实本来就要用户在确认面板里逐条确认才进 Canon。
+    """
+    from schemas.facts import TruthEvent
+
+    usable: list[TruthEvent] = []
+    for index, item in enumerate(raw_events):
+        if not isinstance(item, dict):
+            logger.warning("job=%s 第 %d 条事实不是对象，已跳过", job_id, index)
+            continue
+        try:
+            event = TruthEvent.model_validate({**item, "chapter_id": chapter_id})
+            event.validate_against(prose)
+        except ValueError as exc:  # pydantic.ValidationError 是 ValueError 的子类
+            logger.warning("job=%s 第 %d 条事实无效，已跳过：%s", job_id, index, exc)
+            continue
+        usable.append(event)
+    return usable
+
+
 def intent_params(state: ChapterWorkflowState) -> dict[str, Any]:
     """取本次操作的参数，屏蔽 `intent_request` 的两种形状。
 
@@ -812,7 +849,12 @@ def make_check_continuity(
         if structured and fact_validation is not None:
             from schemas.facts import TruthEvent
             chapter_number = int((state.chapter_blueprint or {}).get("chapter_number", 1))
-            events = [TruthEvent.model_validate(item) for item in structured.get("truth_events", [])]
+            events = _usable_truth_events(
+                structured.get("truth_events", []),
+                chapter_id=state.chapter_id or "",
+                prose=state.prose_draft,
+                job_id=state.job_id,
+            )
             fact_events, fact_findings = fact_validation.persist_and_check(
                 project_id=state.project_id, chapter_id=state.chapter_id or "",
                 chapter_number=chapter_number, prose_draft=state.prose_draft, events=events,

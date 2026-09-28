@@ -59,6 +59,7 @@ litellm 到处 `get_secret("XXX_API_KEY")` / `os.environ.get(...)`。如果用�
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
@@ -457,14 +458,50 @@ class _RecordingTransport(httpx.AsyncBaseTransport):
 
     只记状态码与是否发生传输层异常，**不记响应体、不记请求头** ——
     响应体可能含正文，请求头含 Authorization。
+
+    第二个职责：把用户配的额外请求体参数（迁移 026）合并进**真正发出去的**
+    JSON 请求体。放在这一层而不是交给 litellm 的 `extra_body`，是实测的结论：
+    openai 家族会合并，anthropic 适配器却把它原样当成一个名叫 `extra_body`
+    的字段发出去（真 Anthropic 会 400）；改放顶层又会被它按自己的参数表
+    转换或丢弃（`thinking` 就被吞掉）。在发送前合并与协议、与 litellm 的
+    参数表都无关，「用户填什么，上游就收到什么」才成立。
     """
 
-    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        extra_body: dict[str, Any] | None = None,
+    ) -> None:
         self._inner = inner
+        self._extra_body = extra_body
         self.last_status: int | None = None
         self.last_error: BaseException | None = None
 
+    def _with_extra_body(self, request: httpx.Request) -> httpx.Request:
+        if not self._extra_body or request.method != "POST":
+            return request
+        if "json" not in request.headers.get("content-type", ""):
+            return request
+        try:
+            body = json.loads(request.content)
+        except (ValueError, httpx.RequestNotRead):
+            return request
+        if not isinstance(body, dict):
+            return request
+        # 保留字段在写入配置时已拦掉，这里不再判断覆盖；用户字段整体覆盖同名键。
+        body.update(self._extra_body)
+        headers = httpx.Headers(request.headers)
+        headers.pop("content-length", None)
+        return httpx.Request(
+            request.method,
+            request.url,
+            headers=headers,
+            content=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            extensions=request.extensions,
+        )
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        request = self._with_extra_body(request)
         try:
             response = await self._inner.handle_async_request(request)
         except BaseException as exc:
@@ -475,6 +512,40 @@ class _RecordingTransport(httpx.AsyncBaseTransport):
 
     async def aclose(self) -> None:
         await self._inner.aclose()
+
+
+def _empty_response_message(
+    *, finish_reason: Any, reasoning: Any, max_output_tokens: int
+) -> str:
+    """空正文的诊断文案：按上游给的证据区分成因，不再一律猜「内容过滤」。
+
+    实测（2026-09-29，一个中转站上的模型）：模型默认开思考，思考 token 计入
+    max_tokens；额度用完时 `content` 为空、`finish_reason=length`，全部输出都在
+    `reasoning_content` 里。原文案指向内容过滤与输出上限，用户会去调提示词或
+    盲目加大上限——真正该改的是关掉思考。规格 23.1：说清发生了什么、怎么做。
+    """
+    reasoning_chars = len(reasoning) if isinstance(reasoning, str) else 0
+    if finish_reason == "length" and reasoning_chars:
+        return (
+            f"上游返回了空正文：输出额度（本次上限 {max_output_tokens} token）被模型的"
+            f"思考过程用完了（finish_reason=length，思考内容约 {reasoning_chars} 字，"
+            "正文一个字都没来得及写）。可以在该模型配置的「额外请求参数」里按服务商"
+            "文档关闭思考（很多服务商用 {\"thinking\": {\"type\": \"disabled\"}}），"
+            "或调大模型的输出上限。"
+        )
+    if finish_reason == "length":
+        return (
+            f"上游返回了空正文且 finish_reason=length：输出上限（本次 {max_output_tokens} "
+            "token）在正文开始前就用完了。请调大该模型的输出上限；若服务商有思考模式，"
+            "思考 token 通常也计入上限。"
+        )
+    if finish_reason == "content_filter":
+        return "上游返回了空内容，finish_reason=content_filter：触发了服务商的内容过滤。"
+    return (
+        "上游返回了空内容"
+        + (f"（finish_reason={finish_reason}）" if finish_reason else "")
+        + "。可能是触发了内容过滤，或输出上限设得过小。"
+    )
 
 
 class LiteLLMProvider(ModelProvider):
@@ -488,6 +559,7 @@ class LiteLLMProvider(ModelProvider):
         api_key: str,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         transport: httpx.AsyncBaseTransport | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> None:
         """
         Args:
@@ -497,6 +569,11 @@ class LiteLLMProvider(ModelProvider):
                 模式标记（`/` 或 `#`），**必须原样保留**。
             api_key: 明文 Key。**只在本对象生命周期内持有**，不写库不进日志。
             transport: 测试注入 `httpx.MockTransport`，全程无网络。
+            extra_body: 用户为这个模型填的额外请求体参数（迁移 026），由
+                `_RecordingTransport` 在发送前合并进请求体。挂在实例上而不是
+                `CompletionRequest` 上：
+                Provider 本就按解析出的模型逐个构造，挂这里一处覆盖全部 15 个
+                构造请求的调用点（含 CrewAI 那条路），不会漏掉某一个。
         """
         self.provider_type = provider_type
         # 不能无条件 rstrip("/")：尾斜杠在这里是「别插版本号」的模式标记，
@@ -507,6 +584,7 @@ class LiteLLMProvider(ModelProvider):
         self._api_key = api_key
         self._timeout = timeout_seconds
         self._transport = transport
+        self._extra_body = dict(extra_body) if extra_body else None
 
     # ---------- 映射结果的只读视图 ----------
 
@@ -601,7 +679,7 @@ class LiteLLMProvider(ModelProvider):
         - anthropic 要 `AsyncHTTPHandler`（`custom_httpx/llm_http_handler.py`）
         """
         inner = self._transport or httpx.AsyncHTTPTransport()
-        recorder = _RecordingTransport(inner)
+        recorder = _RecordingTransport(inner, extra_body=self._extra_body)
         http_client = httpx.AsyncClient(transport=recorder, timeout=self._timeout)
 
         if self.provider_type in _ANTHROPIC_TYPES:
@@ -766,7 +844,11 @@ class LiteLLMProvider(ModelProvider):
         if not text and not tool_calls:
             raise ProviderError(
                 ProviderErrorType.EMPTY_RESPONSE,
-                "上游返回了空内容。可能是触发了内容过滤，或输出上限设得过小。",
+                _empty_response_message(
+                    finish_reason=getattr(choices[0], "finish_reason", None),
+                    reasoning=getattr(message, "reasoning_content", None) if message else None,
+                    max_output_tokens=request.max_output_tokens,
+                ),
                 request_url=url,
             )
 

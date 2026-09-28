@@ -39,6 +39,7 @@ function modelStub(id: string, wire = `wire-${id}`): ModelConfig {
     embedding_dimensions: null,
     price_input_per_1m: null,
     price_output_per_1m: null,
+    extra_body: null,
     enabled: true,
     created_at: null,
     updated_at: null,

@@ -30,6 +30,7 @@ Canon / Plan / Candidate 分层，也不进 ContextPacket。
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -44,6 +45,7 @@ from schemas.model_config import (
     ProviderConfig,
     ProviderType,
     ResolvedModel,
+    validate_extra_body,
 )
 
 logger = logging.getLogger("novel_os.model_config_store")
@@ -75,10 +77,13 @@ SELECT mc.model_config_id, mc.provider_id, mc.model_name, mc.display_name,
        mc.price_input_per_1m, mc.price_output_per_1m, mc.enabled,
        mc.created_at, mc.updated_at,
        COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id,
-       COALESCE(mci.discovered_from, 'manual')    AS discovered_from
+       COALESCE(mci.discovered_from, 'manual')    AS discovered_from,
+       mro.extra_body                             AS extra_body
 FROM model_configs AS mc
 LEFT JOIN model_config_identity AS mci
        ON mci.model_config_id = mc.model_config_id
+LEFT JOIN model_request_options AS mro
+       ON mro.model_config_id = mc.model_config_id
 """
 
 #: 解析结果的标准投影：模型配置 + 其 Provider 摊平成一行。
@@ -89,10 +94,13 @@ SELECT mc.model_config_id, mc.model_name, mc.context_window,
        mc.supports_embedding, mc.embedding_dimensions,
        mc.price_input_per_1m, mc.price_output_per_1m,
        COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id,
+       mro.extra_body AS extra_body,
        mp.provider_id, mp.provider_type, mp.base_url, mp.api_key_ref
 FROM model_configs AS mc
 LEFT JOIN model_config_identity AS mci
        ON mci.model_config_id = mc.model_config_id
+LEFT JOIN model_request_options AS mro
+       ON mro.model_config_id = mc.model_config_id
 JOIN model_providers AS mp ON mp.provider_id = mc.provider_id
 """
 
@@ -312,6 +320,7 @@ class ModelConfigStore:
         price_input_per_1m: float | None = None,
         price_output_per_1m: float | None = None,
         enabled: bool = True,
+        extra_body: dict[str, Any] | None = None,
     ) -> ModelConfig:
         """新增模型配置（规格 26.1 `POST /api/models`）。
 
@@ -339,6 +348,7 @@ class ModelConfigStore:
                 "model_name 已降级为历史字段，两者不允许存不同的值。"
             )
 
+        extra_body = _checked_extra_body(extra_body)
         model_config_id = _new_id()
         now = _utcnow_iso()
 
@@ -369,6 +379,8 @@ class ModelConfigStore:
                 """,
                 (model_config_id, wire, DiscoveredFrom(discovered_from).value, now),
             )
+            if extra_body is not None:
+                self._write_extra_body(model_config_id, extra_body, now)
 
         stored = self.get_model_config(model_config_id)
         if stored is None:
@@ -417,6 +429,9 @@ class ModelConfigStore:
             for key in ("wire_model_id", "discovered_from")
             if key in changes
         }
+        # 额外请求参数同样在副表（迁移 026）。键在而值为 None 表示清除。
+        extra_body_given = "extra_body" in changes
+        new_extra_body = _checked_extra_body(changes.pop("extra_body", None))
 
         allowed = {
             "model_name", "display_name", "context_window", "max_output_tokens",
@@ -449,7 +464,7 @@ class ModelConfigStore:
                                             "embedding_dimensions",
                                             "price_input_per_1m", "price_output_per_1m"}
         }
-        if not updates and not identity_changes:
+        if not updates and not identity_changes and not extra_body_given:
             return existing, None
 
         dimension_change: EmbeddingDimensionChange | None = None
@@ -497,6 +512,15 @@ class ModelConfigStore:
                     ),
                 )
 
+            if extra_body_given:
+                if new_extra_body is None:
+                    self._db.execute(
+                        "DELETE FROM model_request_options WHERE model_config_id = ?",
+                        (model_config_id,),
+                    )
+                else:
+                    self._write_extra_body(model_config_id, new_extra_body, now)
+
             if dimensions_changed:
                 enqueued = self._enqueue_vector_rebuild(model_config_id)
                 dimension_change = EmbeddingDimensionChange(
@@ -518,6 +542,20 @@ class ModelConfigStore:
             )
 
         return stored, dimension_change
+
+    def _write_extra_body(
+        self, model_config_id: str, extra_body: dict[str, Any], now: str
+    ) -> None:
+        self._db.execute(
+            """
+            INSERT INTO model_request_options (model_config_id, extra_body, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(model_config_id) DO UPDATE SET
+                extra_body = excluded.extra_body,
+                updated_at = excluded.updated_at
+            """,
+            (model_config_id, json.dumps(extra_body, ensure_ascii=False, sort_keys=True), now),
+        )
 
     def _enqueue_vector_rebuild(self, model_config_id: str) -> int:
         """embedding 维度变化后，把全部可向量化内容排入重建队列。
@@ -1127,7 +1165,36 @@ def _row_to_resolved_model(row: Any) -> ResolvedModel:
         embedding_dimensions=row["embedding_dimensions"],
         price_input_per_1m=row["price_input_per_1m"],
         price_output_per_1m=row["price_output_per_1m"],
+        extra_body=_parse_extra_body(row),
     )
+
+
+def _checked_extra_body(value: Any) -> dict[str, Any] | None:
+    """store 也是公开入口（测试、导入会直调），校验不能只放在 API 层。"""
+    try:
+        return validate_extra_body(value)
+    except ValueError as exc:
+        raise ModelConfigError(str(exc)) from exc
+
+
+def _parse_extra_body(row: Any) -> dict[str, Any] | None:
+    """副表里存的 JSON 文本转回对象。
+
+    解析失败（有人直接改了库）按未填处理并记一条日志，而不是让读模型配置
+    整体 500——那会让模型设置页打不开，连改正它的入口都没有。
+    """
+    # 直接取列、不做「列不存在就当没填」的兜底：两个标准投影都带这一列，
+    # 缺列说明有人绕开了投影自己写 SQL——那应当当场报错，而不是让参数
+    # 静默失效、上游照旧返回空内容。
+    raw = row["extra_body"]
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        logger.warning("模型配置 %s 的额外请求参数不是合法 JSON，已忽略", row["model_config_id"])
+        return None
+    return value if isinstance(value, dict) and value else None
 
 
 def _row_to_model_config(row: Any) -> ModelConfig:
@@ -1147,6 +1214,7 @@ def _row_to_model_config(row: Any) -> ModelConfig:
         price_input_per_1m=row["price_input_per_1m"],
         price_output_per_1m=row["price_output_per_1m"],
         enabled=bool(row["enabled"]),
+        extra_body=_parse_extra_body(row),
         created_at=datetime.fromisoformat(row["created_at"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
     )

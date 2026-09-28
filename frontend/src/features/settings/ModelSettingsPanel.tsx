@@ -58,7 +58,7 @@ import {
 } from '@/features/settings/modelCenterPages';
 import { RedlinePage } from '@/features/settings/RedlinePage';
 import { UsagePage } from '@/features/settings/UsagePage';
-import { EMPTY_MODEL_FORM, ModelSection, type ModelFormState } from '@/features/settings/ModelSection';
+import { EMPTY_MODEL_FORM, ModelSection, parseExtraBody, type ModelFormState } from '@/features/settings/ModelSection';
 import {
   EMPTY_PROVIDER_FORM, IMPLEMENTED_PROVIDER_TYPES, ProviderSection,
   type ProviderFormState,
@@ -442,6 +442,7 @@ export function ModelSettingsPanel({
         ? '' : String(model.embedding_dimensions),
       priceInput: model.price_input_per_1m === null ? '' : String(model.price_input_per_1m),
       priceOutput: model.price_output_per_1m === null ? '' : String(model.price_output_per_1m),
+      extraBody: model.extra_body === null ? '' : JSON.stringify(model.extra_body, null, 2),
     });
     /*
       表单在这一页的下半段，卡片在上半段：不滚过去的话点了 ⚙ 看起来毫无反应。
@@ -466,6 +467,7 @@ export function ModelSettingsPanel({
     */
     if (editingModelId !== null) {
       await mutate('保存模型配置', async () => {
+        const extraBody = parseExtraBody(modelForm.extraBody);
         await updateModel(editingModelId, {
           display_name: modelForm.displayName || null,
           context_window: Number(modelForm.contextWindow),
@@ -477,6 +479,8 @@ export function ModelSettingsPanel({
             ? Number(modelForm.embeddingDimensions) : null,
           price_input_per_1m: modelForm.priceInput.trim() === '' ? null : Number(modelForm.priceInput),
           price_output_per_1m: modelForm.priceOutput.trim() === '' ? null : Number(modelForm.priceOutput),
+          // 总是带上：清空文本框就是要清除，与其它可空字段的写法一致。
+          extra_body: extraBody,
         });
         setEditingModelId(null);
         setModelForm(EMPTY_MODEL_FORM);
@@ -488,6 +492,7 @@ export function ModelSettingsPanel({
     const wireModelId = fromList ? modelForm.wireModelId : modelForm.manualWireModelId.trim();
     if (!selectedProviderId || wireModelId === '') return;
     await mutate('添加模型配置', async () => {
+      const extraBody = parseExtraBody(modelForm.extraBody);
       await createModel({
         provider_id: selectedProviderId,
         wire_model_id: wireModelId,
@@ -502,6 +507,7 @@ export function ModelSettingsPanel({
         price_input_per_1m: modelForm.priceInput.trim() === '' ? null : Number(modelForm.priceInput),
         price_output_per_1m: modelForm.priceOutput.trim() === '' ? null : Number(modelForm.priceOutput),
         enabled: true,
+        extra_body: extraBody,
       });
       setModelForm(EMPTY_MODEL_FORM);
       return `已添加模型 ${wireModelId}。`;

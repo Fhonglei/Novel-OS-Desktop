@@ -37,12 +37,35 @@ export interface ModelFormState {
   embeddingDimensions: string;
   priceInput: string;
   priceOutput: string;
+  /** 额外请求参数的 JSON 文本。空串 = 不填。提交前由 `parseExtraBody` 校验。 */
+  extraBody: string;
+}
+
+/**
+ * 把表单里的 JSON 文本转成请求体字段。空白视同未填（返回 null）。
+ *
+ * @throws Error 文本不是 JSON 对象。文案直接给用户看。
+ */
+export function parseExtraBody(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  if (trimmed === '') return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(trimmed);
+  } catch {
+    throw new Error('额外请求参数不是合法的 JSON。请检查引号与括号，例如 {"thinking": {"type": "disabled"}}。');
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('额外请求参数必须是 JSON 对象（用花括号包起来）。');
+  }
+  return Object.keys(value).length === 0 ? null : value as Record<string, unknown>;
 }
 
 export const EMPTY_MODEL_FORM: ModelFormState = {
   wireModelId: '', manualWireModelId: '', displayName: '', contextWindow: '',
   maxOutputTokens: '', supportsStructured: false, supportsStreaming: false,
   supportsEmbedding: false, embeddingDimensions: '', priceInput: '', priceOutput: '',
+  extraBody: '',
 };
 
 interface ModelSectionProps {
@@ -725,6 +748,30 @@ export function ModelSection({
                 })}
               />
             </label>}
+          </fieldset>
+
+          {/*
+            服务商私有的请求体字段。最常见的用途是关掉默认思考：实测有的模型默认开
+            思考，思考 token 计入输出上限，额度用完时正文一个字都没有，整章生成在
+            第 8 个 Agent 就失败了。字段名因服务商而异，所以只能照文档填，不做下拉。
+          */}
+          <fieldset className="model-price-fields">
+            <legend>额外请求参数（可选，JSON）</legend>
+            <p className="hint">
+              原样合并进发给这个模型的每次请求。只在服务商文档要求时填，例如关闭思考：
+              {' '}<code>{'{"thinking": {"type": "disabled"}}'}</code>。
+              模型 ID、输出上限、消息等字段不能在这里改；不要填密钥。
+            </p>
+            <textarea
+              className="model-extra-body"
+              aria-label="额外请求参数"
+              rows={3}
+              spellCheck={false}
+              value={form.extraBody}
+              placeholder="留空表示不附加任何字段"
+              disabled={disabled}
+              onChange={event => onFormChange({ ...form, extraBody: event.target.value })}
+            />
           </fieldset>
 
           <div className="actions" style={{ gridColumn: '1 / -1' }}>

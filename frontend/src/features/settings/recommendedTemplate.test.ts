@@ -37,6 +37,7 @@ function modelStub(overrides: Partial<ModelConfig> & { model_config_id: string }
     embedding_dimensions: null,
     price_input_per_1m: null,
     price_output_per_1m: null,
+    extra_body: null,
     enabled: true,
     created_at: null,
     updated_at: null,

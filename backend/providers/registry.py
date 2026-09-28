@@ -128,6 +128,7 @@ def build_provider(
         api_key=api_key,
         timeout_seconds=timeout_seconds,
         transport=transport,
+        extra_body=resolved.extra_body,
     )
     # 瞬时错误重试（规格 17.5）。包在这里而不是 `_instantiate` 里：
     # `build_provider_for_test()` 走的是同一个 `_instantiate`，而连接测试
@@ -144,6 +145,7 @@ def build_provider_for_test(
     api_key: str,
     timeout_seconds: float = 30.0,
     transport: httpx.AsyncBaseTransport | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> ModelProvider:
     """用明文参数直接构造，绕过 SecretStore。
 
@@ -161,6 +163,7 @@ def build_provider_for_test(
         api_key=api_key,
         timeout_seconds=timeout_seconds,
         transport=transport,
+        extra_body=extra_body,
     )
 
 
@@ -171,6 +174,7 @@ def _instantiate(
     api_key: str,
     timeout_seconds: float,
     transport: httpx.AsyncBaseTransport | None,
+    extra_body: dict[str, Any] | None = None,
 ) -> ModelProvider:
     """构造 Provider 实例。
 
@@ -191,6 +195,7 @@ def _instantiate(
         api_key=api_key,
         timeout_seconds=timeout_seconds,
         transport=transport,
+        extra_body=extra_body,
     )
 
 

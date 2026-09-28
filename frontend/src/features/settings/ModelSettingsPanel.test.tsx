@@ -95,7 +95,7 @@ function modelStub(overrides: Partial<ModelConfig> = {}): ModelConfig {
     context_window: 200000, max_output_tokens: 8192,
     supports_structured: true, supports_streaming: true,
     supports_embedding: false, embedding_dimensions: null,
-    price_input_per_1m: null, price_output_per_1m: null,
+    price_input_per_1m: null, price_output_per_1m: null, extra_body: null,
     enabled: true, created_at: null, updated_at: null,
     ...overrides,
   };

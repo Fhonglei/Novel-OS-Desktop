@@ -356,6 +356,7 @@ class TestPostcommitTaskContract:
             "023_job_dismissal.sql",
             "024_finding_supersession.sql",
             "025_finding_review_provenance.sql",
+            "026_model_request_options.sql",
         ]
 
     @pytest.mark.parametrize(
@@ -374,6 +375,7 @@ class TestPostcommitTaskContract:
             "023_job_dismissal.sql",
             "024_finding_supersession.sql",
             "025_finding_review_provenance.sql",
+            "026_model_request_options.sql",
         ],
     )
     def test_new_migration_is_idempotent(self, filename: str) -> None:

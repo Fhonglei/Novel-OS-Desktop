@@ -649,6 +649,7 @@ def build_models_router() -> APIRouter:
                 price_input_per_1m=payload.price_input_per_1m,
                 price_output_per_1m=payload.price_output_per_1m,
                 enabled=payload.enabled,
+                extra_body=payload.extra_body,
             )
         except ModelConfigError as exc:
             raise _bad_request(str(exc)) from exc

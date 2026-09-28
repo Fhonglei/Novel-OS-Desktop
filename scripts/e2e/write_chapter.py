@@ -655,6 +655,11 @@ def main() -> int:
         "supports_streaming": True,
         "price_input_per_1m": 3.0,
         "price_output_per_1m": 15.0,
+        # 服务商私有的请求体字段（迁移 026），例如关掉默认思考：
+        # NOVEL_OS_E2E_EXTRA_BODY='{"thinking": {"type": "disabled"}}'。
+        # 只在真实模式生效：桩不认识这些字段。
+        **({"extra_body": json.loads(os.environ["NOVEL_OS_E2E_EXTRA_BODY"])}
+           if LIVE and os.environ.get("NOVEL_OS_E2E_EXTRA_BODY") else {}),
     })
     embed_model = post("/api/models", {
         # 嵌入始终走桩：真实模式下 `provider` 指向中转站，而中转站一般不转发

@@ -19,9 +19,10 @@ a model field name`）。因此该字段改名为 `resolved_model`。
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -155,6 +156,48 @@ class DiscoveredFrom(str, Enum):
     PROVIDER_LISTING = "provider_listing"
 
 
+#: 本项目自己管理、不许被 `extra_body` 覆盖的请求体字段。
+#:
+#: 覆盖它们会让「发出去的到底是什么」脱离配置界面：`model` 被改掉就回到了
+#: 显示名与 wire ID 混用的老问题；`max_tokens` 被改掉会绕开 `_output_tokens()`
+#: 的夹取；`messages` / `tools` / `response_format` 是 Agent 的契约本身。
+RESERVED_EXTRA_BODY_KEYS: frozenset[str] = frozenset({
+    "model", "messages", "system", "max_tokens", "max_completion_tokens",
+    "stream", "stream_options", "tools", "tool_choice", "response_format",
+    "temperature", "top_p", "n",
+})
+
+#: 序列化后的上限。这是给「开关思考」这类小参数用的，不是塞提示词的地方。
+EXTRA_BODY_MAX_BYTES = 4096
+
+
+def validate_extra_body(value: Any) -> dict[str, Any] | None:
+    """校验用户填的额外请求体参数。空对象视同未填。
+
+    Raises:
+        ValueError: 不是 JSON 对象、覆盖了保留字段，或超长。文案面向用户。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("额外请求参数必须是 JSON 对象，例如 {\"thinking\": {\"type\": \"disabled\"}}。")
+    if not value:
+        return None
+    clashes = sorted(key for key in value if str(key).lower() in RESERVED_EXTRA_BODY_KEYS)
+    if clashes:
+        raise ValueError(
+            f"额外请求参数不能包含 {'、'.join(clashes)}：这些字段由本项目按配置生成"
+            "（模型 ID、输出上限、消息、结构化输出等在各自的配置项里改）。"
+        )
+    size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+    if size > EXTRA_BODY_MAX_BYTES:
+        raise ValueError(
+            f"额外请求参数过长（{size} 字节，上限 {EXTRA_BODY_MAX_BYTES}）。"
+            "这里只放服务商要求的小开关，不要放提示词或密钥。"
+        )
+    return value
+
+
 class ModelConfig(BaseModel):
     """一个模型配置。
 
@@ -197,6 +240,9 @@ class ModelConfig(BaseModel):
     price_input_per_1m: float | None = Field(default=None, ge=0)
     price_output_per_1m: float | None = Field(default=None, ge=0)
     enabled: bool = True
+    #: 用户按服务商文档填写的额外请求体参数，原样合并进每次请求（迁移 026）。
+    #: 例：`{"thinking": {"type": "disabled"}}` 关掉默认思考。
+    extra_body: dict[str, Any] | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -227,6 +273,8 @@ class ResolvedModel(BaseModel):
     embedding_dimensions: int | None
     price_input_per_1m: float | None = None
     price_output_per_1m: float | None = None
+    #: 见 `ModelConfig.extra_body`。适配器按它合并请求体。
+    extra_body: dict[str, Any] | None = None
 
 
 class CompatibilityWarning(BaseModel):
@@ -492,6 +540,12 @@ class ModelConfigCreateRequest(BaseModel):
     price_input_per_1m: float | None = Field(default=None, ge=0)
     price_output_per_1m: float | None = Field(default=None, ge=0)
     enabled: bool = True
+    extra_body: dict[str, Any] | None = None
+
+    @field_validator("extra_body", mode="before")
+    @classmethod
+    def check_extra_body(cls, value: Any) -> dict[str, Any] | None:
+        return validate_extra_body(value)
 
     @field_validator("model_name")
     @classmethod
@@ -541,6 +595,13 @@ class ModelConfigUpdateRequest(BaseModel):
     price_input_per_1m: float | None = Field(default=None, ge=0)
     price_output_per_1m: float | None = Field(default=None, ge=0)
     enabled: bool | None = None
+    #: 显式传 null（或空对象）表示清除。不传表示不改。
+    extra_body: dict[str, Any] | None = None
+
+    @field_validator("extra_body", mode="before")
+    @classmethod
+    def check_extra_body(cls, value: Any) -> dict[str, Any] | None:
+        return validate_extra_body(value)
 
 
 class DiscoveredModel(BaseModel):
