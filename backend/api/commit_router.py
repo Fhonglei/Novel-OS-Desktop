@@ -307,7 +307,7 @@ def build_commit_router() -> APIRouter:
     ) -> PostcommitRunResponse:
         """受控的前台批量执行入口（规格第 16 章）。
 
-        桌面单机场景刻意不引入常驻 worker（见 docs/phase-9-report.md）。
+        桌面单机场景刻意不引入常驻 worker（见 docs/history/phase-9-report.md）。
         本接口同步执行有上限的一批待办任务，单项失败被隔离在该任务的 failed
         状态里，不启动任何后台线程或进程。可重复调用：已成功的任务不会重跑。
 

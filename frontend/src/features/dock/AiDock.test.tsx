@@ -655,7 +655,7 @@ describe('失败路径不吞信息', () => {
  *
  * ## 这条守的是一个真发生过的缺陷
  *
- * `docs/final-product-audit.md` 的 P0-1：AI Studio 每条回复与每张操作卡在界面上
+ * `docs/history/final-product-audit.md` 的 P0-1：AI Studio 每条回复与每张操作卡在界面上
  * 各显示两次，操作卡出现两个相同 `request_id` 的按钮。根因是后端
  * `GET /api/chat/sessions/{id}/stream` 是对**已持久化**的最后一条 assistant 消息
  * 的重放，而前端先 `listMessages()` 取到了它，又追加一个流式气泡把同样内容累加一遍。

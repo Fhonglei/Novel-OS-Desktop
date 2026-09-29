@@ -5,7 +5,7 @@
 
 执行由显式调用驱动（`run_once()` / `run_task()` / `run_pending()`），
 不依赖常驻线程、sidecar、真实 Provider 或网络。桌面单机场景刻意不引入常驻
-worker，理由见 docs/phase-9-report.md 的「postcommit 触发方式」一节。
+worker，理由见 docs/history/phase-9-report.md 的「postcommit 触发方式」一节。
 
 ## 结构化审计（迁移 012）
 

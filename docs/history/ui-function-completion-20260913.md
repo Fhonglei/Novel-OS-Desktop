@@ -4,8 +4,8 @@
 视觉改版另行设计。**本轮零 CSS 改动**：`frontend/src/styles` 下 27 份样式文件与本轮基线
 SHA256 完全一致，导航、右栏五标签、字号与间距保持原样。
 
-- 本轮基线：[baseline.json](../.tmp/function-finish-20260912/baseline.json)、
-  [原工作区状态](../.tmp/function-finish-20260912/baseline-status.txt)，共 867 个文件。
+- 本轮基线：[baseline.json](../../.tmp/function-finish-20260912/baseline.json)、
+  [原工作区状态](../../.tmp/function-finish-20260912/baseline-status.txt)，共 867 个文件。
 - 本轮净改 46 个文件，无一个是样式文件；既有未提交改动全部保留，没有使用 `git reset`。
 - 新增文件（`backend/prompt_versions.py`、9 份 Crew 模板及配套测试）未入库，留给用户处置。
 

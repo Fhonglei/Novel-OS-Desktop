@@ -72,4 +72,4 @@ backend\.venv\Scripts\python.exe scripts\e2e\write_chapter.py
 
 自动化测试和本地桩上游已经覆盖主要工作流、归档、恢复、模型配置和 UI 合同。真实模型输出质量、费用与服务稳定性仍需使用用户自己的 Provider 进行验收；安装后的 Tauri GUI 也需要在目标 Windows 环境中单独验证。
 
-详细规格见 [`docs/Novel-OS-Desktop-开发规格书.md`](docs/Novel-OS-Desktop-开发规格书.md)，阶段验收记录见 `docs/phase-*-report.md`。
+详细规格见 [`docs/Novel-OS-Desktop-开发规格书.md`](docs/Novel-OS-Desktop-开发规格书.md)；全部文档的索引与阅读顺序见 [`docs/README.md`](docs/README.md)，阶段报告、交接与实现记录已归入 [`docs/history/`](docs/history/README.md)（结论可能已过期，以索引里的标注为准）。
