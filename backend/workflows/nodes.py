@@ -705,6 +705,60 @@ def quality_gate_blueprint(state: ChapterWorkflowState) -> dict[str, Any]:
 # ============================================================================
 
 
+def word_count_findings(state: ChapterWorkflowState) -> list[dict[str, Any]]:
+    """字数超出容差时产出的确定性 Finding（规格 29.3）。
+
+    规格要求「超出容差产生 minor Finding，严重超短判 blocker」，此前只有章节
+    详情接口会算这份对照，审校循环里一条都没有。后果是真实模型写出目标
+    六成篇幅时，修订者收到的全是文笔意见，没人告诉它「短了」，两轮修订后
+    正文仍短（真实实测第 6 轮：目标 3000 字，交出 1683 字）。
+
+    判定复用 `build_word_count_report`，与详情接口同一口径：两边各算一套，
+    迟早会出现「审校说够了、详情页说太短」。
+
+    `source_agent` 挂在 `pacing_controller` 名下是被外键逼的：findings 表
+    要求它指向 agents 表里的一行，而字数按规格 7.5 不做成 Agent。篇幅是
+    节奏控制的职责范围，描述里写明是代码统计，不冒充模型判断。
+    """
+    params = intent_params(state)
+    target = params.get("chapter_target_words")
+    tolerance = params.get("chapter_word_tolerance")
+    if not state.prose_draft or not target or tolerance is None:
+        # 未设目标字数时写手按场景量自定篇幅（见 prose_writer 的篇幅渲染），
+        # 此时没有可对照的数字，不编一个出来判它。
+        return []
+
+    from services.project_service import build_word_count_report, count_chinese_words
+
+    report = build_word_count_report(
+        word_count=count_chinese_words(state.prose_draft),
+        target_words=int(target),
+        tolerance=float(tolerance),
+    )
+    if report.verdict == "ok":
+        return []
+    if report.verdict == "too_long":
+        suggestion = "压缩重复的描写与对白，保留推进情节的部分。"
+    else:
+        suggestion = (
+            "按章节蓝图把每个场景写完整：补足场景之间的过渡、人物的动作与反应，"
+            "不要靠堆砌形容词或重复已有内容凑字数。"
+        )
+    return [{
+        "source_agent": "pacing_controller",
+        "category": "pacing",
+        "severity": "blocker" if report.verdict == "severely_short" else "minor",
+        "finding_kind": "defect",
+        "span_start": None,
+        "span_end": None,
+        "description": f"篇幅不符（代码统计）：{report.message}",
+        "evidence": None,
+        "suggestion": suggestion,
+        "auto_fixable": False,
+        "revision_round": state.revision_round,
+    }]
+
+
 def make_review_editorial(
     reviewer_reader: ReviewerPort,
     reviewer_professional: ReviewerPort | None,
@@ -749,7 +803,7 @@ def make_review_editorial(
             )
             return {
                 "current_node": node_name,
-                "findings": findings,
+                "findings": findings + word_count_findings(state),
                 "reviewed_sources": list(getattr(reviewer_reader, "reviewed_agent_ids", ("reviewer_reader",))),
                 "completed_nodes": _mark_done(state, node_name),
             }
@@ -789,7 +843,10 @@ def make_review_editorial(
         # 三路 Findings 通过 reducer 累加合并
         return {
             "current_node": node_name,
-            "findings": reader_findings + professional_findings + editor_findings,
+            "findings": (
+                reader_findings + professional_findings + editor_findings
+                + word_count_findings(state)
+            ),
             "reviewed_sources": ["reviewer_reader", "reviewer_professional", "reviewer_editor"],
             "completed_nodes": _mark_done(state, node_name),
         }

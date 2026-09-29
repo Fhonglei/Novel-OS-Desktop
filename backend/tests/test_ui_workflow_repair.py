@@ -189,8 +189,10 @@ def test_existing_four_and_five_candidate_settings_are_not_silently_reduced(work
 
 def test_candidate_switch_keeps_old_findings_as_history_and_stops_stale_patch_application(workflow):
     db, project_id, chapter_id, _, executor, operations, jobs, _, _, _ = workflow
+    # 容差 1.0 让假写手那十几个字判为篇幅合格：本条只验候选切换时意见转历史，
+    # 审校循环自己产出的篇幅 Finding（规格 29.3）会混进下面每一处计数。
     job_id = wait(executor, operations.generate_chapter(chapter_id, GenerateChapterRequest(
-        project_id=project_id, generation_params=options(),
+        project_id=project_id, generation_params=options(chapter_word_tolerance=1.0),
     )))
     other_job, _ = make_job(db, project_id, chapter_id=chapter_id)
     for finding_id, source_job in [("old-candidate-finding", job_id), ("other-job-finding", other_job)]:

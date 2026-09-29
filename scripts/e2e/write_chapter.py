@@ -422,63 +422,74 @@ def commit_and_write_second_chapter(  # noqa: ANN001
         print(f"      error_type={job['error_type']}")
         print(f"      detail={str(job.get('error_detail'))[:1000]}")
 
-    corpus = _prompt_corpus(dump_dir, exclude=before)
-    print(f"[2章] 第 2 章新增 prompt {len(corpus)} 份")
-    if not corpus:
-        print("[2章] 第 2 章没有落下任何 prompt，无法断言（任务可能没跑到写手）")
-        return False
-
-    ok = True
-    for label, needle in needles:
-        hits = [name for name, text in corpus.items() if needle in text]
-        if hits:
-            print(f"        命中 {label}（{len(hits)}/{len(corpus)} 份 prompt）")
-        else:
+    ok = job.get("status") == "completed"
+    if LIVE:
+        # 真实模式下写作请求直接发往真实上游，桩只收到嵌入请求，拿不到 prompt
+        # 全文，于是下面那段「从落盘 prompt 断言」永远是 0 份、永远误报失败
+        # （第 6 轮就是这样：第 2 章整章跑通，脚本却以记忆链断了退出）。
+        #
+        # 这里退到只查上下文包分档。它弱一档：证明 ContextBuilder 组装出来了，
+        # 证明不了渲染进了 prompt。渲染那段代码与模型无关，由桩模式那一轮负责，
+        # 所以两种模式要各跑一次，不能拿真实模式的通过代替桩模式。
+        print("[2章] 真实模式：拿不到 prompt 全文，只查上下文包分档"
+              "（渲染进 prompt 那一段由桩模式负责）")
+    else:
+        corpus = _prompt_corpus(dump_dir, exclude=before)
+        print(f"[2章] 第 2 章新增 prompt {len(corpus)} 份")
+        if not corpus:
+            print("[2章] 第 2 章没有落下任何 prompt，无法断言（任务可能没跑到写手）")
             ok = False
-            print(f"        缺失 {label}——第 2 章的 prompt 里没有第 1 章的痕迹")
 
-    # 结构断言（查包的分档）+ 落盘 prompt 断言 + 反向对照，三者都要。
-    #
-    # 光有标题命中不够：标题也可能是从卷内章节清单里带过来的，与提交无关。
-    # 所以还要看 `rolling_summary` 这一档——它读 `chapters.summary`，
-    # 而那一列只由提交后闭环写（见 `CommitChapterRequest` 的文档）。
-    #
-    # 两条断言查的是同一件事的两端，缺一不可：
-    #   - 分档在不在（`/api/jobs/{job_id}/context-packet` 的 sections）
-    #     —— 证明 ContextBuilder 组装出来了；
-    #   - 标记有没有进 prompt（桩落盘的 messages）
-    #     —— 证明它真到了模型眼前。组装对了而 prompt 里没有，是渲染或预算
-    #     裁剪的问题，只查前者照不出来。
-    #
-    # 反向对照是这段的关键：同一个标记在第 1 章的 prompt 里必须是 0 次。
-    # 第 1 章生成时还没有任何已提交章节，所以它出现即说明标记不专属于
-    # 「上一章的 Canon」，那这条断言就不成立。有了这个 0，命中才有意义。
-    marker = "本章摘要"
-    before_corpus = _prompt_corpus(dump_dir, exclude=set()) if before else {}
-    baseline = [
-        name for name, text in before_corpus.items()
-        if name in before and marker in text
-    ]
-    hits = [name for name, text in corpus.items() if marker in text]
-    print(f"        rolling_summary 标记「{marker}」："
-          f"第 1 章 {len(baseline)}/{len(before)} 份，"
-          f"第 2 章 {len(hits)}/{len(corpus)} 份")
-    if baseline:
-        ok = False
-        print("        反向对照失效：第 1 章的 prompt 里就有这个标记，"
-              "它不专属于「上一章的 Canon」，本断言不成立")
-    if not hits:
-        ok = False
-        print("        缺失 rolling_summary——第 2 章的 prompt 里没有"
-              "「前面章节讲了什么」，记忆链在 ContextBuilder 这一层断了")
-    elif first_title:
-        # 那一档不能是空壳：必须真带着第 1 章的内容。
-        distinctive = first_title.split()[-1]
-        carried = [name for name in hits if distinctive in corpus[name]]
-        if not carried:
+        for label, needle in needles:
+            hits = [name for name, text in corpus.items() if needle in text]
+            if hits:
+                print(f"        命中 {label}（{len(hits)}/{len(corpus)} 份 prompt）")
+            else:
+                ok = False
+                print(f"        缺失 {label}——第 2 章的 prompt 里没有第 1 章的痕迹")
+
+        # 结构断言（查包的分档）+ 落盘 prompt 断言 + 反向对照，三者都要。
+        #
+        # 光有标题命中不够：标题也可能是从卷内章节清单里带过来的，与提交无关。
+        # 所以还要看 `rolling_summary` 这一档——它读 `chapters.summary`，
+        # 而那一列只由提交后闭环写（见 `CommitChapterRequest` 的文档）。
+        #
+        # 两条断言查的是同一件事的两端，缺一不可：
+        #   - 分档在不在（`/api/jobs/{job_id}/context-packet` 的 sections）
+        #     —— 证明 ContextBuilder 组装出来了；
+        #   - 标记有没有进 prompt（桩落盘的 messages）
+        #     —— 证明它真到了模型眼前。组装对了而 prompt 里没有，是渲染或预算
+        #     裁剪的问题，只查前者照不出来。
+        #
+        # 反向对照是这段的关键：同一个标记在第 1 章的 prompt 里必须是 0 次。
+        # 第 1 章生成时还没有任何已提交章节，所以它出现即说明标记不专属于
+        # 「上一章的 Canon」，那这条断言就不成立。有了这个 0，命中才有意义。
+        marker = "本章摘要"
+        before_corpus = _prompt_corpus(dump_dir, exclude=set()) if before else {}
+        baseline = [
+            name for name, text in before_corpus.items()
+            if name in before and marker in text
+        ]
+        hits = [name for name, text in corpus.items() if marker in text]
+        print(f"        rolling_summary 标记「{marker}」："
+              f"第 1 章 {len(baseline)}/{len(before)} 份，"
+              f"第 2 章 {len(hits)}/{len(corpus)} 份")
+        if baseline:
             ok = False
-            print(f"        rolling_summary 在场但不含第 1 章内容"
-                  f"（找不到「{distinctive}」），可能是空壳")
+            print("        反向对照失效：第 1 章的 prompt 里就有这个标记，"
+                  "它不专属于「上一章的 Canon」，本断言不成立")
+        if not hits:
+            ok = False
+            print("        缺失 rolling_summary——第 2 章的 prompt 里没有"
+                  "「前面章节讲了什么」，记忆链在 ContextBuilder 这一层断了")
+        elif first_title:
+            # 那一档不能是空壳：必须真带着第 1 章的内容。
+            distinctive = first_title.split()[-1]
+            carried = [name for name in hits if distinctive in corpus[name]]
+            if not carried:
+                ok = False
+                print(f"        rolling_summary 在场但不含第 1 章内容"
+                      f"（找不到「{distinctive}」），可能是空壳")
 
     # 分档侧：直接问接口要 sections。这条比数 prompt 里的字符串更直接——
     # 它给出 `source_type` / `source_id`，能说出「是哪一章」，而不是
@@ -1230,7 +1241,9 @@ def main() -> int:
         # 而「写出来的东西能不能看」必须把正文摊到眼前才判得了。
         # 落一份文件而不是只打印：终端会截断，而正文要逐段读。
         detail = client.get(f"/api/chapters/{chapter_id}").json()
-        draft = detail.get("draft_content") or ""
+        # 第 1 章此时已提交：提交把正文从 draft_content 移进 content、草稿列置空。
+        # 只读 draft_content 会落出一份 0 字的 draft.md，看着像正文丢了（第 6 轮）。
+        draft = detail.get("draft_content") or detail.get("content") or ""
         out = WORK / "draft.md"
         out.write_text(draft, encoding="utf-8")
         print(f"\n[9/9] 正文已写出：{out}（{len(draft)} 字符）")
