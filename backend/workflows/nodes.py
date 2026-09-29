@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from typing import Any
 
 from schemas.outline import OutlineDirectorInput, OutlineDirectorTask
@@ -761,6 +762,50 @@ def word_count_findings(state: ChapterWorkflowState) -> list[dict[str, Any]]:
     }]
 
 
+#: 正文里的章节编号。只认「章」：「第三回」「第二节」在叙事里常指「第三次」「第二截」，
+#: 「第六夜」是故事内时间，都不是元信息。
+_META_CHAPTER_REFERENCE = re.compile(
+    r"第\s*[0-9０-９一二三四五六七八九十百千两]+\s*章|[上下前本]一?章(?:末|尾|开头)?"
+)
+
+
+def meta_reference_findings(state: ChapterWorkflowState) -> list[dict[str, Any]]:
+    """正文写出「第8章末」「上一章」这类章节元信息时产出的确定性 Finding。
+
+    真实模型长跑第 9 章正文两次写出「比第8章末又前了半寸」。来源不是写手自己：
+    规划 Crew 的关键节拍原文就是这么写的，写手照抄了；提示词禁止也没拦住，三个
+    审校与修订者都没把它当问题（修订后的稿子里还在）。人物不知道自己活在第几章，
+    这种字一出现就出戏，而它又是能精确查出来的——按规格 7.5 用代码查，不靠模型。
+
+    定为 blocker 是为了保证修订轮一定处理它：major 不足以触发修订，整章通过网关
+    时它就原样留在稿子里。findings 的 blocker 只影响修订路由，不拦提交（提交闸门
+    拦的是事实冲突），修不掉时人审照样看得到这条。
+    """
+    if not state.prose_draft:
+        return []
+    matches = list(_META_CHAPTER_REFERENCE.finditer(state.prose_draft))
+    if not matches:
+        return []
+    first = matches[0]
+    quoted = "、".join(dict.fromkeys(f"「{m.group(0)}」" for m in matches))
+    context = state.prose_draft[max(first.start() - 15, 0):first.end() + 15]
+    return [{
+        # 与字数 Finding 同一个理由：findings 外键要求指向 agents 表，这条挂在
+        # 编辑视角名下，描述里写明是代码统计，不冒充模型判断。
+        "source_agent": "reviewer_editor",
+        "category": "style",
+        "severity": "blocker",
+        "finding_kind": "defect",
+        "span_start": first.start(),
+        "span_end": first.end(),
+        "description": f"正文出现章节编号等元信息（代码统计，共 {len(matches)} 处）：{quoted}。",
+        "evidence": context,
+        "suggestion": "改成故事内的说法，例如「昨夜」「上回靠岸时」「那一桨之后」；人物不知道自己在第几章。",
+        "auto_fixable": True,
+        "revision_round": state.revision_round,
+    }]
+
+
 def make_review_editorial(
     reviewer_reader: ReviewerPort,
     reviewer_professional: ReviewerPort | None,
@@ -805,7 +850,7 @@ def make_review_editorial(
             )
             return {
                 "current_node": node_name,
-                "findings": findings + word_count_findings(state),
+                "findings": findings + word_count_findings(state) + meta_reference_findings(state),
                 "reviewed_sources": list(getattr(reviewer_reader, "reviewed_agent_ids", ("reviewer_reader",))),
                 "completed_nodes": _mark_done(state, node_name),
             }
@@ -847,7 +892,7 @@ def make_review_editorial(
             "current_node": node_name,
             "findings": (
                 reader_findings + professional_findings + editor_findings
-                + word_count_findings(state)
+                + word_count_findings(state) + meta_reference_findings(state)
             ),
             "reviewed_sources": ["reviewer_reader", "reviewer_professional", "reviewer_editor"],
             "completed_nodes": _mark_done(state, node_name),
