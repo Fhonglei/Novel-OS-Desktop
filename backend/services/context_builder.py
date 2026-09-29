@@ -661,13 +661,17 @@ class ContextBuilder:
     # 覆盖哪些章、是全文还是摘要」写进文本，模型不必依赖段落先后就能判断时序。
 
     @staticmethod
-    def _render_recent_chapter(chapter: dict) -> str:
+    def _render_recent_chapter(chapter: dict, *, is_previous: bool = False) -> str:
         """9c：最近章节的正文。
 
         整段给出，由裁剪阶段按预算做尾部截断——规格 11.2 第 9 项要的是
         「最近 N 章原文尾部」，所以截断保留结尾。
+
+        `is_previous` 只在章号恰好是当前章减一时为真：标明「本章紧接它的结尾」，
+        让写手知道从哪一段接着写。中间缺章时不标——那句话就成了假话。
         """
-        header = f"### 第 {chapter['chapter_number']} 章 {chapter['title']}（正文）"
+        kind = "正文·上一章，本章紧接它的结尾" if is_previous else "正文"
+        header = f"### 第 {chapter['chapter_number']} 章 {chapter['title']}（{kind}）"
         summary = chapter.get("summary")
         body = chapter.get("content") or ""
         parts = [header]
@@ -989,7 +993,9 @@ class ContextBuilder:
                 project_id, before_chapter=chapter_number, limit=recent_chapter_count
             )
             for entry in recent:
-                content = self._render_recent_chapter(entry)
+                content = self._render_recent_chapter(
+                    entry, is_previous=int(entry["chapter_number"]) == chapter_number - 1
+                )
                 add(_Candidate(
                     section=ContextSection(
                         source_type=ContextSourceType.ROLLING_SUMMARY,
@@ -1467,6 +1473,28 @@ class ContextBuilder:
             label=entry["title"],
         )
 
+    def _truncate_keeping_header(
+        self, section: ContextSection, max_tokens: int
+    ) -> tuple[str, int]:
+        """尾部截断，但滚动摘要那一行 `### 第 N 章…` 标题要留着。
+
+        截断保留结尾，而标题在开头：不处理的话，被截的那章在 prompt 里就是一段
+        没头没尾的正文，模型分不清它属于哪一章、是全文还是残段。
+        """
+        content = section.content
+        if section.source_type is not ContextSourceType.ROLLING_SUMMARY or not content.startswith("###"):
+            return self._truncate(content, max_tokens)
+        first_line, _, body = content.partition("\n")
+        header = f"{first_line}（前段已按预算省略）\n"
+        room = max_tokens - self._estimator.estimate(header)
+        if room <= 0:
+            return self._truncate(content, max_tokens)
+        kept_body, _ = self._truncate(body, room)
+        if not kept_body:
+            return "", 0
+        kept = header + kept_body
+        return kept, self._estimator.estimate(kept)
+
     def _truncate(self, content: str, max_tokens: int) -> tuple[str, int]:
         """尾部截断。估算器不一定有 truncate_to_budget，做个兼容。"""
         if isinstance(self._estimator, HeuristicTokenEstimator):
@@ -1593,7 +1621,7 @@ class ContextBuilder:
             # 能截断且截断就够 -> 只截尾部，保留其余内容。
             if section.source_type in PARTIALLY_TRUNCATABLE and section.token_count > overflow:
                 target = section.token_count - overflow
-                kept_text, kept_tokens = self._truncate(section.content, target)
+                kept_text, kept_tokens = self._truncate_keeping_header(section, target)
                 if kept_tokens > 0:
                     dropped = section.token_count - kept_tokens
                     working[index] = _Candidate(

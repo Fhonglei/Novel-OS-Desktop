@@ -472,13 +472,39 @@ class ContextPacket(BaseModel):
         blocks: list[str] = []
         current_type: ContextSourceType | None = None
 
-        for section in self.sections:
+        for section in self._sections_in_reading_order():
             if section.source_type is not current_type:
                 blocks.append(f"## {SOURCE_LABELS[section.source_type]}")
                 current_type = section.source_type
             blocks.append(section.content)
 
         return "\n\n".join(blocks)
+
+    def _sections_in_reading_order(self) -> list[ContextSection]:
+        """注入文本里的段落次序：滚动摘要一类改成按时间正序。
+
+        `sections` 里滚动摘要是**从近到远**排的——group_priority 一个数同时管
+        注入顺序与裁剪顺序，而裁剪必须先丢最旧的（见 context_builder 第 9 类的
+        说明）。那个顺序要留着：它是裁剪与哈希的依据，也受顺序校验约束。
+
+        但原样拼进 prompt，最早一章的结尾就成了离写作位置最近的正文。真实模型
+        长跑第 3 章，上下文里第 2 章在前、第 1 章在后，第 1 章正文停在「他没有
+        回头」，写手就从那里接着写，把第 2 章的情节整个重演了一遍。每段自带
+        章号不够：模型续写时看的是紧挨着的那段文字，不是标题里的数字。
+
+        所以只在渲染时把这一类整段倒过来：卷摘要 → 各章摘要 → 最近正文，
+        各层内部也由远到近，上一章的结尾落在前情的最后。
+        """
+        ordered = list(self.sections)
+        indices = [
+            i for i, s in enumerate(ordered)
+            if s.source_type is ContextSourceType.ROLLING_SUMMARY
+        ]
+        if len(indices) > 1:
+            # 同类段落在 sections 里是连续的（顺序校验保证），整段反转即可。
+            start, end = indices[0], indices[-1] + 1
+            ordered[start:end] = ordered[start:end][::-1]
+        return ordered
 
     def describe_for_log(self) -> str:
         """可安全写入日志的摘要（规格 19.3）。

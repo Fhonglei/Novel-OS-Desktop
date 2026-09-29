@@ -398,7 +398,7 @@ class TestTierOrdering:
             header = section.content.splitlines()[0]
             tier = tier_of(section.group_priority)
             if tier == "9c":
-                assert "（正文）" in header, header
+                assert "（正文" in header, header
             elif tier == "9b":
                 assert "（摘要）" in header, header
 
@@ -535,6 +535,73 @@ class TestTrimOrder:
             "进了 truncated_sources 的段落必须同时把 section.truncated 置 True，"
             f"否则 UI 无法显示「这段不完整」。缺失：{truncated_ids - marked}"
         )
+
+
+class TestRenderedReadingOrder:
+    """注入文本里前情按时间正序，而 sections 仍从近到远（裁剪次序不动）。
+
+    真实模型长跑第 3 章：前情里第 2 章在前、第 1 章在后，第 1 章正文停在
+    「他没有回头」，写手就从那里接着写，把第 2 章整个重演了一遍。
+    """
+
+    def test_rendered_rolling_summary_is_chronological(
+        self, builder: ContextBuilder, novel: dict
+    ) -> None:
+        packet = build(builder, novel)
+        text = packet.render()
+        headers = [s.content.splitlines()[0] for s in rolling(packet)]
+        positions = [text.index(header) for header in headers]
+        # sections 里从近到远，渲染出来恰好反过来。
+        assert positions == sorted(positions, reverse=True), headers
+
+    def test_previous_chapter_is_the_last_rolling_block_and_is_marked(
+        self, builder: ContextBuilder, novel: dict
+    ) -> None:
+        packet = build(builder, novel)
+        text = packet.render()
+        previous = f"### 第 {TARGET_CHAPTER - 1} 章"
+        assert "本章紧接它的结尾" in text
+        marked = [line for line in text.splitlines() if "本章紧接它的结尾" in line]
+        assert len(marked) == 1 and marked[0].startswith(previous), marked
+        # 它之后不再有别的章节标题：上一章的正文离写作位置最近。
+        tail = text[text.index(marked[0]):]
+        assert not any(
+            line.startswith("### 第 ") for line in tail.splitlines()[1:]
+        ), "上一章之后又出现了别的前情段落"
+
+    def test_marker_not_claimed_when_previous_chapter_is_missing(
+        self, builder: ContextBuilder
+    ) -> None:
+        """中间缺章时「紧接」就是假话，不能标。"""
+        header = builder._render_recent_chapter(
+            {"chapter_number": 5, "title": "t", "content": "正文"}, is_previous=False
+        ).splitlines()[0]
+        assert header.endswith("（正文）"), header
+
+    def test_sections_order_is_unchanged(self, builder: ContextBuilder, novel: dict) -> None:
+        """渲染顺序改了，sections 本身仍是从近到远——裁剪与哈希都依赖它。"""
+        numbers = [
+            int(s.source_id.split(":")[1])
+            for s in rolling(build(builder, novel))
+            if tier_of(s.group_priority) == "9c"
+        ]
+        assert numbers == sorted(numbers, reverse=True)
+
+    def test_truncated_fulltext_keeps_its_header(self, builder: ContextBuilder) -> None:
+        """尾部截断保留结尾，但标题在开头：截完要把标题补回去。"""
+        from schemas.context import ContextSection
+
+        content = "### 第 7 章 渡口（正文）\n" + "河水很冷。" * 400
+        section = ContextSection(
+            source_type=ContextSourceType.ROLLING_SUMMARY,
+            source_id="chapter:7",
+            content=content,
+            token_count=builder._estimator.estimate(content),
+        )
+        kept, tokens = builder._truncate_keeping_header(section, 200)
+        assert kept.startswith("### 第 7 章 渡口（正文）（前段已按预算省略）\n"), kept[:60]
+        assert kept.endswith("河水很冷。")
+        assert 0 < tokens <= 200
 
 
 class TestRecentCountZero:
