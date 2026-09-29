@@ -97,7 +97,8 @@
 
 - **规格出处**：29.2、29.4；20 第 9 项。21.2 暂缓「分题材质量标准」，但 29.4 要求 MVP 阶段至少做 `default.yaml` 和加载逻辑。
 - **规格说**：`backend/config/genre_profiles/*.yaml` 为每个题材定审校权重、节奏标准、必备要素、常见问题；`genre` 影响审校权重和节奏标准。
-- **现状**：完全没有。
+- **更新（2026-09-29，四个参数已进生成链）**：`genre`、`pov_mode`、`hook_required`、`scenes_per_chapter_min/max` 由服务层放进 payload，`utils/creative_requirements.py` 渲染成中文要求，写手 prompt 的 `creative_requirements` 一节与规划 Crew 的任务描述都收得到；关掉章末钩子也会明说「不强制」。**题材配置文件（`genre_profiles/*.yaml`）仍然没有**：只告诉模型题材是什么，不替题材编写法。测试见 `tests/test_creative_requirements.py`。
+- **现状（补之前）**：完全没有。
   - `backend/config/` 目录不存在，也没有加载逻辑（生产代码里 `genre_profile` 只出现在 `backend/agents/prose_writer.py:165-170` 的注释里，说题材「合法的进 prompt 通道」是这批 yaml——但这批 yaml 并不存在）。
   - 29.2 的 `genre`、`scenes_per_chapter`、`hook_required`、`pov_mode` 能存、能在设置页改，但**不进生成链**：grep 这四个字段，生产代码里只命中 `api/projects_router.py`、`database/state_manager.py`、`schemas/project.py`、`services/project_service.py`（存取）和 `services/chat_query_service.py:109-115`（让对话能回答「本书参数是多少」）。`agents/`、`workflows/`、`services/context_builder.py`、`prompts/` 里都没有。用户把「强制章末钩子」打开或关掉，写手和审校拿到的输入完全一样。
 
@@ -105,7 +106,7 @@
 
 - **规格出处**：5.3、29.1 第 2 步 c。
 - **规格说**：导入 TXT / Markdown 旧文，自动分章，并提取角色、事件、伏笔、世界规则和叙事线提案。
-- **更新（分章导入已补）**：`backend/services/manuscript_splitter.py`（纯函数分章器）+ `manuscript_import_service.py` + 路由 `api/manuscript_import_router.py`（预览 / 确认两步，UTF-8 / BOM / GBK / UTF-16），写入走 `StateManager.import_chapter_drafts`，一个事务、只追加。前端入口：卷章树标题栏与空态的「导入旧稿」、命令面板、冷启动向导第 4 步。**导入的章落草稿（`drafting`），不是 Canon**；剩下的缺口是现有提交入口要求经过生成工作流的人审闸门（那条工作流会重写正文），导入的旧章目前没有路径成为 Canon，需要作者决定是否补一条「逐章确认已写好的草稿」的提交入口。冷启动的 `open_starting_point_picker` 仍无前端消费方（`/api/chat/coldstart` 整个没人调），但 `has_written_chapter` 已认草稿，导入后第 2 步能过。
+- **更新（分章导入已补）**：`backend/services/manuscript_splitter.py`（纯函数分章器）+ `manuscript_import_service.py` + 路由 `api/manuscript_import_router.py`（预览 / 确认两步，UTF-8 / BOM / GBK / UTF-16），写入走 `StateManager.import_chapter_drafts`，一个事务、只追加。前端入口：卷章树标题栏与空态的「导入旧稿」、命令面板、冷启动向导第 4 步。**导入的章落草稿（`drafting`），不是 Canon**；~~导入的旧章目前没有路径成为 Canon。~~ **已补（2026-09-29）**：「审校本章」（`POST /api/chapters/{id}/review`）改为只审已有正文、不规划不重写，修订轮数 0，审完进人审，批准后按原闸门提交。手写章节同样适用——此前它们也永远提交不了。提交面板在闸门关着时给出这个按钮。测试见 `tests/test_review_existing_draft.py`。冷启动的 `open_starting_point_picker` 仍无前端消费方（`/api/chat/coldstart` 整个没人调），但 `has_written_chapter` 已认草稿，导入后第 2 步能过。
 - **现状（补之前）**：部分实现。设定文档切块抽取已有（`backend/services/setting_import_service.py`，路由 `backend/api/setting_import_router.py`），产物落 candidate 层。**把旧文按章节标题切成章节**的代码找不到：`services/` 里没有这样的函数，唯一匹配「第 N 章」的正则在 `backend/services/chat_service.py:1207`，用途是从对话里解析章号。冷启动检查会让用户去一个「起点选择器」（`backend/services/coldstart_service.py:333`，`ui_hint.action = "open_starting_point_picker"`），前端没有消费这个 action：grep `open_starting_point_picker`，`frontend/src/` 里没有结果。
 
 ### 11. 提交后闭环：第 6、8、10 项只做了确定性计数
@@ -115,6 +116,7 @@
 - **现状**：部分实现。十个处理器都注册了（`backend/services/postcommit_service.py:169-178`），但有三项只是占位：
   - 第 6 项只写段落数和平均段长，没有爽点、钩子、情绪曲线：`backend/services/postcommit_service.py:702-740`。
   - 第 8 项只往执行审计写一份计数快照，`written={}`，不落业务表：`:796-834`。读取接口 `GET /api/projects/{id}/story-health`（`backend/api/inspector_router.py:912`）同样是即时计数，响应里标了 `is_model_generated=False`。规格 20 第 2 项说的停滞线、人物缺席、节奏分析没有汇总成报告（停滞线单独有 `GET .../narrative-lines/stalled`）。
+  - **更新（2026-09-29，读取侧已补）**：设定库「作者偏好档案」可以录入（偏好 / 希望怎么写 / 分类），转为 Canon 后由执行器入口读进 state，写手 prompt 的 `author_preferences` 一节逐条列出（`services/author_preferences.py`，未确认的推断不注入）。**写入侧仍没有**：提交后闭环第 10 项仍不从修订行为推断偏好。
   - 第 10 项只数了本章接受 / 拒绝了多少条变更，`written={}`，**不创建也不更新** `author_preference` 资产：`:863-900`。这类资产的 schema 在（`backend/schemas/bible.py:793-815`），但只能手动录入；而且没有任何生成链读取它：`services/context_builder.py`、`agents/`、`workflows/` 里 grep `author_preference|AUTHOR_PREFERENCE` 无结果。所以就算用户手动录了偏好，也不会进 prompt。
   - 第 8、10 项的 docstring 写「现有 schema 没有 AuthorPreferenceProfile 载体」，这句话已经过时：迁移 001 起 `bible_assets` 就有这个类型。缺的是写入和读取，不是载体。
 
@@ -169,7 +171,8 @@
 
 - **规格出处**：17.5。
 - **规格说**：第 1 次失败带错误信息重试；第 2 次失败换更严格的提示重试；第 3 次失败标 `schema_error`。
-- **现状**：`BaseAgent._build_prompt_for_retry`（`backend/agents/base.py:371-389`）第 2 次尝试加的是「严格遵守 Schema」的提醒，**不带**错误信息；到第 3 次才把前两次的错误附上。总尝试次数和最终标 `schema_error` 与规格一致，只是前两步的顺序反了。
+- **已修复（2026-09-29）**：第 2 次附第 1 次的错误，第 3 次附两次错误并加严格提示。
+- **现状（修之前）**：`BaseAgent._build_prompt_for_retry`（`backend/agents/base.py:371-389`）第 2 次尝试加的是「严格遵守 Schema」的提醒，**不带**错误信息；到第 3 次才把前两次的错误附上。总尝试次数和最终标 `schema_error` 与规格一致，只是前两步的顺序反了。
 
 ### 4. `agents` 表里有三列没有读取方
 
@@ -194,27 +197,14 @@
 
 ---
 
-## 三、需要作者决定的点
+## 三、作者的决定（2026-09-29）
 
-下面只摆出冲突，不替作者选。
-
-1. **项目目标：自用还是商业发布。** 规格书开篇（第 5 行）、25.1 节和 30.5 节（第 1956 行）写的是「本项目仅作者自用，不对外发行」；增补文档 `spec-addendum-writing-quality.md` 第 0 章（第 12-18 行）写「现在目标变更为**商业发布**」。增补的状态是「待并入」，而代码里已经有一部分按增补实现（见 `docs/README.md` 的说明）。这件事决定下面好几条该往哪边走。
-
-2. **AI 味模型层到底做不做，三处说法互相矛盾。**
-   - 规格 21.2：暂缓。
-   - 增补 E3（第 113、1134 行起）：从暂缓移出，但模型层结果只进单独的报告区，不进 Findings、不参与达标判定。
-   - 代码注释：「禁止模型层（硬约束 16）」（`backend/agents/ai_style_detector.py:6,15,108`；`backend/workflows/nodes.py:1133`）。「硬约束 16」出自 `docs/history/phase-7-report.md:124`，是某一轮的实施约束，规格书和增补里都没有这个编号。
-   - 一·6 里「可选槽位未绑定会让任务中途失败」已修复；剩下要决定的只是做不做模型层。
-
-3. **精写模式、圆桌、Agent Router、总编：补实现，还是把规格标成「未排期」。** 规格 21.2 已经把精写和圆桌列为暂缓，但第 7、27 章仍把这些 Agent 写成现有编制；Agent Router 列在 20 章「高」优先级，总编则两处都没说暂缓。目前界面把这 11 个 Agent 当成正常成员展示（二·1），作者要决定：是在界面上标明「未实现」，还是从注册表里拿掉，还是按规格补齐。
-
-4. **命名归一化是 MVP 必做（21.1 第 18 项），但现在只有一半确定性代码而且没接线。** 另外，规格 7.5 要求确定性任务不能做成 Agent，而 `NamingConsistencyService` 的注释把这件事拆成了「设定库内部冲突（确定性）」和「正文称呼判断（要模型）」两半。拆法是否认可、要不要按这个拆法改规格，需要作者定。
-
-5. **对话 / 创作两种模式被合并了（一·8）。** 前端注释给了理由（两件事连续发生，切模式会丢上下文），但规格第 4 章和 18.2 没改。是认可这次偏离并改规格，还是恢复两种模式，需要作者决定。
-
-6. **StyleProfile 蒸馏由谁做。** 规格 29.1 第 7 步 a 写「由文风 Agent 蒸馏出档案」；实际是确定性统计（`backend/services/style_profile_distiller.py:1-4`），符合 7.5「确定性任务不做成 Agent」，但和 29.1 的字面不一致，而文风 Agent（`style_enforcer`）本身并不存在。
-
-7. **规格的 MVP 清单已经和现状对不上。** 21.2 把「Chroma 语义检索」「风格蒸馏」列为暂缓，但两者都已实现（`backend/services/vector_index.py`、`backend/services/style_profile_distiller.py`）；反过来，21.1 必做里的命名归一化没有落地。21.1 和 21.2 目前不能当进度表用。
+1. **定位是作者自用**，以规格书为准；增补规格第 0 章「目标变更为商业发布」的前提作废（增补开头已注明）。
+2. **20 项差距按「对自用写作有没有用」取舍。** 已做：创作参数进生成链（一·9）、作者偏好读取侧（一·11）、命名一致性接入口（一·3，设定库那一半）、导入旧稿分章与「审校本章」提交路径（一·10）、AI 味规则层补不依赖基线的检查（一·7）、重试顺序（二·3）、11 个未实现 Agent 在界面上标明（二·1）。
+3. **暂不做**：精写模式、圆桌、Agent Router、总编（一·1/2/4/5）——多写手并行成倍增加调用费，其余对一个人写作帮助有限；沙盒分支（一·12）、日志接口（一·13）、信封 evidence（二·2）、`agents` 表三列（二·4）；AI 味模型层（一·6）；命名的正文层检查（实测在十六万字真实网文上误报几百处，只做设定库那一半）。
+4. **保持现状**：对话 / 创作合并成一个会话流（一·8），是有意的设计。
+5. **正文偏短**先不处理：每章可以单独定目标字数，但同一目标下模型只写到六七成，补丁式修订也不扩写。
+6. 仍未裁决、留给以后：StyleProfile 蒸馏由确定性代码做而非文风 Agent（与 29.1 字面不一致，符合 7.5）；21.1 / 21.2 的 MVP 清单与现状对不上，不能当进度表用。
 
 ---
 
