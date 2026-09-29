@@ -37,6 +37,7 @@ from database.repositories import (
     BibleRepository,
     ChapterContextRepository,
     ChapterRepository,
+    InspectorRepository,
     JobRepository,
     ProjectRepository,
     StoryHealthRepository,
@@ -241,80 +242,6 @@ def _to_finding(row: dict[str, Any]) -> FindingView:
     )
 
 
-def _chapter_has_run(db: Database, chapter_id: str) -> bool:
-    """这一章是否有可验证的审校结果。
-
-    完整空轮有独立记录；旧数据中的持久化意见也能证明审校曾有结果。
-    仅创建任务、仅完成蓝图或中途失败，都不能据此宣称本章已审校。
-    """
-    return bool(
-        db.query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM finding_review_rounds WHERE chapter_id = ?) "
-            "OR EXISTS (SELECT 1 FROM findings WHERE chapter_id = ?)",
-            (chapter_id, chapter_id),
-        )
-    )
-
-
-def _agent_ran_for_chapter(db: Database, chapter_id: str, agent_id: str) -> bool:
-    """这一章某个 Agent 是否成功完成过检查。
-
-    完成检查时可以没有意见，但失败调用不能被当作检查通过。
-    因此查 `agent_runs` 的成功结果，与全章是否完成整轮审校分别判断。
-
-    旧式审核报告与 AI 味面板仍使用调用记录；三视角和矩阵已经改用
-    审校轮的来源记录，避免把其他候选的成功沿用到当前稿件。
-    """
-    return (
-        db.query_scalar(
-            """
-            SELECT 1 FROM agent_runs AS r
-            JOIN jobs AS j ON j.job_id = r.job_id
-            WHERE j.chapter_id = ? AND r.agent_id = ? AND r.status = 'ok'
-            LIMIT 1
-            """,
-            (chapter_id, agent_id),
-        )
-        is not None
-    )
-
-
-def _slot_is_bound(db: Database, slot: str) -> bool:
-    """能力槽位是否已绑定模型。
-
-    `ai_style_detection` 是可选槽位（规格 3.1）：未绑定时降级运行并在 UI
-    明示，不得静默跳过。面板得知道这件事才能给出正确的空态文案。
-    """
-    return (
-        db.query_scalar(
-            """
-            SELECT 1 FROM capability_bindings
-            WHERE capability_slot = ? AND model_config_id IS NOT NULL
-            LIMIT 1
-            """,
-            (slot,),
-        )
-        is not None
-    )
-
-
-def _current_chapter_number(db: Database, project_id: str) -> int:
-    """伏笔到期的基准章号。
-
-    取已提交章节的最大章号：伏笔该不该回收，看的是故事已经推进到哪里，
-    而不是用户此刻打开了哪一章（打开旧章回看不该让提醒全变成「已过期」）。
-    一章都没提交时返回 1——第 1 章之前没有「已过期」的伏笔。
-    """
-    value = db.query_scalar(
-        """
-        SELECT MAX(chapter_number) FROM active_chapters
-        WHERE project_id = ? AND status = 'committed'
-        """,
-        (project_id,),
-    )
-    return int(value) if value else 1
-
-
 def _payload_of(record: Any) -> dict[str, Any]:
     """AssetRecord.payload 取成 dict。
 
@@ -387,7 +314,7 @@ def build_inspector_router() -> APIRouter:
             source_agent is None or source_agent in row["checked_sources"] for row in selected_rounds
         ))
         if source_agent is None and revision_round is None and source_candidate_id is None and source_draft_hash is None and not unrecorded_version:
-            has_any_run = _chapter_has_run(db, chapter_id)
+            has_any_run = InspectorRepository(db).chapter_has_review(chapter_id)
         if items:
             blockers = by_severity.get("blocker", 0)
             message = f"共 {len(items)} 条审校记录（含历史，只读回看）。" if include_resolved else (
@@ -426,7 +353,7 @@ def build_inspector_router() -> APIRouter:
         db = _db(request)
         items = [_to_finding(row) for row in
                  JobRepository(db).list_findings_by_chapter(chapter_id)]
-        has_any_run = _chapter_has_run(db, chapter_id)
+        has_any_run = InspectorRepository(db).chapter_has_review(chapter_id)
 
         by_severity: dict[str, list[FindingView]] = {level: [] for level in SEVERITIES}
         for item in items:
@@ -436,7 +363,7 @@ def build_inspector_router() -> APIRouter:
         for category, agent_ids in CATEGORY_SOURCES:
             same = [item for item in items if item.category == category]
             blockers = sum(1 for item in same if item.severity == "blocker")
-            checked = any(_agent_ran_for_chapter(db, chapter_id, a) for a in agent_ids)
+            checked = any(InspectorRepository(db).agent_ran_for_chapter(chapter_id, a) for a in agent_ids)
             dimensions.append(ReviewDimension(
                 category=category,
                 label=CATEGORY_LABELS.get(category, category),
@@ -558,7 +485,7 @@ def build_inspector_router() -> APIRouter:
                 reason = "所选来源不负责这一类检查。"
             elif any(not row.get("source_draft_hash") for row in rounds) or any(not row.get("source_draft_hash") for row in rows):
                 reason = "所选记录的版本来源未记录，无法确认这一类已检查。"
-            elif category == "ai_style" and not _slot_is_bound(db, "ai_style_detection"):
+            elif category == "ai_style" and not InspectorRepository(db).slot_is_bound("ai_style_detection"):
                 reason = "所选稿件尚未完成规则与统计检查；模型层检测的能力槽位也未绑定。"
             else:
                 reason = "所选稿件中有尚未成功完成这一类检查的版本。"
@@ -570,7 +497,7 @@ def build_inspector_router() -> APIRouter:
             source_agent is None or source_agent in row["checked_sources"] for row in rounds
         ))
         if source_agent is None and revision_round is None and source_candidate_id is None and source_draft_hash is None and not unrecorded_version:
-            has_any_run = _chapter_has_run(db, chapter_id)
+            has_any_run = InspectorRepository(db).chapter_has_review(chapter_id)
         checked_count = sum(1 for s in status if s.checked)
         if not has_any_run:
             message = (
@@ -667,7 +594,7 @@ def build_inspector_router() -> APIRouter:
         )
         items = [_to_finding(row) for row in rows]
         auto_fixable = sum(1 for item in items if item.auto_fixable)
-        slot_bound = _slot_is_bound(db, "ai_style_detection")
+        slot_bound = InspectorRepository(db).slot_is_bound("ai_style_detection")
 
         if not slot_bound:
             message = (
@@ -679,7 +606,7 @@ def build_inspector_router() -> APIRouter:
                 f"共 {len(items)} 条 AI 味整改项"
                 + (f"，其中 {auto_fixable} 条可自动修复。" if auto_fixable else "。")
             )
-        elif _agent_ran_for_chapter(db, chapter_id, "ai_style_detector"):
+        elif InspectorRepository(db).agent_ran_for_chapter(chapter_id, "ai_style_detector"):
             message = "这一章检测过，没有发现 AI 味问题。"
         else:
             message = "这一章尚无已完成的 AI 味检测记录。"
@@ -770,7 +697,7 @@ def build_inspector_router() -> APIRouter:
         # 伏笔复用 BibleRepository：已回收（paid_off）与已放弃（abandoned）
         # 在 SQL 层就被排除，不会进这个响应。
         #
-        # 基准章号用本章章号，**不是** `_current_chapter_number()`。
+        # 基准章号用本章章号，**不是** `InspectorRepository.current_chapter_number()`。
         # 后者取已提交章节的最大章号，那是「故事推进到哪」的口径；
         # 回看第 3 章时用它会把后面几十章的伏笔全标成过期。
         foreshadows: list[ChapterForeshadowRef] = []
@@ -849,7 +776,7 @@ def build_inspector_router() -> APIRouter:
         """
         _require_project(request, project_id)
         db = _db(request)
-        current = _current_chapter_number(db, project_id)
+        current = InspectorRepository(db).current_chapter_number(project_id)
         records = BibleRepository(db).list_due_foreshadows(
             project_id, chapter_number=current, lookahead=lookahead
         )
@@ -927,7 +854,7 @@ def build_inspector_router() -> APIRouter:
         findings = health_repo.count_unresolved_findings(project_id)
         pending = health_repo.count_pending_proposals(project_id)
 
-        current = _current_chapter_number(db, project_id)
+        current = InspectorRepository(db).current_chapter_number(project_id)
         overdue = sum(
             1
             for record in BibleRepository(db).list_due_foreshadows(

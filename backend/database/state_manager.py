@@ -11,7 +11,7 @@
 ## 这个模块的边界
 
 **只有这个模块能把 status 写成 'canon'。** 其他模块通过 Repository
-（repositories.py）只读访问，没有写方法。`backend/agents/` 与
+（`database/repositories/` 包）只读访问，没有写方法。`backend/agents/` 与
 `backend/workflows/crews/` 不得导入本模块——有一条架构守卫测试
 （tests/test_architecture_guards.py）用 ast 解析强制这一点。
 
@@ -2178,7 +2178,7 @@ class StateManager:
         """按区间插入一条 canon 断言，返回被截断的旧断言数。
 
         断言区间是左闭右开 `[valid_from, valid_to)`，`valid_to IS NULL` 表示至今有效
-        （读取侧见 `repositories.py` 的 `valid_to_chapter > ?`）。时间旅行查询成立的
+        （读取侧见 `repositories/facts.py` 的 `valid_to_chapter > ?`）。时间旅行查询成立的
         前提是：任一章里每个 (entity, attribute) 只有一条有效断言。
 
         ## 为什么不能只「关掉上一条开着的」

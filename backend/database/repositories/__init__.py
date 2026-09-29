@@ -33,6 +33,7 @@ from database.repositories.chapters import ChapterRepository
 from database.repositories.chat import ChatRepository
 from database.repositories.context_packets import ContextPacketRepository
 from database.repositories.facts import FactRepository
+from database.repositories.inspector import InspectorRepository
 from database.repositories.jobs import JobRepository, PostcommitRepository
 from database.repositories.lorebook import LorebookRepository
 from database.repositories.projects import ProjectRepository
@@ -48,6 +49,7 @@ __all__ = [
     "ChatRepository",
     "ContextPacketRepository",
     "FactRepository",
+    "InspectorRepository",
     "JobRepository",
     "LorebookRepository",
     "PostcommitRepository",
