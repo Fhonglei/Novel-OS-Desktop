@@ -203,6 +203,9 @@ export function ModelSettingsPanel({
     () => new Set(readiness?.unbound_required_slots ?? []),
     [readiness],
   );
+  /* 未实现的 Agent 不计入「N 个 Agent」：绑了也不会生效，算进来会让人以为漏配了。 */
+  const implementedCount = agents.filter(agent => agent.implemented).length;
+  const plannedCount = agents.length - implementedCount;
   const providerModels = useMemo(
     () => models.filter(model => model.provider_id === selectedProviderId),
     [models, selectedProviderId],
@@ -935,7 +938,9 @@ export function ModelSettingsPanel({
         {page === 'assignment' && <section className="sec" aria-labelledby="binding-heading">
           <h3 className="sec-h" id="binding-heading">能力槽位与 Agent 绑定</h3>
           <p className="sec-desc">
-            {SLOT_ORDER.length} 个能力槽位，{agents.length} 个 Agent。Agent 默认继承所属槽位的模型，需要时可单独覆盖。
+            {SLOT_ORDER.length} 个能力槽位，{implementedCount} 个 Agent
+            {plannedCount > 0 && `（另有 ${plannedCount} 个规划中、尚未实现，绑定不会生效）`}。
+            Agent 默认继承所属槽位的模型，需要时可单独覆盖。
             系统不提供任何内置默认模型。
           </p>
           <BindingMatrix

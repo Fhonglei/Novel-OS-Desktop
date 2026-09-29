@@ -15,6 +15,7 @@ const agent = (providerType: string | null, wireModelId = 'wire-model-id') => ({
   agent_id: 'intent_dispatcher', agent_name: '意图分发', agent_group: '对话',
   capability_slot: 'conversation_reasoning',
   requires_structured_output: true, requires_streaming: false,
+  implemented: true,
   resolution: providerType
     ? {
       agent_id: 'intent_dispatcher', capability_slot: 'conversation_reasoning',

@@ -31,6 +31,7 @@ from typing import Any
 from database.connection import Database
 from database.model_config_store import ModelConfigStore
 from providers.base import is_loopback_base_url, model_accepts_sampling_params
+from schemas.agent_catalog import is_implemented
 from schemas.model_config import (
     OPTIONAL_SLOTS,
     REQUIRED_SLOTS,
@@ -682,6 +683,7 @@ class ModelResolver:
                         None if row["max_cost"] is None else float(row["max_cost"])
                     ),
                     max_retries=int(row["max_retries"] or 3),
+                    implemented=is_implemented(agent_id),
                     resolution=resolution,
                     error=error,
                 )

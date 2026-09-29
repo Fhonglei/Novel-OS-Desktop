@@ -57,6 +57,8 @@ function agentStub(
     maxRetries?: number;
     /** 给模型填上单价：不填时「上限不会生效」那条黄字会出现。 */
     priced?: boolean;
+    /** 后端 `implemented`。默认 true：多数用例不关心这一维。 */
+    implemented?: boolean;
   } = {},
 ): AgentModelStatus {
   const resolvedBy = options.resolvedBy === undefined ? 'capability_slot' : options.resolvedBy;
@@ -69,6 +71,7 @@ function agentStub(
     requires_streaming: false,
     max_cost: options.maxCost ?? null,
     max_retries: options.maxRetries ?? 3,
+    implemented: options.implemented ?? true,
     resolution: resolvedBy === null ? null : {
       agent_id: agentId,
       capability_slot: options.slot ?? 'creative_longform',
@@ -200,6 +203,96 @@ describe('数量与分类来自真实 API', () => {
     expect(alert.textContent).toContain('不代表它们没了');
     await user.click(screen.getByRole('button', { name: '重试' }));
     expect(onRetry).toHaveBeenCalled();
+  });
+});
+
+/*
+ * 规格 31 个 Agent 里有 11 个只有种子行（后端 `implemented: false`）。
+ * 它们永远不会跑：算进统计、画进泳道、给绑定入口，都会让用户以为有一批没配好。
+ * 判据只认后端字段，这里的桩用的 id 与真实清单一致只是为了读着顺，
+ * 组件本身不认 id。
+ */
+describe('未实现的 Agent', () => {
+  const WITH_PLANNED: AgentModelStatus[] = [
+    agentStub('chief_editor', 'planning', { implemented: false, resolvedBy: null }),
+    agentStub('plot_planner', 'planning'),
+    agentStub('prose_writer', 'writing'),
+    agentStub('dialogue_writer', 'writing', { implemented: false, resolvedBy: null }),
+    agentStub('continuity_checker', 'review'),
+    agentStub('memory_extractor', 'memory'),
+    agentStub('agent_router', 'memory', { implemented: false, resolvedBy: null }),
+  ];
+
+  it('不计入总数与阻断数，状态条单独报规划中的个数', () => {
+    renderCenter({ agents: WITH_PLANNED });
+    const status = document.querySelector('.ov-status')?.textContent ?? '';
+    expect(status).toContain('共 4 个 Agent');
+    expect(status).toContain('另有 3 个规划中（未实现）');
+    /* 三个未实现的都解析不出模型，但不能因此报「3 个解析不出模型」。 */
+    expect(status).not.toMatch(/解析不出模型/);
+    expect(document.querySelector('.ov-nav-head .count')?.textContent).toBe('4');
+  });
+
+  it('左栏收进一个默认收起的「规划中（未实现）」分组', async () => {
+    const user = userEvent.setup();
+    renderCenter({ agents: WITH_PLANNED });
+
+    const toggle = screen.getByRole('button', { name: /规划中（未实现）/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.closest('.ag-cat')?.classList.contains('shut')).toBe(true);
+    /* 四个已知组里不再出现它们。 */
+    const planning = screen.getByRole('button', { name: /规划与决策/ }).closest('.ag-cat')!;
+    expect(within(planning as HTMLElement).queryByText('代号 chief_editor')).toBeNull();
+
+    await user.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const kids = toggle.closest('.ag-cat')!.querySelector('.ag-kids') as HTMLElement;
+    expect(within(kids).getByText('代号 agent_router')).toBeTruthy();
+  });
+
+  it('「调度」泳道两个都未实现时整道不画，列表视图也不列它们', async () => {
+    const user = userEvent.setup();
+    renderCenter({ agents: WITH_PLANNED });
+
+    const lanes = [...document.querySelectorAll('.lane-lbl')].map(node => node.textContent);
+    expect(lanes).not.toContain('调度');
+    expect(lanes).toContain('策划');
+    expect(document.querySelector('.lanes')?.textContent).not.toContain('chief_editor');
+
+    await user.click(screen.getByRole('button', { name: '列表' }));
+    const table = screen.getByRole('table', { name: 'Agent 列表' });
+    expect(within(table).queryByText('代号 dialogue_writer')).toBeNull();
+    expect(within(table).getByText('代号 prose_writer')).toBeTruthy();
+  });
+
+  it('开屏自动选中第一个已实现的，而不是排在最前的未实现者', () => {
+    renderCenter({ agents: WITH_PLANNED });
+    const detail = screen.getByRole('complementary', { name: 'Agent 详情' });
+    expect(within(detail).getByRole('heading', { level: 2 }).textContent).toBe('代号 plot_planner');
+  });
+
+  it('选中未实现的只给说明，不给配置模型、运行限制与改 Prompt 的入口', () => {
+    renderCenter({
+      agents: WITH_PLANNED,
+      initialAgentId: 'agent_router',
+      onOpenPrompts: vi.fn(),
+      onOpenSettings: vi.fn(),
+    });
+    const detail = screen.getByRole('complementary', { name: 'Agent 详情' });
+    expect(detail.textContent).toContain('规划中，尚未实现');
+    expect(detail.textContent).toContain('绑定模型不会生效');
+    expect(within(detail).queryByRole('button', { name: '配置模型' })).toBeNull();
+    expect(within(detail).queryByRole('button', { name: '改 Prompt' })).toBeNull();
+    expect(within(detail).queryByText('运行限制')).toBeNull();
+    expect(within(detail).getByText(/配置：未实现/)).toBeTruthy();
+  });
+
+  it('搜到规划中的 Agent 时分组自动展开', async () => {
+    const user = userEvent.setup();
+    renderCenter({ agents: WITH_PLANNED });
+    await user.type(screen.getByRole('textbox', { name: '搜索 Agent' }), 'router');
+    const toggle = screen.getByRole('button', { name: /规划中（未实现）/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
   });
 });
 

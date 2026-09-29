@@ -44,6 +44,7 @@ const ACTIVITY_LABELS: Record<AgentActivity, string> = {
   idle: '本轮未参与',
   never_run: '未运行过',
   unbound: '未配模型',
+  unimplemented: '未实现',
 };
 
 /**
@@ -57,6 +58,7 @@ const ACTIVITY_GLYPHS: Record<AgentActivity, string> = {
   idle: '○',
   never_run: '·',
   unbound: '△',
+  unimplemented: '—',
 };
 
 function formatDuration(ms: number): string {
@@ -75,6 +77,12 @@ export function EditorialDock({ projectId, onOpenSettings }: EditorialDockProps)
   );
 
   const [expanded, setExpanded] = useState<string | null>(null);
+  /*
+   * 「规划中」分组默认收起：那 11 个永远不会跑，常驻展开会把真正在用的
+   * 20 个挤到下面去。但不藏掉——规格里有它们，用户要能知道这一块还没做，
+   * 而不是以为自己的库少了几行。
+   */
+  const [showPlanned, setShowPlanned] = useState(false);
   const hasActive = data?.active_job_id !== null && data?.active_job_id !== undefined;
 
   // 有活动任务、且页面可见才轮询。没有任务时轮询是纯浪费，且会让日志一直滚；
@@ -139,6 +147,33 @@ export function EditorialDock({ projectId, onOpenSettings }: EditorialDockProps)
         />)}
       </ul>
     </section>)}
+
+    {data.planned_agents.length > 0 && <section className="editorial-group">
+      <p className="editorial-group-head">
+        <span>规划中（未实现）</span>
+        <button
+          type="button"
+          className="btn small"
+          aria-expanded={showPlanned}
+          onClick={() => setShowPlanned(value => !value)}
+        >{showPlanned ? '收起' : `展开 ${data.planned_agents.length} 个`}</button>
+      </p>
+      {/* 说明常驻，不随展开出现：分母为什么比规格少，折叠着也要答得上来。 */}
+      <p className="hint">
+        规格里有、代码里还没有的 Agent。编排图不会调用它们，不计入上面的
+        {' '}{data.bound_agents}/{data.total_agents}。
+      </p>
+      {showPlanned && <ul className="editorial-list">
+        {data.planned_agents.map(agent => <AgentRow
+          key={agent.agent_id}
+          agent={agent}
+          open={expanded === agent.agent_id}
+          onToggle={() => setExpanded(
+            expanded === agent.agent_id ? null : agent.agent_id,
+          )}
+        />)}
+      </ul>}
+    </section>}
   </div>;
 }
 
@@ -179,6 +214,11 @@ function AgentRow(props: { agent: AgentCard; open: boolean; onToggle: () => void
           <dt>能力槽位</dt>
           <dd>{agent.capability_slot}</dd>
         </div>
+        {/*
+          未实现的只给槽位：模型、耗时、运行次数对它都没有意义，
+          显示「未绑定」「没有记录」会被读成「去配一下就好」。
+        */}
+        {agent.implemented && <>
         <div>
           <dt>模型</dt>
           <dd>{agent.model_name === null
@@ -205,6 +245,7 @@ function AgentRow(props: { agent: AgentCard; open: boolean; onToggle: () => void
           <dt>本轮 token</dt>
           <dd>{agent.tokens.toLocaleString('zh-CN')}</dd>
         </div>}
+        </>}
       </dl>
 
       {agent.note !== null && <p className={
@@ -218,6 +259,7 @@ function dotClass(activity: AgentActivity): string {
   if (activity === 'failed') return 'dot-error';
   if (activity === 'done') return 'dot-ready';
   if (activity === 'unbound') return 'dot-warn';
+  // 未实现不用警示色：它不是「坏了待修」，是「还没做」。
   return '';
 }
 

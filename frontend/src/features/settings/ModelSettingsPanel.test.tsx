@@ -124,6 +124,7 @@ function agentStub(overrides: Partial<AgentModelStatus> = {}): AgentModelStatus 
     requires_structured_output: false, requires_streaming: true,
     // 出厂值：无成本上限、三次尝试（迁移 001 的列默认值）。
     max_cost: null, max_retries: 3,
+    implemented: true,
     resolution: null, error: null,
     ...overrides,
   };

@@ -39,6 +39,7 @@ vi.mock('@/services/modelsClient', () => ({
     capability_slot: 'reviewer',
     requires_structured_output: false,
     requires_streaming: false,
+    implemented: true,
     resolution: null,
     error: null,
   }]),

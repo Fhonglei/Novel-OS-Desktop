@@ -22,6 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import create_app, generate_launch_token
+from schemas.agent_catalog import UNIMPLEMENTED_AGENT_IDS
 from schemas.editorial import AgentCard
 from services.editorial_service import _DUTIES, _GROUPS, _NODE_AGENTS
 from utils.auth import TOKEN_HEADER
@@ -90,24 +91,52 @@ def test_agent_card_has_no_progress_percent() -> None:
 
 
 def test_fresh_install_lists_every_registered_agent(client: TestClient) -> None:
-    """注册表里的每个 Agent 都要列出，分四组（规格第 27 章）。
+    """注册表里的每个 Agent 都要列出（规格第 27 章）：已实现的分四组，
+    未实现的单独放进 `planned_agents`。
 
-    总数对着**库里的实际行数**，不写死数字：这个面板的用途是让用户看到
-    编辑部的全貌，漏掉的那个正是他永远不会发现没配的那个。
+    总数对着**库里的实际行数**减去未实现清单，不写死数字：这个面板的用途是
+    让用户看到编辑部的全貌，漏掉的那个正是他永远不会发现没配的那个。
     """
     response = client.get("/api/editorial/status")
     assert response.status_code == 200, response.text
     body = response.json()
 
     registered = client.app.state.db.query_scalar("SELECT COUNT(*) FROM agents")
-    assert body["total_agents"] == registered
+    assert body["total_agents"] == registered - len(UNIMPLEMENTED_AGENT_IDS)
     assert len(body["groups"]) == 4
     assert [group["group"] for group in body["groups"]] == [
         "planning", "writing", "review", "memory",
     ]
-    # 分组人数：8 / 8 / 7 / 8。前三组来自规格 27.1-27.3；
-    # memory 组是 27.4 的 7 个加上迁移 019 的 conversation_responder。
-    assert [len(group["agents"]) for group in body["groups"]] == [8, 8, 7, 8]
+    # 种子分组人数是 8 / 8 / 7 / 8（前三组来自规格 27.1-27.3；memory 组是 27.4
+    # 的 7 个加上迁移 019 的 conversation_responder）。扣掉未实现的
+    # 1 / 7 / 1 / 2 个之后是 7 / 1 / 6 / 6。
+    assert [len(group["agents"]) for group in body["groups"]] == [7, 1, 6, 6]
+
+    # 分组 + 规划中 = 全部，一个不漏、一个不重。
+    grouped = {card["agent_id"] for card in _all_cards(body)}
+    planned = {card["agent_id"] for card in body["planned_agents"]}
+    assert planned == set(UNIMPLEMENTED_AGENT_IDS)
+    assert not grouped & planned
+    assert len(grouped) + len(planned) == registered
+
+
+def test_planned_agents_are_marked_unimplemented_not_unbound(client: TestClient) -> None:
+    """未实现的 Agent 报 unimplemented，不报 unbound。
+
+    unbound 的出路是「去配模型」，而这些配了也不会跑——报成 unbound
+    会把用户引去做一件没用的事。绑定所有槽位之后也一样。
+    """
+    _bind_all_slots(client)
+    body = client.get("/api/editorial/status").json()
+
+    for card in body["planned_agents"]:
+        assert card["activity"] == "unimplemented", card
+        assert card["implemented"] is False
+        assert card["model_name"] is None
+        assert "尚未实现" in card["note"]
+    # 分母只含已实现的：全绑上之后应当恰好凑满。
+    assert body["bound_agents"] == body["total_agents"]
+    assert all(card["implemented"] for card in _all_cards(body))
 
 
 def test_fresh_install_reports_unbound_not_idle(client: TestClient) -> None:
@@ -134,7 +163,7 @@ def test_no_active_job_reports_zero_running(client: TestClient) -> None:
 def test_every_agent_has_a_duty_sentence(client: TestClient) -> None:
     """每个 Agent 都要有职责说明。空白一行用户看不出它是干什么的。"""
     body = client.get("/api/editorial/status").json()
-    for card in _all_cards(body):
+    for card in _all_cards(body) + body["planned_agents"]:
         assert card["duty"], f"{card['agent_id']} 缺职责说明"
 
 
@@ -172,6 +201,12 @@ def test_node_agent_map_references_real_agents(client: TestClient) -> None:
     for node, agents in _NODE_AGENTS.items():
         for agent_id in agents:
             assert agent_id in registered, f"节点 {node} 映射到不存在的 Agent {agent_id}"
+            # 节点会调用它，它就不可能是「未实现」。两边矛盾时面板会把一个
+            # 正在跑的 Agent 藏进「规划中」，而它的运行状态永远看不到。
+            assert agent_id not in UNIMPLEMENTED_AGENT_IDS, (
+                f"节点 {node} 用到了 {agent_id}，但它在 UNIMPLEMENTED_AGENT_IDS 里。"
+                "实现了就从 schemas/agent_catalog.py 的清单里删掉。"
+            )
 
 
 def test_node_agent_map_covers_every_graph_node() -> None:
@@ -260,12 +295,13 @@ def test_bound_agents_report_model_and_never_run(client: TestClient) -> None:
     body = client.get("/api/editorial/status").json()
 
     registered = client.app.state.db.query_scalar("SELECT COUNT(*) FROM agents")
-    assert body["bound_agents"] == registered
+    implemented = registered - len(UNIMPLEMENTED_AGENT_IDS)
+    assert body["bound_agents"] == implemented
     cards = _all_cards(body)
     assert all(card["model_name"] == "test-model-id" for card in cards)
     assert all(card["activity"] == "never_run" for card in cards)
     assert all(card["elapsed_ms"] is None for card in cards)
-    assert f"{registered} 个 Agent 已就绪" in body["message"]
+    assert f"{implemented}/{implemented} 个 Agent 已就绪" in body["message"]
 
 
 def test_disabled_provider_returns_agents_to_unbound(client: TestClient) -> None:

@@ -38,6 +38,7 @@ from typing import Any
 
 from database.connection import Database
 from providers.base import normalize_base_url
+from schemas.agent_catalog import is_implemented
 from schemas.model_config import (
     CapabilitySlot,
     DiscoveredFrom,
@@ -888,6 +889,14 @@ class ModelConfigStore:
         if agent_row is None:
             raise ModelConfigError(
                 f"Agent {agent_id} 不存在。合法的 agent_id 见规格第 27 章命名表。"
+            )
+        # 未实现的 Agent 不接受新的覆盖：编排图不调用它，绑了也不会生效，
+        # 接受下来只会让用户以为配好了。清除（None）仍然放行——库里已有的
+        # 绑定是用户当初的选择，不替他删，但要给他删掉的路。
+        if model_config_id is not None and not is_implemented(agent_id):
+            raise ModelConfigError(
+                f"Agent {agent_id} 尚未实现，编排图不会调用它，单独绑定模型不会生效。"
+                "需要改模型请在它所属的能力槽位上改。"
             )
         if not agent_row["allow_user_override"] and model_config_id is not None:
             raise ModelConfigError(

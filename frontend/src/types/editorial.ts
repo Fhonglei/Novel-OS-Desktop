@@ -12,7 +12,9 @@ export type AgentActivity =
   | 'failed'
   | 'idle'
   | 'never_run'
-  | 'unbound';
+  | 'unbound'
+  /** 只有种子行、没有实现。与 unbound 不同：配了模型也不会跑。 */
+  | 'unimplemented';
 
 export interface AgentCard {
   agent_id: string;
@@ -32,6 +34,8 @@ export interface AgentCard {
   tokens: number;
   model_name: string | null;
   note: string | null;
+  /** false 时 activity 恒为 unimplemented，且只出现在 `planned_agents` 里。 */
+  implemented: boolean;
 }
 
 export interface AgentGroupView {
@@ -42,11 +46,13 @@ export interface AgentGroupView {
 }
 
 export interface EditorialStatus {
-  /** 恒为 30（规格第 27 章）。 */
+  /** 已实现的 Agent 数。不含 `planned_agents`——那些永远不会跑，不进分母。 */
   total_agents: number;
   bound_agents: number;
   running_count: number;
   groups: AgentGroupView[];
+  /** 规格里有、代码里还没实现的 Agent。单独列出，不混进 `groups`。 */
+  planned_agents: AgentCard[];
   active_job_id: string | null;
   active_job_node: string | null;
   active_job_status: string | null;

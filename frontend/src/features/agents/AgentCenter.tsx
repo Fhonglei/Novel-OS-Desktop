@@ -105,6 +105,11 @@ const RESOLVED_BY_LABEL: Record<string, string> = {
  * 写 id 而不是从数据推：这层语义在库里没有字段。库里没有的东西只能在
  * 前端标注，那就标注得能被发现——这两个 id 若哪天改名，下面的 `LANES`
  * 会因为筛不到而让「调度」道整道消失（不会显示成空道），而不是静默错分。
+ *
+ * **目前这两个都未实现**（后端 `implemented: false`），泳道只画已实现的
+ * Agent，所以「调度」道现在整道不出现。这是对的：画出来就是在声称「有人
+ * 在派活」，而实际每章所有节点都跑、放行由确定性质量网关决定。哪天实现了，
+ * 后端把 `implemented` 翻成 true，这一道自己回来，这里不用改。
  */
 const DISPATCH_AGENT_IDS = ['chief_editor', 'agent_router'];
 
@@ -135,7 +140,22 @@ const STATE_LABEL: Record<AgentState, string> = {
   wait: '状态未知',
 };
 
+/** 按 agent_name 与 agent_id 过滤。空搜索词原样返回。 */
+function matchQuery(list: AgentModelStatus[], query: string): AgentModelStatus[] {
+  const needle = query.trim().toLowerCase();
+  if (needle === '') return list;
+  return list.filter(agent =>
+    agent.agent_name.toLowerCase().includes(needle)
+    || agent.agent_id.toLowerCase().includes(needle));
+}
+
 function configurationOf(agent: AgentModelStatus) {
+  /*
+   * 未实现排在最前：它可能还挂着一条旧绑定（resolution 不为 null），
+   * 那时显示「可运行」是假话——编排图根本不调用它。用灰不用红：
+   * 不是配置坏了，是还没做。
+   */
+  if (!agent.implemented) return { className: 'off', label: '未实现' };
   if (agent.resolution !== null) return { className: 'done', label: '可运行' };
   return isOptionalSlot(agent.capability_slot)
     ? { className: 'off', label: '可选能力未配置' }
@@ -149,6 +169,8 @@ function stateOf(
   workflow: WorkflowState,
   activeAgentIds: string[] | null,
 ): AgentState {
+  // 未实现的不会出现在任何任务里，「状态未知」对它是假的不确定。
+  if (!agent.implemented) return 'off';
   if (workflow.error !== null) return 'wait';
   const active = workflow.job?.status === 'running' || workflow.job?.status === 'pending';
   if (active && (activeAgentIds?.includes(agent.agent_id)
@@ -235,9 +257,22 @@ export function AgentCenter({
    */
   useEffect(() => {
     if (selectedId === null && agents.length > 0) {
-      setSelectedId(agents[0]!.agent_id);
+      // 优先选已实现的：开屏右栏展示一个「未实现」的 Agent 没有信息量。
+      setSelectedId((agents.find(agent => agent.implemented) ?? agents[0]!).agent_id);
     }
   }, [agents, selectedId]);
+
+  /*
+   * 已实现 / 规划中两批。判据只认后端的 `implemented`（它钉在 prompt 目录上，
+   * 见 backend/schemas/agent_catalog.py），前端不另写 id 清单。
+   *
+   * 规划中的不进分组树、泳道、列表与底部统计：它们永远不会跑，混在里面
+   * 会让「N 个解析不出模型」永远清不零，用户会去配一批配了也没用的东西。
+   * 但不藏掉——左栏单独一个默认收起的分组，点进去看得到它们是什么、为什么不跑。
+   */
+  const implementedAgents = useMemo(() => agents.filter(agent => agent.implemented), [agents]);
+  const plannedAgents = useMemo(() => agents.filter(agent => !agent.implemented), [agents]);
+  const [showPlanned, setShowPlanned] = useState(false);
 
   /*
    * Prompt 版本。
@@ -289,12 +324,7 @@ export function AgentCenter({
      * 搜索先过滤，再分组。反过来（先分组再过滤组内）会留下空组标题，
      * 而一列「写作 0」「审校 0」的标题比不显示更难读。
      */
-    const needle = query.trim().toLowerCase();
-    const matched = needle === ''
-      ? agents
-      : agents.filter(agent =>
-          agent.agent_name.toLowerCase().includes(needle)
-          || agent.agent_id.toLowerCase().includes(needle));
+    const matched = matchQuery(implementedAgents, query);
 
     const byGroup = new Map<string, AgentModelStatus[]>();
     for (const agent of matched) {
@@ -315,7 +345,10 @@ export function AgentCenter({
       name,
       items: byGroup.get(name) ?? [],
     }));
-  }, [agents, query]);
+  }, [implementedAgents, query]);
+  const plannedMatched = useMemo(() => matchQuery(plannedAgents, query), [plannedAgents, query]);
+  /* 搜索命中规划中的 Agent 时自动展开，否则搜出结果却藏在收起的组里，看起来像没搜到。 */
+  const plannedOpen = showPlanned || (query.trim() !== '' && plannedMatched.length > 0);
 
   if (loading && agents.length === 0) {
     /* rows 骨架：接下来出现的是「图标 + 名字 + 一句说明」的列表，见稿 1844。 */
@@ -342,9 +375,10 @@ export function AgentCenter({
   }
 
   const selected = agents.find(item => item.agent_id === selectedId) ?? null;
-  const blockedTotal = agents.filter(item => item.resolution === null
+  /* 两个统计都只算已实现的：未实现的永远解析不出「能跑」，算进来这条红字永远清不掉。 */
+  const blockedTotal = implementedAgents.filter(item => item.resolution === null
     && !isOptionalSlot(item.capability_slot)).length;
-  const optionalUnbound = agents.filter(item => item.resolution === null
+  const optionalUnbound = implementedAgents.filter(item => item.resolution === null
     && isOptionalSlot(item.capability_slot)).length;
 
   /*
@@ -379,7 +413,7 @@ export function AgentCenter({
       </div>
       <div className="ov-nav-head">
         <span>全部 AGENT</span>
-        <span className="count mono">{agents.length}</span>
+        <span className="count mono">{implementedAgents.length}</span>
       </div>
 
       {/* 分组树（设计稿 `.ag-tree` / `.ag-cat` / `.ag-row` / `.ag-item`）。 */}
@@ -428,6 +462,36 @@ export function AgentCenter({
             </div>
           </div>;
         })}
+
+        {/*
+          规划中（未实现）。结构与上面四组相同（`.ag-cat` / `.shut`），只是默认收起：
+          这些 Agent 规格里有、代码里没有，常驻展开会把在用的挤到下面去。
+        */}
+        {plannedMatched.length > 0 && <div className={`ag-cat${plannedOpen ? '' : ' shut'}`}>
+          <button
+            type="button"
+            className="ag-row"
+            aria-expanded={plannedOpen}
+            onClick={() => setShowPlanned(value => !value)}
+          >
+            <span className="chev" aria-hidden="true">▾</span>
+            <span className="emo" aria-hidden="true"><Icon name="more" small /></span>
+            <span>规划中（未实现）</span>
+            <span className="n">{plannedMatched.length}</span>
+          </button>
+          <div className="ag-kids">
+            {plannedMatched.map(agent => <button
+              key={agent.agent_id}
+              type="button"
+              className={`ag-item${agent.agent_id === selectedId ? ' on' : ''}`}
+              title="未实现：编排图不会调用它，绑定模型不会生效"
+              onClick={() => setSelectedId(agent.agent_id)}
+            >
+              <span className="nm">{agent.agent_name}</span>
+              <i className="dot off" aria-hidden="true" />
+            </button>)}
+          </div>
+        </div>}
       </div>
 
       <div className="ag-foot">
@@ -527,7 +591,8 @@ export function AgentCenter({
             {collabView === 'graph' && <div style={{ padding: '0 12px 12px' }}>
               <div className="lanes">
                 {LANES.map(([label, belongs]) => {
-                  const items = agents.filter(belongs);
+                  /* 只画已实现的：泳道回答「谁把结果交给谁」，不跑的 Agent 不交接任何东西。 */
+                  const items = implementedAgents.filter(belongs);
                   /* 空道不画：一条只有标签的空泳道看起来像渲染坏了。 */
                   if (items.length === 0) return null;
                   return <div className="lane" key={label}>
@@ -594,7 +659,7 @@ export function AgentCenter({
                 </tr>
               </thead>
               <tbody>
-                {agents.map(agent => {
+                {implementedAgents.map(agent => {
                   const state = stateOf(agent, ranAgents, workflow, activeAgentIds);
                   const config = configurationOf(agent);
                   return <tr
@@ -670,7 +735,9 @@ export function AgentCenter({
         「这个项目有多少 Agent」，不是「搜到几个」。后者已经体现在树里了，
         两个数字都叫「共 N 个」会让人以为 Agent 变少了。
       */}
-      <span>共 {agents.length} 个 Agent · {groups.length} 组</span>
+      <span>共 {implementedAgents.length} 个 Agent · {groups.length} 组</span>
+      {/* 分母为什么比规格的 31 少，要在这一行就答得上来。 */}
+      {plannedAgents.length > 0 && <span>另有 {plannedAgents.length} 个规划中（未实现）</span>}
       <span className="sp" />
       {blockedTotal > 0
         ? <span className="ac-summary-warn">
@@ -729,9 +796,8 @@ function AgentDetail({
    */
   const isAiStyle = agent.agent_id === 'ai_style_detector';
 
-  return <>
-    {/* 头部（设计稿 `.dhead`）：图标方块 + 名字 + mono id + 状态点。 */}
-    <div className="dhead">
+  /* 头部（设计稿 `.dhead`）：图标方块 + 名字 + mono id + 状态点。 */
+  const head = <div className="dhead">
       <div className="dico" aria-hidden="true"><Icon name={GROUP_ICONS[agent.agent_group] ?? 'users'} /></div>
       <div className="who">
         <h2>{agent.agent_name}</h2>
@@ -747,7 +813,50 @@ function AgentDetail({
         而这一页能做的动作（改 Prompt / 配置模型）已经在底部动作栏里。
         一个点开是空的菜单比没有菜单更糟。
       */}
-    </div>
+    </div>;
+
+  /*
+   * 未实现的 Agent 只给头部、一句说明与槽位。
+   *
+   * 模型、运行限制、Prompt、「配置模型」这些都不给：它没有 prompt 目录，编排图
+   * 不调用它，改什么都不会生效。留着那些入口，用户会配完再困惑为什么没用。
+   * 后端也拒绝给它新建单独绑定（`model_config_store.bind_agent_model`）。
+   */
+  if (!agent.implemented) {
+    return <>
+      {head}
+      <div className="dgrp">
+        <div className="dgrp-h">实现状态</div>
+        <div className="dgrp-b">
+          <p className="note" style={{ margin: 0 }}>
+            <b>规划中，尚未实现。</b>规格里有这个 Agent，代码里还没有：编排图不会调用它，
+            给它绑定模型不会生效。它不计入「已绑定 / 总数」。
+          </p>
+          {agent.resolution?.resolved_by === 'agent_binding' && <p className="dnote">
+            <Icon name="warn" small />
+            库里还留着一条给它的单独绑定（{agent.resolution.resolved_model.wire_model_id}），
+            不会被使用；不想留可以到模型设置里清除。
+          </p>}
+        </div>
+      </div>
+      <div className="dgrp">
+        <div className="dgrp-h">能力槽位</div>
+        <div className="dgrp-b">
+          <div className="kv">
+            <span>槽位</span>
+            <strong className="mono" style={{ fontSize: 10 }}>{agent.capability_slot}</strong>
+          </div>
+          <div className="kv">
+            <span>中文名</span>
+            <strong>{SLOT_LABELS[agent.capability_slot] ?? agent.capability_slot}</strong>
+          </div>
+        </div>
+      </div>
+    </>;
+  }
+
+  return <>
+    {head}
 
     {/* 当前模型（只读）。这一页最常被问的就是它。 */}
     <div className="dgrp">
