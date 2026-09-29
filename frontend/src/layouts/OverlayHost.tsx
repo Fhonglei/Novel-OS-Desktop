@@ -87,6 +87,8 @@ const VIEW_ICONS: Record<OverlayView, IconName> = {
    * 取盾牌：这一屏的作用就是拦住未经确认的设定写入。
    */
   canon: 'shield',
+  /* 导入旧稿在设计稿里没有独立屏。取 upload：这一屏的动作就是把文件搬进来。 */
+  'manuscript-import': 'upload',
 };
 
 interface Props {

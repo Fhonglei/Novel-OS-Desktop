@@ -199,6 +199,35 @@ class CommitResult:
     postcommit_tasks_scheduled: int
 
 
+@dataclass(frozen=True)
+class ImportedChapterInput:
+    """旧稿导入的一章：标题与正文。正文落草稿，不落 content。"""
+    title: str
+    body: str
+
+
+@dataclass(frozen=True)
+class ImportedVolumeInput:
+    """旧稿导入的一组章节，归到一卷下。
+
+    `volume_id` 有值 = 追加到这个已有卷的卷末；为 None = 按 `title` 新建一卷。
+    """
+    chapters: list[ImportedChapterInput]
+    volume_id: str | None = None
+    title: str | None = None
+
+
+@dataclass(frozen=True)
+class ManuscriptImportWrite:
+    """一次旧稿导入实际写了什么。"""
+    created_volume_ids: list[str]
+    chapter_ids: list[str]
+    first_chapter_number: int
+    last_chapter_number: int
+    drafted_count: int
+    empty_count: int
+
+
 class StateManager:
     """唯一 Canon 写入口。"""
 
@@ -2647,6 +2676,133 @@ class StateManager:
                  title.strip(), chapter_goal, now, now),
             )
         return chapter_id
+
+    def import_chapter_drafts(
+        self, project_id: str, groups: list[ImportedVolumeInput]
+    ) -> ManuscriptImportWrite:
+        """把切好的旧稿一次性写成草稿章节（规格 5.3、29.1 第 2 步 c）。
+
+        ## 导入的章是草稿，不是 Canon
+
+        最高原则 13：只有用户确认后的章节修订才能成为 Canon。「把文件拖进来」
+        不是对每一章的逐章确认——旧稿里可能有作者自己都想改的设定、写崩的
+        章节、贴错的段落。所以正文落 `draft_content`、状态 `drafting`，
+        `content` 保持空：不进 FTS 正文索引、不产生版本、不触发提交后闭环，
+        生成下一章时上下文也读不到它们（`context_builder` 只取 committed）。
+
+        已知缺口：现有提交入口（`CommitService.commit_chapter`）要求章节生成
+        工作流的人审闸门已通过，而那条工作流会重写正文。所以导入的旧章目前
+        没有路径成为 Canon——要补的是一条「逐章确认已写好的草稿」的提交入口，
+        而不是在这里放宽成直接写 Canon。
+
+        不写 `chapter_versions` 还有一个具体理由：驾驶舱与数据统计的「今日
+        新增字数」是按相邻版本差分算的（`dashboard_service`），导入几十万字
+        会被算成今天写的。
+
+        ## 只追加，不覆盖
+
+        - 新章节号从项目现有最大章号（含回收站，它们仍占着号）往后排。
+        - 追加到已有卷时，这一卷之后的卷里不能有任何章节：章节号全书连续，
+          插到中间一卷会让第 3 卷里出现比第 4 卷还大的章号。
+        - 新卷排在现有卷之后。
+        - 只有标题没有正文的章建成空章（`planned`），不写空串草稿。
+
+        ## 要么全写要么全不写
+
+        整个导入在一个事务里；内部调用的 `create_volume` / `create_chapter` /
+        `save_chapter_draft` 各自的 `transaction()` 会复用这一层（可重入），
+        任何一章失败都整体回滚。
+        """
+        if not groups or not any(group.chapters for group in groups):
+            raise CanonWriteError("没有要导入的章节。")
+        for position, group in enumerate(groups):
+            if group.volume_id is not None and position != 0:
+                raise CanonWriteError("只有第一组章节可以追加到已有卷，其余只能新建卷。")
+            if group.volume_id is None and not (group.title or "").strip():
+                raise CanonWriteError("新建卷需要卷标题。")
+
+        with self._db.transaction():
+            if self._db.query_one(
+                "SELECT 1 FROM projects WHERE project_id = ?", (project_id,)
+            ) is None:
+                raise CanonWriteError(f"项目 {project_id} 不存在，无法导入章节。")
+
+            first = groups[0]
+            if first.volume_id is not None:
+                volume = self._db.query_one(
+                    "SELECT project_id, volume_number, title FROM volumes WHERE volume_id = ?",
+                    (first.volume_id,),
+                )
+                if volume is None or volume["project_id"] != project_id:
+                    raise CanonWriteError("目标卷不存在或不属于当前项目。")
+                later = self._db.query_one(
+                    """
+                    SELECT v.volume_number, v.title
+                    FROM chapters AS c JOIN volumes AS v ON v.volume_id = c.volume_id
+                    WHERE c.project_id = ? AND v.volume_number > ?
+                    ORDER BY v.volume_number LIMIT 1
+                    """,
+                    (project_id, volume["volume_number"]),
+                )
+                if later is not None:
+                    raise CanonWriteError(
+                        f"第 {volume['volume_number']} 卷《{volume['title']}》后面的"
+                        f"第 {later['volume_number']} 卷《{later['title']}》已经有章节。"
+                        "章节号全书连续，追加到这里会让章节号乱序。"
+                        "请选最后一卷，或让导入新建卷。"
+                    )
+
+            next_number = int(self._db.query_scalar(
+                "SELECT COALESCE(MAX(chapter_number), 0) FROM chapters WHERE project_id = ?",
+                (project_id,),
+            ) or 0) + 1
+            next_volume = int(self._db.query_scalar(
+                "SELECT COALESCE(MAX(volume_number), 0) FROM volumes WHERE project_id = ?",
+                (project_id,),
+            ) or 0) + 1
+
+            first_number = next_number
+            created_volumes: list[str] = []
+            chapter_ids: list[str] = []
+            drafted = empty = 0
+            for group in groups:
+                if group.volume_id is not None:
+                    volume_id = group.volume_id
+                else:
+                    volume_id = self.create_volume(
+                        project_id=project_id,
+                        volume_number=next_volume,
+                        title=(group.title or "").strip(),
+                    )
+                    created_volumes.append(volume_id)
+                    next_volume += 1
+                for chapter in group.chapters:
+                    chapter_id = self.create_chapter(
+                        volume_id=volume_id,
+                        chapter_number=next_number,
+                        title=chapter.title.strip() or f"第 {next_number} 章",
+                    )
+                    if chapter.body.strip():
+                        self.save_chapter_draft(chapter_id, chapter.body)
+                        self.update_chapter_meta(chapter_id, status="drafting")
+                        drafted += 1
+                    else:
+                        empty += 1
+                    chapter_ids.append(chapter_id)
+                    next_number += 1
+
+        logger.info(
+            "旧稿导入：项目 %s 写入 %d 章草稿（第 %d–%d 章），新建 %d 卷",
+            project_id, len(chapter_ids), first_number, next_number - 1, len(created_volumes),
+        )
+        return ManuscriptImportWrite(
+            created_volume_ids=created_volumes,
+            chapter_ids=chapter_ids,
+            first_chapter_number=first_number,
+            last_chapter_number=next_number - 1,
+            drafted_count=drafted,
+            empty_count=empty,
+        )
 
     #: 章节状态机的合法取值（`001_initial_schema.sql` 的 CHECK）。
     #: `committed` 不在用户可直接设置的清单里：提交必须走

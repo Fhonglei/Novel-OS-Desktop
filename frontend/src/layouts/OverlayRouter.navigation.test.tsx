@@ -90,7 +90,7 @@ const common = {
   onRefreshStudioProvider: vi.fn(), onProjectsChanged: vi.fn(), onProjectCreated: vi.fn(),
   onPatchesChanged: vi.fn(), theme: { theme: 'dark' }, prose: {},
   onProseChange: vi.fn(), onResetProse: vi.fn(), display: {}, onDisplayChange: vi.fn(),
-  onOpenBibleSection: vi.fn(), project: null,
+  onOpenBibleSection: vi.fn(), onChaptersImported: vi.fn(), project: null,
   onOpenWizard: vi.fn(),
 } as unknown as Omit<RouterProps, 'view' | 'onClose' | 'projectId' | 'onOpenView' | 'onOpenSettings' | 'settingsFocus'>;
 

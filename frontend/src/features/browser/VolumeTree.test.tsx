@@ -246,3 +246,36 @@ describe('分组函数本身', () => {
     expect(grouped.map(range => range.start)).toEqual([1, 21]);
   });
 });
+
+describe('导入旧稿入口', () => {
+  function renderWith(tree: ReturnType<typeof twoVolumeTree>, onImportManuscript?: () => void) {
+    return render(
+      <ChapterContextProvider chapterId="" onChapterIdChange={vi.fn()}>
+        <VolumeTree
+          projectId="proj-1"
+          novelTree={novelTreeStub({ tree })}
+          createVolumeRequested={false}
+          onCreateVolumeHandled={vi.fn()}
+          {...(onImportManuscript === undefined ? {} : { onImportManuscript })}
+        />
+      </ChapterContextProvider>,
+    );
+  }
+
+  it('标题栏有导入按钮', async () => {
+    const onImport = vi.fn();
+    renderWith(twoVolumeTree(), onImport);
+    await userEvent.click(screen.getByRole('button', { name: '导入旧稿' }));
+    expect(onImport).toHaveBeenCalledTimes(1);
+  });
+
+  it('空树的空态里也给导入入口：新项目最常见的起点之一', () => {
+    renderWith([], vi.fn());
+    expect(screen.getAllByRole('button', { name: '导入旧稿' })).toHaveLength(2);
+  });
+
+  it('不传回调就不显示入口', () => {
+    renderWith(twoVolumeTree());
+    expect(screen.queryByRole('button', { name: '导入旧稿' })).toBeNull();
+  });
+});

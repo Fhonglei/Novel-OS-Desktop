@@ -147,15 +147,21 @@ class ChapterRepository:
         return int(value) if value is not None else 0
 
     def has_written_chapter(self, project_id: str) -> bool:
-        """项目里有没有「已写过的章」：已提交，或有字数。
+        """项目里有没有「已写过的章」：已提交，或有字数，或有草稿正文。
 
-        空壳章节（`status='planned'`、字数 0）不算——那是排了个章节号，
+        空壳章节（`status='planned'`、字数 0、无草稿）不算——那是排了个章节号，
         不是已有旧文。LIMIT 1 让它在第一条命中就停，不必扫完全表。
+
+        草稿必须算：导入旧稿（冷启动第 2 步 c）写的是草稿，`word_count` 只统计
+        已确认正文，仍是 0。不认草稿的话，刚导入五十章的项目还会被告知
+        「还没有创作起点」。
         """
         return self._db.query_scalar(
             """
             SELECT 1 FROM active_chapters
-            WHERE project_id = ? AND (status = 'committed' OR word_count > 0)
+            WHERE project_id = ?
+              AND (status = 'committed' OR word_count > 0
+                   OR (draft_content IS NOT NULL AND draft_content != ''))
             LIMIT 1
             """,
             (project_id,),
@@ -309,6 +315,18 @@ class ChapterRepository:
             limit=limit,
             include_drafts=include_drafts,
         )
+
+    def count_by_volume_including_recycled(self, project_id: str) -> dict[str, int]:
+        """每卷的章节数，**含回收站**。
+
+        给旧稿导入判断「能不能追加到这一卷」用：回收站里的章仍占着章节号，
+        恢复后会回到原卷，所以它们也算「这一卷后面还有章节」。
+        """
+        rows = self._db.query_all(
+            "SELECT volume_id, COUNT(*) AS n FROM chapters WHERE project_id = ? GROUP BY volume_id",
+            (project_id,),
+        )
+        return {row["volume_id"]: int(row["n"]) for row in rows}
 
     def get_next_chapter_number(self, project_id: str) -> int:
         """下一个可用章节号。

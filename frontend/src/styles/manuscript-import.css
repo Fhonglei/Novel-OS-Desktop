@@ -1,0 +1,79 @@
+/* 导入旧稿（ManuscriptImportPanel）。
+ *
+ * 预览列表可能有几百行：每行只放标题、元信息与疑似问题，开头几行点开才出现，
+ * 否则一屏只看得到三四章。
+ */
+
+.ms-import {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+  padding: var(--s4);
+  overflow-y: auto;
+}
+
+.ms-import-gap { margin-top: var(--s2); }
+
+.ms-import-steps {
+  margin: 0;
+  padding-left: var(--s5);
+  color: var(--ink-1);
+  font-size: var(--fs-3);
+  line-height: 1.7;
+}
+
+.ms-import-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ms-import-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s1);
+  padding: var(--s2) 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* 不导入的段：标题划线而不是降透明度——opacity 会把前景与底一起压到不可读。 */
+.ms-import-row.is-off .ms-import-name {
+  color: var(--ink-2);
+  text-decoration: line-through;
+}
+
+.ms-import-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  cursor: pointer;
+}
+
+.ms-import-name {
+  color: var(--ink-1);
+  font-size: var(--fs-3);
+  overflow-wrap: anywhere;
+}
+
+.ms-import-meta {
+  color: var(--ink-2);
+  font-size: var(--fs-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ms-import-excerpt {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-1);
+  font-family: inherit;
+  font-size: var(--fs-2);
+  line-height: 1.7;
+  white-space: pre-wrap;
+}

@@ -57,12 +57,14 @@ interface Props {
   /** 纸面要求新建章节时的目标卷 id；`''` 表示只展开树不弹输入框。 */
   createChapterRequested?: string | null;
   onCreateChapterHandled?: () => void;
+  /** 打开「导入旧稿」。透传给卷章树标题栏。 */
+  onImportManuscript?: () => void;
 }
 
 export function LeftRail({
   projectId, novelTree, onOpenBible, onOpenRedlines,
   createVolumeRequested, onCreateVolumeHandled,
-  createChapterRequested = null, onCreateChapterHandled,
+  createChapterRequested = null, onCreateChapterHandled, onImportManuscript,
 }: Props) {
   const chapter = useChapterContext();
   const context = chapter.context;
@@ -146,6 +148,7 @@ export function LeftRail({
       onCreateVolumeHandled={onCreateVolumeHandled}
       createChapterRequested={createChapterRequested}
       {...(onCreateChapterHandled === undefined ? {} : { onCreateChapterHandled })}
+      {...(onImportManuscript === undefined ? {} : { onImportManuscript })}
     />
 
     {/*

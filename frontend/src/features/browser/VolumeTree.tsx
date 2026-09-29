@@ -17,6 +17,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 
+import { Icon } from '@/components/IconSprite';
 import { StateBlock } from '@/components/StateBlock';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import type { NovelTreeController } from '@/hooks/useNovelTree';
@@ -91,6 +92,11 @@ interface Props {
    */
   createChapterRequested?: ChapterTargetVolume | null;
   onCreateChapterHandled?: () => void;
+  /**
+   * 打开「导入旧稿」（规格 5.3）。放在卷章树标题栏：导入的产物就是这棵树里
+   * 的卷与章，用户在这里找「把已写好的搬进来」最自然。不传就不显示入口。
+   */
+  onImportManuscript?: () => void;
 }
 
 /** 正在内联新建什么。null 表示没有。 */
@@ -108,7 +114,7 @@ export type ChapterTargetVolume = string;
 
 export function VolumeTree({
   projectId, novelTree, createVolumeRequested, onCreateVolumeHandled,
-  createChapterRequested = null, onCreateChapterHandled,
+  createChapterRequested = null, onCreateChapterHandled, onImportManuscript,
 }: Props) {
   const chapter = useChapterContext();
   const [composing, setComposing] = useState<Composing | null>(null);
@@ -228,6 +234,13 @@ export function VolumeTree({
   return <div className="tree-pane">
     <div className="tree-head">
       <span className="tree-head-title">卷章</span>
+      {onImportManuscript !== undefined && <button
+        type="button"
+        className="btn-icon"
+        aria-label="导入旧稿"
+        title="导入旧稿：txt / md 自动分章，先预览再写入"
+        onClick={onImportManuscript}
+      ><Icon name="upload" small /></button>}
       <button
         type="button"
         className="btn-icon"
@@ -245,13 +258,22 @@ export function VolumeTree({
         这种窄位置准备的，而左栏树就是这种位置。
       */}
       {novelTree.tree.length === 0 && composing === null && <StateBlock
-        action={<button
-          className="btn primary small"
-          type="button"
-          onClick={() => { setComposing({ kind: 'volume' }); setDraftTitle(''); }}
-        >新建卷</button>}
+        action={<>
+          <button
+            className="btn primary small"
+            type="button"
+            onClick={() => { setComposing({ kind: 'volume' }); setDraftTitle(''); }}
+          >新建卷</button>
+          {onImportManuscript !== undefined && <button
+            className="btn small"
+            type="button"
+            onClick={onImportManuscript}
+          >导入旧稿</button>}
+        </>}
         description="一卷装若干章。"
-        nextStep="建一卷之后就能往里加章节。"
+        nextStep={onImportManuscript !== undefined
+          ? '建一卷之后就能往里加章节；已有写好的旧稿，可以直接导入。'
+          : '建一卷之后就能往里加章节。'}
         size="mini"
         title="还没有卷"
         type="empty"

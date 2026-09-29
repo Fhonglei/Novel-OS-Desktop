@@ -105,7 +105,8 @@
 
 - **规格出处**：5.3、29.1 第 2 步 c。
 - **规格说**：导入 TXT / Markdown 旧文，自动分章，并提取角色、事件、伏笔、世界规则和叙事线提案。
-- **现状**：部分实现。设定文档切块抽取已有（`backend/services/setting_import_service.py`，路由 `backend/api/setting_import_router.py`），产物落 candidate 层。**把旧文按章节标题切成章节**的代码找不到：`services/` 里没有这样的函数，唯一匹配「第 N 章」的正则在 `backend/services/chat_service.py:1207`，用途是从对话里解析章号。冷启动检查会让用户去一个「起点选择器」（`backend/services/coldstart_service.py:333`，`ui_hint.action = "open_starting_point_picker"`），前端没有消费这个 action：grep `open_starting_point_picker`，`frontend/src/` 里没有结果。
+- **更新（分章导入已补）**：`backend/services/manuscript_splitter.py`（纯函数分章器）+ `manuscript_import_service.py` + 路由 `api/manuscript_import_router.py`（预览 / 确认两步，UTF-8 / BOM / GBK / UTF-16），写入走 `StateManager.import_chapter_drafts`，一个事务、只追加。前端入口：卷章树标题栏与空态的「导入旧稿」、命令面板、冷启动向导第 4 步。**导入的章落草稿（`drafting`），不是 Canon**；剩下的缺口是现有提交入口要求经过生成工作流的人审闸门（那条工作流会重写正文），导入的旧章目前没有路径成为 Canon，需要作者决定是否补一条「逐章确认已写好的草稿」的提交入口。冷启动的 `open_starting_point_picker` 仍无前端消费方（`/api/chat/coldstart` 整个没人调），但 `has_written_chapter` 已认草稿，导入后第 2 步能过。
+- **现状（补之前）**：部分实现。设定文档切块抽取已有（`backend/services/setting_import_service.py`，路由 `backend/api/setting_import_router.py`），产物落 candidate 层。**把旧文按章节标题切成章节**的代码找不到：`services/` 里没有这样的函数，唯一匹配「第 N 章」的正则在 `backend/services/chat_service.py:1207`，用途是从对话里解析章号。冷启动检查会让用户去一个「起点选择器」（`backend/services/coldstart_service.py:333`，`ui_hint.action = "open_starting_point_picker"`），前端没有消费这个 action：grep `open_starting_point_picker`，`frontend/src/` 里没有结果。
 
 ### 11. 提交后闭环：第 6、8、10 项只做了确定性计数
 

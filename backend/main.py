@@ -782,6 +782,16 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
 
     app.include_router(build_setting_import_router())
 
+    # 导入旧稿：一份 txt / md 旧文 → 按章节标题切分 → 写成草稿章节。
+    #
+    # 与上面的设定导入是两条链路：那边调模型抽设定提案，这边不调任何模型，
+    # 产物是卷章树里的草稿章节（不是 Canon，最高原则 13）。路径只挂在
+    # `/api/projects/{id}/manuscript-imports` 下，比 projects_router 的
+    # `/api/projects/{project_id}` 多段，不会互相遮蔽。
+    from api.manuscript_import_router import build_manuscript_import_router
+
+    app.include_router(build_manuscript_import_router())
+
     # AI 编辑部面板：31 个 Agent 的实时状态（规格第 7 章、18.1）。
     from api.editorial_router import build_editorial_router
 
