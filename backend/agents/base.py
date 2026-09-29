@@ -374,18 +374,27 @@ class BaseAgent(ABC, Generic[OutputT]):
         retry_count: int,
         errors: list[str],
     ) -> str:
-        """按 0/1/2 次序构造普通、严格、带失败上下文的 prompt。"""
+        """按规格 17.5 的次序构造重试 prompt。
+
+        - 第 1 次尝试：原样。
+        - 第 2 次（第 1 次失败后）：**附带错误信息**重试。
+        - 第 3 次（第 2 次失败后）：错误信息之外，再**换更严格的输出提示**。
+
+        此前前两步顺序反了：第 2 次只加一句「严格遵守 Schema」、不告诉模型错在
+        哪，到第 3 次才附错误。模型不知道错在哪时，笼统的「严格」几乎不改变
+        结果，等于白花一次调用。错误信息最能改变下一次输出，所以最先给。
+        """
         if retry_count == 0:
             return base_prompt
 
-        prompt = base_prompt + (
-            "\n\n---\n"
-            "【重要提醒】\n"
-            "请严格遵守上述 JSON Schema。字段名、类型、必填项必须完全一致。"
-            "不要增删字段，不要改写字段名，不要为了填满字段而编造内容。"
-        )
-        if retry_count == 2:
-            prompt += "\n\n---\n【重试上下文】\n" + "\n".join(errors)
+        prompt = base_prompt + "\n\n---\n【重试上下文】\n" + "\n".join(errors)
+        if retry_count >= 2:
+            prompt += (
+                "\n\n---\n"
+                "【重要提醒】\n"
+                "请严格遵守上述 JSON Schema。字段名、类型、必填项必须完全一致。"
+                "不要增删字段，不要改写字段名，不要为了填满字段而编造内容。"
+            )
         return prompt
 
     @staticmethod

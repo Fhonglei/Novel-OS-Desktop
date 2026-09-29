@@ -396,16 +396,20 @@ class TestFailureHandling:
         assert "不是 JSON 对象" in envelope.error_detail
 
     def test_retry_prompts_escalate(self) -> None:
-        """第二次加严格要求，第三次加错误上下文（规格 17.5）。"""
+        """第二次附错误信息，第三次再加严格要求（规格 17.5）。
+
+        顺序曾经反了：第二次只说「严格遵守」、不说错在哪。
+        """
         agent, provider = agent_with(FakeBehavior.INVALID_JSON)
 
         agent.run(near_term_task())
 
         first, second, third = (call.messages[0]["content"] for call in provider.calls)
-        assert "严格遵守" not in first
-        assert "严格遵守" in second
-        assert "重试上下文" not in second
+        assert "重试上下文" not in first and "严格遵守" not in first
+        assert "重试上下文" in second
+        assert "严格遵守" not in second
         assert "重试上下文" in third
+        assert "严格遵守" in third
 
     def test_recovers_on_second_attempt(self) -> None:
         """第一次非法 JSON、第二次合规时应成功，retry_count 记 1。"""

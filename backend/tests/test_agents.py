@@ -157,8 +157,8 @@ class TestBaseAgentRetryLogic:
         assert envelope.output.intent == IntentType.CASUAL_CHAT
 
     @patch("agents.base.load_prompt")
-    def test_second_attempt_adds_strict_reminder(self, mock_load_prompt):
-        """第二次尝试时 prompt 末尾追加严格输出要求。"""
+    def test_second_attempt_carries_first_error(self, mock_load_prompt):
+        """第二次尝试附带第一次的错误信息，还不加严格提醒（规格 17.5）。"""
         mock_load_prompt.return_value = "base prompt"
 
         class RetryTrackingAgent(BaseAgent[IntentResult]):
@@ -198,14 +198,16 @@ class TestBaseAgentRetryLogic:
         assert envelope.status == AgentRunStatus.OK
         assert envelope.retry_count == 1
 
-        # 检查第二次的 prompt 包含严格输出要求
+        # 第二次告诉模型错在哪：笼统的「严格」不说错在哪，几乎不改变结果。
         second_prompt = agent.executed_prompts[1]
-        assert "严格遵守" in second_prompt
-        assert "JSON Schema" in second_prompt
+        assert "重试上下文" in second_prompt
+        assert "第 1 次尝试失败" in second_prompt
+        assert "Field required" in second_prompt
+        assert "严格遵守" not in second_prompt
 
     @patch("agents.base.load_prompt")
     def test_third_attempt_adds_error_context(self, mock_load_prompt):
-        """第三次尝试时追加前两次的错误信息。"""
+        """第三次尝试带前两次的错误信息，并换更严格的输出提示。"""
         mock_load_prompt.return_value = "base prompt"
 
         class ThirdRetryAgent(BaseAgent[IntentResult]):
@@ -258,6 +260,7 @@ class TestBaseAgentRetryLogic:
         assert "重试上下文" in third_prompt
         assert "第 1 次尝试失败" in third_prompt
         assert "第 2 次尝试失败" in third_prompt
+        assert "严格遵守" in third_prompt
 
     @patch("agents.base.load_prompt")
     def test_all_three_attempts_fail(self, mock_load_prompt):
