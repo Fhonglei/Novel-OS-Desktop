@@ -269,6 +269,7 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
         chapter_word_tolerance: float | None = None,
         style_profile: dict[str, Any] | None = None,
         craft_reference: dict[str, Any] | None = None,
+        creative_requirements: str | None = None,
         job_id: str | None = None,
         node_name: str | None = None,
     ):
@@ -300,6 +301,10 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
             "length_requirement": _length_requirement(
                 chapter_target_words, chapter_word_tolerance
             ),
+            # 题材 / 视角 / 场景数 / 章末钩子，已由编排层渲染好（规格 29.2）。
+            # None 时同样明说未设置，不编默认值。
+            "creative_requirements": creative_requirements
+            or "（作者没有设置题材、视角、场景数或章末钩子方面的要求。）",
             # 渲染成文本而不是 json.dumps：理由见两个 _render_* 函数的说明。
             "style_profile": _render_style_profile(style_profile),
             "craft_reference": _render_craft_reference(craft_reference),

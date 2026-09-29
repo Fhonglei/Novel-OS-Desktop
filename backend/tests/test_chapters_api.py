@@ -523,3 +523,25 @@ def test_unknown_fields_are_rejected(api, chapter):
         json={"project_id": project_id, "typo": True},
     )
     assert response.status_code == 422
+
+
+def test_generate_payload_carries_creative_params(api, chapter):
+    """题材、视角、场景数、章末钩子进 payload（规格 29.2）。
+
+    节点不查库：服务层不放，写手与规划就永远收不到，而设置页上的开关看起来是生效的。
+    `hook_required` 在 SQLite 里是 0/1，必须转回布尔——渲染按 `is False` 判「不强制」，
+    原样传 0 会让关掉的开关被当成「没设」。
+    """
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    client.put(f"/api/projects/{project_id}", json={
+        "genre": "mystery", "pov_mode": "first", "hook_required": False,
+        "scenes_per_chapter_min": 2, "scenes_per_chapter_max": 3,
+    })
+
+    payload = _generate_payload(client, recorder, project_id, chapter_id)
+
+    assert payload["genre"] == "mystery"
+    assert payload["pov_mode"] == "first"
+    assert payload["hook_required"] is False
+    assert (payload["scenes_per_chapter_min"], payload["scenes_per_chapter_max"]) == (2, 3)

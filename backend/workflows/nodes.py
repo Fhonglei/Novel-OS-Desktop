@@ -47,6 +47,7 @@ from schemas.outline import OutlineDirectorInput, OutlineDirectorTask
 from schemas.workflow import ChapterWorkflowState, GateDecision
 from schemas.writing import INSERTION_MAX_CHARS
 from services.job_execution import CancellationRegistry
+from utils.creative_requirements import render_creative_requirements
 from workflows.ports import (
     CheckerPort,
     ConstraintKeeperPort,
@@ -1051,6 +1052,8 @@ def make_write_prose(
             # `chapter_operations_service._generation_constraints`）。
             "chapter_target_words": intent_params(state).get("chapter_target_words"),
             "chapter_word_tolerance": intent_params(state).get("chapter_word_tolerance"),
+            # 题材、视角、场景数、章末钩子（规格 29.2），渲染成中文要求。
+            "creative_requirements": render_creative_requirements(intent_params(state)),
             # 文笔控制的两个输入（由入口查库后放进 state，节点不查库）。
             # 缺了它们，写手只剩结构约束，产出会是「结构合规但读不下去」——
             # 而那种稿子缺陷类审校查不出问题，只能靠 flat 维度拦。

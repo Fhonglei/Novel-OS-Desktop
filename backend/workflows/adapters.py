@@ -51,6 +51,7 @@ from workflows.ports import (
     ContextPacketUnavailableError,
     WorkflowDomainError,
 )
+from utils.creative_requirements import render_creative_requirements
 from utils.json_text import strip_json_fence
 
 logger = logging.getLogger("novel_os.workflows.adapters")
@@ -380,6 +381,7 @@ class ProseWriterAdapter:
             worldbuilding_constraints=context.get("worldbuilding_constraints") or [],
             chapter_target_words=context.get("chapter_target_words"),
             chapter_word_tolerance=context.get("chapter_word_tolerance"),
+            creative_requirements=context.get("creative_requirements"),
             # 文笔控制的两个输入。缺省 None 而不是 {}：写手要区分
             # 「未配置」与「配置了但字段为空」，前者按通用文风写，
             # 后者说明用户建过档案但没填，措辞不同（见 _render_* 两个函数）。
@@ -1020,6 +1022,12 @@ class PlanningCrewAdapter:
         }
 
         rendered = json.dumps(context, ensure_ascii=False, sort_keys=True)
+        # 创作参数单独渲染成中文要求附在后面（规格 29.2）：原始 JSON 里它们只是
+        # `"hook_required": true` 这类枚举，模型得猜含义。场景数与章末钩子正是
+        # 蓝图要决定的东西，规划不知道就排不对，写手再照着错的蓝图写。
+        intent = context.get("intent_request") or {}
+        params = {**intent, **(intent.get("payload") or {})} if isinstance(intent, dict) else {}
+        rendered += "\n\n本作品的创作要求（作者设定，必须遵守）：\n" + render_creative_requirements(params)
         # 包单独作文本块，不进 JSON：`render()` 已按规格 11.2 的固定顺序加好
         # 中文小标题，`json.dumps` 会把换行压成 `\n` 转义、把那层结构抹掉。
         packet_text = self._render_packet(context)

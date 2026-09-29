@@ -133,6 +133,10 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         #: `agents/prose_writer._length_requirement`，未配置时明说没有硬性
         #: 要求而不编一个数字——编了会让未配置的项目伪装成已配置。
         "length_requirement",
+        #: 题材、叙述视角、场景数、章末钩子（规格 29.2），由
+        #: `utils.creative_requirements.render_creative_requirements` 渲染。
+        #: 此前这四项能存能改却不进生成链，用户关掉「强制章末钩子」毫无效果。
+        "creative_requirements",
         # --- 审校链路（W24 步骤 10-12） ---
         #: 正文初稿（规格 8.1 步骤 9，write_prose 产出）。
         "prose_draft",

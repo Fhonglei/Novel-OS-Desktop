@@ -27,6 +27,7 @@ from schemas.jobs import JobAcceptedResponse, JobStatus, JobType, JobView
 # 「近纲覆盖几章」变成两处各说一遍、迟早分叉的数字。
 from services.coldstart_service import NEAR_TERM_CHAPTER_COUNT
 from services.workflow_artifacts import blueprint_fingerprint
+from utils.creative_requirements import CREATIVE_PARAM_KEYS
 from workflows.checkpointer import NovelOSCheckpointer
 
 logger = logging.getLogger("novel_os.chapter_operations")
@@ -228,6 +229,15 @@ class ChapterOperationsService:
             value = project.get(key)
             if value is not None:
                 constraints[key] = value
+        # 题材、视角、场景数、章末钩子（规格 29.2）。此前能存能改却不进生成链：
+        # 用户关掉「强制章末钩子」，写手与规划拿到的输入完全一样。节点不查库，
+        # 所以同样由这里放进 payload；渲染成中文要求见 utils.creative_requirements。
+        for key in CREATIVE_PARAM_KEYS:
+            value = project.get(key)
+            if value is None:
+                continue
+            # SQLite 把布尔存成 0/1；原样传下去，渲染时 `is True` 判不出来。
+            constraints[key] = bool(value) if key == "hook_required" else value
         # 本章单独设过目标字数就用本章的（迁移 027）。放在作品默认之后、
         # 调用方的 generation_params 之前：向导里「本次生成」的临时覆盖仍然最优先。
         target, source = self.chapter_repo.effective_target_words(
