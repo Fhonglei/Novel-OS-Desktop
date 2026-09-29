@@ -302,3 +302,26 @@ class TestQueryCount:
             f"分档从 1 段到 30 段，查询次数从 {counts[0]} 变成 {counts[1]}——"
             "说明在按分档循环查库（N+1）。"
         )
+
+
+class TestJsonColumnsAreParsed:
+    def test_truncated_sources_and_manifest_are_lists_not_strings(self, seeded) -> None:
+        """库里是 JSON 文本，接口要给列表。
+
+        原先原样返回字符串 "[]"：`.length` 是 2，界面会谎称「2 条来源被裁掉」、
+        `.filter` 直接报错；而 `/api/context-packets/{id}` 给的是解析好的列表，
+        同一个包两种形状。
+        """
+        repo, db, _, chapter_id, job_id = seeded
+        packet_id = _insert_packet(db, job_id=job_id, chapter_id=chapter_id, sections=[])
+        db.execute(
+            "UPDATE context_packets SET truncated_sources = ? WHERE packet_id = ?",
+            ('[{"source_type": "semantic_search", "label": "旧章", "reason": "budget"}]', packet_id),
+        )
+
+        packet = repo.get_by_job(job_id)
+
+        assert packet["truncated_sources"] == [
+            {"source_type": "semantic_search", "label": "旧章", "reason": "budget"}
+        ]
+        assert packet["source_manifest"] == []

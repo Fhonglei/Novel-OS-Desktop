@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any
 
 from database.connection import Database
@@ -96,6 +97,14 @@ class ContextPacketRepository:
         if row is None:
             return None
         packet = dict(row)
+        # 这两列在库里是 JSON 文本。原样返回的话调用方拿到的是字符串 "[]"：
+        # `.length` 是 2，界面会谎称「2 条来源被裁掉」，`.filter` 直接报错——
+        # 而 `/api/context-packets/{id}` 那条路给的是解析好的列表，同一个
+        # 包两种形状（e2e 长跑驱动撞到的）。
+        for column in ("truncated_sources", "source_manifest"):
+            value = packet.get(column)
+            if isinstance(value, str):
+                packet[column] = json.loads(value or "[]")
         packet["sections"] = self.list_sections(packet["packet_id"])
         return packet
 

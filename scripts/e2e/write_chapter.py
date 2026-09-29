@@ -528,6 +528,183 @@ def commit_and_write_second_chapter(  # noqa: ANN001
     return ok
 
 
+#: 连续写到第几章（含）。默认 2 = 只跑上面那段第 1→2 章的断言。
+#:
+#: 大于 2 时进入「长跑」：第 1→2 章只证明记忆链接上了，证明不了它**撑得住**。
+#: 这个项目的核心承诺是几十章后设定不崩，而会崩的地方只有写多了才出现——
+#: 滚动摘要一路压缩后还准不准、上下文预算会不会把早期关键设定裁掉、事实冲突
+#: 检查在章节多了以后会不会误报一片。桩给不出这些，必须真实模型连写。
+TOTAL_CHAPTERS = int(os.environ.get("NOVEL_OS_E2E_CHAPTERS", "2") or 2)
+
+
+def _commit_like_a_user(client, chapter_id: str, label: str) -> dict:  # noqa: ANN001
+    """照界面默认勾选提交，再把没有冲突的记忆更新应用进 Canon。
+
+    记忆更新（角色状态、关系变化）由提交后闭环提取为待确认，要作者应用才进
+    Canon。长跑里不应用，测的就不是真实的记忆链——后续章节会永远看不到角色
+    变化。冲突项照界面默认不勾，由作者裁决，这里只记下来。
+    """
+    record: dict = {"committed": False}
+    pre = client.post(f"/api/chapters/{chapter_id}/prepare-commit").json()
+    record["proposals"] = len(pre.get("proposals") or [])
+    record["conflicts"] = [
+        {"type": c.get("conflict_type"), "severity": c.get("severity"),
+         "description": (c.get("description") or "")[:200]}
+        for c in (pre.get("conflicts") or [])
+    ]
+    if pre.get("blocker_count"):
+        print(f"      {label} 有 {pre['blocker_count']} 条阻断级事实冲突，停在这里等作者裁决")
+        record["blocked"] = True
+        return record
+    selected = [p["proposal_id"] for p in (pre.get("proposals") or []) if p.get("selected_by_default")]
+    response = client.post(f"/api/chapters/{chapter_id}/commit", json={
+        "base_draft_hash": pre["draft_hash"],
+        "selected_proposal_ids": selected,
+        "explicit_confirmation": True,
+    })
+    if response.status_code != 200:
+        print(f"      {label} 提交失败 {response.status_code} {response.text[:300]}")
+        record["commit_error"] = response.text[:500]
+        return record
+    record["committed"] = True
+    record["accepted_proposals"] = len(selected)
+    postcommit = (response.json().get("postcommit") or {})
+    record["postcommit"] = {
+        key: postcommit.get(key) for key in ("succeeded", "failed", "pending") if key in postcommit
+    }
+
+    after = client.post(f"/api/chapters/{chapter_id}/prepare-commit").json()
+    memory = [
+        p["proposal_id"] for p in (after.get("proposals") or [])
+        if p.get("kind") == "memory_patch" and p.get("status") == "candidate"
+        and p.get("conflict_status") in (None, "none")
+    ]
+    record["memory_candidates"] = len(memory)
+    if memory:
+        applied = client.post(f"/api/chapters/{chapter_id}/memory-updates/apply", json={
+            "selected_proposal_ids": memory, "explicit_confirmation": True,
+        })
+        record["memory_applied"] = len(memory) if applied.status_code == 200 else 0
+        if applied.status_code != 200:
+            record["memory_error"] = applied.text[:300]
+    chapter = client.get(f"/api/chapters/{chapter_id}").json()
+    record["summary_chars"] = len((chapter.get("summary") or "").strip())
+    return record
+
+
+def _chapter_metrics(client, job_id: str, chapter_id: str) -> dict:  # noqa: ANN001
+    """一章生成完后值得横向比较的数：篇幅、审校、上下文包里带了哪些前文。"""
+    detail = client.get(f"/api/chapters/{chapter_id}").json()
+    report = detail.get("word_count_report") or {}
+    findings = client.get(f"/api/jobs/{job_id}/findings").json()
+    items = findings.get("items", findings) if isinstance(findings, dict) else findings
+    by_severity: dict[str, int] = {}
+    by_category: dict[str, int] = {}
+    for item in items or []:
+        by_severity[item.get("severity")] = by_severity.get(item.get("severity"), 0) + 1
+        by_category[item.get("category")] = by_category.get(item.get("category"), 0) + 1
+    packet = (client.get(f"/api/jobs/{job_id}/context-packet").json().get("packet") or {})
+    sections = packet.get("sections") or []
+    kinds: dict[str, int] = {}
+    for section in sections:
+        kinds[section.get("source_type")] = kinds.get(section.get("source_type"), 0) + 1
+    # 详情接口的字数对照只算已提交正文；这一章此刻还是草稿，按草稿用同一个
+    # 计数函数算（规格 29.3 的口径），不然长跑表里一整列都是空。
+    from database.state_manager import count_chinese_words
+    from services.project_service import build_word_count_report
+
+    draft = detail.get("draft_content") or ""
+    project = client.get(f"/api/projects/{detail['project_id']}").json()
+    target = client.get(f"/api/chapters/{chapter_id}/target-words").json().get("effective_target_words")
+    draft_report = build_word_count_report(
+        word_count=count_chinese_words(draft),
+        target_words=int(target or project["chapter_target_words"]),
+        tolerance=float(project["chapter_word_tolerance"]),
+    ) if draft else None
+    return {
+        "words": draft_report.word_count if draft_report else report.get("word_count"),
+        "verdict": draft_report.verdict if draft_report else report.get("verdict"),
+        "findings_by_severity": by_severity,
+        "findings_by_category": by_category,
+        "packet_sections": kinds,
+        "packet_tokens": sum(int(s.get("token_count") or 0) for s in sections),
+        "packet_budget": packet.get("budget_limit"),
+        # 滚动摘要里带着哪几章：记忆链撑不撑得住，第一眼看这个。
+        "rolling_chapters": sorted(
+            s.get("source_id") for s in sections if s.get("source_type") == "rolling_summary"
+        ),
+        "truncated": [
+            {"type": t.get("source_type"), "label": t.get("label"), "reason": t.get("reason"),
+             "dropped_entirely": t.get("dropped_entirely")}
+            for t in (packet.get("truncated_sources") or [])
+        ],
+    }
+
+
+def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> list[dict]:  # noqa: ANN001
+    """从第 2 章起逐章「提交上一章 → 写下一章」，写到 TOTAL_CHAPTERS。
+
+    指令刻意只有「接着写。」：不给剧情提示，下一章写什么全靠近纲与前文——
+    那正是要验的东西。给了具体情节，模型照指令写，记忆断了也看不出来。
+
+    每章正文落盘 `chapters/chNN.md`，指标落 `many.json`。连续性要人读：
+    数字能说明「前文在不在包里」，说明不了「模型有没有用对」。
+    """
+    out_dir = WORK / "chapters"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows: list[dict] = []
+    listed = client.get(f"/api/volumes/{volume_id}/chapters").json()
+    by_number = {c["chapter_number"]: c["chapter_id"] for c in listed}
+    first = client.get(f"/api/chapters/{by_number[1]}").json() if 1 in by_number else {}
+    (out_dir / "ch01.md").write_text(first.get("content") or first.get("draft_content") or "", encoding="utf-8")
+    for number in range(2, TOTAL_CHAPTERS):
+        previous = by_number.get(number)
+        if number == 2 and previous is not None:
+            second = client.get(f"/api/chapters/{previous}").json()
+            (out_dir / "ch02.md").write_text(second.get("draft_content") or second.get("content") or "", encoding="utf-8")
+        label = f"[长跑 {number + 1}/{TOTAL_CHAPTERS}]"
+        print(f"\n{label} ---------- 提交第 {number} 章，写第 {number + 1} 章 ----------")
+        row: dict = {"chapter": number + 1}
+        if previous is None:
+            print(f"{label} 找不到第 {number} 章，停止")
+            break
+        row["commit_previous"] = _commit_like_a_user(client, previous, label)
+        if not row["commit_previous"].get("committed"):
+            rows.append(row)
+            break
+        created = post(f"/api/volumes/{volume_id}/chapters", {
+            "chapter_number": number + 1, "title": f"第{number + 1}章",
+        })
+        chapter_id = created["chapter_id"]
+        by_number[number + 1] = chapter_id
+        started = time.time()
+        accepted = post(f"/api/chapters/{chapter_id}/generate", {
+            "project_id": project_id, "instruction": "接着写。",
+        })
+        job_id = accepted["job"]["job_id"]
+        job = _await_job(client, job_id, label=label, budget=3600)
+        row["job_status"] = job.get("status")
+        row["seconds"] = round(time.time() - started)
+        if job.get("error_type"):
+            row["error"] = f"{job.get('error_type')}: {str(job.get('error_detail'))[:500]}"
+            print(f"{label} 任务失败：{row['error']}")
+            rows.append(row)
+            break
+        row.update(_chapter_metrics(client, job_id, chapter_id))
+        draft = client.get(f"/api/chapters/{chapter_id}").json().get("draft_content") or ""
+        (out_dir / f"ch{number + 1:02d}.md").write_text(draft, encoding="utf-8")
+        print(f"{label} {row['job_status']} {row['seconds']}s {row.get('words')} 字 "
+              f"前文 {row['rolling_chapters']} 截断 {len(row['truncated'])} 处")
+        rows.append(row)
+        (WORK / "many.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 最后一章也提交，让它的摘要与记忆更新也落库，便于事后检查整条链。
+    last = by_number.get(TOTAL_CHAPTERS)
+    if last is not None and rows and rows[-1].get("job_status") == "completed":
+        rows[-1]["commit_self"] = _commit_like_a_user(client, last, f"[长跑 收尾]")
+    (WORK / "many.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    return rows
+
+
 def main() -> int:
     import stub_upstream as stub
 
@@ -1226,6 +1403,12 @@ def main() -> int:
         stub=stub,
     )
 
+    many_rows: list[dict] = []
+    if TOTAL_CHAPTERS > 2 and chapter2_ok:
+        many_rows = write_many_chapters(
+            client, post, project_id=project_id, volume_id=volume["volume_id"],
+        )
+
     # 桩侧统计：真正发出去多少次请求、每次带了多大的 prompt
     print(f"      桩上游收到 {len(stub.CALLS)} 次请求")
     for call in stub.CALLS[:40]:
@@ -1271,6 +1454,11 @@ def main() -> int:
     # 闸门失效、卡片形状不对），处置也不同。
     elif not tools_ok:
         exit_code = 5
+    # 长跑没写到目标章数：记忆链撑不住的第一现场，单独一个码。
+    elif TOTAL_CHAPTERS > 2 and sum(
+        1 for row in many_rows if row.get("job_status") == "completed"
+    ) < TOTAL_CHAPTERS - 2:
+        exit_code = 6
     summary = {
         "live": LIVE,
         "exit_code": exit_code,
@@ -1279,6 +1467,8 @@ def main() -> int:
         "job_status": job.get("status"),
         "chat_ok": chat_ok,
         "chapter2_ok": chapter2_ok,
+        "chapters_target": TOTAL_CHAPTERS,
+        "chapters_written": 2 + sum(1 for row in many_rows if row.get("job_status") == "completed"),
         "tools_ok": tools_ok,
         "node_event_count": len(events),
         "prompt_call_count": len(stub.CALLS),
