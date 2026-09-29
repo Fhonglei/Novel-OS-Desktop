@@ -258,6 +258,7 @@ def _await_job(client, job_id: str, *, label: str, budget: int) -> dict:  # noqa
     started = time.time()
     last_node = None
     answered = 0
+    resumed = 0
     job: dict = {}
     while time.time() - started < budget:
         job = client.get(f"/api/jobs/{job_id}").json()
@@ -265,7 +266,21 @@ def _await_job(client, job_id: str, *, label: str, budget: int) -> dict:  # noqa
             last_node = job.get("current_node")
             print(f"      {label} 节点：{last_node}（{job['status']}，"
                   f"{time.time() - started:.0f}s）")
+        # 网络类失败照用户的做法从检查点续跑：已完成的节点跳过，不重花前面的钱。
+        # 本地断网刻意不在 Provider 层重试（见 providers/retrying.py），恢复靠续跑——
+        # 长跑里本机 DNS 抖了一下就让第 2 章整章失败，正好顺带验这条恢复路径。
+        detail = str(job.get("error_detail") or "")
+        if (job["status"] == "failed" and resumed < 2
+                and any(key in detail for key in ("无法连接到上游", "超时", "限流", "上游暂时"))):
+            resumed += 1
+            print(f"      {label} 网络类失败，30 秒后从检查点续跑（第 {resumed} 次）：{detail[:120]}")
+            time.sleep(30)
+            client.post(f"/api/jobs/{job_id}/resume-from-checkpoint", json={})
+            time.sleep(2)
+            continue
         if job["status"] in terminal:
+            if resumed:
+                print(f"      {label} 续跑 {resumed} 次后终态：{job['status']}")
             break
         if job["status"] == "awaiting_user":
             if answered >= 3:
