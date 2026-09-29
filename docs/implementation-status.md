@@ -1,0 +1,223 @@
+# 规格与实现的差距清单
+
+**读规格书之前先看这份。** 规格书（`Novel-OS-Desktop-开发规格书.md`）写的是目标，不是现状。
+下面列出的是规格里承诺了、但代码里**没有**或**只有半截**的东西，每条都附了可复核的证据。
+目的只有一个：别让人读完规格以为这些已经做了。
+
+- 核对基线：`801127c`（2026-09-29）。行号都按这个提交。代码改了行号会漂，按符号名再 grep 一次即可。
+- 本文只陈述差距，不裁决该补实现还是该改规格。需要作者拍板的放在最后一节。
+- 「生产入口」的判据：后端路由（`backend/api/`）、前端调用（`frontend/src/services/`）、
+  编排图（`backend/workflows/graph.py`）和 `backend/main.py` 的装配里至少有一处用到它。
+  **只在测试里实例化的不算。**
+- 规格第 21.2 节本身把一部分功能列为「MVP 暂缓」，对应条目下面会注明。暂缓不等于已做，
+  这里照样列出，免得有人把「规格里有这一章」当成「代码里有这个功能」。
+
+状态用三个词：
+
+| 状态 | 含义 |
+|---|---|
+| 完全没有 | 除种子数据、注释、展示文案外，找不到实现代码 |
+| 有代码没入口 | 有实现，但生产路径上没人调用 |
+| 部分实现 | 有生产入口，但规格要求的某些部分缺失，下面写明缺什么 |
+
+---
+
+## 一、影响用户可见功能
+
+### 1. 精写模式
+
+- **规格出处**：7.2、8.2、18.3 步骤 4、27.2；20 第 5 项「场景级生成」。21.2 列为暂缓（「精写模式的五写手并行」）。
+- **规格说**：第 9 步可换成「骨架写手 → 对话 / 动作 / 心理 / 环境四位写手并行 → 分镜整合 → 文风统一」，向导第 4 步让用户选「快速 / 精写」。
+- **现状**：完全没有。
+  - 编排图只有快速模式一条链，`write_prose` 直接连到四个检查分支，没有 9a–9d 的节点：`backend/workflows/graph.py:263-309`、`:378-383`。
+  - 涉及的 6 个 Agent（`skeleton_writer`、`dialogue_writer`、`action_writer`、`psychology_writer`、`ambience_writer`、`scene_integrator`）加上 `style_enforcer`，没有 Agent 类、没有 prompt 目录，见下文「内部结构」第 1 条。
+  - `SceneSkeleton` 这个输出契约在 `backend/` 里全文 grep 无结果。
+  - 向导第 4 步只有候选稿数、修订轮数、目标字数、偏差、token 预算五项，没有模式选择：`frontend/src/features/wizard/ChapterWizard.tsx:470-497`。全仓库 grep「精写」，生产代码里只命中 `backend/services/editorial_service.py:111-114` 的职责文案和种子表。
+
+### 2. 圆桌讨论
+
+- **规格出处**：7.4（圆桌主持 `roundtable_host`，输出 RoundtableConclusion）、9.7、27.4。21.2 列为暂缓（「CrewAI 圆桌讨论」）。
+- **规格说**：由圆桌主持组织多 Agent 讨论并收敛结论。
+- **现状**：有代码没入口。
+  - `RoundtableService`（`backend/services/roundtable_service.py:10`）和 `build_roundtable_crew`（`backend/workflows/crews/roundtable_crew.py:31`）都在。
+  - 生产侧没有调用方：grep `RoundtableService|roundtable_service|build_roundtable_crew`，除这两个文件本身和 `backend/workflows/crews/__init__.py:29-50` 的再导出，只命中测试（`backend/tests/test_w26_crews.py:17-20,65,84`、`test_phase9_architecture_guards.py:1029`）。
+  - `backend/api/` 没有圆桌路由；`frontend/src/` 里「圆桌」只出现在一处注释（`frontend/src/features/phase8/RevisionPatchPanel.tsx:8`）；意图分类里没有对应意图。
+  - `roundtable_host` 没有 Agent 类、没有 prompt 目录，Crew 里也没有用这个 agent_id 构造成员。
+
+### 3. 命名归一化
+
+- **规格出处**：7.3（`naming_normalizer`，输出归一化建议）、17.2（Finding 分类含「命名」）、24.3 第 9 项。**21.1 第 18 项把它列为 MVP 必须完成**，不在暂缓表里。
+- **规格说**：审校组里有一个检测人名、地名、术语不一致的 Agent。
+- **现状**：模型 Agent 完全没有；确定性的一半有代码没入口。
+  - 没有 `naming_normalizer` 的 Agent 类和 prompt，编排图没有对应节点，`REQUIRED_GENERATION_AGENT_IDS` 里也没有它：`backend/services/chapter_operations_service.py:56-71`。
+  - `NamingConsistencyService`（`backend/services/naming_consistency_service.py:100`）只检查设定库内部的同人异名、别名冲突和重名，文件头注释（`:5-10`）明说不做正文层面的判断。它**没有生产调用方**：grep `NamingConsistency|naming_consistency`，除自身外只命中 `backend/tests/test_phase11_novel30_acceptance.py`，没有路由，前端也没有调用。
+  - 界面文案会误导人：就绪报告把 `extraction_structured` 槽位的用途写成「记忆提取、伏笔追踪、摘要、命名归一化」（`backend/models/resolver.py:135`）；审阅面板为 `naming_normalizer` 预留了「命名检查」标签（`frontend/src/features/inspector/reviewScope.ts:58`），但永远不会有来源是它的 Finding。
+
+### 4. Agent Router（按章节难度决定启用哪些 Agent）
+
+- **规格出处**：7.4、27.4；20 第 1 项（优先级「高」）。
+- **规格说**：简单过渡章少跑 Agent，高潮章全量跑，输出 AgentPlan。
+- **现状**：完全没有。
+  - 编排图的边全部写死，每章所有节点都跑：`backend/workflows/graph.py:364-403`。
+  - 生产代码里 `agent_router` 只出现在职责文案（`backend/services/editorial_service.py:131`）和一段解释状态含义的 docstring（`backend/schemas/editorial.py:22`，说「本次没跑」**可能**是 Router 的判断——这个前提目前不成立）。
+  - Agent 中心单独画了一道「调度」泳道放总编和 Router，注释写的是「Router 挑本章参与的 Agent」：`frontend/src/features/agents/AgentCenter.tsx:98-109`。这一道里的两个 Agent 实际上从不运行。
+
+### 5. 总编 Agent
+
+- **规格出处**：7.1、27.1。
+- **规格说**：根据故事健康报告和审校结论做全局质量判断，决定是否进入下一阶段，输出 Decision 加理由。
+- **现状**：完全没有。放行判断由确定性节点 `quality_gate_blueprint` / `quality_gate_revision`（`backend/workflows/graph.py:282,303`）和人审网关完成，没有模型参与。生产代码里 `chief_editor` 只出现在 `backend/services/editorial_service.py:101` 的职责文案和上面那道前端泳道。
+
+### 6. AI 味检测：没有模型层，可选槽位的降级也不成立
+
+- **规格出处**：15.1、15.2、3.4 最后一条、18.5。21.2 把「AI 味检测模型层」列为暂缓；增补文档 E3 又主张把它移出暂缓（见最后一节）。
+- **规格说**：三层检测（规则 / 统计 / 模型）。`ai_style_detection` 未绑定时只跑规则层和统计层，并在 UI 提示「模型层未启用」；不能运行到一半才失败。
+- **现状**：部分实现，而且降级路径与规格相反。
+  - **模型层完全没有。** 绑没绑槽位都一样：报告里 `model_layer_status` 恒为 `"unavailable"`（`backend/agents/ai_style_detector.py:181-182`），`_execute` 直接抛 `NotImplementedError`（`:212-216`）。所以就绪报告里那句「未绑定时模型层未启用」（`backend/models/resolver.py:141-143`）暗示「绑上就启用」，这不成立。
+  - **槽位没绑时，这个节点会失败，不会降级。** 工厂构造检测器时照常解析模型（`backend/workflows/agent_factory.py:70-72` → `:103-105`），解析不到就抛 `ModelNotBoundError`（`backend/models/resolver.py:233-235`）。可是开写前的预检清单不包含 `ai_style_detector`（`backend/services/chapter_operations_service.py:56-71`），首页就绪判断也明说可选槽位不阻塞开写（`backend/services/dashboard_service.py:488-491`）。结果是：预检通过，任务跑到 `detect_ai_style` 才失败。
+    - 实测（2026-09-29，基于 `801127c`）：在全新迁移的空库上调用 `WorkflowAgentFactory(db, None).ai_style_detector("job-x")`，抛出 `ModelNotBoundError: Agent ai_style_detector 没有可用的模型：它所属的能力槽位 ai_style_detection 尚未绑定模型……`。整张图没有实跑，见文末「待确认」。
+    - 讽刺的是，这个检测器被构造出来以后一次模型都不调，只跑本地词表扫描。
+
+### 7. AI 味检测：规则层只有一张词表，统计层不进 Findings
+
+- **规格出处**：15.1、15.3。
+- **规格说**：规则层包括套话词表、句长方差、段落长度方差、重复句式、四字成语密度、排比滥用、总结句滥用；统计层包括与 StyleProfile 的偏离度、与前 N 章的相似度、词汇丰富度。
+- **现状**：部分实现。
+  - 规则层只有 15 个词的词表：`backend/agents/ai_style_detector.py:62-78`（`AI_STYLE_PATTERNS`）。句长方差、成语密度、排比这些指标只存在于 StyleProfile 的比对里（`backend/services/style_profile_distiller.py:19-27` 的容差表），所以**没有 StyleProfile 时一项都不跑**，并不是规格说的「不依赖基线的规则」。「重复句式」在代码里找不到。
+  - 「与前 N 章的相似度」没有实现：在 `agents/`、`services/`、`workflows/` 里 grep `相似度|similarity` 无结果。
+  - 统计层结果只写进报告，不变成 Finding：节点只把 `rule_hits` 转成 Finding（`backend/workflows/nodes.py:1159`），`style_deviation` 与 `stats_summary` 不进 Findings，因此也不参与修订循环的达标判定。
+
+### 8. 对话模式与创作模式没有分开
+
+- **规格出处**：第 4 章开头、18.2、26.4。
+- **规格说**：AI Studio 有两种模式，历史、状态、权限各自独立，可以切换，可以分别清空。
+- **现状**：部分实现，属于有意偏离。后端支持两种会话（`backend/services/chat_service.py:491,503` 的 `mode: Literal["chat", "create"]`），前端刻意合并成一个会话流（`frontend/src/features/dock/AiDock.tsx:11-14` 的注释写了理由），而且只创建 `chat` 会话（`:298`）。界面上没有模式切换，也没有「分别清空」。规格没有同步修改。
+
+### 9. 题材质量权重，以及另外三个不起作用的创作参数
+
+- **规格出处**：29.2、29.4；20 第 9 项。21.2 暂缓「分题材质量标准」，但 29.4 要求 MVP 阶段至少做 `default.yaml` 和加载逻辑。
+- **规格说**：`backend/config/genre_profiles/*.yaml` 为每个题材定审校权重、节奏标准、必备要素、常见问题；`genre` 影响审校权重和节奏标准。
+- **现状**：完全没有。
+  - `backend/config/` 目录不存在，也没有加载逻辑（生产代码里 `genre_profile` 只出现在 `backend/agents/prose_writer.py:165-170` 的注释里，说题材「合法的进 prompt 通道」是这批 yaml——但这批 yaml 并不存在）。
+  - 29.2 的 `genre`、`scenes_per_chapter`、`hook_required`、`pov_mode` 能存、能在设置页改，但**不进生成链**：grep 这四个字段，生产代码里只命中 `api/projects_router.py`、`database/state_manager.py`、`schemas/project.py`、`services/project_service.py`（存取）和 `services/chat_query_service.py:109-115`（让对话能回答「本书参数是多少」）。`agents/`、`workflows/`、`services/context_builder.py`、`prompts/` 里都没有。用户把「强制章末钩子」打开或关掉，写手和审校拿到的输入完全一样。
+
+### 10. 批量导入旧文：只抽设定，不分章
+
+- **规格出处**：5.3、29.1 第 2 步 c。
+- **规格说**：导入 TXT / Markdown 旧文，自动分章，并提取角色、事件、伏笔、世界规则和叙事线提案。
+- **现状**：部分实现。设定文档切块抽取已有（`backend/services/setting_import_service.py`，路由 `backend/api/setting_import_router.py`），产物落 candidate 层。**把旧文按章节标题切成章节**的代码找不到：`services/` 里没有这样的函数，唯一匹配「第 N 章」的正则在 `backend/services/chat_service.py:1207`，用途是从对话里解析章号。冷启动检查会让用户去一个「起点选择器」（`backend/services/coldstart_service.py:333`，`ui_hint.action = "open_starting_point_picker"`），前端没有消费这个 action：grep `open_starting_point_picker`，`frontend/src/` 里没有结果。
+
+### 11. 提交后闭环：第 6、8、10 项只做了确定性计数
+
+- **规格出处**：第 16 章第 6、8、10 项；20 第 2、8 项。21.2 暂缓「故事健康报告的完整可视化」。
+- **规格说**：6 更新节奏数据与情绪曲线；8 更新故事健康报告；10 更新 AuthorPreferenceProfile，记录用户这次改了什么（20 第 8 项：反哺文风 Agent）。
+- **现状**：部分实现。十个处理器都注册了（`backend/services/postcommit_service.py:169-178`），但有三项只是占位：
+  - 第 6 项只写段落数和平均段长，没有爽点、钩子、情绪曲线：`backend/services/postcommit_service.py:702-740`。
+  - 第 8 项只往执行审计写一份计数快照，`written={}`，不落业务表：`:796-834`。读取接口 `GET /api/projects/{id}/story-health`（`backend/api/inspector_router.py:912`）同样是即时计数，响应里标了 `is_model_generated=False`。规格 20 第 2 项说的停滞线、人物缺席、节奏分析没有汇总成报告（停滞线单独有 `GET .../narrative-lines/stalled`）。
+  - 第 10 项只数了本章接受 / 拒绝了多少条变更，`written={}`，**不创建也不更新** `author_preference` 资产：`:863-900`。这类资产的 schema 在（`backend/schemas/bible.py:793-815`），但只能手动录入；而且没有任何生成链读取它：`services/context_builder.py`、`agents/`、`workflows/` 里 grep `author_preference|AUTHOR_PREFERENCE` 无结果。所以就算用户手动录了偏好，也不会进 prompt。
+  - 第 8、10 项的 docstring 写「现有 schema 没有 AuthorPreferenceProfile 载体」，这句话已经过时：迁移 001 起 `bible_assets` 就有这个类型。缺的是写入和读取，不是载体。
+
+### 12. 沙盒分支
+
+- **规格出处**：20 第 6 项。21.2 列为暂缓。
+- **规格说**：试写分支剧情，可以比较、采纳、丢弃，不污染 Canon。
+- **现状**：完全没有。`backend/` 和 `frontend/src/` 里 grep `sandbox|沙盒` 无结果。
+
+### 13. 日志接口与单次运行详情
+
+- **规格出处**：26.7。
+- **规格说**：`GET /api/logs`（按 job_id、agent_id 过滤）、`POST /api/logs/clear`、`GET /api/logs/open-folder`、`GET /api/agent-runs/{run_id}`（含信封字段）。
+- **现状**：这四个接口都没有。`backend/api/`、`backend/main.py`、`backend/web_main.py`、`frontend/src/services/` 里 grep `/logs|agent-runs|open-folder` 无结果。底部控制台的「运行日志」页显示的是前端本次会话的操作条目（`frontend/src/layouts/OverlayRouter.tsx:469-470` 传入的 `operation.entries`），不是后端日志。用量走的是 `GET /api/usage/summary`（`backend/api/inspector_router.py:1181`），与规格的 `GET /api/usage` 路径不同。单次运行记录只能从 `/api/chapters/{id}/activity-log` 和 `usage/summary` 的 `recent_runs` 间接看到，这两处是否带全了信封字段没有逐项核对。
+
+---
+
+## 二、内部结构
+
+### 1. 31 个 Agent 里有 11 个只存在于种子表
+
+- **规格出处**：7.1–7.4、27 章（「两者必须一一对应」）。
+- **判据**：在 `backend/agents/`、`backend/workflows/`（含 `crews/`）、`backend/main.py` 里找构造或调用该 agent_id 的代码，再看生产图有没有节点用到它。
+- **结果**：下面 11 个在生产代码里只出现在三类地方：种子行、`backend/services/editorial_service.py:100-132` 的职责文案表 `_DUTIES`，以及前端展示用的常量。它们没有 Agent 类，没有 `backend/prompts/<agent_id>/` 目录（`prompts/` 下只有另外 20 个加 `shared/`），也不在 `REQUIRED_GENERATION_AGENT_IDS` 里。
+
+| agent_id | 规格名称 | 种子行 | 相关条目 |
+|---|---|---|---|
+| `chief_editor` | 总编 | `003_seed_agents.sql:50` | 一·5 |
+| `skeleton_writer` | 骨架写手 | `:66` | 一·1 |
+| `dialogue_writer` | 对话专精写手 | `:68` | 一·1 |
+| `action_writer` | 动作场面写手 | `:69` | 一·1 |
+| `psychology_writer` | 心理描写写手 | `:70` | 一·1 |
+| `ambience_writer` | 环境氛围写手 | `:71` | 一·1 |
+| `scene_integrator` | 分镜整合 | `:72` | 一·1 |
+| `style_enforcer` | 文风 | `:73` | 一·1 |
+| `naming_normalizer` | 命名归一化 | `:87` | 一·3 |
+| `roundtable_host` | 圆桌主持 | `:98` | 一·2 |
+| `agent_router` | Agent Router | `:101` | 一·4 |
+
+- **对照**：线索里怀疑的 `plot_planner` 和 `narrative_line_keeper` 其实在用。它们是 Planning Crew 的成员（`backend/workflows/crews/planning_crew.py:84,114`），由 `PlanningCrewAdapter` 装进生产图（`backend/main.py:407`，`backend/workflows/adapters.py:1040-1047`），也在开写预检清单里。
+- **用户能看到的后果**：`/api/agents` 和 Agent 中心会列出这 11 个，可以给它们绑模型，状态永远是「从未运行」或「未绑定」，编辑部面板的「已绑定 / 总数」统计把它们也算进分母。
+
+### 2. 统一信封：`evidence[]` 永远为空，版本号写死
+
+- **规格出处**：17.1。
+- **现状**：部分实现。`AgentEnvelope` 字段齐全（`backend/agents/envelope.py:39-81`），但：
+  - `Evidence`（`:26`）在生产代码里从来没有被实例化（grep `Evidence(` 只命中定义本身），`BaseAgent` 构造信封时也不传 `evidence`。所以 `agent_runs.evidence` 恒为 `[]`。审校 Finding 自己的 `evidence` 字段是另一回事，不受影响。
+  - `contract_version` 和 `schema_version` 在 `to_agent_run_dict()` 里写死为 `"1.0"`（`:113-114`），不来自 Agent 配置。与此同时 `agents.schema_version` 列的默认值是 `'v1'`（`001_initial_schema.sql:90`），两边口径也不一样。
+
+### 3. Schema 校验失败的重试顺序与规格相反
+
+- **规格出处**：17.5。
+- **规格说**：第 1 次失败带错误信息重试；第 2 次失败换更严格的提示重试；第 3 次失败标 `schema_error`。
+- **现状**：`BaseAgent._build_prompt_for_retry`（`backend/agents/base.py:371-389`）第 2 次尝试加的是「严格遵守 Schema」的提醒，**不带**错误信息；到第 3 次才把前两次的错误附上。总尝试次数和最终标 `schema_error` 与规格一致，只是前两步的顺序反了。
+
+### 4. `agents` 表里有三列没有读取方
+
+- **规格出处**：3.3。
+- **现状**：`temperature`、`top_p`、`max_input_tokens` 三列建了（`001_initial_schema.sql:83,87-88`），种子也写了 `temperature`（`003_seed_agents.sql:48,64,79` 等），但：
+  - 实际温度来自 prompt 元数据的 `temperature_hint`（例如 `backend/agents/checkers.py:107`、`draft_revisor.py:121`），不读库。解析器查 `agents` 表时不选这两列（`backend/models/resolver.py:178-186`）。
+  - `top_p` 在 `agents/`、`workflows/`、`services/` 里没有任何地方传进请求（`CompletionRequest.top_p` 有定义，`backend/providers/base.py:125`，但没人赋值）。
+  - `agents.max_input_tokens` 没有读取方，上下文预算实际来自 `capability_bindings.context_budget`。
+  - 后果：用户在库里或将来在界面上改这三列，都不会生效。
+
+### 5. 第 26 章接口清单的其他出入
+
+规格列的路径与实际不同、但功能大体存在的，只记在这里，不单列：
+
+| 规格路径 | 实际 | 出处 |
+|---|---|---|
+| `GET /api/projects/{id}/health` | `GET /api/projects/{id}/story-health` | `backend/api/inspector_router.py:912` |
+| `POST /api/chat/actions/{action_type}` | `POST /api/chat/actions/execute`，外加 confirm / reject / patch | `backend/api/chat_router.py:694-740` |
+| `GET /api/usage` | `GET /api/usage/summary` | `backend/api/inspector_router.py:1181` |
+
+规格里没有、代码里新增的路由（知识库、设定导入、回收站、回退模型等）不在本文范围。
+
+---
+
+## 三、需要作者决定的点
+
+下面只摆出冲突，不替作者选。
+
+1. **项目目标：自用还是商业发布。** 规格书开篇（第 5 行）、25.1 节和 30.5 节（第 1956 行）写的是「本项目仅作者自用，不对外发行」；增补文档 `spec-addendum-writing-quality.md` 第 0 章（第 12-18 行）写「现在目标变更为**商业发布**」。增补的状态是「待并入」，而代码里已经有一部分按增补实现（见 `docs/README.md` 的说明）。这件事决定下面好几条该往哪边走。
+
+2. **AI 味模型层到底做不做，三处说法互相矛盾。**
+   - 规格 21.2：暂缓。
+   - 增补 E3（第 113、1134 行起）：从暂缓移出，但模型层结果只进单独的报告区，不进 Findings、不参与达标判定。
+   - 代码注释：「禁止模型层（硬约束 16）」（`backend/agents/ai_style_detector.py:6,15,108`；`backend/workflows/nodes.py:1133`）。「硬约束 16」出自 `docs/history/phase-7-report.md:124`，是某一轮的实施约束，规格书和增补里都没有这个编号。
+   - 不管选哪一种，一·6 里「可选槽位未绑定会让任务中途失败」都与规格 15.2、3.4 不符，这一点和做不做模型层无关。
+
+3. **精写模式、圆桌、Agent Router、总编：补实现，还是把规格标成「未排期」。** 规格 21.2 已经把精写和圆桌列为暂缓，但第 7、27 章仍把这些 Agent 写成现有编制；Agent Router 列在 20 章「高」优先级，总编则两处都没说暂缓。目前界面把这 11 个 Agent 当成正常成员展示（二·1），作者要决定：是在界面上标明「未实现」，还是从注册表里拿掉，还是按规格补齐。
+
+4. **命名归一化是 MVP 必做（21.1 第 18 项），但现在只有一半确定性代码而且没接线。** 另外，规格 7.5 要求确定性任务不能做成 Agent，而 `NamingConsistencyService` 的注释把这件事拆成了「设定库内部冲突（确定性）」和「正文称呼判断（要模型）」两半。拆法是否认可、要不要按这个拆法改规格，需要作者定。
+
+5. **对话 / 创作两种模式被合并了（一·8）。** 前端注释给了理由（两件事连续发生，切模式会丢上下文），但规格第 4 章和 18.2 没改。是认可这次偏离并改规格，还是恢复两种模式，需要作者决定。
+
+6. **StyleProfile 蒸馏由谁做。** 规格 29.1 第 7 步 a 写「由文风 Agent 蒸馏出档案」；实际是确定性统计（`backend/services/style_profile_distiller.py:1-4`），符合 7.5「确定性任务不做成 Agent」，但和 29.1 的字面不一致，而文风 Agent（`style_enforcer`）本身并不存在。
+
+7. **规格的 MVP 清单已经和现状对不上。** 21.2 把「Chroma 语义检索」「风格蒸馏」列为暂缓，但两者都已实现（`backend/services/vector_index.py`、`backend/services/style_profile_distiller.py`）；反过来，21.1 必做里的命名归一化没有落地。21.1 和 21.2 目前不能当进度表用。
+
+---
+
+## 待确认
+
+- **一·6 的中途失败没有跑完整张图验证。** 已实测的是工厂构造那一步会抛异常；图执行器会不会在节点层把这个异常转成可重试的失败（例如回退模型网关 `FallbackGate`），没有实跑。不管怎么转，都属于「开跑后才失败」，但用户具体看到什么还需要一次实测。
+- **13 条里的 `activity-log` 和 `usage/summary`** 是否带齐了 17.1 的信封字段，没有逐字段核对。
+- 本文不求穷尽。第 3、7、8、17、18、27 章逐节看过；第 4–6、10–16、20、21、26、29 章抽查了能快速证伪的条目。看过但没发现差距的包括：快速模式 17 步的节点、8.3 的四个终止条件、抽卡候选、14.3 的九类事实冲突、12.3 停滞告警、11.4 按槽位设上下文预算、18.1 栏宽拖拽与持久化、4.5 意图分类、4.6 Action Cards。没看过的章节不代表没有差距。
