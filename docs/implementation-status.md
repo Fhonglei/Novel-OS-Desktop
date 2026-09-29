@@ -74,9 +74,7 @@
 - **规格说**：三层检测（规则 / 统计 / 模型）。`ai_style_detection` 未绑定时只跑规则层和统计层，并在 UI 提示「模型层未启用」；不能运行到一半才失败。
 - **现状**：部分实现，而且降级路径与规格相反。
   - **模型层完全没有。** 绑没绑槽位都一样：报告里 `model_layer_status` 恒为 `"unavailable"`（`backend/agents/ai_style_detector.py:181-182`），`_execute` 直接抛 `NotImplementedError`（`:212-216`）。所以就绪报告里那句「未绑定时模型层未启用」（`backend/models/resolver.py:141-143`）暗示「绑上就启用」，这不成立。
-  - **槽位没绑时，这个节点会失败，不会降级。** 工厂构造检测器时照常解析模型（`backend/workflows/agent_factory.py:70-72` → `:103-105`），解析不到就抛 `ModelNotBoundError`（`backend/models/resolver.py:233-235`）。可是开写前的预检清单不包含 `ai_style_detector`（`backend/services/chapter_operations_service.py:56-71`），首页就绪判断也明说可选槽位不阻塞开写（`backend/services/dashboard_service.py:488-491`）。结果是：预检通过，任务跑到 `detect_ai_style` 才失败。
-    - 实测（2026-09-29，基于 `801127c`）：在全新迁移的空库上调用 `WorkflowAgentFactory(db, None).ai_style_detector("job-x")`，抛出 `ModelNotBoundError: Agent ai_style_detector 没有可用的模型：它所属的能力槽位 ai_style_detection 尚未绑定模型……`。整张图没有实跑，见文末「待确认」。
-    - 讽刺的是，这个检测器被构造出来以后一次模型都不调，只跑本地词表扫描。
+  - ~~**槽位没绑时，这个节点会失败，不会降级。**~~ **已修复（2026-09-29）。** 原因：工厂构造检测器时照常解析模型，解析不到就抛 `ModelNotBoundError`，而开写预检不查这个可选槽位（`REQUIRED_GENERATION_AGENT_IDS` 里没有它），于是预检放行、任务跑到 `detect_ai_style` 才失败。现在 `WorkflowAgentFactory.ai_style_detector` 在未绑定时构造一个只跑本地规则层与统计层的检测器（占位 provider 一旦被调用就报中文错误，不是回退模型）；「绑定了但模型坏了」仍然报错。用 `tests/test_ai_style_optional_slot.py` 钉住，撤回修复时其中两条会失败。
 
 ### 7. AI 味检测：规则层只有一张词表，统计层不进 Findings
 
@@ -202,7 +200,7 @@
    - 规格 21.2：暂缓。
    - 增补 E3（第 113、1134 行起）：从暂缓移出，但模型层结果只进单独的报告区，不进 Findings、不参与达标判定。
    - 代码注释：「禁止模型层（硬约束 16）」（`backend/agents/ai_style_detector.py:6,15,108`；`backend/workflows/nodes.py:1133`）。「硬约束 16」出自 `docs/history/phase-7-report.md:124`，是某一轮的实施约束，规格书和增补里都没有这个编号。
-   - 不管选哪一种，一·6 里「可选槽位未绑定会让任务中途失败」都与规格 15.2、3.4 不符，这一点和做不做模型层无关。
+   - 一·6 里「可选槽位未绑定会让任务中途失败」已修复；剩下要决定的只是做不做模型层。
 
 3. **精写模式、圆桌、Agent Router、总编：补实现，还是把规格标成「未排期」。** 规格 21.2 已经把精写和圆桌列为暂缓，但第 7、27 章仍把这些 Agent 写成现有编制；Agent Router 列在 20 章「高」优先级，总编则两处都没说暂缓。目前界面把这 11 个 Agent 当成正常成员展示（二·1），作者要决定：是在界面上标明「未实现」，还是从注册表里拿掉，还是按规格补齐。
 
@@ -218,6 +216,5 @@
 
 ## 待确认
 
-- **一·6 的中途失败没有跑完整张图验证。** 已实测的是工厂构造那一步会抛异常；图执行器会不会在节点层把这个异常转成可重试的失败（例如回退模型网关 `FallbackGate`），没有实跑。不管怎么转，都属于「开跑后才失败」，但用户具体看到什么还需要一次实测。
 - **13 条里的 `activity-log` 和 `usage/summary`** 是否带齐了 17.1 的信封字段，没有逐字段核对。
 - 本文不求穷尽。第 3、7、8、17、18、27 章逐节看过；第 4–6、10–16、20、21、26、29 章抽查了能快速证伪的条目。看过但没发现差距的包括：快速模式 17 步的节点、8.3 的四个终止条件、抽卡候选、14.3 的九类事实冲突、12.3 停滞告警、11.4 按槽位设上下文预算、18.1 栏宽拖拽与持久化、4.5 意图分类、4.6 Action Cards。没看过的章节不代表没有差距。

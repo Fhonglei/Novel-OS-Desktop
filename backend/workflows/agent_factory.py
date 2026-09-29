@@ -21,9 +21,50 @@ from agents.workflow_planners import (
 )
 from database.agent_run_audit import AgentRunAuditStore
 from database.connection import Database
-from models.resolver import ModelResolver
+from models.resolver import ModelNotBoundError, ModelResolver
+from providers.base import (
+    CompletionRequest,
+    CompletionResponse,
+    ModelProvider,
+    ProviderError,
+    ProviderErrorType,
+)
 from providers.registry import build_provider
 from services.secret_store import SecretStore
+
+
+#: 可选槽位未绑定、只跑本地检测时记进 agent_runs.model_name 的值。
+UNBOUND_LOCAL_ONLY_MODEL_ID = "未绑定（仅本地检测）"
+
+
+class _NoModelProvider(ModelProvider):
+    """可选槽位未绑定时交给本地检测 Agent 的 provider：一旦被调用就报错。
+
+    不是回退模型。它存在只为满足构造签名；若将来有人给检测器加了模型层却忘了
+    处理未绑定，这里会立刻报出中文错误，而不是悄悄调到某个模型（原则 15、16）。
+    """
+
+    provider_type = "unbound"
+
+    def __init__(self, agent_id: str) -> None:
+        self._agent_id = agent_id
+
+    def _refuse(self) -> ProviderError:
+        return ProviderError(
+            ProviderErrorType.INVALID_REQUEST,
+            f"{self._agent_id} 所在的可选能力槽位没有绑定模型，本次只能运行本地检测。"
+            "需要模型参与时，请先在「模型设置」里绑定该槽位。",
+        )
+
+    async def complete(self, request: CompletionRequest) -> CompletionResponse:
+        raise self._refuse()
+
+    async def stream_complete(self, request, usage_sink=None):  # type: ignore[override]
+        raise self._refuse()
+        yield  # pragma: no cover - 让它成为异步生成器，与基类签名一致
+
+    async def test_connection(self) -> dict[str, Any]:
+        raise self._refuse()
 
 
 class WorkflowAgentFactory:
@@ -68,8 +109,32 @@ class WorkflowAgentFactory:
         return self._create("redline_checker", RedlineCheckerAgent, job_id)
 
     def ai_style_detector(self, job_id: str | None):
+        """AI 味检测。`ai_style_detection` 是可选槽位，未绑定时降级而不是失败。
+
+        此前一律走 `_create`，未绑定时解析器按设计抛 `ModelNotBoundError`，而节点
+        没有任何降级处理——开写预检不查这个可选槽位（`REQUIRED_GENERATION_AGENT_IDS`
+        里没有它），于是任务放行、正文写完、到审校前一步才失败，调用费已经花掉。
+        这违反规格 3.4、15.2 与 CLAUDE.md「可选槽位未绑定时降级运行」。
+
+        降级在这里可以做到完全等价：检测器只跑本地规则层与统计层，模型层按
+        硬约束不实现，`detect_ai_style` 从不碰 provider，报告里也已写明
+        「未发起网络或 Provider 调用」。
+
+        只在「没绑定」时降级。「绑定了但模型被删或禁用」仍然报错——那是配置
+        坏了，不能静默当成没配（规格 3.2 禁止静默换模型）。
+        """
         from agents.ai_style_detector import AiStyleDetectorAgent
-        return self._create("ai_style_detector", AiStyleDetectorAgent, job_id)
+
+        try:
+            return self._create("ai_style_detector", AiStyleDetectorAgent, job_id)
+        except ModelNotBoundError:
+            return AiStyleDetectorAgent(
+                provider=_NoModelProvider("ai_style_detector"),
+                # agent_runs.model_name 非空。写明原因而不是编一个模型名：
+                # 用量页上看到的就是「没有模型参与」这件事本身。
+                model_id=UNBOUND_LOCAL_ONLY_MODEL_ID,
+                model_config_id=None,
+            )
 
     def draft_revisor(self, job_id: str | None) -> DraftRevisorAgent:
         return self._create("reviser", DraftRevisorAgent, job_id)
