@@ -10,7 +10,7 @@
 
 ### 1. jobs 写入边界
 
-新增 [backend/database/job_store.py](../backend/database/job_store.py:1)：
+新增 [backend/database/job_store.py](../../backend/database/job_store.py:1)：
 
 - `JobStore.create()` 生成 `job_*` 与 `thread_*`，初始状态为 `pending`。
 - `transition()` 统一执行事务化状态迁移，事件只在事务成功提交后发布。

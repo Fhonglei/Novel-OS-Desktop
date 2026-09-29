@@ -32,7 +32,7 @@ Get-Process novel-os-sidecar -ErrorAction SilentlyContinue
 
 结果均为：`No novel-os-sidecar.exe processes remain.`
 
-**根因与修复：** 遗留进程来自隔离 PyInstaller 验证以 `--parent-pid 0` 启动后没有被受版本控制的 `finally` 所有者可靠回收；Python watchdog 在 parent PID 为 0 时不工作，Rust `SidecarProcess` 也不管理直接由测试启动的子进程。本轮新增 [test_pyinstaller_sidecar_isolated.py](../backend/tests/test_pyinstaller_sidecar_isolated.py)，以 context manager 统一拥有子进程，在成功、超时和异常路径中均运行正常关闭，失败时再使用 Windows `taskkill /T /F` 与 `wait()` 回收进程树。
+**根因与修复：** 遗留进程来自隔离 PyInstaller 验证以 `--parent-pid 0` 启动后没有被受版本控制的 `finally` 所有者可靠回收；Python watchdog 在 parent PID 为 0 时不工作，Rust `SidecarProcess` 也不管理直接由测试启动的子进程。本轮新增 [test_pyinstaller_sidecar_isolated.py](../../backend/tests/test_pyinstaller_sidecar_isolated.py)，以 context manager 统一拥有子进程，在成功、超时和异常路径中均运行正常关闭，失败时再使用 Windows `taskkill /T /F` 与 `wait()` 回收进程树。
 
 同时修正生产关闭语义：Python sidecar 新增令牌保护的 loopback `POST /internal/shutdown`，Rust 先请求正常退出、5 秒后才以 Windows 进程树强制回收。此前关闭 stdin/stdout 不是有效 shutdown 协议：Python sidecar 不读取 stdin，stdout 也已在握手阶段移交读取线程。
 
@@ -87,8 +87,8 @@ backend\.venv\Scripts\python.exe -m pytest \
 实现核验：
 
 - 归档格式为版本化 `.novel-os-export.zip`，`manifest.json` 含 format/version、SHA-256、字节数、记录数、project table counts、内容摘要和排除实体理由。
-- [project_archive_service.py](../backend/services/project_archive_service.py) 不使用 `extractall()`；拒绝 Zip Slip、绝对路径、Windows 盘符、反斜杠、重复条目、目录/符号链接、未知文件、未知格式版本、无效 JSON、哈希/字节数/记录数/内容摘要不一致。
-- [state_manager.py](../backend/database/state_manager.py) 的 `import_project_archive()` 是归档导入的受控单事务入口，默认重映射为新 `project_id`。
+- [project_archive_service.py](../../backend/services/project_archive_service.py) 不使用 `extractall()`；拒绝 Zip Slip、绝对路径、Windows 盘符、反斜杠、重复条目、目录/符号链接、未知文件、未知格式版本、无效 JSON、哈希/字节数/记录数/内容摘要不一致。
+- [state_manager.py](../../backend/database/state_manager.py) 的 `import_project_archive()` 是归档导入的受控单事务入口，默认重映射为新 `project_id`。
 - 项目域归档闭包包含 Craft/Canon/outline/fact/chat 等项目数据：`outline_asset_projections`、`canon_change_decisions`、`chat_sessions`、`chat_messages`、`chat_action_cards`、`chat_action_requests`，以及终态 jobs/findings/memory_patches/revision_patches。运行队列、密钥、logs、FTS、ContextPacket、Checkpointer、Agent run 与 vector outbox 被明确排除并在 manifest 中说明理由。
 - 还原点使用 SQLite online backup、校验 SHA-256、`integrity_check`、`foreign_key_check`，staging 验证后用 `os.replace()` 原子替换，且有 guard backup 回退。
 - Restore API 以 `maintenance` 拒绝新写入，并经 `_rebind_runtime_services()` 重建 db、JobStore、event bus、cancellation registry、executor 和 BackupService。
@@ -171,7 +171,7 @@ backend\.venv\Scripts\python.exe -m pytest backend\tests -q
 
 结果：`2257 passed, 4 skipped, 166 warnings in 125.39s`。
 
-4 个 skipped 是 [test_pyinstaller_sidecar_isolated.py](../backend/tests/test_pyinstaller_sidecar_isolated.py) 的显式构建开关保护；同一测试在本轮前述 PyInstaller 构建后已实际运行并 `4 passed`。warnings 主要为既有 ResourceWarning、deprecation、TestClient/第三方依赖警告；无失败。
+4 个 skipped 是 [test_pyinstaller_sidecar_isolated.py](../../backend/tests/test_pyinstaller_sidecar_isolated.py) 的显式构建开关保护；同一测试在本轮前述 PyInstaller 构建后已实际运行并 `4 passed`。warnings 主要为既有 ResourceWarning、deprecation、TestClient/第三方依赖警告；无失败。
 
 ### 1.8 2026-08-18 Release resource 与 bundled sidecar 隔离验收
 
@@ -184,7 +184,7 @@ backend\.venv\Scripts\python.exe -m pytest backend\tests -q
 | `D:\Novel-OS-Desktop\frontend\src-tauri\target\release\novel-os-desktop.exe` | `6,231,040 bytes` | `2026-08-18T13:50:21.8076695+08:00` | `d35eb00433205db8e3427a00126a6ad12e97a5d96ff49ff2a85ee6ebadfdb59c` |
 | `D:\Novel-OS-Desktop\frontend\src-tauri\target\release\bundle\nsis\Novel OS Desktop_0.1.0_x64-setup.exe` | `74,751,830 bytes` | `2026-08-18T13:50:21.7846939+08:00` | `515732767717aa105def8640d30de07f07c72ad11cf9491b9875972e3f2c3fc6` |
 
-[Tauri 配置](../frontend/src-tauri/tauri.conf.json) 明确将两个 build artifact 映射至 `sidecar/novel-os-sidecar.exe`、`sidecar/sidecar-manifest.json`；真实 Tauri build output 也存在以下资源目录：
+[Tauri 配置](../../frontend/src-tauri/tauri.conf.json) 明确将两个 build artifact 映射至 `sidecar/novel-os-sidecar.exe`、`sidecar/sidecar-manifest.json`；真实 Tauri build output 也存在以下资源目录：
 
 ```text
 D:\Novel-OS-Desktop\frontend\src-tauri\target\release\sidecar\novel-os-sidecar.exe
@@ -200,7 +200,7 @@ D:\Novel-OS-Desktop\frontend\src-tauri\target\release\sidecar\sidecar-manifest.j
 | SHA-256 | `e3dea8d7f96948ca5b1f7122ca2932ee54a7189a7499925ff79a5fd62c201f3b` | 同值 | `PASS` |
 | `sidecar-manifest.json` 文件 SHA-256 | `6b7ace00ce99878d06aa8eb981d92275df2659a57c8506ea093c537a2fa8d09f` | 与 `.build` manifest 相同 | `PASS` |
 
-[lib.rs](../frontend/src-tauri/src/lib.rs) 在非 debug build 调用 Tauri `resource_dir()`，并将 `resource_dir().join("sidecar")` 写入 `NOVEL_OS_RESOURCE_DIR`；[sidecar.rs](../frontend/src-tauri/src/sidecar.rs) 在该变量存在时只接受该目录中的 sidecar 与 manifest，资源缺失或校验失败会显式失败而不回退 `backend\.venv`。新增并串行运行的 Rust 定向测试结果为 `7 passed`：覆盖 resource directory 优先级、缺少 sidecar、缺少 manifest、字节数不一致、SHA-256 不一致及不回退开发 venv。
+[lib.rs](../../frontend/src-tauri/src/lib.rs) 在非 debug build 调用 Tauri `resource_dir()`，并将 `resource_dir().join("sidecar")` 写入 `NOVEL_OS_RESOURCE_DIR`；[sidecar.rs](../../frontend/src-tauri/src/sidecar.rs) 在该变量存在时只接受该目录中的 sidecar 与 manifest，资源缺失或校验失败会显式失败而不回退 `backend\.venv`。新增并串行运行的 Rust 定向测试结果为 `7 passed`：覆盖 resource directory 优先级、缺少 sidecar、缺少 manifest、字节数不一致、SHA-256 不一致及不回退开发 venv。
 
 使用实际 release build resource directory，而不是 `.build` 原始目录，运行：
 
@@ -232,7 +232,7 @@ D:\Novel-OS-Desktop\.tmp\phase11-installed-release\sidecar\sidecar-manifest.json
 
 首次安装（修复前 installer）的安装态 sidecar 文件名、`73,669,157 bytes` 和 SHA-256 `e3dea8d7f96948ca5b1f7122ca2932ee54a7189a7499925ff79a5fd62c201f3b` 与当时 manifest 一致。因此 NSIS installer 内存在这两个发布资源、并在安装后落入 `sidecar/` 目录的状态为 `PASS`。
 
-首次安装态 GUI 启动发现真实缺陷：manifest 前缀为 UTF-8 BOM（`EF BB BF`），而 `serde_json::from_slice()` 不接受 BOM，导致 release 日志报错 `sidecar 发布清单格式无效：expected value at line 1 column 1`，sidecar 未启动。该结果没有被记作通过。根因位于 [build-sidecar.ps1](../scripts/build-sidecar.ps1) 使用 Windows PowerShell 5.1 `Set-Content -Encoding utf8` 写 BOM；修复为用 `UTF8Encoding($false)` 输出后续无 BOM manifest，并在 [sidecar.rs](../frontend/src-tauri/src/sidecar.rs) 读取时兼容既有 BOM artifact。新增 BOM manifest 单元测试后，Rust 定向测试为 `8 passed; 0 failed`；随后实际重新完成 `tauri:build` 和 NSIS 打包。该首次安装使用的是修复前的 installer，不能代表最终 installer。
+首次安装态 GUI 启动发现真实缺陷：manifest 前缀为 UTF-8 BOM（`EF BB BF`），而 `serde_json::from_slice()` 不接受 BOM，导致 release 日志报错 `sidecar 发布清单格式无效：expected value at line 1 column 1`，sidecar 未启动。该结果没有被记作通过。根因位于 [build-sidecar.ps1](../../scripts/build-sidecar.ps1) 使用 Windows PowerShell 5.1 `Set-Content -Encoding utf8` 写 BOM；修复为用 `UTF8Encoding($false)` 输出后续无 BOM manifest，并在 [sidecar.rs](../../frontend/src-tauri/src/sidecar.rs) 读取时兼容既有 BOM artifact。新增 BOM manifest 单元测试后，Rust 定向测试为 `8 passed; 0 failed`；随后实际重新完成 `tauri:build` 和 NSIS 打包。该首次安装使用的是修复前的 installer，不能代表最终 installer。
 
 修复后按 `scripts\build-sidecar.ps1` 重新构建 sidecar，manifest 前缀已为 `7B 0D 0A`（无 BOM）；用该 artifact 重新运行未指定 `NOVEL_OS_SIDECAR_ARTIFACT_DIR` 的 PyInstaller 隔离专项，结果为 `4 passed in 19.13s`，无 sidecar 残留。随后重新 `tauri:build`。最终产物为：
 
@@ -328,7 +328,7 @@ cargo fmt --version               # rustfmt 1.9.0-stable (8bab26f4f6 2026-07-14)
 
 **原 BLOCKED 的真实根因。** 重建入口其实早已存在——`PostcommitService.delete_project_index()` / `rebuild_project_index()` 从 Canon 重新排队，`consume_vector_op()` 消费 `vector_outbox`，且 `enqueue_rebuild()` 只读 Canon、只写派生队列。缺的是**落盘实现**：此前唯一的 adapter 是 `InMemoryVectorIndex`，既没有可删除的目录，也没有任何检索方法，所以「删除 Chroma 目录」与「重建后功能不受影响」两件事都无法执行、无法验证。
 
-**本轮补上的最小实现。** 新增 [backend/services/vector_index.py](../backend/services/vector_index.py)：
+**本轮补上的最小实现。** 新增 [backend/services/vector_index.py](../../backend/services/vector_index.py)：
 
 - `ChromaVectorIndex` 用真实 `chromadb.PersistentClient`（已装版本 1.1.1）落在 `<data_dir>/indexes/chroma`，即规格 25.2 的 `indexes\` 位置；实现既有 `VectorIndexAdapter` 端口（`upsert` / `delete` / `drop_project`），可直接注入既有消费路径，未新增第二条重建流程；
 - 另提供 `search()` / `count()`：没有检索能力就无法验证「功能不受影响」；
@@ -508,25 +508,25 @@ Cargo 网络问题已经解除为可按命令/会话临时绕过的配置问题�
 
 | 文件 | 目的 |
 |---|---|
-| [backend/main.py](../backend/main.py) | 新增持 token 的 loopback `/internal/shutdown`，让 Uvicorn/FastAPI lifespan 能正常收口。 |
-| [frontend/src-tauri/src/sidecar.rs](../frontend/src-tauri/src/sidecar.rs) | 改为请求正常 shutdown、超时后 Windows 进程树回收；校验 bundle manifest 的文件名、字节数和 SHA-256；release resource dir 缺失时拒绝回退开发 venv；本轮补充 release resource directory 优先级、资源缺失、manifest 字节数/SHA-256 不匹配的定向单元测试，并兼容历史 UTF-8 BOM manifest（含对应测试）。 |
-| [frontend/src-tauri/src/lib.rs](../frontend/src-tauri/src/lib.rs) | release 通过 Tauri resource_dir 设定明确的 sidecar resource 路径。 |
-| [frontend/src-tauri/Cargo.toml](../frontend/src-tauri/Cargo.toml)、[Cargo.lock](../frontend/src-tauri/Cargo.lock) | 声明/锁定 `sha2`，供 manifest SHA-256 验证使用；后续 Cargo 网络路径修正后已通过 Rust unit test 与 Tauri release build。 |
-| [frontend/src-tauri/tauri.conf.json](../frontend/src-tauri/tauri.conf.json) | 将 bundle resources 映射为稳定的 `sidecar/` 目标目录。 |
-| [backend/tests/test_pyinstaller_sidecar_isolated.py](../backend/tests/test_pyinstaller_sidecar_isolated.py) | 新增 PyInstaller 隔离启动与 cleanup 专项，覆盖正常、异常、超时、启动失败；本轮允许用 `NOVEL_OS_SIDECAR_ARTIFACT_DIR` 指向实际 Tauri release resource staging 目录，复用同一隔离验收机制验证 bundled artifact。 |
-| [scripts/build-sidecar.ps1](../scripts/build-sidecar.ps1) | 修复 manifest 写入编码：改用 `UTF8Encoding($false)`，不再输出 UTF-8 BOM，否则 release Rust 读取 manifest 会失败。 |
-| [scripts/cleanup-phase11-isolated-sidecars.ps1](../scripts/cleanup-phase11-isolated-sidecars.ps1) | 新增严格双路径匹配、二次核验后才终止的临时 sidecar 清理工具；PowerShell parser 验证通过。 |
-| [backend/tests/test_project_archive.py](../backend/tests/test_project_archive.py) | 新增 after_replace 失败时保护备份回退与临时文件清理测试。 |
-| [backend/tests/test_project_archive_api.py](../backend/tests/test_project_archive_api.py) | 新增 export/import/backup/verify/restore 及 app.state 服务重绑定的 API 测试。 |
+| [backend/main.py](../../backend/main.py) | 新增持 token 的 loopback `/internal/shutdown`，让 Uvicorn/FastAPI lifespan 能正常收口。 |
+| [frontend/src-tauri/src/sidecar.rs](../../frontend/src-tauri/src/sidecar.rs) | 改为请求正常 shutdown、超时后 Windows 进程树回收；校验 bundle manifest 的文件名、字节数和 SHA-256；release resource dir 缺失时拒绝回退开发 venv；本轮补充 release resource directory 优先级、资源缺失、manifest 字节数/SHA-256 不匹配的定向单元测试，并兼容历史 UTF-8 BOM manifest（含对应测试）。 |
+| [frontend/src-tauri/src/lib.rs](../../frontend/src-tauri/src/lib.rs) | release 通过 Tauri resource_dir 设定明确的 sidecar resource 路径。 |
+| [frontend/src-tauri/Cargo.toml](../../frontend/src-tauri/Cargo.toml)、[Cargo.lock](../../frontend/src-tauri/Cargo.lock) | 声明/锁定 `sha2`，供 manifest SHA-256 验证使用；后续 Cargo 网络路径修正后已通过 Rust unit test 与 Tauri release build。 |
+| [frontend/src-tauri/tauri.conf.json](../../frontend/src-tauri/tauri.conf.json) | 将 bundle resources 映射为稳定的 `sidecar/` 目标目录。 |
+| [backend/tests/test_pyinstaller_sidecar_isolated.py](../../backend/tests/test_pyinstaller_sidecar_isolated.py) | 新增 PyInstaller 隔离启动与 cleanup 专项，覆盖正常、异常、超时、启动失败；本轮允许用 `NOVEL_OS_SIDECAR_ARTIFACT_DIR` 指向实际 Tauri release resource staging 目录，复用同一隔离验收机制验证 bundled artifact。 |
+| [scripts/build-sidecar.ps1](../../scripts/build-sidecar.ps1) | 修复 manifest 写入编码：改用 `UTF8Encoding($false)`，不再输出 UTF-8 BOM，否则 release Rust 读取 manifest 会失败。 |
+| [scripts/cleanup-phase11-isolated-sidecars.ps1](../../scripts/cleanup-phase11-isolated-sidecars.ps1) | 新增严格双路径匹配、二次核验后才终止的临时 sidecar 清理工具；PowerShell parser 验证通过。 |
+| [backend/tests/test_project_archive.py](../../backend/tests/test_project_archive.py) | 新增 after_replace 失败时保护备份回退与临时文件清理测试。 |
+| [backend/tests/test_project_archive_api.py](../../backend/tests/test_project_archive_api.py) | 新增 export/import/backup/verify/restore 及 app.state 服务重绑定的 API 测试。 |
 
 ### 6.1 2026-08-18 本轮（任务 A / B / C）新增与修改
 
 | 文件 | 目的 |
 |---|---|
-| [frontend/src-tauri/src/sidecar.rs](../frontend/src-tauri/src/sidecar.rs) | 新增 `ShutdownOutcome` 返回值与 `shutdown_sidecar_state()`，把回收语义从 `AppHandle` 解耦以便单测；新增 5 项 shutdown 单元测试（幂等、空状态、锁污染、已退出进程回收、强制终止回收）；`cargo fmt` 排版。**关闭流程、日志、超时与 `wait()` 顺序未改。** |
-| [frontend/src-tauri/src/lib.rs](../frontend/src-tauri/src/lib.rs) | `shutdown_sidecar()` 改为委派 `shutdown_sidecar_state()`；`CloseRequested` 与 `RunEvent::Exit` 各加一行退出路径日志，使两条路径在日志中可区分；`cargo fmt` 排版。 |
-| [backend/services/vector_index.py](../backend/services/vector_index.py) | **新增。** 落盘派生索引 adapter：真实 `chromadb.PersistentClient` 落在 `<data_dir>/indexes/chroma`，实现既有 `VectorIndexAdapter` 端口，另提供 `search()`/`count()`/`close()` 与 `delete_index_directory()`；`DeterministicHashEmbedding` 为离线确定性桩，`embedding` 必填无默认值；Chroma 遥测显式关闭。不访问 SQLite、不写 Canon。 |
-| [backend/tests/test_phase11_vector_index_rebuild.py](../backend/tests/test_phase11_vector_index_rebuild.py) | **新增。** 24.3 第 11 项专项 18 项：删目录后重建一致性与可检索、事实源逐行不变、重建期间无 Canon 写语句、队列不重复消费与失败可重试、adapter 端口签名与项目隔离。 |
+| [frontend/src-tauri/src/sidecar.rs](../../frontend/src-tauri/src/sidecar.rs) | 新增 `ShutdownOutcome` 返回值与 `shutdown_sidecar_state()`，把回收语义从 `AppHandle` 解耦以便单测；新增 5 项 shutdown 单元测试（幂等、空状态、锁污染、已退出进程回收、强制终止回收）；`cargo fmt` 排版。**关闭流程、日志、超时与 `wait()` 顺序未改。** |
+| [frontend/src-tauri/src/lib.rs](../../frontend/src-tauri/src/lib.rs) | `shutdown_sidecar()` 改为委派 `shutdown_sidecar_state()`；`CloseRequested` 与 `RunEvent::Exit` 各加一行退出路径日志，使两条路径在日志中可区分；`cargo fmt` 排版。 |
+| [backend/services/vector_index.py](../../backend/services/vector_index.py) | **新增。** 落盘派生索引 adapter：真实 `chromadb.PersistentClient` 落在 `<data_dir>/indexes/chroma`，实现既有 `VectorIndexAdapter` 端口，另提供 `search()`/`count()`/`close()` 与 `delete_index_directory()`；`DeterministicHashEmbedding` 为离线确定性桩，`embedding` 必填无默认值；Chroma 遥测显式关闭。不访问 SQLite、不写 Canon。 |
+| [backend/tests/test_phase11_vector_index_rebuild.py](../../backend/tests/test_phase11_vector_index_rebuild.py) | **新增。** 24.3 第 11 项专项 18 项：删目录后重建一致性与可检索、事实源逐行不变、重建期间无 Canon 写语句、队列不重复消费与失败可重试、adapter 端口签名与项目隔离。 |
 
 本轮未新增迁移，未改动迁移 001–012，未修改 `pytest.ini`，未改动 `postcommit_service.py`，未删除或弱化任何断言与架构守卫。
 
@@ -565,7 +565,7 @@ Cargo/Tauri 构建阻塞已解除。用户级 Git 全局 `http.proxy` 与 `https
 
 | 项 | 值 |
 |---|---|
-| 位置 | [backend/tests/conftest_novel30.py](../backend/tests/conftest_novel30.py)（672 行） |
+| 位置 | [backend/tests/conftest_novel30.py](../../backend/tests/conftest_novel30.py)（672 行） |
 | 为何 pytest 不收集它 | 文件名不匹配 `pytest.ini` 的 `python_files = test_*.py`，它是纯 fixture / 工厂模块，不含用例 |
 | 章数 | 30 章，章号 1–30 连续，全部 `status = 'committed'` |
 | 卷结构 | 3 卷：第一卷·黑风谷（1–10）、第二卷·青岚城（11–20）、第三卷·归墟（21–30） |
@@ -576,7 +576,7 @@ Cargo/Tauri 构建阻塞已解除。用户级 Git 全局 `http.proxy` 与 `https
 | 写入路径 | 章节正文与事实经 `StateManager.commit_chapter()`，资产经 `StateManager.create_asset()`，无任何绕过 State Manager 的写路径 |
 | 模型参与 | 无。正文由确定性模板拼装，不调用 Provider、embedding 或网络；`capability_bindings` 全程为空（已由 `test_fixture_db_has_no_capability_binding_at_all` 断言） |
 
-**本轮新增消费方**：[backend/tests/test_phase11_novel30_acceptance.py](../backend/tests/test_phase11_novel30_acceptance.py)，
+**本轮新增消费方**：[backend/tests/test_phase11_novel30_acceptance.py](../../backend/tests/test_phase11_novel30_acceptance.py)，
 64 项用例，`64 passed`。
 
 ### 8.2 EXPECTED_DEFECTS 11 个缺陷样本逐条核对结果
@@ -611,15 +611,15 @@ Cargo/Tauri 构建阻塞已解除。用户级 Git 全局 `http.proxy` 与 `https
 
 | 项 | 能力 | 实现位置 |
 |---|---|---|
-| 2、3、8 | `dead_revived` / `item_lost_but_used` / `character_in_two_places` / `knows_forbidden_info` / `oath_or_redline_violated` | [backend/services/fact_validation_service.py](../backend/services/fact_validation_service.py) `FactValidationService._detect_event`（入口 `persist_and_check`，与工作流节点同一入口） |
-| 4、5 | 到期伏笔提醒；已回收/已放弃排除 | [backend/database/repositories.py](../backend/database/repositories.py) `BibleRepository.list_due_foreshadows`，SQL 里 `state NOT IN ('paid_off','abandoned')` |
-| 6 | 停滞叙事线告警 | [backend/services/narrative_line_service.py](../backend/services/narrative_line_service.py) `NarrativeLineService.stalled_lines`；只告警 `state == 'active'` 且 `inactive > threshold` |
-| 9 | Canon 命名冲突 | [backend/services/naming_consistency_service.py](../backend/services/naming_consistency_service.py) `NamingConsistencyService.check_project`（**本轮新增**） |
+| 2、3、8 | `dead_revived` / `item_lost_but_used` / `character_in_two_places` / `knows_forbidden_info` / `oath_or_redline_violated` | [backend/services/fact_validation_service.py](../../backend/services/fact_validation_service.py) `FactValidationService._detect_event`（入口 `persist_and_check`，与工作流节点同一入口） |
+| 4、5 | 到期伏笔提醒；已回收/已放弃排除 | [backend/database/repositories.py](../../backend/database/repositories.py) `BibleRepository.list_due_foreshadows`，SQL 里 `state NOT IN ('paid_off','abandoned')` |
+| 6 | 停滞叙事线告警 | [backend/services/narrative_line_service.py](../../backend/services/narrative_line_service.py) `NarrativeLineService.stalled_lines`；只告警 `state == 'active'` 且 `inactive > threshold` |
+| 9 | Canon 命名冲突 | [backend/services/naming_consistency_service.py](../../backend/services/naming_consistency_service.py) `NamingConsistencyService.check_project`（**本轮新增**） |
 | 10 | 未完成任务列举与续跑 | `JobRepository.list_unfinished`、`JobStore.resume_from_checkpoint`、`WorkflowExecutor.resume_from_checkpoint` |
-| 12 | 未绑定模型阻断 | [backend/models/resolver.py](../backend/models/resolver.py) `ModelNotBoundError`（第 4 级，无任何 fallback）、`get_readiness()`、`assert_ready_for()`、`list_agent_status()` |
-| 15 | Checkpointer | [backend/workflows/checkpointer.py](../backend/workflows/checkpointer.py) `NovelOSCheckpointer`，读写 `workflow_checkpoints` / `workflow_checkpoint_writes` |
+| 12 | 未绑定模型阻断 | [backend/models/resolver.py](../../backend/models/resolver.py) `ModelNotBoundError`（第 4 级，无任何 fallback）、`get_readiness()`、`assert_ready_for()`、`list_agent_status()` |
+| 15 | Checkpointer | [backend/workflows/checkpointer.py](../../backend/workflows/checkpointer.py) `NovelOSCheckpointer`，读写 `workflow_checkpoints` / `workflow_checkpoint_writes` |
 | 16 | Crew 隔离 | `workflows/crews/` 三个 Crew 均显式传 `memory=False`、`knowledge=None`、`knowledge_sources=None`、`cache=False` |
-| 17 | 字数判定 | [backend/services/project_service.py](../backend/services/project_service.py) `build_word_count_report`；字数由 `state_manager.count_chinese_words` 在提交时写入 |
+| 17 | 字数判定 | [backend/services/project_service.py](../../backend/services/project_service.py) `build_word_count_report`；字数由 `state_manager.count_chinese_words` 在提交时写入 |
 
 第 12 项本轮补读完 `resolver.py` 全文：`resolve()` 第 4 级直接 `raise ModelNotBoundError`，
 模块内无任何默认模型常量与 `or fallback` 表达式；`_load_resolved_model` 对「配了但坏了」
@@ -649,7 +649,7 @@ Cargo/Tauri 构建阻塞已解除。用户级 Git 全局 `http.proxy` 与 `https
 
 **修复后重扫结果：`scanned 223 files, 0 duplicate scopes`。**
 
-为防回归，把 [test_architecture_guards.py](../backend/tests/test_architecture_guards.py) 里
+为防回归，把 [test_architecture_guards.py](../../backend/tests/test_architecture_guards.py) 里
 原本只查白名单的 `test_source_definitions_are_unique` 补成全库扫描：
 新增 `test_no_duplicate_definitions_anywhere`（含 `tests/` 自身）与
 `test_duplicate_definition_guard_detects_violation`（守卫自检）。
@@ -685,7 +685,7 @@ Cargo/Tauri 构建阻塞已解除。用户级 Git 全局 `http.proxy` 与 `https
    - `repositories.py` `BibleRepository.find_by_name` 注释：这个判断用于「避免同一个角色被建两次」。
    → 规格自己就把这些字段设计成了确定性判据，因此这一半不该等模型来发现。
 
-本轮实现 [backend/services/naming_consistency_service.py](../backend/services/naming_consistency_service.py)：
+本轮实现 [backend/services/naming_consistency_service.py](../../backend/services/naming_consistency_service.py)：
 
 - 复用既有 `NamingReport` / `NamingFix`，**未新建平行结构**；
 - 只读：构造参数只有 `BibleRepository`，没有任何写入口——命名冲突的修复涉及资产合并与改名，
@@ -776,16 +776,16 @@ Cargo/Tauri 构建阻塞已解除。用户级 Git 全局 `http.proxy` 与 `https
 
 | 文件 | 目的 |
 |---|---|
-| [backend/tests/test_phase11_novel30_acceptance.py](../backend/tests/test_phase11_novel30_acceptance.py) | **新增。** 消费 30 章 fixture 的 24.3 验收，64 项用例：逐条核对 11 个缺陷样本与 9 个正确样本，覆盖第 2、3、4、5、6、8、9、10、12、15、16、17 项；第 1、7 项只验结构并显式标注 `MANUAL_REQUIRED`；含防止样本被悄悄漏掉的元测试。 |
-| [backend/services/naming_consistency_service.py](../backend/services/naming_consistency_service.py) | **新增。** Canon 注册层确定性命名一致性检测；复用 `NamingReport` / `NamingFix`；只读、无模型、无写入口；模块文档写明它覆盖规格哪一半、不覆盖哪一半。 |
-| [backend/tests/test_architecture_guards.py](../backend/tests/test_architecture_guards.py) | 新增全库同作用域重复定义守卫与守卫自检（排除 `@overload`、property setter）。原白名单守卫保留未改。 |
-| [backend/tests/test_phase9_commit_api.py](../backend/tests/test_phase9_commit_api.py) | 删除遮蔽的第二份 `_commit`，**恢复 `assert response.status_code == 200`**。 |
-| [backend/tests/test_w24_gates.py](../backend/tests/test_w24_gates.py) | 删除逐字节重复的 `test_b1a_missing_reader_pull_field`。 |
-| [backend/database/job_store.py](../backend/database/job_store.py) | 删除重复的 `JobStore.resume_from_checkpoint`（等价，行为不变）。 |
-| [backend/schemas/craft_reference.py](../backend/schemas/craft_reference.py) | 删除重复的 `CraftThresholdResolution` 与两个重复常量。 |
-| [backend/schemas/writing.py](../backend/schemas/writing.py) | 删除重复的 `RevisionPatch.edits`。 |
-| [backend/services/job_execution.py](../backend/services/job_execution.py) | 删除重复的 `JobPauseRequested`。 |
-| [backend/tests/test_phase9_postcommit.py](../backend/tests/test_phase9_postcommit.py)、[test_w22b_jobs_api.py](../backend/tests/test_w22b_jobs_api.py)、[test_w26_interrupt_resume.py](../backend/tests/test_w26_interrupt_resume.py) | 各删除一处逐字节重复的辅助定义。 |
+| [backend/tests/test_phase11_novel30_acceptance.py](../../backend/tests/test_phase11_novel30_acceptance.py) | **新增。** 消费 30 章 fixture 的 24.3 验收，64 项用例：逐条核对 11 个缺陷样本与 9 个正确样本，覆盖第 2、3、4、5、6、8、9、10、12、15、16、17 项；第 1、7 项只验结构并显式标注 `MANUAL_REQUIRED`；含防止样本被悄悄漏掉的元测试。 |
+| [backend/services/naming_consistency_service.py](../../backend/services/naming_consistency_service.py) | **新增。** Canon 注册层确定性命名一致性检测；复用 `NamingReport` / `NamingFix`；只读、无模型、无写入口；模块文档写明它覆盖规格哪一半、不覆盖哪一半。 |
+| [backend/tests/test_architecture_guards.py](../../backend/tests/test_architecture_guards.py) | 新增全库同作用域重复定义守卫与守卫自检（排除 `@overload`、property setter）。原白名单守卫保留未改。 |
+| [backend/tests/test_phase9_commit_api.py](../../backend/tests/test_phase9_commit_api.py) | 删除遮蔽的第二份 `_commit`，**恢复 `assert response.status_code == 200`**。 |
+| [backend/tests/test_w24_gates.py](../../backend/tests/test_w24_gates.py) | 删除逐字节重复的 `test_b1a_missing_reader_pull_field`。 |
+| [backend/database/job_store.py](../../backend/database/job_store.py) | 删除重复的 `JobStore.resume_from_checkpoint`（等价，行为不变）。 |
+| [backend/schemas/craft_reference.py](../../backend/schemas/craft_reference.py) | 删除重复的 `CraftThresholdResolution` 与两个重复常量。 |
+| [backend/schemas/writing.py](../../backend/schemas/writing.py) | 删除重复的 `RevisionPatch.edits`。 |
+| [backend/services/job_execution.py](../../backend/services/job_execution.py) | 删除重复的 `JobPauseRequested`。 |
+| [backend/tests/test_phase9_postcommit.py](../../backend/tests/test_phase9_postcommit.py)、[test_w22b_jobs_api.py](../../backend/tests/test_w22b_jobs_api.py)、[test_w26_interrupt_resume.py](../../backend/tests/test_w26_interrupt_resume.py) | 各删除一处逐字节重复的辅助定义。 |
 
 本轮未新增迁移，未改动迁移 001–012，未修改 `pytest.ini`，未删除或弱化任何断言、
 未删除任何架构守卫、未添加白名单、未跳过任何测试，未新增第四个 Crew，

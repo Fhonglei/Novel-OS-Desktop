@@ -141,7 +141,7 @@ def build_app_under_test(paths, port: int) -> tuple[object, str]:  # noqa: ANN00
     - 令牌边界。静态资源靠「压根不进 FastAPI」拿到免令牌访问，而不是靠放松
       `PUBLIC_PATHS`。跳过外层就等于没验这个边界。
 
-    这些恰恰是 `docs/web-mode-handoff.md` 列为硬约束的部分。
+    这些恰恰是 `docs/history/web-mode-handoff.md` 列为硬约束的部分。
 
     ## 为什么还留 create_app() 这条退路
 
@@ -183,7 +183,7 @@ def check_web_layer(client, entry: str, port: int = 0) -> list[str]:  # noqa: AN
     只在真的走了 `build_web_app` 时有意义；退回 `create_app` 时跳过。
     返回问题描述列表，空列表表示都对。
 
-    这些对应 `docs/web-mode-handoff.md` 的验收项，且都是「单测全绿也可能
+    这些对应 `docs/history/web-mode-handoff.md` 的验收项，且都是「单测全绿也可能
     坏掉」的那类——它们的正确性取决于外层路由的**顺序**与 lifespan 转发，
     而不是任何单个路由的实现。
     """

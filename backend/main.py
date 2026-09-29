@@ -490,7 +490,7 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         # 可在 UI 后台任务面板手动重跑，因此执行由显式调用驱动
         # （`POST /api/postcommit-tasks/run` 批量触发，或逐项 retry），
         # 而不是一个吞掉异常的后台循环。这是明确的设计决定，理由见
-        # docs/phase-9-report.md 的「postcommit 触发方式」一节。
+        # docs/history/phase-9-report.md 的「postcommit 触发方式」一节。
         from database.postcommit_audit_store import PostcommitAuditStore
         from database.postcommit_store import PostcommitStore
         from services.commit_service import CommitService

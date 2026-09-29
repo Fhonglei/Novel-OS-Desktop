@@ -4,10 +4,10 @@
 
 **完成状态更正：不能据此宣称功能全部完成。** 用户追问后再次核对发现，大纲页面此前只有查看与章节跳转，缺少编辑、提案确认和应用入口。本次已补上该链路并验收。Agent／Prompt 的完整维护操作、文风档案版本管理、备用模型失败切换等辅助流程仍有网页逐项验收缺口；已有自动测试结果不能替代这些证据。真实模型质量、语义排序与费用仍未验证。
 
-- 基线：[baseline.json](../.tmp/ui-completion-20260912/baseline.json)、[原工作区状态](../.tmp/ui-completion-20260912/baseline-status.txt)，共 855 个文件。
-- 改版撤销：[visual-restore.json](../.tmp/ui-completion-20260912/visual-restore.json)。撤销前的本轮改版另存副本，没有混进最终功能成果。
-- 本轮净变更以 [final-scope.json](../.tmp/ui-completion-20260912/final-scope.json) 和 [相对本轮基线的差异](../.tmp/ui-completion-20260912/functional-only.diff) 为准，不能用整个 Git 工作区差异计算本轮工作。
-- 原报告的逐条核对与最新范围见 [89 项清单](../.tmp/ui-completion-20260912/requirements-final.md)。其中明确标注用户取消的结构与视觉改版。
+- 基线：[baseline.json](../../.tmp/ui-completion-20260912/baseline.json)、[原工作区状态](../../.tmp/ui-completion-20260912/baseline-status.txt)，共 855 个文件。
+- 改版撤销：[visual-restore.json](../../.tmp/ui-completion-20260912/visual-restore.json)。撤销前的本轮改版另存副本，没有混进最终功能成果。
+- 本轮净变更以 [final-scope.json](../../.tmp/ui-completion-20260912/final-scope.json) 和 [相对本轮基线的差异](../../.tmp/ui-completion-20260912/functional-only.diff) 为准，不能用整个 Git 工作区差异计算本轮工作。
+- 原报告的逐条核对与最新范围见 [89 项清单](../../.tmp/ui-completion-20260912/requirements-final.md)。其中明确标注用户取消的结构与视觉改版。
 
 ## 保留的功能补修
 
@@ -26,13 +26,13 @@
 
 |原报告要求|本轮实际动作与结果|证据|
 |---|---|---|
-|§一、§四、§十一 生成闭环|填写目标→去设置并返回→生成蓝图→编辑目标→重新生成配套计划→2 稿生成；请求与服务端快照中的蓝图来源和 hash 一致|[workflow/steps.json](../.tmp/ui-completion-20260912/workflow/steps.json)|
+|§一、§四、§十一 生成闭环|填写目标→去设置并返回→生成蓝图→编辑目标→重新生成配套计划→2 稿生成；请求与服务端快照中的蓝图来源和 hash 一致|[workflow/steps.json](../../.tmp/ui-completion-20260912/workflow/steps.json)|
 |§四 候选重审与带意见修订|切换候选后真实重审，当前审校轮记录新候选；带意见修订后正文 hash 变化并再次进入人审|同上|
 |§四、§十一 人审与只确认正文|错误 hash 返回 409 且不改变人审决定；刷新网页恢复同一任务；正确人审后以空设定列表确认正文，回读正文与审阅稿完全一致|同上；包含实际提交请求|
-|§三、§十一 正文保存|网页编辑正文，等待自动保存，再从服务端回读核对|[functional/steps.json](../.tmp/ui-completion-20260912/functional/steps.json)|
+|§三、§十一 正文保存|网页编辑正文，等待自动保存，再从服务端回读核对|[functional/steps.json](../../.tmp/ui-completion-20260912/functional/steps.json)|
 |§五、§十一 导入批次|选择 Markdown 文件→切块预览→先放着→关闭并刷新→从历史恢复同一批次→本地模型桩抽取→本批候选→逐条确认；按 chunks.created_asset_ids 核对批次归属|同上。批次不是 assets.proposed_in_run，验收没有借用错误字段|
-|§六 原文与引用|笔记失败保留输入，成功保存后检索并打开原文，再引用到本章对话；正式设定保持不变|[knowledge-model/steps.json](../.tmp/ui-completion-20260912/knowledge-model/steps.json)|
-|§八 记忆系统|从网页绑定嵌入模型、真实本地 HTTP 实测 8 维；注入一次服务失败后保留页面，再重建成功并回读实际索引数|[archive-memory/steps.json](../.tmp/ui-completion-20260912/archive-memory/steps.json)|
+|§六 原文与引用|笔记失败保留输入，成功保存后检索并打开原文，再引用到本章对话；正式设定保持不变|[knowledge-model/steps.json](../../.tmp/ui-completion-20260912/knowledge-model/steps.json)|
+|§八 记忆系统|从网页绑定嵌入模型、真实本地 HTTP 实测 8 维；注入一次服务失败后保留页面，再重建成功并回读实际索引数|[archive-memory/steps.json](../../.tmp/ui-completion-20260912/archive-memory/steps.json)|
 |§九 归档与恢复|网页导出下载→选择 ZIP 上传→校验预览→导入为新作品；再创建还原点、修改隔离样本、恢复；确认 HTTP 顺序为先备份后恢复，原文恢复一致且恢复前自动备份保留|同上|
 |§一、§七、§八 已有跳转与状态|Agent 的 Prompt／费用定位、上下文来源、保存门禁、候选版本筛选等接线保留；本轮前端全量回归覆盖。大纲到章节／生成原本已接线，旧文档“未接线”已更正|当前源码与自动测试；没有把自动回归写成每一个页面都经人工操作|
 
@@ -40,9 +40,9 @@
 
 应用使用 `novel-os.theme.v1`。旧 `ui-scale-20260912/verify2.mjs`、`measure-cdp.mjs`、`contrast-all.mjs` 写错键后刷新，所以其中的浅色结论失效。旧 verify2 只切换分类列表，没有选中人物、展开关系或保存编辑，不能支持“人物关系完整验收”。原截图不覆盖，保留为历史证据。
 
-已经逐个核对历史脚本：[historical-tool-audit.json](../.tmp/ui-completion-20260912/historical-tool-audit.json)。`contrast-real.mjs`、`shot-real.mjs`、`ui-verify-20260912/measure.mjs` 虽也写旧键，但没有刷新且直接设置 data-theme，不能仅因键名错误就认定其当次主题没有切换；本轮也没有追认它们的全部旧结论。
+已经逐个核对历史脚本：[historical-tool-audit.json](../../.tmp/ui-completion-20260912/historical-tool-audit.json)。`contrast-real.mjs`、`shot-real.mjs`、`ui-verify-20260912/measure.mjs` 虽也写旧键，但没有刷新且直接设置 data-theme，不能仅因键名错误就认定其当次主题没有切换；本轮也没有追认它们的全部旧结论。
 
-三个指定旧入口已改为调用 [run.mjs](../scripts/ui-review/run.mjs) 与 [browser-probe.mjs](../scripts/ui-review/browser-probe.mjs)：
+三个指定旧入口已改为调用 [run.mjs](../../scripts/ui-review/run.mjs) 与 [browser-probe.mjs](../../scripts/ui-review/browser-probe.mjs)：
 
 - 每次截图前断言实际 `data-theme`、存储键、color-scheme 和 computed background，并把实际值写入记录。
 - 对比度通过浏览器实际渲染的前景／背景像素测量，不以黑色或白色任意兜底；由浏览器合成祖先透明度与渐变。
@@ -51,15 +51,15 @@
 
 当前用户要求恢复旧 UI，因此旧字号、间距与空详情栏也已恢复；**不再声称原报告全部视觉标准已达标**。撤销前 `management`、`visual-results` 等改版截图只能说明当时版本。恢复后的功能截图另存在 `functional`、`archive-memory`、`knowledge-model`，其中记录实际主题；截图存在不代替写入结果回读。
 
-恢复原样式后，新引用按钮曾沿用了原“移除”按钮的固定宽度，导致窄窗文字竖排。已仅为查看按钮设置自适应宽高，保持全局 CSS 不变；四种视口／主题下的点击区域、横向文字和引用内容重新通过，最终截图见 [reference-final](../.tmp/ui-completion-20260912/reference-final/results.json)。该目录覆盖早期引用截图的尺寸结论。
+恢复原样式后，新引用按钮曾沿用了原“移除”按钮的固定宽度，导致窄窗文字竖排。已仅为查看按钮设置自适应宽高，保持全局 CSS 不变；四种视口／主题下的点击区域、横向文字和引用内容重新通过，最终截图见 [reference-final](../../.tmp/ui-completion-20260912/reference-final/results.json)。该目录覆盖早期引用截图的尺寸结论。
 
 ## 回归与边界
 
-- 本次追加大纲编辑前，另存了 [续补基线](../.tmp/ui-function-followup-20260912/baseline.json)，共 864 个文件；原有修改继续保留，未改全局样式。
-- 最新前端：118 个测试文件、1876 passed、0 failed，见 [outline-followup-full2.json](../frontend/.tmp/outline-followup-full2.json)。此前 117 文件 / 1870 通过是追加大纲前的结果。
-- 最新类型检查及生产构建通过，见 [build-final.log](../.tmp/ui-function-followup-20260912/build-final.log)。保留已有的大分包提示。
-- 大纲新增网页流程与版本冲突证据见 [web-steps.json](../.tmp/ui-function-followup-20260912/web-steps.json)，后端既有确认／版本／关联专项 [101 项通过](../.tmp/ui-function-followup-20260912/backend-outline.log)。本次未改后端生产代码。
-- 后端：最终串行全量 **4303 passed、6 skipped**，见 [backend-function-final2.log](../.tmp/ui-completion-20260912/backend-function-final2.log)；模型专项另有 86 passed。
+- 本次追加大纲编辑前，另存了 [续补基线](../../.tmp/ui-function-followup-20260912/baseline.json)，共 864 个文件；原有修改继续保留，未改全局样式。
+- 最新前端：118 个测试文件、1876 passed、0 failed，见 [outline-followup-full2.json](../../frontend/.tmp/outline-followup-full2.json)。此前 117 文件 / 1870 通过是追加大纲前的结果。
+- 最新类型检查及生产构建通过，见 [build-final.log](../../.tmp/ui-function-followup-20260912/build-final.log)。保留已有的大分包提示。
+- 大纲新增网页流程与版本冲突证据见 [web-steps.json](../../.tmp/ui-function-followup-20260912/web-steps.json)，后端既有确认／版本／关联专项 [101 项通过](../../.tmp/ui-function-followup-20260912/backend-outline.log)。本次未改后端生产代码。
+- 后端：最终串行全量 **4303 passed、6 skipped**，见 [backend-function-final2.log](../../.tmp/ui-completion-20260912/backend-function-final2.log)；模型专项另有 86 passed。
 - 中间失败没有覆盖或删去：模型唯一性旧测试原先期待 sqlite3.IntegrityError，现改为明确的 ModelConfigError，并增加已有配置不变断言；前端一条计数回调测试存在 effect 时序假设，改为等待相同的精确计数断言。修正后重新执行全量，不以删测试或放宽业务数值制造通过。
 - 数据与模型：所有写操作使用 `5193` 网页／`8793` 后端和 `.tmp/ui-completion-20260912/runtime` 数据；模型仅指向本地 HTTP 桩。没有在真实 `8760` 服务或 `D:\Novel-OS-Desktop-Data` 上执行写验收、模型调用或恢复。
 - 本轮验证的是真实前后端管线、归属／版本闸门与网页操作。真实收费模型的输出质量、服务商稳定性与真实费用没有验证；不以模型桩结果代替这些结论。

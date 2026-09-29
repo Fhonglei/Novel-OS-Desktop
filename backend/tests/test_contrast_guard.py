@@ -3,8 +3,8 @@
 ## 为什么这条守卫必须存在
 
 脚本本身早就写好了，覆盖 200 多个色对，实算 WCAG AA。但它一直是**手动跑**的：
-`docs/ui-implementation-handoff.md:120` 写着「改任何色值后必须跑」，
-`docs/ui-redesign-mapping.md:310` 也写着，`CLAUDE.md` 的交付纪律也在说这件事。
+`docs/history/ui-implementation-handoff.md:120` 写着「改任何色值后必须跑」，
+`docs/history/ui-redesign-mapping.md:310` 也写着，`CLAUDE.md` 的交付纪律也在说这件事。
 
 反复写「必须跑」正说明它不会自动被跑。代价是实测出来的：2026-09-10 的 UI 审查
 在浅色主题下量到章节条文本对比度 **1.19:1**——底几乎和字一个颜色。那个缺陷从进

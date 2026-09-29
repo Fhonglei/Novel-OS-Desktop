@@ -6,44 +6,44 @@
 
 | 文件 | 作用 |
 |---|---|
-| [schemas/commit.py](../backend/schemas/commit.py) | Phase 9 全部 DTO：`CanonChangeProposal`、`PrepareCommitResponse`、`CommitChapterRequest/Response`、`ConflictView`、`MemoryPatchView/Update`、`PostcommitTaskView/ListResponse/RetryResponse` |
-| [services/commit_service.py](../backend/services/commit_service.py) | Canon 确认清单、逐项裁决、显式原子提交、冲突标记 |
-| [services/postcommit_service.py](../backend/services/postcommit_service.py) | 提交后 10 项 handler、vector_outbox 消费、索引删除与重建、可注入 fake adapter |
-| [database/postcommit_store.py](../backend/database/postcommit_store.py) | `postcommit_tasks` 与 `vector_outbox` 的状态机写入口 |
-| [api/commit_router.py](../backend/api/commit_router.py) | 规格 26.6 的 5 个接口 |
-| [database/migrations/011_canon_change_decisions.sql](../backend/database/migrations/011_canon_change_decisions.sql) | 逐行确认/拒绝/已应用决策记录 |
-| [tests/test_phase9_commit_service.py](../backend/tests/test_phase9_commit_service.py) | 检查点 A、C |
-| [tests/test_phase9_commit_api.py](../backend/tests/test_phase9_commit_api.py) | 检查点 B、26.6 接口与路由唯一性 |
-| [tests/test_phase9_postcommit.py](../backend/tests/test_phase9_postcommit.py) | 检查点 D、E |
-| [tests/test_phase9_architecture_guards.py](../backend/tests/test_phase9_architecture_guards.py) | Phase 9 架构守卫 |
+| [schemas/commit.py](../../backend/schemas/commit.py) | Phase 9 全部 DTO：`CanonChangeProposal`、`PrepareCommitResponse`、`CommitChapterRequest/Response`、`ConflictView`、`MemoryPatchView/Update`、`PostcommitTaskView/ListResponse/RetryResponse` |
+| [services/commit_service.py](../../backend/services/commit_service.py) | Canon 确认清单、逐项裁决、显式原子提交、冲突标记 |
+| [services/postcommit_service.py](../../backend/services/postcommit_service.py) | 提交后 10 项 handler、vector_outbox 消费、索引删除与重建、可注入 fake adapter |
+| [database/postcommit_store.py](../../backend/database/postcommit_store.py) | `postcommit_tasks` 与 `vector_outbox` 的状态机写入口 |
+| [api/commit_router.py](../../backend/api/commit_router.py) | 规格 26.6 的 5 个接口 |
+| [database/migrations/011_canon_change_decisions.sql](../../backend/database/migrations/011_canon_change_decisions.sql) | 逐行确认/拒绝/已应用决策记录 |
+| [tests/test_phase9_commit_service.py](../../backend/tests/test_phase9_commit_service.py) | 检查点 A、C |
+| [tests/test_phase9_commit_api.py](../../backend/tests/test_phase9_commit_api.py) | 检查点 B、26.6 接口与路由唯一性 |
+| [tests/test_phase9_postcommit.py](../../backend/tests/test_phase9_postcommit.py) | 检查点 D、E |
+| [tests/test_phase9_architecture_guards.py](../../backend/tests/test_phase9_architecture_guards.py) | Phase 9 架构守卫 |
 
 修改（backend）：
 
 | 文件 | 改动 |
 |---|---|
-| [database/state_manager.py](../backend/database/state_manager.py) | `commit_chapter()` 新增 `proposal_decision_ids` 参数，把决策应用纳入同一事务；新增 `save_chapter_summary()`，让第 1 项后处理不必绕过 State Manager 写章节表 |
-| [main.py](../backend/main.py) | composition root 注入 `PostcommitStore`、`CommitService`、`PostcommitService`；注册 `build_commit_router()` 一次 |
-| [tests/test_migrations.py](../backend/tests/test_migrations.py) | 表清单加入 `canon_change_decisions` |
+| [database/state_manager.py](../../backend/database/state_manager.py) | `commit_chapter()` 新增 `proposal_decision_ids` 参数，把决策应用纳入同一事务；新增 `save_chapter_summary()`，让第 1 项后处理不必绕过 State Manager 写章节表 |
+| [main.py](../../backend/main.py) | composition root 注入 `PostcommitStore`、`CommitService`、`PostcommitService`；注册 `build_commit_router()` 一次 |
+| [tests/test_migrations.py](../../backend/tests/test_migrations.py) | 表清单加入 `canon_change_decisions` |
 
 新增/修改（frontend）：
 
 | 文件 | 改动 |
 |---|---|
-| [src/types/phase9.ts](../frontend/src/types/phase9.ts) | 严格镜像后端 DTO，无 `any` |
-| [src/services/phase9Client.ts](../frontend/src/services/phase9Client.ts) | 5 个接口客户端，全部经 `callSidecar` |
-| [src/components/CanonConfirmPanel.tsx](../frontend/src/components/CanonConfirmPanel.tsx) | Canon 变更确认界面 |
-| [src/app/App.tsx](../frontend/src/app/App.tsx) | 新增「Canon 变更确认」tab，Phase 8 逻辑未改 |
-| [src/styles/global.css](../frontend/src/styles/global.css) | Phase 9 样式（冲突行、任务状态） |
+| [src/types/phase9.ts](../../frontend/src/types/phase9.ts) | 严格镜像后端 DTO，无 `any` |
+| [src/services/phase9Client.ts](../../frontend/src/services/phase9Client.ts) | 5 个接口客户端，全部经 `callSidecar` |
+| [src/components/CanonConfirmPanel.tsx](../../frontend/src/components/CanonConfirmPanel.tsx) | Canon 变更确认界面 |
+| [src/app/App.tsx](../../frontend/src/app/App.tsx) | 新增「Canon 变更确认」tab，Phase 8 逻辑未改 |
+| [src/styles/global.css](../../frontend/src/styles/global.css) | Phase 9 样式（冲突行、任务状态） |
 
 未修改：migrations 001-010、`003_seed_agents.sql`、Phase 8 的 RevisionPatch/E3/CraftReference 实现、`W24_COMPLETION_REPORT.md`。
 
 ## 2. StateManager 原子提交
 
-唯一章节 Canon 写入口仍是 [StateManager.commit_chapter()](../backend/database/state_manager.py)。它在一个 `with self._db.transaction():` 内按序完成 9 步：正文与版本（`save_chapter_content`）、章节状态转 `committed` 并清空草稿、勾选资产提升 Canon、TruthEvent 写 `canon`、因果链、FactAssertion 写入并关闭被取代的旧断言、10 项任务入队、**Canon 变更决策标记 applied（本阶段新增）**、章节 `vector_outbox` 入队。
+唯一章节 Canon 写入口仍是 [StateManager.commit_chapter()](../../backend/database/state_manager.py)。它在一个 `with self._db.transaction():` 内按序完成 9 步：正文与版本（`save_chapter_content`）、章节状态转 `committed` 并清空草稿、勾选资产提升 Canon、TruthEvent 写 `canon`、因果链、FactAssertion 写入并关闭被取代的旧断言、10 项任务入队、**Canon 变更决策标记 applied（本阶段新增）**、章节 `vector_outbox` 入队。
 
 `Database.transaction()` 是可重入的：内层方法各自的 `with` 复用最外层事务，只有最外层退出才 COMMIT，因此任一环节抛错都整体 ROLLBACK。
 
-提交检查（全部在 [CommitService.commit_chapter](../backend/services/commit_service.py)）：
+提交检查（全部在 [CommitService.commit_chapter](../../backend/services/commit_service.py)）：
 
 - **归属**：章节存在、job 按 `(chapter_id, project_id)` 定位；资产/事件/MemoryPatch 逐条校验 project 与 chapter 归属；跨项目或跨章的提案直接拒绝。
 - **草稿/候选版本**：`base_draft_hash` 必须等于当前草稿的 SHA256；不等返回 409。
@@ -59,7 +59,7 @@
 
 冲突项服务端强制 `selected_by_default=False`；确认冲突项走 `decide_proposal` 会被拒绝；勾选冲突项提交返回 422。已 confirmed/rejected/applied 的提案重复裁决返回 409，数据库层还有 `UNIQUE(chapter_id, proposal_id)` 兜底。被拒绝的提案永不写 Canon（有测试断言 canon 事件数为 0）。
 
-前端 [CanonConfirmPanel](../frontend/src/components/CanonConfirmPanel.tsx)：逐行 old→new 对比、来源与状态、冲突行独立高亮且 checkbox 禁用；「全选正常项」只选 `selected_by_default && status==='candidate'` 的行，不可能误选冲突项；提供单项勾选、取消全选、提交选中项、放弃提交、标记为有意为之；loading/空状态/错误/409 中文提示；提交后重新拉取清单与任务状态；`status` 原样显示，拒绝与冲突不会显示成已应用。类型全部来自 `phase9.ts`，无 `any`。
+前端 [CanonConfirmPanel](../../frontend/src/components/CanonConfirmPanel.tsx)：逐行 old→new 对比、来源与状态、冲突行独立高亮且 checkbox 禁用；「全选正常项」只选 `selected_by_default && status==='candidate'` 的行，不可能误选冲突项；提供单项勾选、取消全选、提交选中项、放弃提交、标记为有意为之；loading/空状态/错误/409 中文提示；提交后重新拉取清单与任务状态；`status` 原样显示，拒绝与冲突不会显示成已应用。类型全部来自 `phase9.ts`，无 `any`。
 
 ## 4. MemoryPatch
 
@@ -256,23 +256,23 @@ dist/assets/index-COacRZQS.js   207.03 kB │ gzip: 65.56 kB │ map: 900.85 kB
 
 | 文件 | 改动 |
 |---|---|
-| [backend/database/migrations/012_postcommit_task_audits.sql](../backend/database/migrations/012_postcommit_task_audits.sql) | 新增结构化后处理执行审计侧表与索引；只含 `CREATE TABLE/INDEX IF NOT EXISTS`，不改 001-011 |
-| [backend/database/postcommit_audit_store.py](../backend/database/postcommit_audit_store.py) | 审计草稿、追加写入口、结构化查询入口；只写 `postcommit_task_audits` |
-| [backend/database/postcommit_store.py](../backend/database/postcommit_store.py) | `enqueue_vector_op()` 队列级去重/合并；重建入口复用该规则 |
-| [backend/database/state_manager.py](../backend/database/state_manager.py) | 章节提交通过 `PostcommitStore.enqueue_vector_op()` 入队，保留 Canon/outbox 同事务语义 |
-| [backend/services/postcommit_service.py](../backend/services/postcommit_service.py) | 第 1/8/10 项结构化审计；状态转换与审计同事务；pending 查询；有界前台批量执行 |
-| [backend/api/commit_router.py](../backend/api/commit_router.py) | `POST /api/postcommit-tasks/run`、`GET /api/postcommit-tasks/audits`；任务列表返回 `pending_count` |
-| [backend/schemas/commit.py](../backend/schemas/commit.py) | 批量执行、pending 计数、审计 DTO |
-| [backend/main.py](../backend/main.py) | composition root 注入 `PostcommitAuditStore`；明确无常驻 worker |
-| [backend/workflows/nodes.py](../backend/workflows/nodes.py) | `make_modify_canon` 重命名为 `make_prepare_canon_proposals_adapter`，行为仍只产出待确认提案 |
-| [backend/tests/test_phase9_postcommit.py](../backend/tests/test_phase9_postcommit.py) | 审计、去重、事务回滚、重试、批量触发行为测试 |
-| [backend/tests/test_phase9_architecture_guards.py](../backend/tests/test_phase9_architecture_guards.py) | AST/源码架构守卫扩展 |
-| [backend/tests/test_phase9_commit_api.py](../backend/tests/test_phase9_commit_api.py) | pending 计数、批量执行、审计查询与上限测试 |
-| [backend/tests/test_migrations.py](../backend/tests/test_migrations.py) | 迁移 012 表存在断言 |
-| [backend/tests/test_w24_modify_canon.py](../backend/tests/test_w24_modify_canon.py) | 同步重命名，既有边界断言保持 |
-| [frontend/src/types/phase9.ts](../frontend/src/types/phase9.ts) | `pending_count` 与批量执行 DTO 类型，无 `any` |
-| [frontend/src/services/phase9Client.ts](../frontend/src/services/phase9Client.ts) | `runPostcommitTasks()` 客户端，仍经 `callSidecar` |
-| [frontend/src/components/CanonConfirmPanel.tsx](../frontend/src/components/CanonConfirmPanel.tsx) | 显示未完成任务数与显式批量执行按钮 |
+| [backend/database/migrations/012_postcommit_task_audits.sql](../../backend/database/migrations/012_postcommit_task_audits.sql) | 新增结构化后处理执行审计侧表与索引；只含 `CREATE TABLE/INDEX IF NOT EXISTS`，不改 001-011 |
+| [backend/database/postcommit_audit_store.py](../../backend/database/postcommit_audit_store.py) | 审计草稿、追加写入口、结构化查询入口；只写 `postcommit_task_audits` |
+| [backend/database/postcommit_store.py](../../backend/database/postcommit_store.py) | `enqueue_vector_op()` 队列级去重/合并；重建入口复用该规则 |
+| [backend/database/state_manager.py](../../backend/database/state_manager.py) | 章节提交通过 `PostcommitStore.enqueue_vector_op()` 入队，保留 Canon/outbox 同事务语义 |
+| [backend/services/postcommit_service.py](../../backend/services/postcommit_service.py) | 第 1/8/10 项结构化审计；状态转换与审计同事务；pending 查询；有界前台批量执行 |
+| [backend/api/commit_router.py](../../backend/api/commit_router.py) | `POST /api/postcommit-tasks/run`、`GET /api/postcommit-tasks/audits`；任务列表返回 `pending_count` |
+| [backend/schemas/commit.py](../../backend/schemas/commit.py) | 批量执行、pending 计数、审计 DTO |
+| [backend/main.py](../../backend/main.py) | composition root 注入 `PostcommitAuditStore`；明确无常驻 worker |
+| [backend/workflows/nodes.py](../../backend/workflows/nodes.py) | `make_modify_canon` 重命名为 `make_prepare_canon_proposals_adapter`，行为仍只产出待确认提案 |
+| [backend/tests/test_phase9_postcommit.py](../../backend/tests/test_phase9_postcommit.py) | 审计、去重、事务回滚、重试、批量触发行为测试 |
+| [backend/tests/test_phase9_architecture_guards.py](../../backend/tests/test_phase9_architecture_guards.py) | AST/源码架构守卫扩展 |
+| [backend/tests/test_phase9_commit_api.py](../../backend/tests/test_phase9_commit_api.py) | pending 计数、批量执行、审计查询与上限测试 |
+| [backend/tests/test_migrations.py](../../backend/tests/test_migrations.py) | 迁移 012 表存在断言 |
+| [backend/tests/test_w24_modify_canon.py](../../backend/tests/test_w24_modify_canon.py) | 同步重命名，既有边界断言保持 |
+| [frontend/src/types/phase9.ts](../../frontend/src/types/phase9.ts) | `pending_count` 与批量执行 DTO 类型，无 `any` |
+| [frontend/src/services/phase9Client.ts](../../frontend/src/services/phase9Client.ts) | `runPostcommitTasks()` 客户端，仍经 `callSidecar` |
+| [frontend/src/components/CanonConfirmPanel.tsx](../../frontend/src/components/CanonConfirmPanel.tsx) | 显示未完成任务数与显式批量执行按钮 |
 
 前端改动只为满足任务 3 的「调用方能明确知道还有多少 pending 任务」，不引入新界面模块；`docs/phase-9-report.md` 的 Phase 9 结论段落未改写。
 
@@ -436,7 +436,7 @@ backend 全量 warnings 仍为 **166**，与 Phase 9 基线完全一致；定向
 
 ## 1. 012 增量升级测试
 
-新增 [backend/tests/test_migrations.py](../backend/tests/test_migrations.py) 中的 `test_upgrade_from_version_11_to_12_preserves_existing_tasks()`，覆盖此前没有覆盖的真实用户库升级路径：
+新增 [backend/tests/test_migrations.py](../../backend/tests/test_migrations.py) 中的 `test_upgrade_from_version_11_to_12_preserves_existing_tasks()`，覆盖此前没有覆盖的真实用户库升级路径：
 
 1. 使用 `Database(tmp_path / "upgrade_11_to_12.db")`，执行 `migrate(db, target_version=11)`；
 2. 断言当前版本是 11，且 `postcommit_task_audits` 尚不存在；
@@ -463,11 +463,11 @@ backend 全量 warnings 仍为 **166**，与 Phase 9 基线完全一致；定向
 
 这不是用文字绕过缺口，代码行为依据如下：
 
-- 第 2 项 handler 在 [backend/services/postcommit_service.py:404-478](../backend/services/postcommit_service.py#L404-L478)。它读取章节、检查 `memory_patch_extractor` 注入；未注入时在 [postcommit_service.py:407-410](../backend/services/postcommit_service.py#L407-L410) 抛出 `PostcommitExecutionError`，由 [postcommit_service.py:263-277](../backend/services/postcommit_service.py#L263-L277) 统一写成 `failed` 并记录原因，不会静默跳过。
-- 注入后，第 2 项实际调用 `self._memory_patch_extractor(chapter)`（[postcommit_service.py:411](../backend/services/postcommit_service.py#L411)），再经过 `_validate_memory_patch()` 的结构校验（[postcommit_service.py:412](../backend/services/postcommit_service.py#L412)、[postcommit_service.py:480-499](../backend/services/postcommit_service.py#L480-L499)），对 updates 强制检查 `entity_id/field/old_value/new_value`，并写入 `memory_patches` 的候选层，`requires_user_confirm=1`、`applied=0`（[postcommit_service.py:441-458](../backend/services/postcommit_service.py#L441-L458)）。已有行为测试用注入的 `_extractor` 跑通并断言只写候选、不写 Canon：`test_extraction_writes_candidate_only_and_never_canon()`（[backend/tests/test_phase9_postcommit.py:750-771](../backend/tests/test_phase9_postcommit.py#L750-L771)）比对执行前后 `fact_assertions` 中 `status='canon'` 的条数不变，并断言写出的 `memory_patches` 行 `requires_user_confirm=1`、`applied=0`。
-- 第 9 项 handler 在 [backend/services/postcommit_service.py:669-694](../backend/services/postcommit_service.py#L669-L694)。未注入时明确抛出“需要大纲导演 Agent”的 `PostcommitExecutionError`（[postcommit_service.py:681-685](../backend/services/postcommit_service.py#L681-L685)），同样由统一执行路径写 `failed`、保留 `last_error`，可 retry。
-- 注入后，第 9 项实际调用 `self._near_term_outline_updater(chapter)`（[postcommit_service.py:686](../backend/services/postcommit_service.py#L686)），校验返回值必须是 dict（[postcommit_service.py:687-688](../backend/services/postcommit_service.py#L687-L688)），并明确把更新器职责限定为既有 OutlineDirector 提案流程，不自动写大纲 Canon（[postcommit_service.py:676-678](../backend/services/postcommit_service.py#L676-L678)）。已有测试先验证未注入失败，再 retry 后注入 `_outline_updater` 成功（[backend/tests/test_phase9_postcommit.py:145-169](../backend/tests/test_phase9_postcommit.py#L145-L169)）。
-- 统一失败与 retry 机制在 [backend/database/postcommit_store.py:109-190](../backend/database/postcommit_store.py#L109-L190)：`claim()` 允许 `pending/failed → running` 并递增 attempt_count，`fail()` 保留 last_error，`request_retry()` 将 failed 重新置 pending；审计通过 [postcommit_service.py:291-326](../backend/services/postcommit_service.py#L291-L326) 与状态转换同事务写入。
+- 第 2 项 handler 在 [backend/services/postcommit_service.py:404-478](../../backend/services/postcommit_service.py#L404-L478)。它读取章节、检查 `memory_patch_extractor` 注入；未注入时在 [postcommit_service.py:407-410](../../backend/services/postcommit_service.py#L407-L410) 抛出 `PostcommitExecutionError`，由 [postcommit_service.py:263-277](../../backend/services/postcommit_service.py#L263-L277) 统一写成 `failed` 并记录原因，不会静默跳过。
+- 注入后，第 2 项实际调用 `self._memory_patch_extractor(chapter)`（[postcommit_service.py:411](../../backend/services/postcommit_service.py#L411)），再经过 `_validate_memory_patch()` 的结构校验（[postcommit_service.py:412](../../backend/services/postcommit_service.py#L412)、[postcommit_service.py:480-499](../../backend/services/postcommit_service.py#L480-L499)），对 updates 强制检查 `entity_id/field/old_value/new_value`，并写入 `memory_patches` 的候选层，`requires_user_confirm=1`、`applied=0`（[postcommit_service.py:441-458](../../backend/services/postcommit_service.py#L441-L458)）。已有行为测试用注入的 `_extractor` 跑通并断言只写候选、不写 Canon：`test_extraction_writes_candidate_only_and_never_canon()`（[backend/tests/test_phase9_postcommit.py:750-771](../../backend/tests/test_phase9_postcommit.py#L750-L771)）比对执行前后 `fact_assertions` 中 `status='canon'` 的条数不变，并断言写出的 `memory_patches` 行 `requires_user_confirm=1`、`applied=0`。
+- 第 9 项 handler 在 [backend/services/postcommit_service.py:669-694](../../backend/services/postcommit_service.py#L669-L694)。未注入时明确抛出“需要大纲导演 Agent”的 `PostcommitExecutionError`（[postcommit_service.py:681-685](../../backend/services/postcommit_service.py#L681-L685)），同样由统一执行路径写 `failed`、保留 `last_error`，可 retry。
+- 注入后，第 9 项实际调用 `self._near_term_outline_updater(chapter)`（[postcommit_service.py:686](../../backend/services/postcommit_service.py#L686)），校验返回值必须是 dict（[postcommit_service.py:687-688](../../backend/services/postcommit_service.py#L687-L688)），并明确把更新器职责限定为既有 OutlineDirector 提案流程，不自动写大纲 Canon（[postcommit_service.py:676-678](../../backend/services/postcommit_service.py#L676-L678)）。已有测试先验证未注入失败，再 retry 后注入 `_outline_updater` 成功（[backend/tests/test_phase9_postcommit.py:145-169](../../backend/tests/test_phase9_postcommit.py#L145-L169)）。
+- 统一失败与 retry 机制在 [backend/database/postcommit_store.py:109-190](../../backend/database/postcommit_store.py#L109-L190)：`claim()` 允许 `pending/failed → running` 并递增 attempt_count，`fail()` 保留 last_error，`request_retry()` 将 failed 重新置 pending；审计通过 [postcommit_service.py:291-326](../../backend/services/postcommit_service.py#L291-L326) 与状态转换同事务写入。
 
 因此，**“未注入模型槽位”是运行配置尚未绑定，不是 handler 接缝缺失**。第 2、9 项需要的真实 Agent/模型槽位绑定明确留给 Phase 10；本轮没有用确定性代码替代 Agent，也没有将 failed 改成 skipped 或 completed。
 
@@ -477,12 +477,12 @@ backend 全量 warnings 仍为 **166**，与 Phase 9 基线完全一致；定向
 
 | 标准 | W31 核验结论 | 代码依据 |
 |---|---|---|
-| State Manager 原子提交，失败整体回滚 | 满足 | [backend/database/state_manager.py:1422-1645](../backend/database/state_manager.py#L1422-L1645) 在单一事务内完成正文、Canon、任务与 outbox；[backend/tests/test_phase9_commit_service.py](../backend/tests/test_phase9_commit_service.py) 覆盖回滚 |
-| Canon 确认界面、冲突默认不勾选且需显式处理 | 满足 | [backend/services/commit_service.py:412-453](../backend/services/commit_service.py#L412-L453) 强制冲突项 `selected_by_default=False`；[frontend/src/components/CanonConfirmPanel.tsx](../frontend/src/components/CanonConfirmPanel.tsx) 仅选择 candidate 且禁用冲突项 |
-| 第 16 章 10 项全部实现且失败可重跑 | 满足 | [backend/database/state_manager.py:1647-1679](../backend/database/state_manager.py#L1647-L1679) 明确定义并入队 10 项；[backend/services/postcommit_service.py:94-105](../backend/services/postcommit_service.py#L94-L105) 一一绑定 handler；第 2、9 项接缝与失败判定见本节；retry 见 [backend/database/postcommit_store.py:165-190](../backend/database/postcommit_store.py#L165-L190) |
-| MemoryPatch 生成 Canon 变更提案而非直接写入 | 满足 | [backend/services/postcommit_service.py:441-478](../backend/services/postcommit_service.py#L441-L478) 只写 `memory_patches` candidate，`requires_user_confirm=1`、`applied=0`；[backend/services/commit_service.py:333-354](../backend/services/commit_service.py#L333-L354) 后续才投影为确认行 |
-| vector_outbox 可用，Chroma 可删除、可重建且是派生索引 | 满足当前阶段标准 | [backend/database/postcommit_store.py:272-330](../backend/database/postcommit_store.py#L272-L330) 队列入队/去重；[backend/services/postcommit_service.py:798-801](../backend/services/postcommit_service.py#L798-L801) `delete_project_index()` 删除索引并清未消费队列、[backend/services/postcommit_service.py:803-816](../backend/services/postcommit_service.py#L803-L816) `rebuild_project_index()` 从已提交正文与 canon 资产重建、[backend/services/postcommit_service.py:738-796](../backend/services/postcommit_service.py#L738-L796) `consume_vector_op()` 消费队列；[backend/tests/test_phase9_postcommit.py:657-724](../backend/tests/test_phase9_postcommit.py#L657-L724) 验证删除后 Canon 不变、从 Canon 重建、索引不是事实源；真实 Chroma adapter 是已登记的跨阶段遗留，不影响本标准对可删除/可重建派生索引机制的要求 |
-| 26.6 五个接口全部实现 | 满足 | [backend/api/commit_router.py](../backend/api/commit_router.py) 各注册一次：`prepare-commit` 第 110 行、`commit` 第 117 行、`mark-intentional` 第 130 行、`GET /postcommit-tasks` 第 139 行、`POST /postcommit-tasks/{task_id}/retry` 第 281 行（第 182 行 `/postcommit-tasks/run` 与第 223 行 `/postcommit-tasks/audits` 是 W30 新增，不属 26.6 的五项）；[backend/tests/test_phase9_commit_api.py](../backend/tests/test_phase9_commit_api.py) 验证存在性、唯一注册和行为 |
+| State Manager 原子提交，失败整体回滚 | 满足 | [backend/database/state_manager.py:1422-1645](../../backend/database/state_manager.py#L1422-L1645) 在单一事务内完成正文、Canon、任务与 outbox；[backend/tests/test_phase9_commit_service.py](../../backend/tests/test_phase9_commit_service.py) 覆盖回滚 |
+| Canon 确认界面、冲突默认不勾选且需显式处理 | 满足 | [backend/services/commit_service.py:412-453](../../backend/services/commit_service.py#L412-L453) 强制冲突项 `selected_by_default=False`；[frontend/src/components/CanonConfirmPanel.tsx](../../frontend/src/components/CanonConfirmPanel.tsx) 仅选择 candidate 且禁用冲突项 |
+| 第 16 章 10 项全部实现且失败可重跑 | 满足 | [backend/database/state_manager.py:1647-1679](../../backend/database/state_manager.py#L1647-L1679) 明确定义并入队 10 项；[backend/services/postcommit_service.py:94-105](../../backend/services/postcommit_service.py#L94-L105) 一一绑定 handler；第 2、9 项接缝与失败判定见本节；retry 见 [backend/database/postcommit_store.py:165-190](../../backend/database/postcommit_store.py#L165-L190) |
+| MemoryPatch 生成 Canon 变更提案而非直接写入 | 满足 | [backend/services/postcommit_service.py:441-478](../../backend/services/postcommit_service.py#L441-L478) 只写 `memory_patches` candidate，`requires_user_confirm=1`、`applied=0`；[backend/services/commit_service.py:333-354](../../backend/services/commit_service.py#L333-L354) 后续才投影为确认行 |
+| vector_outbox 可用，Chroma 可删除、可重建且是派生索引 | 满足当前阶段标准 | [backend/database/postcommit_store.py:272-330](../../backend/database/postcommit_store.py#L272-L330) 队列入队/去重；[backend/services/postcommit_service.py:798-801](../../backend/services/postcommit_service.py#L798-L801) `delete_project_index()` 删除索引并清未消费队列、[backend/services/postcommit_service.py:803-816](../../backend/services/postcommit_service.py#L803-L816) `rebuild_project_index()` 从已提交正文与 canon 资产重建、[backend/services/postcommit_service.py:738-796](../../backend/services/postcommit_service.py#L738-L796) `consume_vector_op()` 消费队列；[backend/tests/test_phase9_postcommit.py:657-724](../../backend/tests/test_phase9_postcommit.py#L657-L724) 验证删除后 Canon 不变、从 Canon 重建、索引不是事实源；真实 Chroma adapter 是已登记的跨阶段遗留，不影响本标准对可删除/可重建派生索引机制的要求 |
+| 26.6 五个接口全部实现 | 满足 | [backend/api/commit_router.py](../../backend/api/commit_router.py) 各注册一次：`prepare-commit` 第 110 行、`commit` 第 117 行、`mark-intentional` 第 130 行、`GET /postcommit-tasks` 第 139 行、`POST /postcommit-tasks/{task_id}/retry` 第 281 行（第 182 行 `/postcommit-tasks/run` 与第 223 行 `/postcommit-tasks/audits` 是 W30 新增，不属 26.6 的五项）；[backend/tests/test_phase9_commit_api.py](../../backend/tests/test_phase9_commit_api.py) 验证存在性、唯一注册和行为 |
 
 ## 4. W31 测试与差异
 
