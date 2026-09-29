@@ -125,3 +125,36 @@ class TestPlanningCrewRetriesFormatErrors:
         with pytest.raises(PlanningCrewBlueprintError):
             adapter.plan_chapter(context={"context_packet_id": None}, job_id="j", node_name="plan_chapter")
         assert len(kicks) == 3
+
+
+class TestTextAfterTheClosingFence:
+    """代码块之后还有说明文字：收尾 ``` 与说明不能留在正文里。
+
+    真实模型长跑第 5 章：大纲导演三次输出都是「```json … ``` + 一段说明」，旧写法只在
+    末行是 ``` 时才去掉收尾，于是 json.loads 在 JSON 结束的下一行第 1 列报 Extra data，
+    三次重试全是这个错，整章失败。
+    """
+
+    def test_commentary_after_the_fence_is_dropped(self) -> None:
+        raw = "```json\n" + json.dumps(PAYLOAD) + "\n```\n\n以上是本次更新，主要调整了节奏。"
+        assert json.loads(strip_json_fence(raw)) == PAYLOAD
+
+    def test_every_agent_uses_the_shared_helper(self) -> None:
+        """旧写法不能在任何 Agent 里再长出来：十二份拷贝里只要剩一份，就是下一次整章失败。"""
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        offenders = [
+            str(path.relative_to(root))
+            for folder in ("agents", "workflows", "services")
+            for path in (root / folder).rglob("*.py")
+            if 'lines[-1].strip().startswith("```")' in path.read_text(encoding="utf-8")
+        ]
+        assert offenders == [], f"这些文件还在用只认末行收尾的旧写法：{offenders}"
+
+    def test_outline_director_parses_it(self) -> None:
+        from agents.outline_director import OutlineDirectorAgent
+
+        payload = {"patch_id": "p", "project_id": "x", "items": [], "reason": "r"}
+        raw = "```json\n" + json.dumps(payload) + "\n```\n说明：本章无需调整。"
+        assert OutlineDirectorAgent._parse_json_object(raw) == payload

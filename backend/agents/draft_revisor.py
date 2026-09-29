@@ -12,6 +12,7 @@ draft_revisor Agent 根据审校 Findings 对正文进行定点修订：
 
 from __future__ import annotations
 
+from utils.json_text import fence_body
 import hashlib
 import json
 import threading
@@ -135,7 +136,7 @@ class DraftRevisorAgent(BaseAgent[RevisionPatch]):
         if stripped.startswith("```"):
             lines = stripped.splitlines()
             stripped = "\n".join(
-                lines[1:-1] if len(lines) >= 2 and lines[-1].strip().startswith("```") else lines[1:]
+                fence_body(lines)
             ).strip()
 
         try:

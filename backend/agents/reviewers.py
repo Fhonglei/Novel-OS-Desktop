@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from utils.json_text import fence_body
 import threading
 from typing import Any
 
@@ -125,7 +126,7 @@ class ReviewerAgent(BaseAgent[ReviewReport]):
         if stripped.startswith("```"):
             lines = stripped.splitlines()
             stripped = "\n".join(
-                lines[1:-1] if len(lines) >= 2 and lines[-1].strip().startswith("```") else lines[1:]
+                fence_body(lines)
             ).strip()
         try:
             payload = json.loads(stripped)

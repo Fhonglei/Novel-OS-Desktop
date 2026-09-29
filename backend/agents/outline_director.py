@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+from utils.json_text import fence_body
 import json
 import threading
 from typing import Any
@@ -262,7 +263,7 @@ class OutlineDirectorAgent(BaseAgent[OutlinePatch]):
         if stripped.startswith("```"):
             lines = stripped.splitlines()
             if len(lines) >= 2:
-                body = lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
+                body = fence_body(lines)
                 stripped = "\n".join(body).strip()
 
         try:

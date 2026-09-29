@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from utils.json_text import fence_body
 import json
 import threading
 from typing import Any
@@ -133,7 +134,7 @@ class SettingStructurerAgent(BaseAgent[SettingProposal]):
             )
         if stripped.startswith("```"):
             lines = stripped.splitlines()
-            body = lines[1:-1] if len(lines) >= 2 and lines[-1].strip().startswith("```") else lines[1:]
+            body = fence_body(lines)
             stripped = "\n".join(body).strip()
         try:
             payload = json.loads(stripped)

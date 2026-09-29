@@ -36,6 +36,7 @@ from providers.base import (
 from agents.reply_stream import ReplyTextExtractor
 from schemas.chat import ConversationReply
 from utils.async_bridge import ensure_single_thread_executor, run_coroutine_sync
+from utils.json_text import fence_body
 
 #: 回复长度上限。prompt 里要求讨论剧情不超过三百字，中文约 1.5 token/字，
 #: 留出 JSON 结构与依据列表的余量后取 2048 —— 够用，又不至于让模型
@@ -320,12 +321,7 @@ class ConversationResponderAgent(BaseAgent[ConversationReply]):
             )
         if stripped.startswith("```"):
             lines = stripped.splitlines()
-            body = (
-                lines[1:-1]
-                if len(lines) >= 2 and lines[-1].strip().startswith("```")
-                else lines[1:]
-            )
-            stripped = "\n".join(body).strip()
+            stripped = "\n".join(fence_body(lines)).strip()
         try:
             payload = json.loads(stripped)
         except json.JSONDecodeError as error:

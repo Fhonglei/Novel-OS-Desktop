@@ -7,6 +7,7 @@ workflow/composition root，不得从这里反向访问。
 
 from __future__ import annotations
 
+from utils.json_text import fence_body
 import json
 import threading
 from typing import Any, Generic, TypeVar
@@ -104,7 +105,7 @@ class _WorkflowPlannerAgent(BaseAgent[OutputT], Generic[OutputT]):
             raise ProviderError(ProviderErrorType.EMPTY_RESPONSE, "模型返回了空内容，无法生成结构化规划结果。")
         if stripped.startswith("```"):
             lines = stripped.splitlines()
-            stripped = "\n".join(lines[1:-1] if len(lines) >= 2 and lines[-1].strip().startswith("```") else lines[1:]).strip()
+            stripped = "\n".join(fence_body(lines)).strip()
         try:
             payload = json.loads(stripped)
         except json.JSONDecodeError as error:
