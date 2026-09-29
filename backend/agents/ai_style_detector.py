@@ -1,8 +1,11 @@
 """AI 味检测 Agent（规格第 15 章、增补文档 3.1/3.2）。
 
 ai_style_detector Agent 检测正文中的 AI 味特征：
-- 规则层：硬编码词表扫描（"首先"、"总之"、"值得注意的是"等）
-- 统计层骨架：检查 StyleProfile，不存在时 stats_skipped=True + 原因
+- 规则层：硬编码词表扫描（"首先"、"总之"、"值得注意的是"等），以及
+  `agents/ai_style_rules.py` 里不依赖基线的统计型检查（句长/段长均匀、
+  逐字重复、句首重复、套路句式密度、段末总结腔，规格 15.1）
+- 统计层：与 StyleProfile 比对，不存在时 stats_skipped=True + 原因；
+  严重偏离转成一条整改项（同样在 `ai_style_rules.py`）
 - 禁止模型层（硬约束 16）：ai_style_includes_model_layer 恒为 False
 
 输入：
@@ -22,6 +25,7 @@ import json
 import re
 from typing import Any
 
+from agents.ai_style_rules import profile_deviation_signals, scan_rule_signals
 from agents.base import AgentExecutionResult, BaseAgent
 from agents.prompt_loader import load_prompt_metadata
 from providers.base import CompletionRequest, ModelProvider, ProviderError, ProviderErrorType
@@ -151,6 +155,9 @@ class AiStyleDetectorAgent(BaseAgent[AiStyleReport]):
         """执行 AI 味检测，返回 Envelope[AiStyleReport]。"""
         # 规则层：硬编码词表扫描（本地执行，不调用模型）
         rule_hits = self._scan_patterns(prose_draft)
+        # 规则层的统计型检查：不依赖基线，所以无论有没有 StyleProfile 都跑
+        # （规格 15.1 把它们列在规则层）。
+        signals = scan_rule_signals(prose_draft)
 
         stats_summary: dict[str, Any] = {}
         if style_profile is None:
@@ -161,6 +168,9 @@ class AiStyleDetectorAgent(BaseAgent[AiStyleReport]):
         else:
             comparison = compare_style_profile(prose_draft, style_profile)
             stats_summary = comparison["metrics"]
+            # 只把严重偏离转成整改项；「超出容差」本身在同一作者的不同篇目
+            # 之间也天天发生，阈值理由见 PROFILE_DEVIATION_FACTOR。
+            signals.extend(profile_deviation_signals(comparison["metrics"]))
             stats_skipped = False
             stats_skip_reason = ""
             style_deviation_status = "checked"
@@ -173,6 +183,7 @@ class AiStyleDetectorAgent(BaseAgent[AiStyleReport]):
         report = AiStyleReport(
             rule_hits=rule_hits,
             rules_skipped=False,
+            signals=signals,
             stats_skipped=stats_skipped,
             stats_skip_reason=stats_skip_reason,
             stats_summary=stats_summary,

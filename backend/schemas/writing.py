@@ -359,6 +359,36 @@ class AiStyleRuleHit(BaseModel):
     offset: int | None = None
 
 
+class AiStyleSignal(BaseModel):
+    """规则层的统计型信号，或统计层（StyleProfile 偏离）转出的整改项。
+
+    与 `AiStyleRuleHit` 分开：词表命中是「某个词出现在某处」，这里是
+    「某段文字的分布异常」——证据是一组数字和若干摘录，不是一个 pattern。
+    硬塞进 `AiStyleRuleHit` 会让 `pattern` 字段装一句说明文，而节点用
+    `len(pattern)` 算 span_end，那样算出来的区间是错的。
+
+    `span_start`/`span_end` 是正文字符区间（规格 15.3 的 span）；整章级的
+    信号（例如与基线的偏离）没有单一位置，留空。
+    """
+
+    model_config = _CONTRACT
+
+    #: 规则标识，供测试与日志引用（例如 `uniform_sentence_length`）。
+    rule_id: str = Field(min_length=1, max_length=64, pattern="^[a-z_]+$")
+    #: rule = 规则层（不依赖基线）；stats = 统计层（与 StyleProfile 比对）。
+    layer: str = Field(pattern="^(rule|stats)$")
+    #: 规格 15.3 的 issue_type 取值之一（套话 / 句式重复 / 总结腔 / 过度排比 ……）。
+    issue_type: str = Field(min_length=1, max_length=20)
+    severity: FindingSeverity
+    description: str = Field(min_length=1, max_length=500)
+    evidence: str = Field(default="", max_length=1000)
+    suggestion: str = Field(min_length=1, max_length=1000)
+    span_start: int | None = Field(default=None, ge=0)
+    span_end: int | None = Field(default=None, ge=0)
+    #: 触发判定的原始数字（变异系数、次数、密度），便于用户核对阈值。
+    metrics: dict[str, float] = Field(default_factory=dict)
+
+
 class AiStyleMetric(BaseModel):
     """一个确定性统计指标与 StyleProfile 基线的偏离。"""
 
@@ -385,6 +415,9 @@ class AiStyleReport(BaseModel):
     rule_hits: list[AiStyleRuleHit] = Field(default_factory=list)
     rules_skipped: bool = False
     rules_skip_reason: str = Field(default="", max_length=500)
+    #: 规则层的统计型信号（句长/段长均匀、句首重复、套路句式密度……）与
+    #: 统计层的基线偏离整改项。与 rule_hits 一样会被节点转成 Finding。
+    signals: list[AiStyleSignal] = Field(default_factory=list)
 
     #: 统计层（文体指标）。无 StyleProfile 基线时 stats_skipped=True。
     stats_skipped: bool = True
@@ -410,9 +443,12 @@ class AiStyleReport(BaseModel):
         """
         if self.rules_skipped:
             return False
-        return any(
-            h.severity in (FindingSeverity.BLOCKER, FindingSeverity.MAJOR)
-            for h in self.rule_hits
+        severe = (FindingSeverity.BLOCKER, FindingSeverity.MAJOR)
+        # signals 也要算：节点把它们转成 Finding 后，`ai_style_blockers`
+        # 同样会数到其中的 major。两处口径不一致时，报告说「无 major」而
+        # 网关却不放行，用户无从判断该信哪个。
+        return any(h.severity in severe for h in self.rule_hits) or any(
+            s.severity in severe for s in self.signals
         )
 
 
