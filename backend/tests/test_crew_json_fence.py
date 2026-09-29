@@ -85,3 +85,43 @@ class TestBlueprintExtraFields:
         payload["scene_list"] = "不是列表"
         with pytest.raises(PlanningCrewBlueprintError, match="不符合契约"):
             self._validate(payload)
+
+
+class TestPlanningCrewRetriesFormatErrors:
+    """蓝图格式不合规时带着错误信息整组重跑（规格 17.5），与审校 Crew 同口径。"""
+
+    def _run(self, raws: list[str], monkeypatch: pytest.MonkeyPatch):
+        from types import SimpleNamespace
+
+        import workflows.adapters as adapters_module
+        from workflows.adapters import PlanningCrewAdapter
+
+        kicks: list[str] = []
+
+        def fake_build(*, llms, task_descriptions, expected_output):
+            kicks.append(expected_output)
+            return SimpleNamespace(kickoff=lambda: SimpleNamespace(raw=raws[min(len(kicks), len(raws)) - 1]))
+
+        monkeypatch.setattr(adapters_module, "build_planning_crew", fake_build)
+        adapter = PlanningCrewAdapter(lambda **kwargs: object(), bridge=None)
+        return adapter, kicks
+
+    def test_malformed_then_valid_succeeds_and_tells_the_model_what_was_wrong(self, monkeypatch) -> None:
+        good = json.dumps(TestBlueprintExtraFields()._blueprint(), ensure_ascii=False)
+        adapter, kicks = self._run(['{"scene_list": [] "key_beats": []}', good], monkeypatch)
+
+        blueprint = adapter.plan_chapter(context={"context_packet_id": None}, job_id="j", node_name="plan_chapter")
+
+        assert blueprint["chapter_goal"] == "推进主线"
+        assert len(kicks) == 2
+        assert "上一次输出未通过校验" not in kicks[0]
+        assert "上一次输出未通过校验" in kicks[1] and "不是合法 JSON" in kicks[1]
+
+    def test_gives_up_after_three_attempts(self, monkeypatch) -> None:
+        from workflows.adapters import PlanningCrewBlueprintError
+
+        adapter, kicks = self._run(["不是 JSON"], monkeypatch)
+
+        with pytest.raises(PlanningCrewBlueprintError):
+            adapter.plan_chapter(context={"context_packet_id": None}, job_id="j", node_name="plan_chapter")
+        assert len(kicks) == 3

@@ -242,3 +242,78 @@ def test_failed_agent_is_audited_and_aborts_instead_of_looking_like_zero_finding
     with pytest.raises(WorkflowDomainError, match="未完成本轮审校"):
         getattr(adapter, kind)(context=_CONTEXT, job_id="job", node_name=envelope.node_name)
     audit.record.assert_called_once_with(envelope)
+
+
+# ---------------------------------------------------------------------------
+# 格式错误带着错误信息重跑（规格 17.5）
+#
+# 真实模型长跑里，编辑视角一次缺逗号的 JSON 就让整章在第二轮审校失败，前面写好的
+# 正文与三分钟调用全部作废。BaseAgent 那侧按 17.5 重试，Crew 适配器此前一次都不试。
+# ---------------------------------------------------------------------------
+
+
+class _PromptRecorder:
+    """记下每次 configure_prompt 收到的输出要求，证明重跑时附上了错误信息。"""
+
+    def __init__(self) -> None:
+        self.schemas: list[str] = []
+
+    def configure_prompt(self, context: dict[str, Any], usage: str, node_name: str) -> str:
+        self.schemas.append(context["output_schema"])
+        return "prompt"
+
+
+def _broken(index: int) -> TaskOutput:
+    member = EDITORIAL_REVIEW_MEMBERS[index]
+    return TaskOutput(name=member.agent_id, agent=member.role, description=member.goal,
+                      raw='[{"category": "logic" "severity": "major"}]')
+
+
+def _sequenced_adapter(results: list[Any], recorders: dict[str, _PromptRecorder]) -> tuple[EditorialReviewCrewAdapter, list[int]]:
+    kicks: list[int] = []
+
+    def build(**kwargs: Any) -> Any:
+        def kickoff() -> Any:
+            kicks.append(1)
+            return results[min(len(kicks), len(results)) - 1]
+        return SimpleNamespace(kickoff=kickoff)
+
+    adapter = EditorialReviewCrewAdapter(
+        lambda **kwargs: recorders.setdefault(kwargs["agent_id"], _PromptRecorder()),
+        crew_builder=build, bridge=_bridge(),
+    )
+    return adapter, kicks
+
+
+def test_malformed_json_is_retried_with_the_error_attached() -> None:
+    good = _crew_result([_task(0, [_finding()]), _task(1, []), _task(2, [])])
+    bad = _crew_result([_task(0, []), _task(1, []), _broken(2)])
+    recorders: dict[str, _PromptRecorder] = {}
+    adapter, kicks = _sequenced_adapter([bad, good], recorders)
+
+    findings = _review(adapter)
+
+    assert len(kicks) == 2
+    assert len(findings) == 1
+    schemas = recorders[EDITORIAL_REVIEW_MEMBERS[0].agent_id].schemas
+    assert "上一次输出未通过校验" not in schemas[0]
+    assert "上一次输出未通过校验" in schemas[1] and "不是合法 JSON" in schemas[1]
+
+
+def test_gives_up_after_three_malformed_attempts() -> None:
+    bad = _crew_result([_task(0, []), _task(1, []), _broken(2)])
+    adapter, kicks = _sequenced_adapter([bad], {})
+
+    with pytest.raises(WorkflowDomainError, match="连续 3 次输出格式不合规"):
+        _review(adapter)
+    assert len(kicks) == 3
+
+
+def test_structural_mismatch_is_not_retried() -> None:
+    """少了一个任务结果是结构问题，重跑不会变：只跑一次就报。"""
+    short = _crew_result([_task(0, []), _task(1, [])])
+    adapter, kicks = _sequenced_adapter([short], {})
+
+    with pytest.raises(WorkflowDomainError, match="未返回完整的三个任务结果"):
+        _review(adapter)
+    assert len(kicks) == 1

@@ -924,6 +924,11 @@ class SelectionPatchWriterAdapter:
         return patch.patch_id
 
 
+#: 蓝图格式不合规时整组重跑的总次数（含第一次）。与审校 Crew、BaseAgent 同为 3。
+#: 每个成员 LLM 的调用上限默认也是 3（`agents.max_retries`），恰好容得下三轮。
+MAX_CREW_FORMAT_ATTEMPTS = 3
+
+
 class PlanningCrewBlueprintError(WorkflowDomainError):
     """Planning Crew 的输出不是合法的 ChapterBlueprint。"""
 
@@ -1040,36 +1045,51 @@ class PlanningCrewAdapter:
             for member in PLANNING_CREW_MEMBERS
         }
 
-        expected_output = (
+        base_expected_output = (
             "只输出一个符合以下 Schema 的 ChapterBlueprint JSON 对象，包含完整 reader_pull；"
             "不要输出 Markdown 围栏或额外说明：\n"
             + json.dumps(ChapterBlueprint.model_json_schema(), ensure_ascii=False)
-        )
-        for member in PLANNING_CREW_MEMBERS:
-            usage = 'default' if member.agent_id in {'plot_planner', 'narrative_line_keeper'} else 'planning'
-            prompt = prepare_prompt(llms[member.agent_id], {
-                'chapter_goal': rendered, 'context_packet': packet_text, 'output_schema': expected_output,
-            }, usage, node_name)
-            if isinstance(prompt, str) and prompt:
-                task_descriptions[member.agent_id] = prompt
-
-        crew = build_planning_crew(
-            llms=llms,
-            task_descriptions=task_descriptions,
-            expected_output=expected_output,
         )
 
         accepted = False
         error = None
         try:
-            result = crew.kickoff()
-            parsed = self._validate_blueprint(result)
-            final_llm = llms[PLANNING_CREW_MEMBERS[-1].agent_id]
-            accept = getattr(final_llm, 'accept_task_output', None)
-            if callable(accept):
-                accept(ChapterBlueprint.model_validate(parsed))
-            accepted = True
-            return parsed
+            # 蓝图格式不合规时带着错误信息整组重跑（规格 17.5），与审校 Crew 同口径，
+            # 见 `editorial_adapter.MAX_FORMAT_ATTEMPTS` 的说明。只重试格式错误。
+            last_format_error: PlanningCrewBlueprintError | None = None
+            for attempt in range(1, MAX_CREW_FORMAT_ATTEMPTS + 1):
+                expected_output = base_expected_output if last_format_error is None else (
+                    f"{base_expected_output}\n\n【上一次输出未通过校验】{last_format_error}\n"
+                    "请只输出一个合法的 JSON 对象，字段名与类型严格按上面的 Schema。"
+                )
+                descriptions = dict(task_descriptions)
+                for member in PLANNING_CREW_MEMBERS:
+                    usage = 'default' if member.agent_id in {'plot_planner', 'narrative_line_keeper'} else 'planning'
+                    prompt = prepare_prompt(llms[member.agent_id], {
+                        'chapter_goal': rendered, 'context_packet': packet_text, 'output_schema': expected_output,
+                    }, usage, node_name)
+                    if isinstance(prompt, str) and prompt:
+                        descriptions[member.agent_id] = prompt
+
+                crew = build_planning_crew(
+                    llms=llms,
+                    task_descriptions=descriptions,
+                    expected_output=expected_output,
+                )
+                try:
+                    parsed = self._validate_blueprint(crew.kickoff())
+                except PlanningCrewBlueprintError as exc:
+                    last_format_error = exc
+                    logger.warning("策划 Crew 第 %d 次蓝图格式不合规：%s", attempt, exc)
+                    continue
+                final_llm = llms[PLANNING_CREW_MEMBERS[-1].agent_id]
+                accept = getattr(final_llm, 'accept_task_output', None)
+                if callable(accept):
+                    accept(ChapterBlueprint.model_validate(parsed))
+                accepted = True
+                return parsed
+            assert last_format_error is not None
+            raise last_format_error
         except Exception as caught:
             error = str(caught)
             raise
