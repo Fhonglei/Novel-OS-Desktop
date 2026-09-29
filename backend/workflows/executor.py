@@ -579,6 +579,7 @@ class ChapterWorkflowExecutor:
         )
         from services.author_preferences import injectable_author_preferences
         from services.hook_history import recent_hook_types
+        from services.phrase_repetition import recurring_phrases
         from services.craft_reference_service import CraftReferenceService
         from services.style_profile_service import StyleProfileService
         craft_service = CraftReferenceService(self._db)
@@ -646,6 +647,7 @@ class ChapterWorkflowExecutor:
             recent_hook_types=recent_hook_types(
                 self._db, chapter_id, limit=max(threshold.value - 1, 1)
             ),
+            recurring_phrases=recurring_phrases(self._db, chapter_id),
             hook_threshold_source=threshold.source,
             hook_threshold_reason=threshold.reason,
             payoff_interval_words=payoff.value,

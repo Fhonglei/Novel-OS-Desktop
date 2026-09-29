@@ -268,6 +268,9 @@ class ChapterWorkflowState(BaseModel):
     #: 作者偏好（Canon，且不是未确认的推断），由入口查库放进来；同样不进 ContextPacket。
     #: 取数规则见 `services.author_preferences`。空列表表示作者没录，写手据此明说「无」。
     author_preferences: list[dict[str, Any]] = Field(default_factory=list)
+    #: 最近几章反复出现的短语，由入口查库算好（`services.phrase_repetition`）；
+    #: 写手据此避开跨章口头禅。同样不进 ContextPacket。
+    recurring_phrases: list[str] = Field(default_factory=list)
 
     # ========================================================================
     # 步骤 9 之后（W24 审校节点）

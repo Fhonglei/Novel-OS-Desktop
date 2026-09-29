@@ -1061,6 +1061,7 @@ def make_write_prose(
             "style_profile": state.style_profile,
             "craft_reference": state.craft_reference,
             "author_preferences": state.author_preferences,
+            "recurring_phrases": list(state.recurring_phrases),
         }
 
         written = prose_writer_port.write(

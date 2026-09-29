@@ -175,6 +175,17 @@ def _render_author_preferences(preferences: list[dict[str, Any]] | None) -> str:
     return "\n".join(lines) if lines else "（作者没有录入写作偏好。）"
 
 
+def _render_recurring_phrases(phrases: list[str] | None) -> str:
+    """近几章反复出现的短语（`services.phrase_repetition` 数出来的）。
+
+    没有时明说没有：空着不写，模型分不清是「查过了没有」还是「没查」。
+    """
+    items = [str(p).strip() for p in (phrases or []) if str(p).strip()]
+    if not items:
+        return "（最近几章没有跨章反复出现的短语。）"
+    return "\n".join(f"- {item}" for item in items)
+
+
 def _render_craft_reference(craft: dict[str, Any] | None) -> str:
     """把 CraftReference 渲染成给模型看的文本。
 
@@ -290,6 +301,7 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
         craft_reference: dict[str, Any] | None = None,
         creative_requirements: str | None = None,
         author_preferences: list[dict[str, Any]] | None = None,
+        recurring_phrases: list[str] | None = None,
         job_id: str | None = None,
         node_name: str | None = None,
     ):
@@ -326,6 +338,7 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
             "creative_requirements": creative_requirements
             or "（作者没有设置题材、视角、场景数或章末钩子方面的要求。）",
             "author_preferences": _render_author_preferences(author_preferences),
+            "recurring_phrases": _render_recurring_phrases(recurring_phrases),
             # 渲染成文本而不是 json.dumps：理由见两个 _render_* 函数的说明。
             "style_profile": _render_style_profile(style_profile),
             "craft_reference": _render_craft_reference(craft_reference),

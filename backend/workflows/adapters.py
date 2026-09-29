@@ -388,6 +388,7 @@ class ProseWriterAdapter:
             style_profile=context.get("style_profile"),
             craft_reference=context.get("craft_reference"),
             author_preferences=context.get("author_preferences") or [],
+            recurring_phrases=context.get("recurring_phrases") or [],
             job_id=job_id,
             node_name=node_name,
         )

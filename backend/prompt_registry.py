@@ -140,6 +140,9 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         #: 作者偏好档案里已转正的条目，逐条「偏好——怎么做」（规格第 10 章第 14 类）。
         #: 取数规则见 `services.author_preferences`，渲染见 `prose_writer._render_author_preferences`。
         "author_preferences",
+        #: 最近几章在至少两章里出现过的短语，由 `services.phrase_repetition` 数出来。
+        #: 写手照着上下文里的前文写，会把口头禅一章章继承下去，单章审校拦不住。
+        "recurring_phrases",
         # --- 审校链路（W24 步骤 10-12） ---
         #: 正文初稿（规格 8.1 步骤 9，write_prose 产出）。
         "prose_draft",
