@@ -39,6 +39,7 @@ function agentStub(overrides: Partial<AgentCard> = {}): AgentCard {
     tokens: 0,
     model_name: 'claude-opus-5',
     note: null,
+    implemented: true,
     ...overrides,
   };
 }
@@ -54,6 +55,7 @@ function statusStub(overrides: Partial<EditorialStatus> = {}): EditorialStatus {
       agents: [agentStub()],
       running_count: 0,
     }],
+    planned_agents: [],
     active_job_id: null,
     active_job_node: null,
     active_job_status: null,
@@ -298,5 +300,56 @@ describe('EditorialDock', () => {
     // 呼吸点是全页唯一的连续动画，只在真有 Agent 在跑时出现。
     const breathing = document.querySelectorAll('.editorial-row .dot-busy.is-live');
     expect(breathing).toHaveLength(1);
+  });
+});
+
+/*
+ * 规划中的 Agent 放在 `planned_agents`，不在 `groups` 里，也不进
+ * `bound_agents / total_agents`。这里守的是「看得到、但不误导」。
+ */
+describe('EditorialDock 规划中的 Agent', () => {
+  const planned = agentStub({
+    agent_id: 'agent_router',
+    agent_name: 'Agent Router',
+    agent_group: 'memory',
+    capability_slot: 'planning_reasoning',
+    duty: '根据章节难度决定启用哪些 Agent',
+    activity: 'unimplemented',
+    model_name: null,
+    implemented: false,
+    note: '规划中，尚未实现：编排图不会调用它，给它绑定模型不会生效。',
+  });
+
+  it('单独一组、默认收起，并说明不计入分母', async () => {
+    renderDock(statusStub({ total_agents: 20, bound_agents: 20, planned_agents: [planned] }));
+
+    expect(await screen.findByText('AI 编辑部 20/20')).toBeTruthy();
+    expect(screen.getByText('规划中（未实现）')).toBeTruthy();
+    expect(screen.getByText(/不计入上面的/)).toBeTruthy();
+    const toggle = screen.getByRole('button', { name: '展开 1 个' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('Agent Router')).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(screen.getByText('Agent Router')).toBeTruthy();
+    expect(screen.getByText('未实现')).toBeTruthy();
+  });
+
+  it('展开详情只给职责与槽位，不显示「未绑定」「没有记录」', async () => {
+    renderDock(statusStub({ planned_agents: [planned] }));
+    fireEvent.click(await screen.findByRole('button', { name: '展开 1 个' }));
+    fireEvent.click(screen.getByText('Agent Router'));
+
+    expect(screen.getByText('根据章节难度决定启用哪些 Agent')).toBeTruthy();
+    expect(screen.getByText('planning_reasoning')).toBeTruthy();
+    expect(screen.getByText(/尚未实现/)).toBeTruthy();
+    expect(screen.queryByText('未绑定')).toBeNull();
+    expect(screen.queryByText('没有记录')).toBeNull();
+  });
+
+  it('没有规划中的 Agent 时不画这一组', async () => {
+    renderDock(statusStub());
+    await screen.findByText('AI 编辑部 30/30');
+    expect(screen.queryByText('规划中（未实现）')).toBeNull();
   });
 });

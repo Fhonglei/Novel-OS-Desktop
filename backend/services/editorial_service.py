@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from database.connection import Database
+from schemas.agent_catalog import UNIMPLEMENTED_NOTE, is_implemented
 from schemas.editorial import AgentCard, AgentGroupView, EditorialStatus
 
 logger = logging.getLogger("novel_os.editorial")
@@ -166,6 +167,7 @@ class EditorialService:
         job_tokens = self._job_tokens(active["job_id"]) if active else {}
 
         groups: list[AgentGroupView] = []
+        planned: list[AgentCard] = []
         total = 0
         bound = 0
         running_total = 0
@@ -174,6 +176,13 @@ class EditorialService:
             cards: list[AgentCard] = []
             for row in self._agents_in_group(group_key):
                 agent_id = row["agent_id"]
+                if not is_implemented(agent_id):
+                    # 只有种子行的 Agent 不进分组、不进分母：它们永远不会跑，
+                    # 算进「已绑定 / 总数」只会让用户以为有一批没配好
+                    # （见 schemas/agent_catalog.py）。单独列出，不藏起来——
+                    # 规格里有它们，用户要能知道「这一块还没做」。
+                    planned.append(self._planned_card(row))
+                    continue
                 total += 1
 
                 model_name = bindings.get(agent_id)
@@ -207,6 +216,7 @@ class EditorialService:
             bound_agents=bound,
             running_count=running_total,
             groups=groups,
+            planned_agents=planned,
             active_job_id=active["job_id"] if active else None,
             active_job_node=active["current_node"] if active else None,
             active_job_status=active["status"] if active else None,
@@ -219,6 +229,20 @@ class EditorialService:
     # ------------------------------------------------------------------
     # 单行
     # ------------------------------------------------------------------
+
+    def _planned_card(self, row: Any) -> AgentCard:
+        """未实现的 Agent。不查绑定与运行记录：那些对它没有意义。"""
+        agent_id = row["agent_id"]
+        return AgentCard(
+            agent_id=agent_id,
+            agent_name=row["agent_name"],
+            agent_group=row["agent_group"],
+            capability_slot=row["capability_slot"],
+            duty=_DUTIES.get(agent_id, ""),
+            activity="unimplemented",
+            implemented=False,
+            note=UNIMPLEMENTED_NOTE,
+        )
 
     def _build_card(
         self,

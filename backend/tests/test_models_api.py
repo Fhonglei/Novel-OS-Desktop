@@ -611,6 +611,59 @@ class TestAgentsEndpoint:
         # 其他槽位仍未就绪
         assert agents["prose_writer"]["resolution"] is None
 
+    def test_reports_implemented_flag(self, client: TestClient) -> None:
+        """每行都带 `implemented`，与 `schemas/agent_catalog.py` 的清单一致。
+
+        前端靠它把只有种子行的 Agent 移出分母与绑定入口，所以必须每一行都给。
+        """
+        from schemas.agent_catalog import UNIMPLEMENTED_AGENT_IDS
+
+        agents = client.get("/api/agents").json()
+        flags = {a["agent_id"]: a["implemented"] for a in agents}
+        assert {aid for aid, ok in flags.items() if not ok} == set(UNIMPLEMENTED_AGENT_IDS)
+        # Crew 成员在用，不能被误判。
+        assert flags["plot_planner"] is True
+        assert flags["narrative_line_keeper"] is True
+
+    def test_binding_unimplemented_agent_is_rejected(self, client: TestClient) -> None:
+        """未实现的 Agent 不接受新的单独绑定：绑了也不会生效。"""
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+
+        response = client.put(
+            "/api/agents/agent_router/binding",
+            json={"model_config_id": model["model_config_id"]},
+        )
+        assert response.status_code == 400
+        assert "尚未实现" in response.json()["detail"]["message"]
+        count = client.app.state.db.query_scalar(
+            "SELECT COUNT(*) FROM agent_model_bindings WHERE agent_id = 'agent_router'"
+        )
+        assert count == 0
+
+    def test_existing_binding_on_unimplemented_agent_can_be_cleared(
+        self, client: TestClient
+    ) -> None:
+        """库里已有的旧绑定不替用户删，但清除这条路必须还在。"""
+        provider = create_provider(client)
+        model = create_model(client, provider["provider_id"])
+        db = client.app.state.db
+        # 模拟本次改动之前就写进去的绑定：直接落库，绕过已经拒绝它的写入口。
+        db.execute(
+            "INSERT INTO agent_model_bindings (agent_id, model_config_id, updated_at)"
+            " VALUES ('chief_editor', ?, '2026-01-01T00:00:00+00:00')",
+            (model["model_config_id"],),
+        )
+
+        response = client.put(
+            "/api/agents/chief_editor/binding", json={"model_config_id": None}
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["bound"] is False
+        assert db.query_scalar(
+            "SELECT COUNT(*) FROM agent_model_bindings WHERE agent_id = 'chief_editor'"
+        ) == 0
+
 
 # ============================================================================
 # PATCH /api/agents/{agent_id}/limits（规格 3.3）

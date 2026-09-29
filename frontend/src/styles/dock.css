@@ -750,6 +750,8 @@
 }
 
 .editorial-row.is-unbound .editorial-row-name { color: var(--ink-3); }
+/* 未实现的与未绑定同一档灰：都是「现在不会跑」，但不用警示色（见 EditorialDock dotClass）。 */
+.editorial-row.is-unimplemented .editorial-row-name { color: var(--ink-3); }
 
 .editorial-row-state {
   flex: none;

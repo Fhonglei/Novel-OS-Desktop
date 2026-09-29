@@ -35,7 +35,13 @@ _DTO = ConfigDict(protected_namespaces=())
 #:
 #: `idle` 与 `never_run` 分开：前者是「这次没轮到它」，
 #: 后者是「它从来没被用过」。
-AgentActivity = Literal["running", "done", "failed", "idle", "never_run", "unbound"]
+#:
+#: `unimplemented` 是第三种「没跑」：它根本没有实现，只有种子行
+#: （`schemas/agent_catalog.py`）。与 `unbound` 分开——后者配个模型就能跑，
+#: 前者配什么都不会跑，两者混用会让用户去配一个配了也没用的东西。
+AgentActivity = Literal[
+    "running", "done", "failed", "idle", "never_run", "unbound", "unimplemented",
+]
 
 
 class AgentCard(BaseModel):
@@ -69,6 +75,8 @@ class AgentCard(BaseModel):
     model_name: str | None = None
     #: 未绑定或出错时的中文说明。
     note: str | None = None
+    #: 是否已实现。False 时 activity 恒为 unimplemented，且不在 `groups` 里。
+    implemented: bool = True
 
 
 class AgentGroupView(BaseModel):
@@ -87,12 +95,17 @@ class EditorialStatus(BaseModel):
 
     model_config = _DTO
 
-    #: 总数恒为 30（规格第 27 章）。写在响应里，UI 不必自己数。
+    #: **已实现**的 Agent 总数。写在响应里，UI 不必自己数。
+    #:
+    #: 不含 `planned_agents`：那些永远不会跑，算进分母会让「已绑定 / 总数」
+    #: 永远凑不满，用户会以为有一批没配好。
     total_agents: int = 0
-    #: 已绑定到可用模型的 Agent 数。
+    #: 已绑定到可用模型的 Agent 数（同样只算已实现的）。
     bound_agents: int = 0
     running_count: int = 0
     groups: list[AgentGroupView] = Field(default_factory=list)
+    #: 规格里有、代码里还没有的 Agent。单独列出，不混进 `groups`。
+    planned_agents: list[AgentCard] = Field(default_factory=list)
     #: 当前正在运行的任务。没有时为 None。
     active_job_id: str | None = None
     active_job_node: str | None = None

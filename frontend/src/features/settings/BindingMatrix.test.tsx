@@ -51,12 +51,14 @@ function agentStub(
   slot: CapabilitySlot,
   resolvedBy: ResolvedBy | null,
   modelId = 'm1',
+  implemented = true,
 ): AgentModelStatus {
   return {
     agent_id: agentId,
     agent_name: `代号 ${agentId}`,
     agent_group: 'writing',
     capability_slot: slot,
+    implemented,
     resolution: resolvedBy === null ? null : {
       agent_id: agentId,
       capability_slot: slot,
@@ -311,5 +313,41 @@ describe('绑定动作', () => {
     expect(values).toContain('m-embed');
     // 让用户选一个必然被后端拒绝的选项，是把校验当交互用。
     expect(values).not.toContain('m-chat');
+  });
+});
+
+/*
+ * 未实现的 Agent（后端 `implemented: false`）：规格里有，代码里没有。
+ * 编排图不调用它们，所以不给单独绑定的下拉、不进槽位的计数与阻断提示。
+ */
+describe('未实现的 Agent', () => {
+  it('不计入槽位的 Agent 数与阻断数，展开后列出但没有绑定下拉', async () => {
+    const user = userEvent.setup();
+    renderMatrix({
+      agents: [
+        agentStub('a-live', FIRST_SLOT, 'capability_slot'),
+        agentStub('a-planned', FIRST_SLOT, null, 'm1', false),
+      ],
+    });
+
+    /* 计数只含已实现的那 1 个；未实现者解析不出模型也不触发「解析不出模型」提示。 */
+    await user.click(screen.getByRole('button', { name: /展开 1 个 Agent/ }));
+    expect(screen.queryByText(/个 Agent 解析不出模型/)).toBeNull();
+
+    expect(screen.getByLabelText('a-live 模型覆盖')).toBeTruthy();
+    expect(screen.queryByLabelText('a-planned 模型覆盖')).toBeNull();
+    expect(screen.getByText('代号 a-planned')).toBeTruthy();
+    expect(screen.getByText('未实现，绑定模型不会生效')).toBeTruthy();
+  });
+
+  it('库里留着旧的单独绑定时给清除钮，点了发的是清除而不是新绑定', async () => {
+    const user = userEvent.setup();
+    const { onBindAgent } = renderMatrix({
+      agents: [agentStub('a-planned', FIRST_SLOT, 'agent_binding', 'm1', false)],
+    });
+
+    await user.click(screen.getByRole('button', { name: /展开 0 个 Agent/ }));
+    await user.click(screen.getByRole('button', { name: '清除旧绑定' }));
+    expect(onBindAgent).toHaveBeenCalledWith('a-planned', null);
   });
 });

@@ -153,6 +153,7 @@
 
 - **对照**：线索里怀疑的 `plot_planner` 和 `narrative_line_keeper` 其实在用。它们是 Planning Crew 的成员（`backend/workflows/crews/planning_crew.py:84,114`），由 `PlanningCrewAdapter` 装进生产图（`backend/main.py:407`，`backend/workflows/adapters.py:1040-1047`），也在开写预检清单里。
 - **用户能看到的后果**：`/api/agents` 和 Agent 中心会列出这 11 个，可以给它们绑模型，状态永远是「从未运行」或「未绑定」，编辑部面板的「已绑定 / 总数」统计把它们也算进分母。
+- **展示层已处理（实现本身仍暂缓）**：清单在 `backend/schemas/agent_catalog.py`，`tests/test_agent_catalog.py` 把它双向钉在 `prompts/<agent_id>/` 目录与生产代码引用上。`/api/agents` 每行带 `implemented`；编辑部面板把它们放进 `planned_agents`、不计入分母；Agent 中心收进默认折叠的「规划中（未实现）」分组，泳道与列表不画（「调度」道因此整道不出现）；绑定矩阵不给单独绑定下拉，后端拒绝为它们新建单独绑定（清除仍放行）。种子行与迁移未动。
 
 ### 2. 统一信封：`evidence[]` 永远为空，版本号写死
 

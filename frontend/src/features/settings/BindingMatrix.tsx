@@ -156,7 +156,8 @@ export function BindingMatrix({
         binding={bindings.get(slot)}
         models={models}
         enabled={enabled}
-        agents={agents.filter(agent => agent.capability_slot === slot)}
+        agents={agents.filter(agent => agent.capability_slot === slot && agent.implemented)}
+        planned={agents.filter(agent => agent.capability_slot === slot && !agent.implemented)}
         missing={unboundRequired.has(slot)}
         disabled={disabled}
         open={expanded.has(slot)}
@@ -179,14 +180,21 @@ export function BindingMatrix({
  * 读不出「哪几列」这个结构。
  */
 function SlotRows({
-  slot, binding, models, enabled, agents, missing, disabled, open,
+  slot, binding, models, enabled, agents, planned, missing, disabled, open,
   onToggle, onBindSlot, onBindAgent,
 }: {
   slot: CapabilitySlot;
   binding: CapabilityBinding | undefined;
   models: ModelConfig[];
   enabled: ModelConfig[];
+  /** 这个槽位下**已实现**的 Agent。主行的计数、覆盖数、阻断数都只算它们。 */
   agents: AgentModelStatus[];
+  /**
+   * 这个槽位下只有种子行、没有实现的 Agent（后端 `implemented: false`）。
+   * 不进任何计数、不给绑定下拉：编排图不调用它们，绑了不会生效。
+   * 仍在展开区列出，否则用户会以为槽位下的 Agent 数和规格对不上是 bug。
+   */
+  planned: AgentModelStatus[];
   missing: boolean;
   disabled: boolean;
   open: boolean;
@@ -267,7 +275,7 @@ function SlotRows({
         button 套 select 会被解析器拆散（见文件头）。
         没有 Agent 用这个槽位时不给钮：点开是空的。
       */}
-      {agents.length > 0
+      {agents.length + planned.length > 0
         ? <button
             type="button"
             className="chev"
@@ -348,8 +356,46 @@ function SlotRows({
         disabled={disabled}
         onBindAgent={onBindAgent}
       />)}
+      {planned.map(agent => <PlannedAgentRow
+        key={agent.agent_id}
+        agent={agent}
+        disabled={disabled}
+        onBindAgent={onBindAgent}
+      />)}
     </div>}
   </>;
+}
+
+/**
+ * 未实现的 Agent 一行。与 AgentRow 同列宽，但第三格不是下拉而是一句说明。
+ *
+ * 不给「为它单独绑模型」的入口：它没有 prompt，编排图不调用它，绑了等于没绑，
+ * 后端也会拒绝（`model_config_store.bind_agent_model`）。库里若还留着早先的
+ * 单独绑定，给一个清除钮——不替用户删，但给他删掉的路。
+ */
+function PlannedAgentRow({ agent, disabled, onBindAgent }: {
+  agent: AgentModelStatus;
+  disabled: boolean;
+  onBindAgent: (agentId: string, modelConfigId: string | null) => void;
+}) {
+  const stale = agent.resolution?.resolved_by === 'agent_binding';
+  return <div className="rrow agent" style={{ gridTemplateColumns: AGENT_COLS }}>
+    <span>
+      <b>{agent.agent_name}</b>
+      <span className="slug">{agent.agent_id}</span>
+    </span>
+    <span>{agent.agent_group}</span>
+    <span className="hint">未实现，绑定模型不会生效</span>
+    {stale
+      ? <button
+          type="button"
+          className="btn small"
+          disabled={disabled}
+          title="库里留着一条早先给它的单独绑定，不会被使用"
+          onClick={() => onBindAgent(agent.agent_id, null)}
+        >清除旧绑定</button>
+      : <span className="src-pill slot" title="规格里有、代码里还没有；不计入这个槽位的 Agent 数">规划中</span>}
+  </div>;
 }
 
 /**

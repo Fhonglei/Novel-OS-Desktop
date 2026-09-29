@@ -359,6 +359,9 @@ class AgentModelStatus(BaseModel):
     #: 能改，哪怕这个 Agent 还没绑模型。
     max_cost: float | None = None
     max_retries: int = 3
+    #: 该 Agent 有没有实现（`schemas/agent_catalog.py`）。False 表示只有种子行：
+    #: 编排图不调用它，绑模型不会生效。UI 据此把它移出「已绑定 / 总数」与绑定入口。
+    implemented: bool = True
     #: 解析成功时给出结果，失败时为 None。
     resolution: ModelResolution | None = None
     #: 解析失败的中文原因。

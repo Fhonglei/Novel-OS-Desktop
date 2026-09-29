@@ -140,6 +140,12 @@ export interface AgentModelStatus {
    */
   max_cost: number | null;
   max_retries: number;
+  /**
+   * 有没有实现（后端 `schemas/agent_catalog.py`）。false＝只有种子行：编排图
+   * 不调用它，给它绑模型不会生效。前端据此把它移出统计分母与绑定入口，
+   * 判据只认这个字段，不在前端另写一份 id 清单。
+   */
+  implemented: boolean;
   resolution: ModelResolution | null;
   error: string | null;
 }

@@ -23,7 +23,8 @@ beforeEach(() => {
   ].map(([agent_id, agent_name]) => ({
     agent_id: agent_id!, agent_name: agent_name!, agent_group: 'writing',
     capability_slot: 'creative_longform', requires_structured_output: false,
-    requires_streaming: false, max_cost: null, max_retries: 3, resolution: null, error: null,
+    requires_streaming: false, max_cost: null, max_retries: 3, implemented: true,
+    resolution: null, error: null,
   })));
   vi.mocked(getPrompt).mockReset().mockImplementation(async agentId => ({
     agent_id: agentId, current_version: 'v2', versions: ['v1', 'v2'],
