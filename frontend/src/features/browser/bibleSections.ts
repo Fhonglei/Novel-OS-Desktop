@@ -60,6 +60,15 @@ export function findBibleSection(id: string): BibleSection | undefined {
 }
 
 /**
+ * 某个资产类型在设定库里对应的分类。`item`、`term` 这类没有独立分类页的
+ * 返回 undefined——调用方据此决定能不能「点进这条设定」，而不是跳到一个
+ * 显示不出它的分类。
+ */
+export function bibleSectionForAssetType(assetType: string): BibleSection | undefined {
+  return BIBLE_SECTIONS.find(item => item.assetType === assetType);
+}
+
+/**
  * 全部资产类型的中文名，逐字对齐后端 `ASSET_TYPE_LABELS`
  * （`backend/schemas/bible.py:126`）。
  *

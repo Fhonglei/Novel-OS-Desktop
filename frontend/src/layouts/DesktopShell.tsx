@@ -28,6 +28,7 @@ import { PaneDivider } from '@/components/PaneDivider';
 import { useEditorDisplay } from '@/hooks/useEditorDisplay';
 import { useNarrowViewport } from '@/hooks/useNarrowViewport';
 import { DEFAULT_PROSE, useProsePreferences } from '@/hooks/useProsePreferences';
+import { bibleSectionForAssetType } from '@/features/browser/bibleSections';
 import { ChapterContextProvider, useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { AiDock } from '@/features/dock/AiDock';
 import { ContextDock } from '@/features/dock/ContextDock';
@@ -547,6 +548,16 @@ function DesktopShellContent(props: DesktopShellProps) {
       projectId={props.projectId}
       onOpenCanon={() => openOverlay('canon')}
       onOpenPatches={finding => { setInitialFindingId(finding?.finding_id ?? null); openOverlay('patches'); }}
+      onOpenAsset={asset => {
+        // 面板只对有分类页的类型给出按钮，这里找不到分类就什么都不做，
+        // 而不是跳到一个显示不出这条设定的分类。
+        const section = bibleSectionForAssetType(asset.asset_type);
+        if (!section) return;
+        setBibleSection(section.id);
+        setBibleAssetId(asset.asset_id);
+        openOverlay('bible');
+        if (narrow) setDockDrawerOpen(false);
+      }}
       refreshKey={patchesChangedAt}
       onLocateFinding={finding => {
         setFindingLocation(previous => ({ finding, sequence: (previous?.sequence ?? 0) + 1 }));

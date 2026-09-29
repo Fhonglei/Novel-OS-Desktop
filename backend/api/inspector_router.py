@@ -67,6 +67,7 @@ from schemas.inspector import (
     ForeshadowReminder,
     ForeshadowRemindersResponse,
     JobNodeEventsResponse,
+    NamingConsistencyReport,
     ReviewDimension,
     ReviewPerspective,
     StoryHealthReport,
@@ -78,6 +79,7 @@ from schemas.inspector import (
     as_bool,
 )
 from services.finding_review_scope import completed_sources_by_version, select_review_rounds
+from services.naming_consistency_service import NamingConsistencyService
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,9 @@ def _score_of(items: list[FindingView]) -> float:
 #:
 #: 空元组把这件事如实表达出来，而不是让那一列显示成「没问题」。
 #: 这是规格与实现的一处真实差距，补节点之前它就该这么显示。
+#:
+#: 设定库内部的命名冲突另有确定性检查（`GET /projects/{id}/naming-consistency`），
+#: 但它查的是登记而不是本章正文、也不写 findings，不能拿来把这一列标成「查过」。
 CATEGORY_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("logic", ("reviewer_professional",)),
     ("character", ("reviewer_professional", "character_keeper")),
@@ -468,7 +473,12 @@ def build_inspector_router() -> APIRouter:
                 status.append(FindingCategoryStatus(
                     category=category,
                     checked=False,
-                    reason="还没有命名归一化这一步，所以这一类无法检查。",
+                    # 设定库那一半有确定性检查，但它是项目级的、不产出 finding，
+                    # 所以这一格仍是「没查过」，只把用户指向那个面板。
+                    reason=(
+                        "本章正文的命名问题没有自动检查（命名归一化 Agent 尚未实现）；"
+                        "设定库内的重名与别名冲突见「命名一致性」面板。"
+                    ),
                 ))
                 continue
             requested_agents = {source_agent} & set(agent_ids) if source_agent else set(agent_ids)
@@ -928,6 +938,27 @@ def build_inspector_router() -> APIRouter:
             attention_items=attention,
             message=message,
         )
+
+    # ====================================================================
+    # 设定库命名一致性
+    # ====================================================================
+
+    @router.get(
+        "/projects/{project_id}/naming-consistency",
+        response_model=NamingConsistencyReport,
+    )
+    def get_naming_consistency(request: Request, project_id: str) -> NamingConsistencyReport:
+        """设定库内部的命名冲突：重名、同人异名、别名冲突（规格 24.3 第 9 项）。
+
+        放在这里而不是 bible_router：它和故事健康一样是跨资产的只读诊断，
+        服务于右栏面板；bible_router 管的是资产 CRUD。
+
+        判据全在 `NamingConsistencyService`，本路由只做项目存在性校验。
+        不读正文、不调模型——规格 7.3 的命名归一化 Agent 还不存在，
+        响应里的 `scope_note` 与 `is_model_generated=False` 如实说明这一点。
+        """
+        _require_project(request, project_id)
+        return NamingConsistencyService(BibleRepository(_db(request))).inspect_project(project_id)
 
     # ====================================================================
     # 创作日志

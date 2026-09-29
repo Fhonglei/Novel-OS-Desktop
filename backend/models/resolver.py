@@ -132,7 +132,10 @@ _BLOCKED_FEATURES: dict[CapabilitySlot, str] = {
     CapabilitySlot.CREATIVE_LONGFORM: "章节正文生成、润色、重写、修订",
     CapabilitySlot.PLANNING_REASONING: "大纲维护、剧情规划、人物与世界观约束",
     CapabilitySlot.REVIEW_REASONING: "三视角审校（读者、专业、编辑）",
-    CapabilitySlot.EXTRACTION_STRUCTURED: "记忆提取、伏笔追踪、摘要、命名归一化",
+    # 规格 7.3 把命名归一化 Agent 也挂在这个槽位上，但那个 Agent 没有实现；
+    # 写进来会让用户以为绑了模型就有人在查命名。设定库内的命名冲突是确定性
+    # 检查（NamingConsistencyService），不需要任何槽位。
+    CapabilitySlot.EXTRACTION_STRUCTURED: "记忆提取、伏笔追踪、摘要",
     CapabilitySlot.CONTINUITY_CHECK: "连续性检查与红线检测",
 }
 

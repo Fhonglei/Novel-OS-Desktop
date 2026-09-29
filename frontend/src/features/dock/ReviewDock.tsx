@@ -19,20 +19,22 @@ import { FindingMatrixPanel } from '@/features/inspector/FindingMatrixPanel';
 import { AiStylePanel, FindingsPanel, ReviewPanel } from '@/features/inspector/ReviewPanels';
 import { DEFAULT_REVIEW_SCOPE } from '@/features/inspector/reviewScope';
 import {
-  ContextSourcePanel, ForeshadowPanel, HealthPanel, NarrativeLinePanel,
+  ContextSourcePanel, ForeshadowPanel, HealthPanel, NamingPanel, NarrativeLinePanel,
 } from '@/features/inspector/StatusPanels';
-import type { Finding } from '@/types/inspector';
+import type { Finding, NamingAssetRef } from '@/types/inspector';
 
 interface Props {
   projectId: string;
   onOpenCanon: () => void;
   onOpenPatches?: (finding?: Finding) => void;
   onLocateFinding?: (finding: Finding) => void;
+  /** 命名一致性面板里点某条设定时，打开设定库并选中它。 */
+  onOpenAsset?: (asset: NamingAssetRef) => void;
   refreshKey?: number;
 }
 
 type PanelId = 'findings' | 'review' | 'aiStyle' | 'foreshadow' | 'lines' | 'context'
-  | 'health' | 'matrix';
+  | 'health' | 'naming' | 'matrix';
 
 const PANEL_LABELS: Record<PanelId, string> = {
   findings: '本章审校意见',
@@ -42,13 +44,16 @@ const PANEL_LABELS: Record<PanelId, string> = {
   lines: '叙事线状态',
   context: '上下文来源',
   health: '故事健康',
+  naming: '命名一致性',
   matrix: '状态矩阵',
 };
 
 /** 默认展开的两个：写完一章最先要看的是「有没有问题」。 */
 const DEFAULT_OPEN: PanelId[] = ['findings'];
 
-export function ReviewDock({ projectId, onOpenCanon, onOpenPatches, onLocateFinding, refreshKey = 0 }: Props) {
+export function ReviewDock({
+  projectId, onOpenCanon, onOpenPatches, onLocateFinding, onOpenAsset, refreshKey = 0,
+}: Props) {
   const chapter = useChapterContext();
   const [open, setOpen] = useState<Set<PanelId>>(new Set(DEFAULT_OPEN));
   const chapterId = chapter.displayChapterId;
@@ -157,6 +162,11 @@ export function ReviewDock({ projectId, onOpenCanon, onOpenPatches, onLocateFind
           {section('lines', <NarrativeLinePanel projectId={projectId} />)}
           {section('context', <ContextSourcePanel chapterId={chapterId} />)}
           {section('health', <HealthPanel projectId={projectId} />)}
+          {/*
+            命名一致性是项目级的设定库检查，跟在故事健康后面：两者都是
+            「整本书的库里有什么要处理」，而不是「这一章有什么问题」。
+          */}
+          {section('naming', <NamingPanel projectId={projectId} onOpenAsset={onOpenAsset} />)}
           {/*
             状态矩阵放在最后（右坞底部）。
             它是 findings 的**索引**而不是又一份意见列表，放底部的理由：

@@ -392,6 +392,81 @@ class StoryHealthReport(BaseModel):
 
 
 # ========================================================================
+# 设定库命名一致性
+# ========================================================================
+
+
+class NamingAssetRef(BaseModel):
+    """一条命名问题涉及的资产。前端据此跳到设定库里的那一条。"""
+
+    model_config = _DTO
+
+    asset_id: str
+    asset_type: str
+    asset_type_label: str
+    name: str
+    #: canon / plan。候选层不参与检查，所以不会出现在这里。
+    status: str
+
+
+class NamingIssue(BaseModel):
+    """一处设定库内部的命名冲突。
+
+    `original` / `normalized` 与 `schemas.writing.NamingFix` 同义：
+    前者是应被替换或处理的写法，后者是建议统一到的写法。
+    `suggestion` 是给用户的操作建议——修复一律由用户在设定库里做，
+    本检查没有写入口（最高原则 11）。
+    """
+
+    model_config = _DTO
+
+    #: duplicate_primary_name / alias_shadows_primary_name / ambiguous_alias
+    kind: str
+    kind_label: str
+    original: str
+    normalized: str
+    reason: str
+    suggestion: str
+    assets: list[NamingAssetRef] = Field(default_factory=list)
+
+
+class NamingTypeCount(BaseModel):
+    """某一类命名实体参与了检查的数量。"""
+
+    model_config = _DTO
+
+    asset_type: str
+    asset_type_label: str
+    count: int = 0
+
+
+class NamingConsistencyReport(BaseModel):
+    """设定库命名一致性检查结果（`NamingConsistencyService.inspect_project`）。
+
+    三种状态必须分得开，否则用户会把「库是空的」当成「命名没问题」：
+
+    - `checked_asset_count == 0`：没有可比对的名字，`issues` 必为空但**不代表通过**；
+    - `checked_asset_count > 0` 且 `issues` 为空：检查过，未发现冲突；
+    - `issues` 非空：逐条列出。
+    """
+
+    model_config = _DTO
+
+    project_id: str
+    #: 恒为 False：结果是按设定库字段逐项比对出来的，没有模型参与。
+    is_model_generated: bool = False
+    checked_asset_count: int = 0
+    checked_by_type: list[NamingTypeCount] = Field(default_factory=list)
+    #: 待确认的候选资产数。它们不参与检查（还没被用户确认，同名不算缺陷），
+    #: 单独报出来，免得用户以为刚录入的那条也被查过了。
+    skipped_candidate_count: int = 0
+    issues: list[NamingIssue] = Field(default_factory=list)
+    #: 检查范围的固定说明：只查设定库的登记，不读正文。
+    scope_note: str
+    message: str
+
+
+# ========================================================================
 # token 用量
 # ========================================================================
 #

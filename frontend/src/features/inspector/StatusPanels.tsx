@@ -1,18 +1,21 @@
 /**
- * 状态类面板：伏笔到期、叙事线状态、上下文来源、故事健康。
+ * 状态类面板：伏笔到期、叙事线状态、上下文来源、故事健康、命名一致性。
  *
- * 这四个都是项目级或章节级的状态呈现，没有写操作——用户的每一次决定
+ * 这五个都是项目级或章节级的状态呈现，没有写操作——用户的每一次决定
  * 仍然走各自领域已有的确认入口（最高原则 11、12）。
  */
 
+import { bibleSectionForAssetType } from '@/features/browser/bibleSections';
 import { PanelShell } from '@/features/inspector/FindingItem';
 import { usePanelData } from '@/hooks/usePanelData';
 import {
   fetchForeshadowReminders,
   fetchLatestContextSources,
+  fetchNamingConsistency,
   fetchNarrativeLineStatus,
   fetchStoryHealth,
 } from '@/services/inspectorClient';
+import type { NamingAssetRef, NamingIssue } from '@/types/inspector';
 
 const NO_PROJECT = '请先在顶栏选择项目。';
 const NO_CHAPTER = '请先在左栏或顶栏选择章节。';
@@ -212,6 +215,85 @@ export function HealthPanel({ projectId }: { projectId: string }) {
           </li>)}
         </ul>
       </>}
+    </>}
+  </PanelShell>;
+}
+
+/** 一条命名问题的标题：重名只有一个写法，其余两类是「这个写法 → 应统一到」。 */
+function namingIssueHeadline(issue: NamingIssue): string {
+  if (issue.kind === 'duplicate_primary_name') return `「${issue.original}」`;
+  if (issue.kind === 'ambiguous_alias') return `别名「${issue.original}」`;
+  return `「${issue.original}」→「${issue.normalized}」`;
+}
+
+/**
+ * 设定库命名一致性：重名、同人异名、别名冲突。
+ *
+ * 只查设定库的登记，不读正文、不调模型——规格 7.3 的命名归一化 Agent
+ * 没有实现，面板上必须把这个范围写出来，否则「未发现冲突」会被读成
+ * 「正文里的名字也都对」。
+ *
+ * 三种结果要分开说：库里没有可比对的名字 ≠ 比对过没问题。前者由后端的
+ * `checked_asset_count === 0` 表达，这里不自己推断。
+ */
+export function NamingPanel({ projectId, onOpenAsset }: {
+  projectId: string;
+  onOpenAsset?: ((asset: NamingAssetRef) => void) | undefined;
+}) {
+  const { data, loading, error, reload } = usePanelData(
+    () => (projectId ? fetchNamingConsistency(projectId) : null),
+    [projectId],
+    '读取命名一致性检查结果失败。',
+  );
+
+  const counted = (data?.checked_by_type ?? []).filter(item => item.count > 0);
+
+  return <PanelShell
+    title="命名一致性"
+    loading={loading}
+    error={error}
+    onRetry={() => void reload()}
+    blockedHint={projectId ? null : NO_PROJECT}
+    badge={data && data.issues.length > 0
+      ? <span className="status-chip status-error">{data.issues.length} 处冲突</span>
+      : null}
+  >
+    {data && <>
+      <p className="hint">{data.message}</p>
+      {counted.length > 0 && <p className="chapter-meta">
+        参与检查：{counted.map(item => `${item.asset_type_label} ${item.count}`).join(' · ')}
+      </p>}
+
+      {data.issues.length > 0 && <ul className="asset-items">
+        {data.issues.map(issue => <li key={`${issue.kind}:${issue.original}:${issue.normalized}:${issue.assets[0]?.asset_type ?? ''}`}>
+          <div className="outline-row">
+            <span className="asset-name">{namingIssueHeadline(issue)}</span>
+            <span className="status-chip status-error">{issue.kind_label}</span>
+          </div>
+          <p className="asset-summary">{issue.reason}</p>
+          <p className="hint">建议：{issue.suggestion}</p>
+          <div className="actions">
+            {issue.assets.map(asset => {
+              const openable = onOpenAsset !== undefined
+                && bibleSectionForAssetType(asset.asset_type) !== undefined;
+              const label = `${asset.asset_type_label}「${asset.name}」`;
+              return openable
+                ? <button key={asset.asset_id} type="button" className="btn small"
+                    title="在设定库中打开这条设定"
+                    onClick={() => onOpenAsset(asset)}>
+                    {label}
+                  </button>
+                /* 物品、术语没有独立分类页，给不出能落地的跳转，只列名字。 */
+                : <span key={asset.asset_id} className="chapter-meta">{label}</span>;
+            })}
+          </div>
+        </li>)}
+      </ul>}
+
+      {data.skipped_candidate_count > 0 && data.checked_asset_count > 0 && <p className="hint">
+        另有 {data.skipped_candidate_count} 条待确认的设定没有参与检查。
+      </p>}
+      <p className="hint">{data.scope_note}</p>
     </>}
   </PanelShell>;
 }

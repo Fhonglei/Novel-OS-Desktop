@@ -170,7 +170,7 @@ const CHARACTER_FIELDS: FormField[] = [
   { key: 'growth_arc', label: '成长曲线', kind: 'textarea' },
   {
     key: 'aliases', label: '别名', kind: 'list',
-    help: '化名、绰号都填。命名归一化会用它认出「同一个人两种叫法」。',
+    help: '化名、绰号都填。命名一致性检查会用它认出「同一个人被登记成了两条」。',
     placeholder: '云无羁、黑焰公子',
   },
   { key: 'goals', label: '目标', kind: 'list' },
