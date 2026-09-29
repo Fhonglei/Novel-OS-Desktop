@@ -668,6 +668,7 @@ function DesktopShellContent(props: DesktopShellProps) {
                   onCreateVolumeHandled={() => setCreateVolumeRequested(false)}
                   createChapterRequested={createChapterRequested}
                   onCreateChapterHandled={() => setCreateChapterRequested(null)}
+                  onImportManuscript={() => openOverlay('manuscript-import')}
                 />
               </>}
         </aside>
@@ -872,6 +873,7 @@ function DesktopShellContent(props: DesktopShellProps) {
           props.onChapterIdChange('');
         }}
         onPatchesChanged={() => { setPatchesChangedAt(count => count + 1); void novelTree.reloadTree(); }}
+        onChaptersImported={() => void novelTree.reloadTree()}
         theme={theme}
         prose={prose.preferences}
         onProseChange={patch => prose.setPreferences({ ...prose.preferences, ...patch })}
@@ -953,6 +955,7 @@ function buildCommands(options: {
     needsProject('wizard', '写作', 'wizard'),
     needsProject('canon', '写作', 'canon'),
     needsProject('bible', '写作', 'bible'),
+    needsProject('manuscript-import', '写作', 'manuscript-import'),
     needsProject('project-settings', '作品', 'project-settings'),
     needsProject('craft', '参考', 'craft'),
     needsProject('style', '参考', 'style'),

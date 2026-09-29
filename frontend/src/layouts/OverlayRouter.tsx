@@ -50,6 +50,7 @@ const ModelSettingsPanel = lazy(() => import('@/features/settings/ModelSettingsP
 const Phase8Workspace = lazy(() => import('@/features/phase8/Phase8Workspace').then(m => ({ default: m.Phase8Workspace })));
 const PromptsWorkspace = lazy(() => import('@/features/prompts/PromptsWorkspace').then(m => ({ default: m.PromptsWorkspace })));
 const CanonConfirmPanel = lazy(() => import('@/features/phase9/CanonConfirmPanel').then(m => ({ default: m.CanonConfirmPanel })));
+const ManuscriptImportPanel = lazy(() => import('@/features/browser/ManuscriptImportPanel').then(m => ({ default: m.ManuscriptImportPanel })));
 const KnowledgePanel = lazy(() => import('@/features/knowledge/KnowledgePanel').then(m => ({ default: m.KnowledgePanel })));
 const StatsPanel = lazy(() => import('@/features/stats/StatsPanel').then(m => ({ default: m.StatsPanel })));
 
@@ -133,12 +134,19 @@ interface Props {
    * 把用户丢在一个和他刚点的按钮无关的页面。
    */
   onOpenBibleSection: (sectionId: string) => void;
+  /**
+   * 导入旧稿写入了章节，卷章树要重载。
+   *
+   * 不复用 `onPatchesChanged`：那个还会让手稿区重载正文，而导入只追加新章，
+   * 不碰当前正在编辑的那一章。
+   */
+  onChaptersImported: () => void;
 }
 
 /** 哪些覆盖层要宽版。两栏内容需要，单栏表单不需要。 */
 /* coldstart 也是两栏（左步骤、右表单），窄版会把 216px 的步骤栏挤没。 */
 const WIDE_VIEWS: OverlayView[] = [
-  'settings', 'bible', 'asset-proposals', 'wizard', 'archive', 'prefs', 'project-settings', 'craft', 'style', 'coldstart',
+  'settings', 'bible', 'asset-proposals', 'wizard', 'archive', 'prefs', 'project-settings', 'craft', 'style', 'coldstart', 'manuscript-import',
 ];
 
 /**
@@ -168,6 +176,7 @@ function headerWork(
     case 'style':
     case 'craft':
     case 'project-settings':
+    case 'manuscript-import':
       return context.projectName;
     default:
       return null;
@@ -457,6 +466,14 @@ export function OverlayRouter(props: Props) {
         props.onProjectCreated(project.project_id);
       }}
       onOpenModels={() => props.onOpenView('settings')}
+      onOpenManuscriptImport={() => props.onOpenView('manuscript-import')}
+    />}
+
+    {view === 'manuscript-import' && <ManuscriptImportPanel key={projectId}
+      projectId={projectId}
+      onImported={props.onChaptersImported}
+      onOpenBible={() => openRelated('bible')}
+      onClose={onClose}
     />}
 
     {view === 'context' && <ContextReport

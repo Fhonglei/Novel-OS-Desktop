@@ -101,7 +101,14 @@ export type OverlayView =
    * 那个写**一章**。顶栏那个一行输入框的「新建项目」保留——写到一半要开新项目时
    * 那条最快，这一屏是给「要把题材、字数、视角一次配好」用的。
    */
-  | 'coldstart';
+  | 'coldstart'
+  /*
+   * 导入旧稿：把 txt / md 旧文按章节标题切开，写成草稿章节（规格 5.3、29.1 第 2 步 c）。
+   *
+   * 与设定里的「导入设定文档」不是一件事：那边调模型抽设定提案，这边不调模型，
+   * 产物是卷章树里的草稿章节。
+   */
+  | 'manuscript-import';
 
 /** 覆盖层的中文标题。命令面板与覆盖层头部共用一份，避免两处分叉。 */
 export const OVERLAY_TITLES: Record<OverlayView, string> = {
@@ -125,6 +132,7 @@ export const OVERLAY_TITLES: Record<OverlayView, string> = {
   prefs: '设置',
   'project-settings': '作品设置',
   coldstart: '新建项目',
+  'manuscript-import': '导入旧稿',
 };
 
 /**

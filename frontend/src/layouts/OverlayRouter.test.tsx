@@ -105,6 +105,7 @@ function renderRouter(view: OverlayView, onOpenView = vi.fn(), onOpenSettings = 
       onOpenSettings={onOpenSettings}
       settingsFocus={null}
       onOpenBibleSection={vi.fn()}
+      onChaptersImported={vi.fn()}
     />
   </ChapterContextProvider>);
 

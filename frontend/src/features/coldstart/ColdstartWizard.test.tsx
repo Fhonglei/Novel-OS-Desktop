@@ -42,11 +42,14 @@ function renderWizard(overrides: {
   onClose?: () => void;
   onCreated?: (project: { project_id: string; title: string }) => void;
   onOpenModels?: () => void;
+  onOpenManuscriptImport?: () => void;
 } = {}) {
   return render(<ColdstartWizard
     onClose={overrides.onClose ?? (() => { /* noop */ })}
     onCreated={overrides.onCreated ?? (() => { /* noop */ })}
     onOpenModels={overrides.onOpenModels ?? (() => { /* noop */ })}
+    {...(overrides.onOpenManuscriptImport === undefined
+      ? {} : { onOpenManuscriptImport: overrides.onOpenManuscriptImport })}
   />);
 }
 
@@ -222,6 +225,18 @@ describe('第 3 步：生成卷纲', () => {
     await userEvent.click(screen.getByRole('button', { name: '跳过，之后手写卷纲' }));
     await waitFor(() => expect(currentSection(container)).toBe('初始设定'));
     expect(mockedOutline).not.toHaveBeenCalled();
+  });
+
+  it('初始设定一步给「导入旧稿」入口（规格 29.1 第 2 步 c）', async () => {
+    const onOpenManuscriptImport = vi.fn();
+    renderWizard({ onOpenManuscriptImport });
+    await toParams();
+    await userEvent.click(screen.getByRole('button', { name: '创建项目' }));
+    await screen.findByRole('button', { name: '生成卷纲提案' });
+    await userEvent.click(screen.getByRole('button', { name: '跳过，之后手写卷纲' }));
+
+    await userEvent.click(await screen.findByRole('button', { name: '导入旧稿' }));
+    expect(onOpenManuscriptImport).toHaveBeenCalledTimes(1);
   });
 });
 

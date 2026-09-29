@@ -63,6 +63,13 @@ interface ColdstartWizardProps {
   onClose: () => void;
   /** 去模型配置（第 3 步被阻断时）。 */
   onOpenModels: () => void;
+  /**
+   * 去导入旧稿（规格 29.1 第 2 步 c：已有前几章旧文）。
+   *
+   * 后端冷启动检测在这一步给的 `ui_hint.action = open_starting_point_picker`
+   * 指的就是这三条起点；其中「导入旧文」这一条落在这里。可选：不传就不显示入口。
+   */
+  onOpenManuscriptImport?: () => void;
 }
 
 type StepIndex = 0 | 1 | 2 | 3;
@@ -74,7 +81,9 @@ const STEPS: Array<{ title: string; hint: string }> = [
   { title: '初始设定', hint: '可手动，也可由卷纲推导' },
 ];
 
-export function ColdstartWizard({ onCreated, onClose, onOpenModels }: ColdstartWizardProps) {
+export function ColdstartWizard({
+  onCreated, onClose, onOpenModels, onOpenManuscriptImport,
+}: ColdstartWizardProps) {
   const [step, setStep] = useState<StepIndex>(0);
 
   // 第 1 步
@@ -232,7 +241,9 @@ export function ColdstartWizard({ onCreated, onClose, onOpenModels }: ColdstartW
           onOpenModels={onOpenModels}
         />}
 
-        {step === 3 && <StepAssets />}
+        {step === 3 && <StepAssets
+          {...(onOpenManuscriptImport === undefined ? {} : { onOpenManuscriptImport })}
+        />}
       </div>
     </div>
 
@@ -561,7 +572,7 @@ function StepOutline({ busy, failed, note, onGenerate, onOpenModels }: StepOutli
   </>;
 }
 
-function StepAssets() {
+function StepAssets({ onOpenManuscriptImport }: { onOpenManuscriptImport?: () => void }) {
   return <>
     <div className="sec">
       <div className="sec-h">初始设定</div>
@@ -570,6 +581,25 @@ function StepAssets() {
         <b>设定</b>界面录入，那里有 Canon / Plan / 待确认三层分层。
       </p>
     </div>
+
+    {/*
+      规格 29.1 第 2 步 c：已经写了前几章（甚至几十章）的旧稿，从这里搬进来。
+      放在这一步而不是第 1 步：导入要写进某个项目，而项目在第 2 步结束时才建好。
+    */}
+    {onOpenManuscriptImport !== undefined && <div className="sec">
+      <div className="sec-h">已有旧稿</div>
+      <div className="set-row">
+        <div>
+          <div className="lbl">导入已写的章节</div>
+          <div className="desc">txt / md 自动分章，先预览再写入；导入的是草稿，不调用模型</div>
+        </div>
+        <div className="set-ctl">
+          <button className="btn small" onClick={onOpenManuscriptImport} type="button">
+            导入旧稿
+          </button>
+        </div>
+      </div>
+    </div>}
 
     {/*
       这一步没有可点的动作，就明说没有，不放一个「开始录入」按钮把人
