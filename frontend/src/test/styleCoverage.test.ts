@@ -767,7 +767,29 @@ describe('反向样式守卫：定义了但没人用', () => {
      * 判断，比整体放弃精确。真正列不全的只有常量表那条途径。
      */
     function enumerable(name: string): boolean {
-      return !indirect.has(name) && sites.some(site => site.classes.includes(name));
+      return !indirect.has(name) && sitesByClass.has(name);
+    }
+
+    /*
+     * 按类名建索引，而不是每条复合规则都把全部出现点线性扫一遍（还要扫两遍）：
+     * 那是「规则数 × 出现点数」，组件一多这条守卫就越过 5 秒超时，报红的是
+     * 超时而不是断言，看着像守卫坏了。
+     *
+     * 语义不变：`possibleAt` 要成立，这个元素要么直接含其中一个类名，要么带
+     * 动态前缀或看不透的表达式（前缀拼出、或表达式塞进来）。其余元素两个
+     * 类名都够不着，不可能成立，所以只查这两类元素就等价于查全部。
+     */
+    const sitesByClass = new Map<string, typeof sites>();
+    for (const site of sites) {
+      for (const name of site.classes) {
+        const list = sitesByClass.get(name) ?? [];
+        list.push(site);
+        sitesByClass.set(name, list);
+      }
+    }
+    const looseSites = sites.filter(site => site.opaque || site.prefixes.length > 0);
+    function candidateSites(first: string, second: string): typeof sites {
+      return [...(sitesByClass.get(first) ?? []), ...(sitesByClass.get(second) ?? []), ...looseSites];
     }
 
     const dead = new Map<string, Set<string>>();
@@ -777,7 +799,7 @@ describe('反向样式守卫：定义了但没人用', () => {
       if (first.startsWith('cm-') || second.startsWith('cm-')) continue;
       // 整个类名已经是孤儿的，交给上面那条守卫报——那边会连这条规则一起删掉。
       if (orphanNames.has(first) || orphanNames.has(second)) continue;
-      if (sites.some(site => possibleAt(site, first, second))) continue;
+      if (candidateSites(first, second).some(site => possibleAt(site, first, second))) continue;
       /*
        * 至少一头要能列全。两头都列不全时「没找到同现」可能只是没看见，
        * 不是没发生——宁可漏报：漏一条只是留下一条失效的状态样式（现状），
