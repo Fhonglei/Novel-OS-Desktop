@@ -272,6 +272,28 @@ _PROSE = (
 )
 
 
+#: 与 schemas.writing.HookType 同序。桩不 import 后端：它要能独立起。
+_HOOK_TYPES = ("suspense", "crisis", "twist", "promise", "emotion")
+
+
+def _obey_hook_history(payload: Any, prompt: str) -> Any:
+    """像一个听话的模型：prompt 说「必须换一种 hook_type」时就换一种。
+
+    规划 Crew 的任务描述里有前几章的钩子历史（`workflows.adapters._render_hook_history`），
+    蓝图网关 B1.e 按同一份历史拒绝连续同类。桩原先恒给同一种，多章长跑到第 3 章
+    必被拒——那验的是桩不听话，不是管线。换成「提示里点名的最近那种」之外的第一种。
+    """
+    if "必须换一种 hook_type" not in prompt or not isinstance(payload, dict):
+        return payload
+    reader_pull = payload.get("reader_pull")
+    if not isinstance(reader_pull, dict):
+        return payload
+    marker = prompt.split("前几章的章末钩子类型（从近到远）：", 1)[-1]
+    recent = next((h for h in _HOOK_TYPES if f"（{h}）" in marker[:80]), None)
+    reader_pull["hook_type"] = next(h for h in _HOOK_TYPES if h != recent)
+    return payload
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args: Any) -> None:  # 别把日志刷进 stderr
         return
@@ -525,14 +547,14 @@ class Handler(BaseHTTPRequestHandler):
             wants_array = bool(schema) and ("JSON 数组" in prompt or "JSON array" in prompt)
         if isinstance(schema, dict) and schema:
             payload = _walk_required(schema, prompt)
-            payload = self._plausible(payload, body)
+            payload = _obey_hook_history(self._plausible(payload, body), prompt)
             if wants_array:
                 payload = [payload]
             return json.dumps(payload, ensure_ascii=False)
 
         named = _named_fields_in_prompt(prompt)
         if named is not None:
-            return json.dumps(self._plausible(named, body), ensure_ascii=False)
+            return json.dumps(_obey_hook_history(self._plausible(named, body), prompt), ensure_ascii=False)
         return _PROSE
 
     @staticmethod

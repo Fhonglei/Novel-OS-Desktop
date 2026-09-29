@@ -72,7 +72,9 @@ from pathlib import Path
 #: 不是脚本怎么找到自己。写死只会让仓库换个位置就跑不了，换不来任何好处。
 REPO = Path(__file__).resolve().parents[2]
 BACKEND = REPO / "backend"
-WORK = REPO / ".tmp" / "e2e-run"
+#: 只允许换 `.tmp` 下的子目录名，不允许换到别处：`fresh_data_dir` 会递归删它。
+#: 用途是真实长跑占着默认目录时，另开一个目录跑桩模式验证。
+WORK = REPO / ".tmp" / (os.environ.get("NOVEL_OS_E2E_WORK_NAME") or "e2e-run").replace("/", "").replace("\\", "").replace("..", "")
 #: 后端端口。0 = 让内核挑空闲口，理由同 `stub_upstream.serve`。
 API_PORT = 0
 #: 本次进程内的启动令牌。不是密钥：它只对这个临时实例有效，
@@ -551,6 +553,42 @@ def commit_and_write_second_chapter(  # noqa: ANN001
 #: 检查在章节多了以后会不会误报一片。桩给不出这些，必须真实模型连写。
 TOTAL_CHAPTERS = int(os.environ.get("NOVEL_OS_E2E_CHAPTERS", "2") or 2)
 
+#: 续跑：保留 `.tmp/e2e-run`，从第一个没写完的章接着写（NOVEL_OS_E2E_RESUME=1）。
+#:
+#: 长跑撞到问题、修好之后，此前的做法是从第 1 章重写——一晚上重启六次，白写了四十
+#: 多分钟。续跑只需要库里已有的项目、卷与已提交章节，模型配置与密钥都在库里。
+RESUME = os.environ.get("NOVEL_OS_E2E_RESUME") == "1"
+
+
+def _write_progress(rows: list[dict], *, started: float) -> None:
+    """进度落 `progress.json`：写到第几章、每章用时、预计还剩多久。
+
+    长跑一跑一个多小时，被问「到哪了」时不该去翻几万行日志。
+    """
+    done = [row for row in rows if row.get("job_status") == "completed"]
+    seconds = [row["seconds"] for row in done if row.get("seconds")]
+    average = sum(seconds) / len(seconds) if seconds else None
+    last = max((row["chapter"] for row in done), default=2)
+    remaining = max(TOTAL_CHAPTERS - last, 0)
+    progress = {
+        "target_chapters": TOTAL_CHAPTERS,
+        "last_completed_chapter": last,
+        "remaining_chapters": remaining,
+        "average_seconds_per_chapter": round(average) if average else None,
+        "eta_minutes": round(remaining * average / 60) if average else None,
+        "elapsed_minutes": round((time.time() - started) / 60),
+        "failed": next((row for row in rows if row.get("job_status") not in (None, "completed")
+                        or row.get("error") or (row.get("commit_previous") or {}).get("blocked")), None),
+        "updated_at": time.strftime("%H:%M:%S"),
+        "chapters": [
+            {"chapter": row["chapter"], "status": row.get("job_status"), "seconds": row.get("seconds"),
+             "words": row.get("words"), "rolling": row.get("rolling_chapters"),
+             "truncated": len(row.get("truncated") or [])}
+            for row in rows
+        ],
+    }
+    (WORK / "progress.json").write_text(json.dumps(progress, ensure_ascii=False, indent=2), encoding="utf-8")
+
 
 def _commit_like_a_user(client, chapter_id: str, label: str) -> dict:  # noqa: ANN001
     """照界面默认勾选提交，再把没有冲突的记忆更新应用进 Canon。
@@ -667,13 +705,22 @@ def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> lis
     """
     out_dir = WORK / "chapters"
     out_dir.mkdir(parents=True, exist_ok=True)
+    started_at = time.time()
     rows: list[dict] = []
+    many_file = WORK / "many.json"
+    if RESUME and many_file.exists():
+        # 只留写完的那些：失败的那一章要重写，它的旧记录会误导进度。
+        rows = [row for row in json.loads(many_file.read_text(encoding="utf-8"))
+                if row.get("job_status") == "completed"]
+    finished = {row["chapter"] for row in rows}
     listed = client.get(f"/api/volumes/{volume_id}/chapters").json()
     by_number = {c["chapter_number"]: c["chapter_id"] for c in listed}
     first = client.get(f"/api/chapters/{by_number[1]}").json() if 1 in by_number else {}
     (out_dir / "ch01.md").write_text(first.get("content") or first.get("draft_content") or "", encoding="utf-8")
     for number in range(2, TOTAL_CHAPTERS):
         previous = by_number.get(number)
+        if number + 1 in finished:
+            continue
         if number == 2 and previous is not None:
             second = client.get(f"/api/chapters/{previous}").json()
             (out_dir / "ch02.md").write_text(second.get("draft_content") or second.get("content") or "", encoding="utf-8")
@@ -687,11 +734,15 @@ def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> lis
         if not row["commit_previous"].get("committed"):
             rows.append(row)
             break
-        created = post(f"/api/volumes/{volume_id}/chapters", {
-            "chapter_number": number + 1, "title": f"第{number + 1}章",
-        })
-        chapter_id = created["chapter_id"]
-        by_number[number + 1] = chapter_id
+        if number + 1 in by_number:
+            # 续跑：上一轮建过这一章但没写完，就地重写，不再新建（章号唯一）。
+            chapter_id = by_number[number + 1]
+        else:
+            created = post(f"/api/volumes/{volume_id}/chapters", {
+                "chapter_number": number + 1, "title": f"第{number + 1}章",
+            })
+            chapter_id = created["chapter_id"]
+            by_number[number + 1] = chapter_id
         started = time.time()
         accepted = post(f"/api/chapters/{chapter_id}/generate", {
             "project_id": project_id, "instruction": "接着写。",
@@ -704,6 +755,8 @@ def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> lis
             row["error"] = f"{job.get('error_type')}: {str(job.get('error_detail'))[:500]}"
             print(f"{label} 任务失败：{row['error']}")
             rows.append(row)
+            _write_progress(rows, started=started_at)
+            (WORK / "many.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
             break
         row.update(_chapter_metrics(client, job_id, chapter_id))
         draft = client.get(f"/api/chapters/{chapter_id}").json().get("draft_content") or ""
@@ -712,6 +765,7 @@ def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> lis
               f"前文 {row['rolling_chapters']} 截断 {len(row['truncated'])} 处")
         rows.append(row)
         (WORK / "many.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_progress(rows, started=started_at)
     # 最后一章也提交，让它的摘要与记忆更新也落库，便于事后检查整条链。
     last = by_number.get(TOTAL_CHAPTERS)
     if last is not None and rows and rows[-1].get("job_status") == "completed":
@@ -720,10 +774,32 @@ def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> lis
     return rows
 
 
+def resume_long_run(client, post, stub_port: int) -> int:  # noqa: ANN001
+    """续跑：沿用库里的项目与卷，从第一个没写完的章接着写。
+
+    嵌入走本地桩，而桩每次起在新端口上：库里那个 Provider 的 Base URL 还指着
+    上一轮的端口，不改的话每次嵌入都连不上。
+    """
+    for provider in client.get("/api/providers").json():
+        if provider.get("display_name") == "本地桩":
+            client.put(f"/api/providers/{provider['provider_id']}",
+                       json={"base_url": f"http://127.0.0.1:{stub_port}"})
+    project = client.get("/api/projects").json()[0]
+    volume = client.get(f"/api/projects/{project['project_id']}/volumes").json()[0]
+    print(f"[续跑] 项目 {project['title']}，从已写完的章接着写到第 {TOTAL_CHAPTERS} 章")
+    rows = write_many_chapters(client, post, project_id=project["project_id"], volume_id=volume["volume_id"])
+    written = sum(1 for row in rows if row.get("job_status") == "completed")
+    print(f"[续跑] 结束：已写完到第 {2 + written} 章")
+    return 0 if 2 + written >= TOTAL_CHAPTERS else 6
+
+
 def main() -> int:
     import stub_upstream as stub
 
-    data_dir = fresh_data_dir()
+    if RESUME and (WORK / "novel_os.db").exists():
+        data_dir = WORK
+    else:
+        data_dir = fresh_data_dir()
     os.environ["NOVEL_OS_DATA_DIR"] = str(data_dir)
     os.environ["CREWAI_STORAGE_DIR"] = str(data_dir / "crewai")
     # 把每次上游请求的完整 messages 落盘。看「上下文组装到底喂了什么」
@@ -816,6 +892,9 @@ def main() -> int:
         if response.status_code >= 400:
             raise SystemExit(f"POST {path} -> {response.status_code}\n{response.text}")
         return response.json()
+
+    if RESUME and (WORK / "novel_os.db").exists():
+        return resume_long_run(client, post, stub_port)
 
     # ---------- Provider 与模型 ----------
     stub_provider = post("/api/providers", {
