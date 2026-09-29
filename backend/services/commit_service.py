@@ -255,7 +255,8 @@ class CommitService:
         if not gate.awaiting_explicit_commit:
             return (
                 "本章尚未通过人审网关，或人审后未准备提交数据，"
-                "因此不能提交 Canon。请先在生成流程中完成人审并批准。"
+                "因此不能提交 Canon。生成的章节请在生成流程中完成人审并批准；"
+                "手写或导入的章节先「审校本章」（只审不改），审完在人审里批准。"
             )
         if blocker_count:
             return (

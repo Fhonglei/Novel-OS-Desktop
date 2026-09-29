@@ -33,6 +33,11 @@ export const rerunNode = (id: string, node_name: string) => callSidecar(`/api/jo
 export const generateBlueprint = (chapter_id: string, payload: unknown) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/blueprint`, { method: 'POST', body: JSON.stringify(payload) });
 export const saveBlueprint = (chapter_id: string, payload: unknown) => callSidecar(`/api/chapters/${encodeURIComponent(chapter_id)}/blueprint`, { method: 'PUT', body: JSON.stringify(payload) });
 export const generateChapter = (chapter_id: string, payload: unknown) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/generate`, { method: 'POST', body: JSON.stringify(payload) });
+/**
+ * 审校已有正文：不规划、不重写，审完停在人审，批准后可以提交。
+ * 手写或导入的章节只有走这一步才能提交（提交闸门要求本章有一次已批准的人审）。
+ */
+export const reviewChapter = (chapter_id: string, project_id: string) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/review`, { method: 'POST', body: JSON.stringify({ project_id }) });
 export const getFindings = (id: string) => callSidecar(`/api/jobs/${encodeURIComponent(id)}/findings`);
 
 export interface WorkflowSnapshot {

@@ -121,24 +121,30 @@ function renderPanel(props: {
   onEditDraft?: () => void;
   projectId?: string;
   onOpenChapter?: (chapterId: string) => void;
+  onReviewChapter?: () => Promise<void>;
+  onError?: (message: string | null) => void;
 } = {}) {
   return render(<CanonConfirmPanel
     chapterId="chapter-1"
     disabled={false}
     onBusyChange={vi.fn()}
     onNotice={vi.fn()}
-    onError={vi.fn()}
+    onError={props.onError ?? vi.fn()}
     onEditDraft={props.onEditDraft}
+    onReviewChapter={props.onReviewChapter}
     projectId={props.projectId}
     onOpenChapter={props.onOpenChapter}
   />);
 }
 
 /** 读一遍清单，返回 user 句柄。 */
-async function load(prepared: PrepareCommitResponse = response()) {
+async function load(
+  prepared: PrepareCommitResponse = response(),
+  props: Parameters<typeof renderPanel>[0] = {},
+) {
   prepareCommit.mockResolvedValue(prepared);
   const user = userEvent.setup();
-  renderPanel();
+  renderPanel(props);
   await user.click(screen.getByRole('button', { name: '读取确认清单' }));
   await waitFor(() => expect(screen.getByRole('checkbox', { name: /林烬/ })).toBeTruthy());
   return user;
@@ -225,6 +231,35 @@ describe('未处理不能提交', () => {
     const submit = screen.getByRole('button', { name: /确认正文与|只确认正文/ }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
     expect(screen.getByText(/还没通过人审闸门/)).toBeTruthy();
+  });
+
+  it('闸门未通过时给出「审校本章」：手写或导入的章节只有这条路能走到提交', async () => {
+    const onReviewChapter = vi.fn().mockResolvedValue(undefined);
+    const user = await load(response({ awaiting_explicit_commit: false }), { onReviewChapter });
+
+    expect(screen.getByText(/先点「审校本章」/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '审校本章' }));
+    expect(onReviewChapter).toHaveBeenCalledTimes(1);
+  });
+
+  it('发起审校失败时如实报错，按钮恢复可点', async () => {
+    const onError = vi.fn();
+    const onReviewChapter = vi.fn().mockRejectedValue(new Error('这一章还没有正文，没有可审校的内容。'));
+    const user = await load(response({ awaiting_explicit_commit: false }), { onReviewChapter, onError });
+
+    await user.click(screen.getByRole('button', { name: '审校本章' }));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith('这一章还没有正文，没有可审校的内容。'));
+    expect((screen.getByRole('button', { name: '审校本章' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('已通过人审或没接出口时不显示「审校本章」', async () => {
+    await load(response({ awaiting_explicit_commit: true }), { onReviewChapter: vi.fn() });
+    expect(screen.queryByRole('button', { name: '审校本章' })).toBeNull();
+  });
+
+  it('没接审校出口时不画一个点了没反应的按钮', async () => {
+    await load(response({ awaiting_explicit_commit: false }));
+    expect(screen.queryByRole('button', { name: '审校本章' })).toBeNull();
   });
 
   it('通过人审后取消全部设定变化仍可只确认正文', async () => {

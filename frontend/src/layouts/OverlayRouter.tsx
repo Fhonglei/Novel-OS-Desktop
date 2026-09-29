@@ -26,6 +26,7 @@ import { StateBlock } from '@/components/StateBlock';
 import type { OutlineChapterTarget } from '@/features/browser/outlineChapters';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { NAV_DESTINATIONS } from '@/layouts/navDestinations';
+import { reviewChapter } from '@/services/wizardClient';
 import { OverlayHost } from '@/layouts/OverlayHost';
 import { getChapter } from '@/services/chapterClient';
 import type { CloudTransmissionConsentController } from '@/hooks/useCloudTransmissionConsent';
@@ -65,6 +66,8 @@ interface Props {
   onLocatePassage?: (chapterId: string, excerpt: string) => void;
   initialFindingId?: string | null;
   initialWizardJobId?: string | null;
+  /** 用向导打开某个任务（人审在向导里做）。审校已有正文后要跳到这里。 */
+  onOpenWizardJob?: ((jobId: string) => void) | undefined;
   onKnowledgeReference?: (reference: import('@/types/knowledge').KnowledgeReference,
     target: import('@/types/knowledge').KnowledgeReferenceTarget, chapterId: string) => void;
   view: OverlayView | null;
@@ -443,6 +446,12 @@ export function OverlayRouter(props: Props) {
       onOpenChapter={id => { void chapter.open(id).then(opened => { if (opened) onClose(); }); }}
       /* 「修改本章正文」= 关掉覆盖层回手稿。手稿一直在底下，没被卸载。 */
       onEditDraft={onClose}
+      /* 手写 / 导入的章节没跑过生成任务，提交闸门永远是关的：就地发起审校，
+         再用向导打开这个任务去做人审。没接向导出口时不渲染那个按钮。 */
+      onReviewChapter={props.onOpenWizardJob ? async () => {
+        const accepted = await reviewChapter(chapterId, projectId);
+        props.onOpenWizardJob?.(accepted.job.job_id);
+      } : undefined}
       disabled={props.operation.busy}
       onBusyChange={busy => (busy
         ? props.operation.beginBusy('Canon 变更确认')

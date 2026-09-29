@@ -596,6 +596,37 @@ class ChapterWorkflowExecutor:
             planned_nodes.append("plan_pacing")
         if payload.get("confirmed_foreshadow_plan") is not None:
             planned_nodes.append("plan_foreshadow")
+        # 审校已有正文（见 `ChapterOperationsService.review_chapter`）：作者的字就是
+        # 待审稿，规划与写作节点标为已完成，它们按 `already_done` 直接跳过。
+        # 蓝图网关也跳过——它检查的是「规划齐不齐」，而这条路本来就没有规划。
+        existing_draft = payload.get("existing_draft") if (
+            intent_request.get("operation") == "chapter_review"
+        ) else None
+        review_seed: dict[str, Any] = {}
+        if existing_draft:
+            planned_nodes = [
+                "update_outline", "plan_chapter", "plan_pacing", "plan_foreshadow",
+                "collect_constraints", "quality_gate_blueprint", "write_prose",
+            ]
+            draft_hash = hashlib.sha256(existing_draft.encode("utf-8")).hexdigest()
+            candidate_id = draft_hash[:24]
+            review_seed = {
+                "prose_draft": existing_draft,
+                # 形状与 write_prose 产出的候选一致：人审闸门与提交闸门按
+                # selected_draft_hash 核对「批准的就是这一份」。
+                "draft_candidates": [{
+                    "candidate_id": candidate_id,
+                    "ordinal": 1,
+                    "source_node": "author",
+                    "content": existing_draft,
+                    "content_hash": draft_hash,
+                    "revision_round": 0,
+                    "status": "selected",
+                }],
+                "selected_draft_index": 0,
+                "selected_candidate_id": candidate_id,
+                "selected_draft_hash": draft_hash,
+            }
         state = ChapterWorkflowState(
             job_id=job_id,
             project_id=project_id,
@@ -624,6 +655,7 @@ class ChapterWorkflowExecutor:
                 else None
             ),
             author_preferences=injectable_author_preferences(self._db, project_id),
+            **review_seed,
         ).model_dump()
 
         self._invoke(job_id=job_id, state=state, note="章节规划")

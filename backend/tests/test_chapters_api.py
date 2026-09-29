@@ -250,6 +250,9 @@ def test_chapter_operations_dispatch_all_parameters(
 ):
     client, _, recorder = api
     project_id, chapter_id = chapter
+    if path == "review":
+        # 审校的是已有正文：空章节会被 409 拒掉（见 test_review_existing_draft）。
+        client.put(f"/api/chapters/{chapter_id}", json={"content": "已有的正文。"})
     response = client.post(
         f"/api/chapters/{chapter_id}/{path}",
         json={"project_id": project_id, **payload},

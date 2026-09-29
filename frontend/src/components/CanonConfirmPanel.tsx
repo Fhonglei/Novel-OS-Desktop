@@ -178,11 +178,18 @@ interface CanonConfirmPanelProps {
   /** 跳到某一章去处理它的补丁。不传就只显示章号，不给跳转按钮。 */
   onOpenChapter?: ((chapterId: string) => void) | undefined;
   onCommitted?: (() => void) | undefined;
+  /**
+   * 「审校本章」：对已有正文发起审校，由调用方打开向导去做人审。
+   *
+   * 手写或导入的章节从没跑过生成任务，提交闸门永远是关的——这是它们唯一能
+   * 走到提交的路。不传就不渲染那个按钮（ChapterWizard 里本来就在流程中）。
+   */
+  onReviewChapter?: (() => Promise<void>) | undefined;
 }
 
 export function CanonConfirmPanel({
   chapterId, disabled, onBusyChange, onNotice, onError, onEditDraft,
-  projectId, onOpenChapter, onCommitted,
+  projectId, onOpenChapter, onCommitted, onReviewChapter,
 }: CanonConfirmPanelProps) {
   const [prepared, setPrepared] = useState<PrepareCommitResponse | null>(null);
   const [tasks, setTasks] = useState<PostcommitTaskView[]>([]);
@@ -216,6 +223,7 @@ export function CanonConfirmPanel({
    * 幂等结果、什么都不写——曾经勾了也白勾，界面还报成功。
    */
   const committed = prepared?.chapter_status === 'committed';
+  const [reviewing, setReviewing] = useState(false);
 
   /** blocker 级冲突是硬闸门：后端 `commit_service` 直接拒绝提交。 */
   const blockerCount = prepared?.blocker_count ?? 0;
@@ -289,6 +297,19 @@ export function CanonConfirmPanel({
 
   function selectAll() { setSelected(new Set(selectable.map(item => item.proposal_id))); }
   function clearSelection() { setSelected(new Set()); }
+
+  async function startReview() {
+    if (!onReviewChapter) return;
+    setReviewing(true);
+    onError(null);
+    try {
+      await onReviewChapter();
+    } catch (error) {
+      onError(messageOf(error));
+    } finally {
+      setReviewing(false);
+    }
+  }
 
   async function submit() {
     if (!prepared || loadedChapterId !== chapterId) {
@@ -366,7 +387,9 @@ export function CanonConfirmPanel({
       return selected.size === 0 ? '本章已提交。勾选要应用的记忆更新后才能写入。' : null;
     }
     if (!prepared.awaiting_explicit_commit) {
-      return '本章还没通过人审闸门，不能提交 Canon。请先在生成流程里完成人审。';
+      return onReviewChapter
+        ? '本章还没通过人审，不能提交 Canon。手写或导入的章节先点「审校本章」，审完在人审里批准。'
+        : '本章还没通过人审闸门，不能提交 Canon。请先在生成流程里完成人审。';
     }
     if (blockerCount > 0) {
       return `有 ${blockerCount} 条阻断级冲突未处理。必须先逐条处理（改正文或标记为有意为之）才能提交。`;
@@ -481,6 +504,13 @@ export function CanonConfirmPanel({
                 设定变化：Agent 提案 → 你确认 → 已确认设定
               </span>
               {blockedReason !== null && <span className="canon-foot-blocked">{blockedReason}</span>}
+              {onReviewChapter && !committed && !prepared.awaiting_explicit_commit && <button
+                  type="button"
+                  className="btn"
+                  disabled={disabled || reviewing}
+                  title="只审校现有正文，不重写；审完进人审，批准后回到这里提交"
+                  onClick={() => void startReview()}
+                >{reviewing ? '正在发起审校……' : '审校本章'}</button>}
               {/* `.btn primary` 34px：稿 2065 的这个底栏就是这一档
                   （稿那行写的也是「确认写入 Canon（3 项）」，结构一一对应）。 */}
               {committed

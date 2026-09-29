@@ -71,6 +71,18 @@ REQUIRED_GENERATION_AGENT_IDS: tuple[str, ...] = (
     "reviser",
 )
 
+#: 审校已有正文要用到的 Agent。不含规划与写手：那几个节点在这条路上被跳过，
+#: 要求它们也绑好模型，会让「只想让 AI 看看我写的」被一个用不上的配置挡住。
+#: 修订者在内：人审选「修订」时会用到，跑到一半才发现没绑会白花前面的调用。
+REVIEW_AGENT_IDS: tuple[str, ...] = (
+    "reviewer_reader",
+    "reviewer_professional",
+    "reviewer_editor",
+    "continuity_checker",
+    "redline_checker",
+    "reviser",
+)
+
 
 class ChapterOperationExecutor(Protocol):
     def start_operation(
@@ -303,12 +315,52 @@ class ChapterOperationsService:
     def review_chapter(
         self, chapter_id: str, request: ReviewChapterRequest
     ) -> JobAcceptedResponse:
+        """审校**已有**正文：不规划、不重写，审完进人审，批准后可以提交。
+
+        ## 补的是什么
+
+        此前 `chapter_review` 不在选区操作集合里，于是走整章生成那条链——规划、
+        写正文、审校。对一章手写稿点「审校」，得到的是一章新写的正文。
+
+        而提交闸门要求「本章最近一次任务已通过人审」，手写或导入的章节从没跑过
+        任务，于是**永远提交不了**：作者亲手写的章节进不了 Canon，下一章的上下文
+        里也就没有它。直接放宽闸门会跳过连续性检查里的事实提取（truth events
+        只在那里产生），下一章的连续性检查就看不见这一章发生过什么——那是静默的
+        记忆断裂。所以走审校：闸门不放宽，事实照样提取。
+
+        ## 为什么修订轮数固定为 0
+
+        这是作者自己的字。自动修订会用补丁改写它，而作者要的是意见，不是代笔。
+        审校意见照常给出；想让 AI 按意见改，在人审时选「修订」。
+        """
+        chapter = self._chapter(chapter_id, request.project_id)
+        existing = chapter.get("draft_content") or ""
+        if not existing and chapter.get("status") != "committed":
+            existing = chapter.get("content") or ""
+        if not existing.strip():
+            if chapter.get("status") == "committed":
+                raise ChapterOperationConflictError(
+                    "这一章已经提交，而且没有未提交的修改，没有需要审校的新内容。"
+                    "改动正文后会产生草稿，再审校那份草稿。"
+                )
+            raise ChapterOperationConflictError(
+                "这一章还没有正文，没有可审校的内容。先写正文，或用「生成本章」。"
+            )
+        self._assert_ready_for(REVIEW_AGENT_IDS)
+        payload = request.model_dump(mode="json")
+        # 字数、题材、视角等约束也要带上：审校会按目标字数判篇幅、按视角判写法。
+        payload.update(self._generation_constraints(
+            chapter, GenerateChapterRequest(project_id=request.project_id)
+        ))
+        payload["existing_draft"] = existing
+        payload["revision_max_rounds"] = 0
+        payload["candidate_count"] = 1
         return self._start(
             chapter_id=chapter_id,
             project_id=request.project_id,
             job_type=JobType.CHAPTER_REVIEW,
             operation="chapter_review",
-            payload=request.model_dump(mode="json"),
+            payload=payload,
         )
 
     def revise_chapter(
@@ -438,12 +490,13 @@ class ChapterOperationsService:
         )
 
     def _assert_generation_ready(self) -> None:
+        self._assert_ready_for(REQUIRED_GENERATION_AGENT_IDS)
+
+    def _assert_ready_for(self, agent_ids: tuple[str, ...]) -> None:
         if self.generation_readiness_gate is None:
             return
         try:
-            self.generation_readiness_gate.assert_ready_for(
-                list(REQUIRED_GENERATION_AGENT_IDS)
-            )
+            self.generation_readiness_gate.assert_ready_for(list(agent_ids))
         except ModelResolutionError as exc:
             raise ChapterOperationUnavailableError(exc.message) from exc
 

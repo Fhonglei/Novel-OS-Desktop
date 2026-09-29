@@ -850,6 +850,7 @@ function DesktopShellContent(props: DesktopShellProps) {
         onLocatePassage={(chapterId, excerpt) => setPassageLocation(previous => ({ chapterId, excerpt, sequence: (previous?.sequence ?? 0) + 1 }))}
         initialWizardJobId={workflowTarget?.projectId === props.projectId
           && workflowTarget.chapterId === props.chapterId ? workflowTarget.jobId : null}
+        onOpenWizardJob={openWizard}
         onKnowledgeReference={(reference, target, chapterId) => {
           const citation = [
             `参考资料：${reference.title}`,
