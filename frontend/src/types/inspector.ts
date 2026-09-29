@@ -223,6 +223,51 @@ export interface StoryHealthReport {
 }
 
 // ========================================================================
+// 设定库命名一致性（后端 schemas/inspector.py 的 NamingConsistencyReport）
+// ========================================================================
+
+export type NamingIssueKind = 'duplicate_primary_name' | 'alias_shadows_primary_name' | 'ambiguous_alias';
+
+export interface NamingAssetRef {
+  asset_id: string;
+  asset_type: string;
+  asset_type_label: string;
+  name: string;
+  status: string;
+}
+
+export interface NamingIssue {
+  kind: NamingIssueKind;
+  kind_label: string;
+  /** 应被替换或处理的写法。 */
+  original: string;
+  /** 建议统一到的写法。 */
+  normalized: string;
+  reason: string;
+  suggestion: string;
+  assets: NamingAssetRef[];
+}
+
+export interface NamingTypeCount {
+  asset_type: string;
+  asset_type_label: string;
+  count: number;
+}
+
+export interface NamingConsistencyReport {
+  project_id: string;
+  /** 恒为 false：按设定库字段比对，没有模型参与。 */
+  is_model_generated: boolean;
+  /** 为 0 时 issues 必为空，但那是「没有可比对的名字」，不是「通过」。 */
+  checked_asset_count: number;
+  checked_by_type: NamingTypeCount[];
+  skipped_candidate_count: number;
+  issues: NamingIssue[];
+  scope_note: string;
+  message: string;
+}
+
+// ========================================================================
 // 上下文来源
 // ========================================================================
 

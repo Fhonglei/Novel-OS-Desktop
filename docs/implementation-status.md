@@ -48,10 +48,11 @@
 
 - **规格出处**：7.3（`naming_normalizer`，输出归一化建议）、17.2（Finding 分类含「命名」）、24.3 第 9 项。**21.1 第 18 项把它列为 MVP 必须完成**，不在暂缓表里。
 - **规格说**：审校组里有一个检测人名、地名、术语不一致的 Agent。
-- **现状**：模型 Agent 完全没有；确定性的一半有代码没入口。
+- **现状**：模型 Agent 完全没有；确定性的一半（设定库内部）**已接上入口（2026-09-29）**。
   - 没有 `naming_normalizer` 的 Agent 类和 prompt，编排图没有对应节点，`REQUIRED_GENERATION_AGENT_IDS` 里也没有它：`backend/services/chapter_operations_service.py:56-71`。
-  - `NamingConsistencyService`（`backend/services/naming_consistency_service.py:100`）只检查设定库内部的同人异名、别名冲突和重名，文件头注释（`:5-10`）明说不做正文层面的判断。它**没有生产调用方**：grep `NamingConsistency|naming_consistency`，除自身外只命中 `backend/tests/test_phase11_novel30_acceptance.py`，没有路由，前端也没有调用。
-  - 界面文案会误导人：就绪报告把 `extraction_structured` 槽位的用途写成「记忆提取、伏笔追踪、摘要、命名归一化」（`backend/models/resolver.py:135`）；审阅面板为 `naming_normalizer` 预留了「命名检查」标签（`frontend/src/features/inspector/reviewScope.ts:58`），但永远不会有来源是它的 Finding。
+  - ~~`NamingConsistencyService` 没有生产调用方。~~ **已修复。** `GET /api/projects/{id}/naming-consistency`（`backend/api/inspector_router.py`）调 `NamingConsistencyService.inspect_project`，右栏审阅坞新增「命名一致性」面板（`frontend/src/features/inspector/StatusPanels.tsx` 的 `NamingPanel`）：逐条列出重名 / 同人异名 / 别名冲突、涉及的资产与修改建议，角色、地点、势力可点进设定库；空库明说「没有可比对的名字，不代表没有问题」。只查登记，不读正文、不调模型，也不产出 finding，所以状态矩阵的「命名」列仍是「没查过」。
+  - 正文层面的确定性近似写法检查**评估后不做**：在一部 16 万字真实网文上试「与正名只差一字」规则，报出 760 处，抽看未见真笔误（两字名几乎全是普通词碰撞），理由写在该服务文件头。正文那一半仍待模型 Agent。
+  - ~~界面文案会误导人。~~ **已修复。** `extraction_structured` 的用途去掉了「命名归一化」（`backend/models/resolver.py`）；审阅面板删掉了为 `naming_normalizer` 预留的「命名检查」来源标签（`frontend/src/features/inspector/reviewScope.ts`）。
 
 ### 4. Agent Router（按章节难度决定启用哪些 Agent）
 

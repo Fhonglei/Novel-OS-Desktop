@@ -22,6 +22,7 @@ import type {
   InspectArchiveResult,
   JobListResponse,
   JobNodeEvents,
+  NamingConsistencyReport,
   NarrativeLineHealthReport,
   OutlineQueryResponse,
   ProjectExportResult,
@@ -104,6 +105,11 @@ export function fetchForeshadowReminders(
 
 export function fetchStoryHealth(projectId: string): Promise<StoryHealthReport> {
   return callSidecar(`/api/projects/${q(projectId)}/story-health`);
+}
+
+/** 设定库内部的重名、同人异名、别名冲突。只查登记，不读正文、不调模型。 */
+export function fetchNamingConsistency(projectId: string): Promise<NamingConsistencyReport> {
+  return callSidecar(`/api/projects/${q(projectId)}/naming-consistency`);
 }
 
 /**

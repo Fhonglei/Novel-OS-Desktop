@@ -25,7 +25,9 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { ASSET_TYPE_LABEL, assetTypeLabel, BIBLE_SECTIONS } from '@/features/browser/bibleSections';
+import {
+  ASSET_TYPE_LABEL, assetTypeLabel, BIBLE_SECTIONS, bibleSectionForAssetType,
+} from '@/features/browser/bibleSections';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BIBLE_PY = join(HERE, '..', '..', '..', '..', 'backend', 'schemas', 'bible.py');
@@ -71,5 +73,17 @@ describe('资产类型中文名不许与后端漂移', () => {
       if (section.assetType === null) continue;
       expect(ASSET_TYPE_LABEL[section.assetType]).toBeDefined();
     }
+  });
+});
+
+describe('bibleSectionForAssetType', () => {
+  it('命名一致性检查的五类里，只有有分类页的三类能跳转', () => {
+    // 这张表决定命名面板给不给「点进这条设定」按钮：给了却跳到一个
+    // 显示不出它的分类，比不给更糟。
+    expect(bibleSectionForAssetType('character')?.id).toBe('characters');
+    expect(bibleSectionForAssetType('location')?.id).toBe('locations');
+    expect(bibleSectionForAssetType('faction')?.id).toBe('factions');
+    expect(bibleSectionForAssetType('item')).toBeUndefined();
+    expect(bibleSectionForAssetType('term')).toBeUndefined();
   });
 });

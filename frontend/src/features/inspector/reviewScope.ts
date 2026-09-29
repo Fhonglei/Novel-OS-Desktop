@@ -52,9 +52,14 @@ export function findingMatchesScope(finding: Finding, scope: ReviewScope): boole
     && (!scope.version || reviewVersionKey(finding) === scope.version);
 }
 
+/**
+ * 这里刻意没有 `naming_normalizer`：规格 7.3 的命名归一化 Agent 没有实现，
+ * 永远不会有来源是它的意见，预留标签只会让人以为有模型在查命名。
+ * 设定库内的命名冲突是确定性检查，在「命名一致性」面板里，不产出意见。
+ */
 export function reviewSourceLabel(source: string): string {
   return ({ reviewer_reader: '读者视角', reviewer_professional: '专业视角', reviewer_editor: '编辑视角',
     continuity_checker: '连续性检查', redline_checker: '红线检查', ai_style_detector: 'AI 味检测',
-    naming_normalizer: '命名检查', reviser: '修订', character_keeper: '角色检查',
+    reviser: '修订', character_keeper: '角色检查',
     pacing_controller: '节奏检查', foreshadow_tracker: '伏笔检查' } as Record<string, string>)[source] ?? source;
 }
