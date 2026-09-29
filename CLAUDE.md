@@ -128,15 +128,21 @@ Provider 可以用相同显示名对应不同 wire ID，自动替换会掩盖配
 「模型不存在」。这是高频误诊来源，所以 404 的错误文案必须同时给出实际请求
 URL 与 `/v1` 提示，`test_real_providers.py` 锁定了这条断言。
 
-各适配器负责的路径：
+所有模型调用都经 `backend/providers/litellm_provider.py`（它取代了早先手写的
+`anthropic.py` 与 `openai_compatible.py`）。路径补全规则在该文件头的表里：
 
-| 适配器 | 端点 | 鉴权头 |
+| provider_type | 最终 URL | 鉴权头 |
 |---|---|---|
-| `anthropic.py` | `/v1/messages` | `x-api-key` |
-| `openai_compatible.py` | `/v1/chat/completions` | `Authorization: Bearer` |
+| `anthropic` | `<base>/v1/messages` | `x-api-key` |
+| `openai` / `openai_compatible` / `deepseek` | `<base>/v1/chat/completions` | `Authorization: Bearer` |
 
-`openai_compatible` 一个适配器覆盖 `openai`、`openai_compatible`、`deepseek`
-三种 provider_type——协议一致，差异只在 Base URL 与模型名，而这两者都由用户配置。
+后三种协议一致，差异只在 Base URL 与模型名，而这两者都由用户配置。`deepseek`
+刻意走 litellm 的 `openai/` 前缀而不是 `deepseek/`：后者会读环境变量并硬编码
+默认域名，静默覆盖用户填的 Base URL。
+
+用户填的「额外请求体参数」（如关闭思考模式）在 `_RecordingTransport` 发送前
+合并，不交给 litellm 的 `extra_body`——anthropic 那条路会把它原样当成一个叫
+`extra_body` 的字段发出去。验证这类改动要断言**线上真正收到的请求体**。
 
 ## 密钥处理
 
@@ -146,7 +152,8 @@ URL 与 `/v1` 提示，`test_real_providers.py` 锁定了这条断言。
 `ProviderUpdateRequest.api_key`：请求体进来后立刻 DPAPI 加密落盘，之后一律用
 `api_key_ref` 引用。UI 只能看到 `has_api_key` 与 `api_key_last4`。
 
-上游错误文本可能回显凭据或请求正文，所以 `_redact_error_detail()` 会在检测到
+上游错误文本可能回显凭据或请求正文，所以 `providers/base.py` 的
+`redact_error_detail()` 会在检测到
 `authorization` / `bearer` / `messages` / `prompt` 字样时整段替换为脱敏提示。
 新增 Provider 适配器时别忘了这一层。
 
