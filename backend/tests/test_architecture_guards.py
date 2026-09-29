@@ -97,6 +97,21 @@ def _imported_names(tree: ast.AST) -> set[str]:
     return names
 
 
+#: 只读仓储包。原先是单文件 `database/repositories.py`，拆成包后守卫要扫包内
+#: 全部子模块——只扫某一个文件会让写在其他子模块里的违规漏网。
+REPOSITORIES_PACKAGE = BACKEND_ROOT / "database" / "repositories"
+
+
+def _repository_files() -> list[Path]:
+    """仓储包内全部 .py 文件。
+
+    断言非空：包被改名或挪走时，守卫若扫到空列表会恒真通过，那比报错更糟。
+    """
+    files = _python_files(REPOSITORIES_PACKAGE)
+    assert files, f"找不到仓储包 {REPOSITORIES_PACKAGE}，守卫无从扫描。"
+    return files
+
+
 def _restricted_files() -> list[Path]:
     files: list[Path] = []
     for directory in RESTRICTED_DIRS:
@@ -886,19 +901,18 @@ class TestStateManagerIsSoleWriter:
         就会让回收站里的设定重新进入 Canon 上下文（规格最高原则 17），
         而这类错误在几十章后才会显现。
 
-        判据：`repositories.py` 里 `FROM bible_assets` 只允许出现在
+        判据：仓储包（`database/repositories/`）里 `FROM bible_assets` 只允许出现在
         显式查询归档的方法里——它们必须 JOIN 生命周期表，
         因此同一条 SQL 里一定含 `bible_asset_lifecycle`。
         """
-        repo_file = BACKEND_ROOT / "database" / "repositories.py"
-
         violations: list[str] = []
-        for sql in _string_constants(repo_file):
-            normalized = " ".join(sql.lower().split())
-            if "from bible_assets" not in normalized:
-                continue
-            if "bible_asset_lifecycle" not in normalized:
-                violations.append(normalized[:110])
+        for repo_file in _repository_files():
+            for sql in _string_constants(repo_file):
+                normalized = " ".join(sql.lower().split())
+                if "from bible_assets" not in normalized:
+                    continue
+                if "bible_asset_lifecycle" not in normalized:
+                    violations.append(f"{repo_file.name}：{normalized[:110]}")
 
         assert not violations, (
             "以下查询直接读了 bible_assets 基表却没有关联生命周期表，"
@@ -956,30 +970,30 @@ class TestStateManagerIsSoleWriter:
 
         方法名不得以 create / update / delete / insert / save / commit / promote 开头。
         """
-        repo_file = BACKEND_ROOT / "database" / "repositories.py"
-        tree = ast.parse(repo_file.read_text(encoding="utf-8"), filename=str(repo_file))
-
         write_prefixes = (
             "create", "update", "delete", "insert", "save",
             "commit", "promote", "write", "set_", "put",
         )
 
         violations: list[str] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if item.name.startswith("_"):
-                        continue
-                    # W27 事实闭环例外：FactRepository 是草稿事实的受控写端口，
-                    # 只允许写 truth_events / fact_conflicts，且永不写 Canon。
-                    if node.name == "FactRepository" and item.name in {
-                        "insert_candidate_events", "create_conflict", "mark_conflict_intentional",
-                    }:
-                        continue
-                    if item.name.lower().startswith(write_prefixes):
-                        violations.append(f"{node.name}.{item.name}")
+        for repo_file in _repository_files():
+            tree = ast.parse(repo_file.read_text(encoding="utf-8"), filename=str(repo_file))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if item.name.startswith("_"):
+                            continue
+                        # W27 事实闭环例外：FactRepository 是草稿事实的受控写端口，
+                        # 只允许写 truth_events / fact_conflicts，且永不写 Canon。
+                        # 例外只认 facts.py 里的那一个类，别的子模块里同名类不豁免。
+                        if repo_file.name == "facts.py" and node.name == "FactRepository" and item.name in {
+                            "insert_candidate_events", "create_conflict", "mark_conflict_intentional",
+                        }:
+                            continue
+                        if item.name.lower().startswith(write_prefixes):
+                            violations.append(f"{node.name}.{item.name}")
 
         assert not violations, (
             "Repository 只能有读方法，写操作必须走 State Manager。"

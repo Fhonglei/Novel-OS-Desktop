@@ -305,7 +305,9 @@ class TestCardShapeSeam:
 
     def test_every_card_exit_flattens_payload(self) -> None:
         service = BACKEND_ROOT / "services" / "chat_service.py"
-        repo = BACKEND_ROOT / "database" / "repositories.py"
+        # ChatRepository 随仓储拆包搬到了 repositories/chat.py。指向具体文件而不是
+        # 包：`list_cards` 与 `_card_row_to_contract` 必须同处 ChatRepository。
+        repo = BACKEND_ROOT / "database" / "repositories" / "chat.py"
         for path in (service, repo):
             if not path.is_file():
                 pytest.skip(f"找不到 {path}，跳过这条卡片形状守卫。")
@@ -323,7 +325,7 @@ class TestCardShapeSeam:
             "而另一条出口的卡是好的——表现成「有的卡能点有的不能」。"
         )
         assert "_card_row_to_contract" in repo_text, (
-            "repositories.py 里没有 `_card_row_to_contract`：历史读取那条出口会把"
+            "repositories/chat.py 里没有 `_card_row_to_contract`：历史读取那条出口会把"
             " payload 当 JSON 字符串原样丢给前端，于是刷新之后卡就成了死钮。"
         )
         assert "_card_row_to_contract(row) for row in rows" in repo_text, (

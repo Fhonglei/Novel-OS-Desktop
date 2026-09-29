@@ -147,8 +147,12 @@ class TestBinHidesFromListsAndCounts:
 
         root = Path(__file__).resolve().parent.parent
         offenders: list[str] = []
+        # 仓储原是单文件 repositories.py，拆成包后扫包内全部子模块；
+        # 断言非空，免得包挪走后这条守卫扫空列表恒真通过。
+        repository_files = sorted((root / "database" / "repositories").glob("*.py"))
+        assert repository_files, "找不到 database/repositories 包，字数聚合守卫无从扫描。"
         for path in (
-            root / "database" / "repositories.py",
+            *repository_files,
             root / "services" / "dashboard_service.py",
         ):
             text = path.read_text(encoding="utf-8")
