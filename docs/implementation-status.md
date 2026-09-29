@@ -81,9 +81,10 @@
 - **规格出处**：15.1、15.3。
 - **规格说**：规则层包括套话词表、句长方差、段落长度方差、重复句式、四字成语密度、排比滥用、总结句滥用；统计层包括与 StyleProfile 的偏离度、与前 N 章的相似度、词汇丰富度。
 - **现状**：部分实现。
-  - 规则层只有 15 个词的词表：`backend/agents/ai_style_detector.py:62-78`（`AI_STYLE_PATTERNS`）。句长方差、成语密度、排比这些指标只存在于 StyleProfile 的比对里（`backend/services/style_profile_distiller.py:19-27` 的容差表），所以**没有 StyleProfile 时一项都不跑**，并不是规格说的「不依赖基线的规则」。「重复句式」在代码里找不到。
+  - ~~规则层只有 15 个词的词表，没有 StyleProfile 时句长方差等指标一项都不跑。~~ **大部分已补（2026-09-29）。** `backend/agents/ai_style_rules.py` 加了六条不依赖基线的检查：句长过于均匀、段长过于均匀、同一分句逐字重复、连续多句同一开头、套路句式密度、段末总结腔。阈值用鲁迅/萧红/郁达夫 20 篇与真实模型整章校准，人类样本与真实模型整章全部 0 命中（依据写在各常量注释里，反例钉在 `tests/test_ai_style_rule_signals.py`）。统计型信号几乎全是 minor，只有逐字重复 ≥5 次、套话 ≥10 处且 ≥3/千字给 major。
+  - **刻意没做**：四字成语密度（没有成语词典；`style_profile_distiller` 的 `idiom_density` 数的是「连续四个汉字」，不是成语）、句内排比（人类样本唯一命中是萧红的刻意复沓，没有能区分它的模型样本）。
   - 「与前 N 章的相似度」没有实现：在 `agents/`、`services/`、`workflows/` 里 grep `相似度|similarity` 无结果。
-  - 统计层结果只写进报告，不变成 Finding：节点只把 `rule_hits` 转成 Finding（`backend/workflows/nodes.py:1159`），`style_deviation` 与 `stats_summary` 不进 Findings，因此也不参与修订循环的达标判定。
+  - ~~统计层结果只写进报告，不变成 Finding。~~ **已修复（2026-09-29）。** 有 StyleProfile 时，偏离达到容差 4 倍以上的指标合并成一条 minor Finding（对白占比除外）；只超出容差不转——同一作者的不同篇目之间每篇都有 1~6 项超出容差。
 
 ### 8. 对话模式与创作模式没有分开
 

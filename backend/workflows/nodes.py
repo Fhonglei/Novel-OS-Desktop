@@ -1129,8 +1129,8 @@ def make_detect_ai_style(
     def detect_ai_style(state: ChapterWorkflowState) -> dict[str, Any]:
         """AI 味检测（增补文档 3.1/3.2，步骤 12 后）。
 
-        规则层（硬编码词表）+ 统计层骨架（StyleProfile 检查）。
-        模型层不实现（硬约束 16）。
+        规则层（硬编码词表 + 不依赖基线的统计型检查）+ 统计层（StyleProfile
+        偏离）。两层的结果都转成 Finding。模型层不实现（硬约束 16）。
         """
         node_name = "detect_ai_style"
         if already_done(state, node_name):
@@ -1167,6 +1167,27 @@ def make_detect_ai_style(
                 "description": f"检测到 AI 味词汇：{hit['pattern']}",
                 "evidence": hit.get("matched_text", ""),
                 "suggestion": hit["suggestion"],
+                "auto_fixable": False,
+                "revision_round": state.revision_round,
+            })
+        # 统计型信号（规则层的分布检查 + 统计层的基线偏离）。此前统计层只进
+        # 报告、不进 Findings，于是既不参与修订循环也不影响达标判定——作者看得到
+        # 「句长方差偏离基线」，修订 Agent 却从来没收到过这条意见。
+        # 严重度由检测器决定且刻意克制（几乎全是 minor），理由见
+        # `agents/ai_style_rules.py` 文件头：这里的 major 会被 `ai_style_blockers`
+        # 数进去并阻止达标。
+        for signal in report.get("signals", []):
+            findings.append({
+                "source_agent": "ai_style_detector",
+                "category": "ai_style",
+                "severity": signal["severity"],
+                # 写得平，不是写错了（增补文档 4.3）。
+                "finding_kind": "flat",
+                "span_start": signal.get("span_start"),
+                "span_end": signal.get("span_end"),
+                "description": f"{signal['issue_type']}：{signal['description']}",
+                "evidence": signal.get("evidence", ""),
+                "suggestion": signal["suggestion"],
                 "auto_fixable": False,
                 "revision_round": state.revision_round,
             })
