@@ -70,6 +70,7 @@ from schemas.chat import IntentResult
 from services.chat_agent_factory import ChatAgentFactory
 from services.chat_action_service import ChatActionService
 from services.chat_service import (
+    AgentCallFailedError,
     AgentNotConfiguredError,
     ChatService,
     ChatServiceError,
@@ -476,6 +477,10 @@ def build_chat_router() -> APIRouter:
             )
         except (ModelResolutionError, AgentNotConfiguredError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except AgentCallFailedError as exc:
+            # 配置没问题、这一次调用失败了（上游超时 / 限流 / 5xx / 格式重试用尽）。
+            # 502 而不是 503：让用户重试或换模型，而不是去配置页。
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         return MessageSendResponse(**result)
 
@@ -531,6 +536,10 @@ def build_chat_router() -> APIRouter:
             )
         except (ModelResolutionError, AgentNotConfiguredError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except AgentCallFailedError as exc:
+            # 配置没问题、这一次调用失败了（上游超时 / 限流 / 5xx / 格式重试用尽）。
+            # 502 而不是 503：让用户重试或换模型，而不是去配置页。
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         except ChatRequestError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ChatServiceError as exc:
@@ -644,6 +653,10 @@ def build_chat_router() -> APIRouter:
             # 与 POST messages 同样映射 503：这是「本机还没配好设定整理槽位」，
             # 用户该去模型配置页，不是改这次请求。
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except AgentCallFailedError as exc:
+            # 配置没问题、这一次调用失败了（上游超时 / 限流 / 5xx / 格式重试用尽）。
+            # 502 而不是 503：让用户重试或换模型，而不是去配置页。
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         return MessageStructureResponse(**result)
 
@@ -676,6 +689,10 @@ def build_chat_router() -> APIRouter:
             )
         except (ModelResolutionError, AgentNotConfiguredError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except AgentCallFailedError as exc:
+            # 配置没问题、这一次调用失败了（上游超时 / 限流 / 5xx / 格式重试用尽）。
+            # 502 而不是 503：让用户重试或换模型，而不是去配置页。
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         if intent_envelope.output is None:
             raise HTTPException(
                 status_code=503,

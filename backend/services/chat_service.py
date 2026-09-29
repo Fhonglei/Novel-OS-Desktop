@@ -63,6 +63,34 @@ class AgentNotConfiguredError(RuntimeError):
     """对话 Agent 工厂尚未注入，不能静默回退。"""
 
 
+class AgentCallFailedError(RuntimeError):
+    """对话链上的某个 Agent 这次没产出结果（上游失败、格式重试用尽、超成本上限）。
+
+    此前这里抛的是 `ValueError("…返回了空结果")`：路由不认识它，用户看到一个英文
+    `500 Internal Server Error`，而信封里明明写着真实原因（超时、限流、上游 5xx）。
+    规格 23.1 要求说清「发生了什么、可以怎么做」，所以把信封的失败归因带出来。
+
+    与 `AgentNotConfiguredError`（本机没配好，回 503 去配置）分开：这个是配置没问题、
+    这一次调用失败了，回 502 让用户重试或换模型。
+    """
+
+    def __init__(self, message: str, *, error_type: str | None) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+    @classmethod
+    def from_envelope(cls, label: str, envelope: Any) -> "AgentCallFailedError":
+        error_type = getattr(envelope, "error_type", None)
+        detail = str(getattr(envelope, "error_detail", None) or "").strip()
+        reason = detail or "模型没有返回可用的结果。"
+        return cls(
+            f"{label}这一步没有完成：{reason}"
+            "可以直接重发这条消息；反复失败时到「模型设置」里做一次连接测试，"
+            "或给这一环换一个模型。",
+            error_type=error_type,
+        )
+
+
 class ChatServiceError(RuntimeError):
     """调用方给的参数在对话语境下不成立（消息不存在、角色不对、正文为空）。
 
@@ -604,7 +632,7 @@ class ChatService:
         )
         intent_result = intent_envelope.output
         if intent_result is None:
-            raise ValueError("Intent Agent 返回了空结果")
+            raise AgentCallFailedError.from_envelope("意图识别", intent_envelope)
 
         logger.info(
             "意图判定：%s（置信度 %.2f）",
@@ -877,7 +905,7 @@ class ChatService:
         )
         intent_result = intent_envelope.output
         if intent_result is None:
-            raise ValueError("Intent Agent 返回了空结果")
+            raise AgentCallFailedError.from_envelope("意图识别", intent_envelope)
 
         logger.info(
             "意图判定（流式）：%s（置信度 %.2f）",
@@ -969,7 +997,7 @@ class ChatService:
             self._agent_factory.record(envelope)
         reply = envelope.output
         if reply is None:
-            raise ValueError("对话回复 Agent 返回了空结果")
+            raise AgentCallFailedError.from_envelope("对话回复", envelope)
         return reply.reply
 
     def _finalize_stream(
@@ -1274,7 +1302,7 @@ class ChatService:
         )
         reply = envelope.output
         if reply is None:
-            raise ValueError("对话回复 Agent 返回了空结果")
+            raise AgentCallFailedError.from_envelope("对话回复", envelope)
         return reply.reply
 
     @staticmethod
@@ -1536,7 +1564,7 @@ class ChatService:
         )
         proposal = envelope.output
         if proposal is None:
-            raise ValueError("Setting Structurer 返回了空结果")
+            raise AgentCallFailedError.from_envelope("设定整理", envelope)
 
         # SettingProposal.items 是一组，不是单条——一段自然语言可能
         # 同时产出角色、外貌、红线三条（规格 5.2）。每条一张整理卡，

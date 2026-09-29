@@ -781,3 +781,30 @@ def test_structure_message_result_survives_reload(client: TestClient, project_id
         assert from_history["source_text"] == from_post["source_text"]
         assert from_history["target_asset_type"] == from_post["target_asset_type"]
         assert from_history["request_id"] == from_post["request_id"]
+
+
+def test_send_message_reports_the_real_failure_when_the_intent_call_fails(client: TestClient, project_id: str):
+    """模型这次调用失败：给 502 与中文原因，不是英文 500。
+
+    此前信封里写着真实原因（超时、限流、上游 5xx），服务层却只抛
+    `ValueError("Intent Agent 返回了空结果")`，路由不认识，用户看到
+    `Internal Server Error`（真实模型长跑里撞到的）。
+    """
+    session_id = client.post(
+        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"}
+    ).json()["session_id"]
+    failed = type("Envelope", (), {
+        "output": None, "error_type": "timeout", "error_detail": "上游 60 秒内没有响应。",
+    })()
+
+    with patch("services.chat_service.IntentDispatcherAgent.run", return_value=failed), \
+            patch.object(client.app.state.chat_agent_factory, "run_intent", return_value=failed):
+        response = client.post(
+            f"/api/chat/sessions/{session_id}/messages", json={"content": "你好"}
+        )
+
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    detail = detail.get("message", detail) if isinstance(detail, dict) else detail
+    assert "意图识别" in detail and "上游 60 秒内没有响应" in detail
+    assert "重发" in detail
