@@ -34,16 +34,17 @@ AUDIT_TABLE = "postcommit_task_audits"
 #: 允许写这些表的文件，每一项都有明确理由，不是「先加上让测试过」。
 #:
 #: - state_manager.py：唯一 Canon 写入口（最高原则 11）。
-#: - repositories.py：FactRepository 是 W27 既有的 candidate 事实受控端口，
+#: - repositories/facts.py：FactRepository 是 W27 既有的 candidate 事实受控端口，
 #:   只写 status='candidate'，永不写 canon；test_architecture_guards.py
-#:   已单独钉住这一点。
+#:   已单独钉住这一点。原先放行的是单文件 repositories.py，拆成包后只放行
+#:   FactRepository 所在的这一个子模块，包内其余子模块照常受扫描。
 #: - search.py：FTS5 外部内容表的 rebuild，写的是 chapters_fts 派生索引，
 #:   不是 chapters 本身。
 #: - revision_patch_service.py：Phase 8 只改 draft_content。草稿不是事实
 #:   （最高原则 13），正式正文仍只能由 commit_chapter 写。
 CANON_WRITE_ALLOWED = {
     "database/state_manager.py",
-    "database/repositories.py",
+    "database/repositories/facts.py",
     "database/search.py",
     "services/revision_patch_service.py",
 }
