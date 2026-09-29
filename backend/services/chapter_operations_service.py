@@ -228,6 +228,13 @@ class ChapterOperationsService:
             value = project.get(key)
             if value is not None:
                 constraints[key] = value
+        # 本章单独设过目标字数就用本章的（迁移 027）。放在作品默认之后、
+        # 调用方的 generation_params 之前：向导里「本次生成」的临时覆盖仍然最优先。
+        target, source = self.chapter_repo.effective_target_words(
+            chapter["chapter_id"], project
+        )
+        if source == "chapter":
+            constraints["chapter_target_words"] = target
         return constraints
 
     def generate_blueprint(

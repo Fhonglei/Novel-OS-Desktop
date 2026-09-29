@@ -25,6 +25,7 @@ from schemas.project import (
     ChapterGoalView,
     ChapterRestoreView,
     ChapterStatus,
+    ChapterTargetWordsView,
     ChapterVersionDetailView,
     ChapterVersionView,
     ChapterView,
@@ -278,9 +279,12 @@ class ProjectService:
         project = self._projects.get(row["project_id"])
         report: WordCountReport | None = None
         if project is not None and row["word_count"] > 0:
+            # 与写手收到的是同一个数：本章设过就用本章的（迁移 027）。
+            # 此前一律拿作品默认比，本章设成 5000、写出 4800 会被判「超长」。
+            target, _source = self._chapters.effective_target_words(chapter_id, project)
             report = build_word_count_report(
                 word_count=row["word_count"],
-                target_words=project["chapter_target_words"],
+                target_words=target or project["chapter_target_words"],
                 tolerance=project["chapter_word_tolerance"],
             )
 
@@ -480,6 +484,44 @@ class ProjectService:
             can_split_text=goal_text is not None and not items,
             message=message,
         )
+
+    # ------------------------------------------------------------------
+    # 章节级目标字数（迁移 027）
+    # ------------------------------------------------------------------
+
+    def get_chapter_target_words(self, chapter_id: str) -> ChapterTargetWordsView:
+        row = self._chapters.get(chapter_id)
+        if row is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        project = self._projects.get(row["project_id"]) or {}
+        default = int(project.get("chapter_target_words") or 0)
+        own = self._chapters.get_target_words(chapter_id)
+        if own is not None:
+            message = (
+                f"本章目标 {own} 字（单独设定）。写手按这个数写，字数判定也按它比；"
+                f"作品默认是 {default} 字。"
+            )
+        else:
+            message = f"本章跟随作品默认：{default} 字。作品默认改了，本章跟着变。"
+        return ChapterTargetWordsView(
+            chapter_id=chapter_id,
+            target_words=own,
+            default_target_words=default,
+            effective_target_words=own if own is not None else default,
+            source="chapter" if own is not None else "project",
+            message=message,
+        )
+
+    def set_chapter_target_words(
+        self, chapter_id: str, target_words: int | None
+    ) -> ChapterTargetWordsView:
+        if self._chapters.get(chapter_id) is None:
+            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+        try:
+            self._state.set_chapter_target_words(chapter_id, target_words)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+        return self.get_chapter_target_words(chapter_id)
 
     def add_goal_item(self, chapter_id: str, request: Any) -> ChapterGoalView:
         if self._chapters.get(chapter_id) is None:

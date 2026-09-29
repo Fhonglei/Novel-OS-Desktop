@@ -4,13 +4,15 @@
  * 多个测试文件都要它（DesktopShell / ManuscriptPane / ChapterContextProvider /
  * devResidue），所以抽出来。
  *
- * ## 为什么默认 unavailable 里就有一条
+ * ## 默认形状照抄一章「没单独设目标字数」的真实响应
  *
- * 后端 `GET /api/chapters/{id}/context` 恒定返回
- * `identity.target_words = null` 并附一条 `identity.target_words` 的
- * unavailable（chapters 表没有这一列）。测试替身照抄这个真实形状——
- * 造一个「什么都齐」的假响应会让「目标字数不显示」这类断言在替身上通过、
- * 在真接口上失败。
+ * `target_words = null`、`default_target_words = 3000`（作品默认）。这是新章节
+ * 最常见的状态，也是最容易写错的一种：把默认值当成本章设定显示，用户就分不清
+ * 这一章是定过了还是在跟随作品默认。
+ *
+ * 迁移 027 之前这里还有一条 `identity.target_words` 的 unavailable（数据库没有
+ * 章节级目标字段）。后端已不再返回它，替身也不能留：留着会让「目标字数不显示」
+ * 这类断言在替身上通过、在真接口上失败。
  */
 
 import type { ChapterContextResponse } from '@/features/chapter/chapterContextTypes';
@@ -30,6 +32,7 @@ export function chapterContextStub(
       status: 'drafting',
       word_count: 0,
       target_words: null,
+      default_target_words: 3000,
       has_draft: false,
       ...overrides.identity,
     },
@@ -39,12 +42,7 @@ export function chapterContextStub(
     redline_count: 0,
     previous: null,
     next: null,
-    unavailable: [
-      {
-        block: 'identity.target_words',
-        reason: '数据库暂无章节级目标字数字段，因此本章不显示目标。',
-      },
-    ],
+    unavailable: [],
     ...overrides,
   };
 }

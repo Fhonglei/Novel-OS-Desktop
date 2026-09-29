@@ -745,10 +745,9 @@ def build_inspector_router() -> APIRouter:
             title=str(identity_row["title"]),
             status=str(identity_row["status"]),
             word_count=int(identity_row["word_count"] or 0),
-            # chapters 表没有 target_words 列。不拿 word_count 或
-            # projects.chapter_target_words 冒充：那会让状态线显示
-            # 「本章 2340 / 目标 2340」，用户以为写完了。
-            target_words=None,
+            # 本章自己设的与作品默认分开给（迁移 027），理由见 ChapterIdentity。
+            target_words=identity_row["target_words"],
+            default_target_words=identity_row["default_target_words"],
             has_draft=bool(draft and str(draft).strip()),
         )
 
@@ -814,16 +813,10 @@ def build_inspector_router() -> APIRouter:
 
         # 空数组与「这块功能还没接」是两件事，混成一句「暂无数据」
         # 是在陈述一个错误的事实。所以拿不到的区块各记一条。
-        unavailable = [
-            ChapterContextUnavailable(
-                block="identity.target_words",
-                reason=(
-                    "数据库暂无章节级目标字数字段，因此本章不显示目标。"
-                    "项目设置里的「单章目标字数」是项目级默认值，"
-                    "与本章目标是两个粒度，不能拿来充当本章目标。"
-                ),
-            )
-        ]
+        #
+        # 目前没有拿不到的区块。`identity.target_words` 曾经是一条（数据库没有
+        # 章节级目标字段），迁移 027 之后它有了真实数据源，再记就是说假话。
+        unavailable: list[ChapterContextUnavailable] = []
 
         return ChapterContextResponse(
             identity=identity,

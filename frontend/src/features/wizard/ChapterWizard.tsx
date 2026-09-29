@@ -9,6 +9,7 @@ import { CandidateCards } from '@/features/wizard/CandidateCards';
 import { FallbackGate } from '@/features/wizard/FallbackGate';
 import { PlanPicker } from '@/features/wizard/PlanPicker';
 import { countWords } from '@/features/manuscript/wordCount';
+import { fetchChapterTargetWords } from '@/services/chapterTargetWordsClient';
 import { fetchGenerationParams } from '@/services/novelClient';
 import { consumeSse } from '@/services/sseClient';
 import {
@@ -227,8 +228,13 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
 
   useEffect(() => {
     let active = true;
-    void fetchGenerationParams(projectId).then(next => {
-      if (active) setParams(current => current ?? pickParams(next));
+    /*
+      目标字数从本章的设定起步，而不是作品默认（迁移 027）。向导提交的是一整套
+      参数、优先级最高——初值若取作品默认，用户在纸上给这一章定的字数会被向导
+      悄悄盖回去。其余参数仍是作品级的，照旧取作品默认。
+    */
+    void Promise.all([fetchGenerationParams(projectId), fetchChapterTargetWords(chapterId)]).then(([next, target]) => {
+      if (active) setParams(current => current ?? pickParams({ ...next, chapter_target_words: target.effective_target_words }));
     }).catch(error => { if (active) report(error instanceof Error ? error.message : '读取作品参数失败。', true); });
     void (async () => {
       try {

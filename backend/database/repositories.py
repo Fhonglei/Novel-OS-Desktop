@@ -80,6 +80,35 @@ class ChapterRepository:
         )
         return dict(row) if row else None
 
+    def get_target_words(self, chapter_id: str) -> int | None:
+        """本章单独设定的目标字数；没设过返回 None（迁移 027）。
+
+        只返回本章那一行，不在这里回退到作品默认：「本章没设」与「本章设成
+        3000」要让调用方分得清——界面要显示「跟随作品默认」，而且作品默认
+        改了之后，没设过的章节应当跟着变。回退由 `effective_target_words` 做。
+        """
+        value = self._db.query_scalar(
+            "SELECT target_words FROM chapter_word_targets WHERE chapter_id = ?",
+            (chapter_id,),
+        )
+        return int(value) if value is not None else None
+
+    def effective_target_words(
+        self, chapter_id: str, project: dict[str, Any] | None
+    ) -> tuple[int | None, str | None]:
+        """本章实际采用的目标字数与来源：`("chapter"|"project"|None)`。
+
+        写手收到的、审校判的、详情页比的、状态栏显示的必须是同一个数，所以
+        这条回退规则只写在这里。
+        """
+        own = self.get_target_words(chapter_id)
+        if own is not None:
+            return own, "chapter"
+        default = (project or {}).get("chapter_target_words")
+        if default:
+            return int(default), "project"
+        return None, None
+
     def list_goal_items(self, chapter_id: str) -> list[dict[str, Any]]:
         """章节目标清单，按显示顺序（迁移 014）。
 
@@ -2517,15 +2546,21 @@ class ChapterContextRepository:
     def fetch_identity(self, chapter_id: str) -> sqlite3.Row | None:
         """章节身份。找不到返回 None，由 router 翻成 404。
 
-        不查 target_words：chapters 表没有这一列。
+        本章目标字数与作品默认分两列取（迁移 027）：前者没设过就是 NULL，
+        不在 SQL 里 COALESCE 成一个数——界面要分得清「本章定了 3000」与
+        「本章跟随作品默认 3000」。
         """
         return self._db.query_one(
             """
             SELECT c.chapter_id, c.project_id, c.volume_id, c.chapter_number,
                    c.title, c.status, c.word_count, c.draft_content,
-                   v.volume_number, v.title AS volume_title
+                   v.volume_number, v.title AS volume_title,
+                   t.target_words,
+                   p.chapter_target_words AS default_target_words
               FROM active_chapters c
               JOIN volumes  v ON v.volume_id = c.volume_id
+              JOIN projects p ON p.project_id = c.project_id
+              LEFT JOIN chapter_word_targets t ON t.chapter_id = c.chapter_id
              WHERE c.chapter_id = ?
             """,
             (chapter_id,),

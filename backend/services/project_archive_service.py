@@ -49,6 +49,9 @@ TABLE_ORDER: tuple[str, ...] = (
     "chapter_versions",
     # 章节目标清单（迁移 014）。是用户写下的计划，属于可移植事实。
     "chapter_goal_items",
+    # 章节级目标字数（迁移 027）。同样是用户对这一章的计划；不导的话还原后
+    # 每章都退回作品默认，写手按错的篇幅写、详情页按错的数字判。
+    "chapter_word_targets",
     "bible_assets",
     "asset_tags",
     "bible_asset_history",
@@ -346,6 +349,7 @@ class ProjectArchiveService:
             table_rows["chapter_lifecycle"] = self._rows(query(f"SELECT * FROM chapter_lifecycle WHERE chapter_id IN ({chapter_ids})", (project_id,)))
             table_rows["chapter_versions"] = self._rows(query(f"SELECT * FROM chapter_versions WHERE chapter_id IN ({chapter_ids})", (project_id,)))
             table_rows["chapter_goal_items"] = self._rows(query(f"SELECT * FROM chapter_goal_items WHERE chapter_id IN ({chapter_ids}) ORDER BY chapter_id, position", (project_id,)))
+            table_rows["chapter_word_targets"] = self._rows(query(f"SELECT * FROM chapter_word_targets WHERE chapter_id IN ({chapter_ids})", (project_id,)))
             table_rows["bible_assets"] = self._rows(query("SELECT * FROM bible_assets WHERE project_id = ?", (project_id,)))
             table_rows["asset_tags"] = self._rows(query(f"SELECT * FROM asset_tags WHERE asset_id IN ({asset_ids})", (project_id,)))
             table_rows["bible_asset_history"] = self._rows(query(f"SELECT * FROM bible_asset_history WHERE asset_id IN ({asset_ids})", (project_id,)))

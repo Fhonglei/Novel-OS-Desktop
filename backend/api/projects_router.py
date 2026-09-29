@@ -46,6 +46,8 @@ from schemas.project import (
     ChapterDiffView,
     ChapterGoalView,
     ChapterRestoreView,
+    ChapterTargetWordsRequest,
+    ChapterTargetWordsView,
     ChapterUpdateRequest,
     ChapterVersionDetailView,
     ChapterVersionView,
@@ -342,6 +344,40 @@ def build_projects_router() -> APIRouter:
                 else f"回收站里有 {len(items)} 章，恢复后会回到原来的位置。"
             ),
         }
+
+    # ========================================================================
+    # 章节级目标字数（迁移 027）
+    # ========================================================================
+
+    @router.get(
+        "/chapters/{chapter_id}/target-words", response_model=ChapterTargetWordsView
+    )
+    def get_chapter_target_words(request: Request, chapter_id: str) -> ChapterTargetWordsView:
+        try:
+            return _service(request).get_chapter_target_words(chapter_id)
+        except ProjectNotFoundError as exc:
+            raise _not_found(str(exc)) from exc
+
+    @router.put(
+        "/chapters/{chapter_id}/target-words", response_model=ChapterTargetWordsView
+    )
+    def set_chapter_target_words(
+        request: Request, chapter_id: str, payload: ChapterTargetWordsRequest
+    ) -> ChapterTargetWordsView:
+        """设定本章写多少字；`target_words: null` 回到跟随作品默认。
+
+        单独一个端点而不并进 `PATCH /chapters/{id}`：那条走正文乐观锁
+        （expected_updated_at），而目标字数与正文无关，不该因为编辑器里
+        有未保存的正文就被 409 拒掉，也不该推进正文的锁基线。
+        """
+        try:
+            return _service(request).set_chapter_target_words(
+                chapter_id, payload.target_words
+            )
+        except ProjectNotFoundError as exc:
+            raise _not_found(str(exc)) from exc
+        except ProjectServiceError as exc:
+            raise _bad_request(str(exc)) from exc
 
     # ========================================================================
     # 章节目标清单（迁移 014）

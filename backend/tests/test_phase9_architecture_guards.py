@@ -23,6 +23,8 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent
 #: 收在一个地方，否则目标清单会长出第二条写入通路。
 CHAPTER_CANON_TABLES = (
     "chapters", "chapter_versions", "chapter_goal_items",
+    # 章节级目标字数（迁移 027）：与 chapter_goal 同属「这一章的计划」。
+    "chapter_word_targets",
     "truth_events", "fact_assertions",
 )
 
@@ -357,6 +359,7 @@ class TestPostcommitTaskContract:
             "024_finding_supersession.sql",
             "025_finding_review_provenance.sql",
             "026_model_request_options.sql",
+            "027_chapter_word_targets.sql",
         ]
 
     @pytest.mark.parametrize(
@@ -376,6 +379,7 @@ class TestPostcommitTaskContract:
             "024_finding_supersession.sql",
             "025_finding_review_provenance.sql",
             "026_model_request_options.sql",
+            "027_chapter_word_targets.sql",
         ],
     )
     def test_new_migration_is_idempotent(self, filename: str) -> None:

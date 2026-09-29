@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChapterWizard } from '@/features/wizard/ChapterWizard';
 import { fetchAssets } from '@/services/inspectorClient';
+import { fetchChapterTargetWords } from '@/services/chapterTargetWordsClient';
 import { fetchGenerationParams } from '@/services/novelClient';
 import {
   cancelJob, generateBlueprint, generateChapter, getCandidates, getFindings, getJob, getWorkflowState,
@@ -24,6 +25,7 @@ vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: ({ on
 vi.mock('@/features/wizard/FallbackGate', () => ({ FallbackGate: () => <div>备用方案</div> }));
 vi.mock('@/services/inspectorClient', () => ({ fetchAssets: vi.fn() }));
 vi.mock('@/services/novelClient', () => ({ fetchGenerationParams: vi.fn() }));
+vi.mock('@/services/chapterTargetWordsClient', () => ({ fetchChapterTargetWords: vi.fn() }));
 
 const params = { candidate_count: 3, revision_max_rounds: 2, chapter_token_budget: null, chapter_target_words: 3000, chapter_word_tolerance: 0.2 };
 const blueprint = { chapter_goal: '主角进城', key_beats: ['盘查', '脱身'], scene_list: [{ summary: '城门口' }], reader_pull: { hook_type: 'suspense' } };
@@ -47,6 +49,11 @@ beforeEach(() => {
   currentJob = { job_id: 'job-1', project_id: 'project-1', chapter_id: 'chapter-1', job_type: 'chapter_generate', status: 'completed', current_node: 'quality_gate_blueprint', progress_note: null };
   currentState = snapshot();
   vi.mocked(fetchGenerationParams).mockResolvedValue(params);
+  // 默认本章没单独设目标：跟随作品默认，与 params 一致。
+  vi.mocked(fetchChapterTargetWords).mockResolvedValue({
+    chapter_id: 'chapter-1', target_words: null, default_target_words: 3000,
+    effective_target_words: 3000, source: 'project', message: '',
+  });
   vi.mocked(fetchAssets).mockResolvedValue([]);
   vi.mocked(listUnfinishedJobs).mockResolvedValue([]);
   vi.mocked(getJob).mockImplementation(async () => currentJob);
@@ -206,6 +213,22 @@ describe('步骤必须绑定真实产物', () => {
       generation_params: { ...params, candidate_count: count },
     })));
     expect(saveGenerationDefaults).not.toHaveBeenCalled();
+  });
+
+  it('目标字数从本章的设定起步，不被作品默认盖回去', async () => {
+    // 向导提交的是一整套参数、优先级最高：初值若取作品默认 3000，用户在纸上
+    // 给这一章定的 1800 就会被悄悄覆盖（迁移 027）。
+    vi.mocked(fetchChapterTargetWords).mockResolvedValue({
+      chapter_id: 'chapter-1', target_words: 1800, default_target_words: 3000,
+      effective_target_words: 1800, source: 'chapter', message: '',
+    });
+    renderWizard(); await reachParams();
+    expect((screen.getByRole('spinbutton', { name: '单章目标字数' }) as HTMLInputElement).value).toBe('1800');
+    fireEvent.click(screen.getByRole('button', { name: '确认参数，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '开始生成' }));
+    await waitFor(() => expect(generateChapter).toHaveBeenCalledWith('chapter-1', expect.objectContaining({
+      generation_params: { ...params, chapter_target_words: 1800 },
+    })));
   });
 
   it('无效参数不能确认，并说明如何修正', async () => {

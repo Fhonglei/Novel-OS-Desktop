@@ -66,7 +66,14 @@ export function StatusLine({
     {hasChapter && <>
       {showWordCount && <span className="tabular">
         本章 {draftWords.toLocaleString('zh-CN')} 字
-        {identity?.target_words != null && ` / 目标 ${identity.target_words.toLocaleString('zh-CN')}`}
+        {/*
+          本章设过就显示本章的；没设过显示作品默认并注明，两者分得清（迁移 027）。
+          绝不拿当前字数冒充目标：「本章 2340 / 目标 2340」会让人以为写完了。
+        */}
+        {identity?.target_words != null
+          ? ` / 目标 ${identity.target_words.toLocaleString('zh-CN')}`
+          : identity?.default_target_words != null
+            && ` / 目标 ${identity.default_target_words.toLocaleString('zh-CN')}（作品默认）`}
       </span>}
       <span className="tabular">
         今日 {todayDelta === null ? '暂不可用' : `+${todayDelta.toLocaleString('zh-CN')}`}

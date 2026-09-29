@@ -247,6 +247,8 @@ class StateManager:
             # 复活**——「没有 lifecycle 行」就等于「没删过」。
             "chapter_lifecycle",
             "chapter_versions", "chapter_goal_items",
+            # 章节级目标字数（迁移 027）。不导的话还原后每章退回作品默认。
+            "chapter_word_targets",
             "bible_assets",
             "asset_tags", "bible_asset_history", "bible_asset_lifecycle",
             "lorebook_entries", "lorebook_tags", "narrative_lines",
@@ -334,6 +336,9 @@ class StateManager:
             # 排在 chapters 之后：外键指向它。
             "chapter_lifecycle",
             "chapter_versions", "chapter_goal_items",
+            # 章节级目标字数（迁移 027）。**不进 primary_keys**：主键就是外键
+            # （chapter_id），由 relation_columns 重映射。与 chapter_lifecycle 同形。
+            "chapter_word_targets",
             "bible_assets",
             "asset_tags", "bible_asset_history", "bible_asset_lifecycle", "lorebook_entries",
             "lorebook_tags", "narrative_lines", "narrative_line_links", "outlines",
@@ -2693,6 +2698,44 @@ class StateManager:
             )
         if affected == 0:
             raise CanonWriteError(f"章节 {chapter_id} 不存在。")
+
+    #: 与 GenerationOptions / 作品参数同一区间，也是迁移 027 的 CHECK 约束。
+    CHAPTER_TARGET_WORDS_RANGE = (200, 50_000)
+
+    def set_chapter_target_words(self, chapter_id: str, target_words: int | None) -> None:
+        """设定本章目标字数；传 None 表示回到「跟随作品默认」（迁移 027）。
+
+        **不推进 `chapters.updated_at`。** 那一列是正文乐观锁的基线，编辑器只在
+        自己保存正文时更新它手里的 base。改标题曾经推进它却不更新 base，结果
+        下一次保存永久 409、横幅还谎称「被别处更新」。目标字数与正文无关，
+        没有理由让它参与正文的冲突判定。
+        """
+        low, high = self.CHAPTER_TARGET_WORDS_RANGE
+        if target_words is not None and not (low <= target_words <= high):
+            raise CanonWriteError(
+                f"本章目标字数应在 {low} 到 {high} 之间，收到 {target_words}。"
+                "不想单独设定时选「跟随作品默认」。"
+            )
+        with self._db.transaction():
+            if self._db.query_one(
+                "SELECT 1 FROM chapters WHERE chapter_id = ?", (chapter_id,)
+            ) is None:
+                raise CanonWriteError(f"章节 {chapter_id} 不存在。")
+            if target_words is None:
+                self._db.execute(
+                    "DELETE FROM chapter_word_targets WHERE chapter_id = ?", (chapter_id,)
+                )
+            else:
+                self._db.execute(
+                    """
+                    INSERT INTO chapter_word_targets (chapter_id, target_words, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(chapter_id) DO UPDATE SET
+                        target_words = excluded.target_words,
+                        updated_at = excluded.updated_at
+                    """,
+                    (chapter_id, int(target_words), utcnow_iso()),
+                )
 
     def delete_chapter(self, chapter_id: str, *, force: bool = False) -> None:
         """删除章节（规格 26.2 `DELETE /api/chapters/{id}`）。

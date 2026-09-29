@@ -56,8 +56,14 @@ export interface ChapterIdentity {
   title: string;
   status: string;
   word_count: number;
-  /** 本章目标字数。未设置时为 null，不要拿一个默认值冒充目标。 */
+  /**
+   * 本章单独设定的目标字数；没设过为 null（迁移 027）。
+   * 不要拿 `default_target_words` 回填它：界面要分得清「本章定了 3000」与
+   * 「本章跟随作品默认 3000」。
+   */
   target_words: number | null;
+  /** 作品默认的单章目标字数。本章没设时写手与字数判定用的就是它。 */
+  default_target_words: number | null;
   has_draft: boolean;
 }
 

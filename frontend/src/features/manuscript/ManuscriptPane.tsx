@@ -28,6 +28,7 @@ import { AiToolbar } from '@/features/manuscript/AiToolbar';
 import { CandBar } from '@/features/manuscript/CandBar';
 import { type AiCommand } from '@/features/manuscript/aiCommands';
 import { DiffView } from '@/features/manuscript/DiffView';
+import { ChapterTargetWords } from '@/features/manuscript/ChapterTargetWords';
 import { GoalChecklist } from '@/features/manuscript/GoalChecklist';
 import { InsertPicker } from '@/features/manuscript/InsertPicker';
 import { ProseSurface, type ProseMark, type ProseSurfaceHandle } from '@/features/manuscript/ProseSurface';
@@ -1311,6 +1312,8 @@ export function ManuscriptPane({
               {/* 字数认纸面：预览时数的是被预览那一章，与标题、章号同源。 */}
               <p className="sheet-meta">
                 <span>当前字数 {countWords(sheetContent).toLocaleString('zh-CN')}</span>
+                {/* 目标认显示章，与字数同源；预览或只读时只显示不能改。 */}
+                <ChapterTargetWords chapterId={displayChapterId} readOnly={readOnly} />
                 {readOnly && <span className="sheet-meta-flag">只读</span>}
               </p>
               </div>

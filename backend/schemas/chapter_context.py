@@ -14,11 +14,12 @@
 所以拿不到的区块各记一条 `ChapterContextUnavailable`，reason 说清
 缺什么、需要什么才有（规格 23.1）。
 
-本轮已知的一条：`identity.target_words`。chapters 表没有这一列
-（001_initial_schema.sql:169-190），所以只能返回 null。绝不拿
-word_count / chapter_goal / projects.chapter_target_words 冒充——
-那会让状态线显示「本章 2340 / 目标 2340」，用户以为写完了。
-projects.chapter_target_words 是项目级默认值，与章节目标是两个粒度。
+`identity.target_words` 曾经是其中一条：chapters 表没有这一列，只能返回 null。
+迁移 027 补了章节级目标（侧表 chapter_word_targets）之后，它只表示「本章
+自己设的值」，作品默认另放 `default_target_words`。仍然绝不拿 word_count
+冒充目标——那会让状态线显示「本章 2340 / 目标 2340」，用户以为写完了；
+也不把作品默认塞进 target_words：两个粒度混成一个数，用户分不清这一章
+是定过了还是在跟随默认，改了作品默认也不知道哪些章会跟着变。
 
 ## extra="forbid"
 
@@ -102,8 +103,11 @@ class ChapterIdentity(BaseModel):
     title: str
     status: str
     word_count: int
-    #: 本章目标字数。**恒为 null**，理由见模块文档，同时记一条 unavailable。
+    #: 本章单独设定的目标字数；没设过为 null（迁移 027）。
+    #: 不拿作品默认填它：两个粒度要分得清，见模块文档。
     target_words: int | None = None
+    #: 作品默认的单章目标字数。本章没设时写手与字数判定用的就是它。
+    default_target_words: int | None = None
     has_draft: bool
 
 

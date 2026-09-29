@@ -194,6 +194,54 @@
   font-weight: 600;
 }
 
+/*
+ * 本章目标字数（迁移 027）。平时是信息条里的一段文字，点了才变成输入框：
+ * 纸是用来写字的，常驻一个输入框会抢视线。外观与目标清单的折叠标题同源。
+ */
+.target-words-toggle {
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.target-words-toggle:hover:not(:disabled) {
+  background: var(--sheet-accent-soft);
+  color: var(--sheet-accent);
+}
+
+.target-words-edit {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.target-words-edit label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.target-words-edit input {
+  width: 7em;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 1px solid var(--sheet-edge);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--sheet-ink);
+  font: inherit;
+}
+
+.target-words-edit input:focus-visible {
+  outline: none;
+  border-color: var(--sheet-accent);
+}
+
 .sheet-title {
   width: 100%;
   margin: var(--s1) 0 var(--s2);

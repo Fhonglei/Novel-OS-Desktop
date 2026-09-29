@@ -718,16 +718,19 @@ describe('字数口径（自 ProseEditor.test.tsx:59 迁入）', () => {
      * 比 `ready()` 等的那个 disabled 翻转晚一个渲染周期。同步断言在机器
      * 负载高时会早到一拍——本轮全量跑里就这么闪红过一次，单跑却是绿的。
      */
-    expect(await screen.findByText('本章 10 字')).toBeTruthy();
+    // 状态线这一段后面还跟着「/ 目标 …」，所以按开头匹配。
+    expect(await screen.findByText(/^本章 10 字/)).toBeTruthy();
     expect(screen.getByText('当前字数 10')).toBeTruthy();
   });
 
-  it('目标字数拿不到时不显示目标，也不拿字数冒充', async () => {
+  it('本章没单独设目标时显示作品默认并注明，不拿字数冒充', async () => {
     const { container } = render(<Bench />);
     await ready();
     /*
-     * 后端 target_words 恒为 null（chapters 表没这一列）。显示成
-     * 「本章 4 字 / 目标 4」会让用户以为写完了。
+     * 替身里 target_words = null、default_target_words = 3000（迁移 027 之后
+     * 的真实形状）。要显示的是「目标 3000（作品默认）」：不注明的话，用户分不清
+     * 这一章是定过了还是在跟随默认。显示成「本章 4 字 / 目标 4」则会让人以为
+     * 写完了。
      *
      * 断言收窄到状态线那一行，而不是 queryByText 扫全文档：全文档范围里
      * 任何一处出现「目标」都会让它红，包括测试台自己的按钮——那种红
@@ -736,9 +739,10 @@ describe('字数口径（自 ProseEditor.test.tsx:59 迁入）', () => {
     const line = container.querySelector('.status-line') as HTMLElement;
     // 同上：等字数真的上报到状态线，再断言那一行的内容。
     await waitFor(() => {
-      expect((line.querySelector('.tabular') as HTMLElement).textContent).toBe('本章 4 字');
+      expect((line.querySelector('.tabular') as HTMLElement).textContent)
+        .toBe('本章 4 字 / 目标 3,000（作品默认）');
     });
-    expect(line.textContent).not.toContain('目标');
+    expect(line.textContent).not.toContain('目标 4');
   });
 });
 

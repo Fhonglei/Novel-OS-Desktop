@@ -419,6 +419,35 @@ class GoalItemUpdateRequest(BaseModel):
         return self
 
 
+class ChapterTargetWordsRequest(BaseModel):
+    """设定本章目标字数（迁移 027）。
+
+    `target_words` 必须显式给出：给数字是「本章写这么多」，给 null 是「跟随
+    作品默认」。不设默认值——空请求体 `{}` 若被当成 null，一次漏传字段的
+    调用就会悄悄清掉用户的设定。
+    """
+
+    model_config = _DTO
+
+    target_words: int | None = Field(ge=200, le=50_000)
+
+
+class ChapterTargetWordsView(BaseModel):
+    """本章目标字数的全貌：本章设定、作品默认、实际采用哪一个。"""
+
+    model_config = _DTO
+
+    chapter_id: str
+    #: 本章单独设定的值；没设过为 None。
+    target_words: int | None
+    #: 作品默认的单章目标字数。
+    default_target_words: int
+    #: 写手收到、审校与详情页判定用的那个数。
+    effective_target_words: int
+    source: Literal["chapter", "project"]
+    message: str
+
+
 class ChapterGoalView(BaseModel):
     """章节目标的全貌：自由文本 + 勾选清单。
 

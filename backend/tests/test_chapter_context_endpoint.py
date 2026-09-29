@@ -27,7 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from database.connection import Database
-from database.state_manager import new_id, utcnow_iso
+from database.state_manager import StateManager, new_id, utcnow_iso
 from main import create_app, generate_launch_token
 from tests.conftest_db import make_asset, make_chapter, make_project, make_volume
 from utils.auth import TOKEN_HEADER
@@ -240,31 +240,28 @@ class TestIdentity:
         assert identity["volume_title"] == "第一卷 燃"
         assert identity["status"] == "planned"
 
-    def test_target_words_is_null_and_declared_unavailable(
+    def test_unset_target_follows_project_default_without_borrowing_it(
         self, client: TestClient, chapter_id: str
     ) -> None:
-        """chapters 表没有 target_words 列，所以只能是 null。
+        """没设过本章目标：target_words 为 null，作品默认单独给出。
 
-        关键在于**同时**记一条 unavailable：只返回 null 会让界面显示
-        「目标 —」，用户以为自己没设；说清「数据库暂无这个字段」才是
-        事实。绝不拿 word_count 或项目级 chapter_target_words 冒充——
-        那会让状态线显示「本章 2340 / 目标 2340」，用户以为写完了。
+        作品默认不能塞进 target_words——两个粒度混成一个数，用户分不清这一章
+        是定过了还是在跟随默认。也不再记 unavailable：迁移 027 之后章节级
+        目标有了真实数据源，再说「数据库暂无这个字段」就是说假话。
         """
         body = fetch_context(client, chapter_id)
         assert body["identity"]["target_words"] is None
+        assert body["identity"]["default_target_words"] == 3000
+        assert "identity.target_words" not in [item["block"] for item in body["unavailable"]]
 
-        blocks = [item["block"] for item in body["unavailable"]]
-        assert "identity.target_words" in blocks
+    def test_chapter_target_is_reported_as_its_own(
+        self, client: TestClient, db: Database, chapter_id: str
+    ) -> None:
+        StateManager(db).set_chapter_target_words(chapter_id, 5000)
 
-        reason = next(
-            item["reason"]
-            for item in body["unavailable"]
-            if item["block"] == "identity.target_words"
-        )
-        assert reason.strip()
-        # 项目级默认值与章节目标是两个粒度，reason 必须点出这一点，
-        # 否则用户会去项目设置里改一个数字然后奇怪本章为什么不变。
-        assert "项目级" in reason
+        identity = fetch_context(client, chapter_id)["identity"]
+        assert identity["target_words"] == 5000
+        assert identity["default_target_words"] == 3000
 
     def test_project_level_target_is_not_borrowed(
         self, client: TestClient, db: Database, project_id: str, chapter_id: str
@@ -865,6 +862,7 @@ class TestResponseShape:
             "status",
             "word_count",
             "target_words",
+            "default_target_words",
             "has_draft",
         }
 

@@ -174,6 +174,69 @@ def test_generate_chapter_payload_carries_workflow_constraints(api, chapter):
     assert payload["objective"].strip()
 
 
+# ---------------------------------------------------------------------------
+# 章节级目标字数进生成 payload（迁移 027）
+#
+# 写手只认 payload 里的 chapter_target_words。本章设过却没进 payload，写手就按
+# 作品默认写，而详情页按本章设定判——用户看到的是「设了没用」。
+# ---------------------------------------------------------------------------
+
+
+def _generate_payload(client, recorder, project_id, chapter_id, **extra):
+    response = client.post(
+        f"/api/chapters/{chapter_id}/generate", json={"project_id": project_id, **extra}
+    )
+    _assert_accepted(response, "chapter_generate")
+    return recorder.calls[-1]["intent_request"]["payload"]
+
+
+def test_generate_uses_project_default_when_chapter_target_unset(api, chapter):
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    assert _generate_payload(client, recorder, project_id, chapter_id)["chapter_target_words"] == 3000
+
+
+def test_generate_uses_chapter_target_when_set(api, chapter):
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    assert client.put(
+        f"/api/chapters/{chapter_id}/target-words", json={"target_words": 1800}
+    ).status_code == 200
+
+    assert _generate_payload(client, recorder, project_id, chapter_id)["chapter_target_words"] == 1800
+
+    # 回到跟随作品默认之后，下一次生成也跟着回去。
+    client.put(f"/api/chapters/{chapter_id}/target-words", json={"target_words": None})
+    assert _generate_payload(client, recorder, project_id, chapter_id)["chapter_target_words"] == 3000
+
+
+def test_blueprint_generation_also_uses_chapter_target(api, chapter):
+    """蓝图与正文走同一套约束：蓝图按 3000 字排场景、正文按 1800 字写，会写不完。"""
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    client.put(f"/api/chapters/{chapter_id}/target-words", json={"target_words": 1800})
+    response = client.post(
+        f"/api/chapters/{chapter_id}/blueprint", json={"project_id": project_id}
+    )
+    _assert_accepted(response, "chapter_generate")
+    assert recorder.calls[-1]["intent_request"]["payload"]["chapter_target_words"] == 1800
+
+
+def test_one_off_generation_params_still_win_over_chapter_target(api, chapter):
+    """向导里「本次生成」的临时覆盖优先级最高。"""
+    client, _, recorder = api
+    project_id, chapter_id = chapter
+    client.put(f"/api/chapters/{chapter_id}/target-words", json={"target_words": 1800})
+    payload = _generate_payload(
+        client, recorder, project_id, chapter_id,
+        generation_params={
+            "candidate_count": 1, "revision_max_rounds": 1, "chapter_target_words": 4500,
+            "chapter_word_tolerance": 0.2, "chapter_token_budget": None,
+        },
+    )
+    assert payload["chapter_target_words"] == 4500
+
+
 @pytest.mark.parametrize(
     ("path", "payload", "job_type", "operation"),
     [
