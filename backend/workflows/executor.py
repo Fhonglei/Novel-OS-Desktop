@@ -578,6 +578,7 @@ class ChapterWorkflowExecutor:
             job_id, project_id, chapter_id,
         )
         from services.author_preferences import injectable_author_preferences
+        from services.hook_history import recent_hook_types
         from services.craft_reference_service import CraftReferenceService
         from services.style_profile_service import StyleProfileService
         craft_service = CraftReferenceService(self._db)
@@ -640,6 +641,11 @@ class ChapterWorkflowExecutor:
             # 重建上下文与正式约束，已确认的蓝图及配套计划按冻结版本使用。
             completed_nodes=planned_nodes,
             max_same_hook_type_streak=threshold.value,
+            # 前几章的钩子类型，B1.e 按它判连续重复（见 services.hook_history）。
+            # 此前从没赋值，B1.e 永远拿到空列表。
+            recent_hook_types=recent_hook_types(
+                self._db, chapter_id, limit=max(threshold.value - 1, 1)
+            ),
             hook_threshold_source=threshold.source,
             hook_threshold_reason=threshold.reason,
             payoff_interval_words=payoff.value,

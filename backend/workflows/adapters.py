@@ -924,6 +924,42 @@ class SelectionPatchWriterAdapter:
         return patch.patch_id
 
 
+def _hook_label(value: str) -> str:
+    """hook_type 的中文名，取 schemas.writing 那一份（中文名不在各处各抄一份）。"""
+    from schemas.writing import HOOK_TYPE_LABELS, HookType
+
+    try:
+        return HOOK_TYPE_LABELS[HookType(value)]
+    except ValueError:
+        return value
+
+
+def _render_hook_history(context: dict[str, Any]) -> str:
+    """把前几章的章末钩子类型告诉规划，让它主动避开连续重复。
+
+    蓝图网关 B1.e 按同一份历史拒绝「连续 N 章同类」。规划看不到历史就只能碰运气，
+    被拒一次整章就失败——真实模型长跑第 3 章就这样停了。没有历史时不写：第 1 章、
+    或前一章是手写审校提交的（没有蓝图），不编一条出来。
+    """
+    hooks = [str(item) for item in (context.get("recent_hook_types") or []) if str(item).strip()]
+    if not hooks:
+        return ""
+    threshold = int(context.get("max_same_hook_type_streak") or 3)
+    labels = "、".join(f"{_hook_label(h)}（{h}）" for h in hooks)
+    line = f"\n\n前几章的章末钩子类型（从近到远）：{labels}。"
+    streak = 1
+    for item in hooks[1:]:
+        if item != hooks[0]:
+            break
+        streak += 1
+    if streak >= threshold - 1:
+        line += (
+            f"已经连续 {streak} 章是「{_hook_label(hooks[0])}」，"
+            f"本章再用同一类会达到作者设定的上限（{threshold} 章），必须换一种 hook_type。"
+        )
+    return line
+
+
 #: 蓝图格式不合规时整组重跑的总次数（含第一次）。与审校 Crew、BaseAgent 同为 3。
 #: 每个成员 LLM 的调用上限默认也是 3（`agents.max_retries`），恰好容得下三轮。
 MAX_CREW_FORMAT_ATTEMPTS = 3
@@ -1034,6 +1070,7 @@ class PlanningCrewAdapter:
         intent = context.get("intent_request") or {}
         params = {**intent, **(intent.get("payload") or {})} if isinstance(intent, dict) else {}
         rendered += "\n\n本作品的创作要求（作者设定，必须遵守）：\n" + render_creative_requirements(params)
+        rendered += _render_hook_history(context)
         # 包单独作文本块，不进 JSON：`render()` 已按规格 11.2 的固定顺序加好
         # 中文小标题，`json.dumps` 会把换行压成 `\n` 转义、把那层结构抹掉。
         packet_text = self._render_packet(context)

@@ -367,6 +367,9 @@ def make_plan_chapter(
             "intent_request": state.intent_request,
             "outline_updated": state.outline_updated,
             "outline_change_summary": state.outline_change_summary,
+            # 前几章的章末钩子类型：规划要知道才避得开，否则蓝图网关 B1.e 会拒。
+            "recent_hook_types": list(state.recent_hook_types),
+            "max_same_hook_type_streak": state.max_same_hook_type_streak,
         }
 
         blueprint = planning_crew.plan_chapter(
@@ -677,23 +680,21 @@ def quality_gate_blueprint(state: ChapterWorkflowState) -> dict[str, Any]:
         )
         raise GateRejectedError(node_name, reason)
 
-    # B5.b：same_type_streak 按同一 CraftReference 阈值触发否决。
+    # B5.b：节奏 Agent 自报的 same_type_streak **只记录，不否决**。
+    #
+    # 它曾经一票否决：真实模型长跑第 3 章被「钩子类型连续 3 章重复」拒掉整章。可节奏
+    # Agent 看不到前几章用了什么钩子，那个数只能是猜的——一个没有依据的模型自评不该
+    # 拦下整章，重新生成它照样看不到、照样可能再猜一次。「连续 N 章同类」这条规则
+    # 现在由上面的 B1.e 按确定性历史执行（`services.hook_history` 从已提交章节的
+    # 检查点读出，此前那个字段从没被赋值，B1.e 实际上从未生效）。
     same_type_streak = int(hook_assessment.get("same_type_streak", 0) or 0)
     if same_type_streak >= state.max_same_hook_type_streak:
-        reason = f"钩子类型连续 {same_type_streak} 章重复"
-        logger.warning("[%s] job=%s B5.b 网关拒绝：%s", node_name, state.job_id, reason)
-        updates["blueprint_gate"] = GateDecision(
-            passed=False,
-            reason=reason,
-            details={
-                "rule": "B5.b",
-                "streak": hook_assessment["same_type_streak"],
-                "max_same_hook_type_streak": state.max_same_hook_type_streak,
-                "threshold_source": state.hook_threshold_source,
-                "threshold_reason": state.hook_threshold_reason,
-            },
+        logger.info(
+            "[%s] job=%s B5.b 节奏 Agent 自报钩子连续 %d 章（阈值 %d），未采信；"
+            "按已提交章节的实际历史 %s 由 B1.e 判定",
+            node_name, state.job_id, same_type_streak,
+            state.max_same_hook_type_streak, state.recent_hook_types,
         )
-        raise GateRejectedError(node_name, reason)
 
     logger.info("[%s] job=%s 蓝图完整性通过（含 B1/B5 检查）", node_name, state.job_id)
     updates["blueprint_gate"] = GateDecision(passed=True)

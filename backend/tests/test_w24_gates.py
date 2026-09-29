@@ -184,8 +184,12 @@ class TestQualityGateBlueprintB5:
 
         assert "钩子强度不足" in str(exc_info.value)
 
-    def test_b5b_same_type_streak_three(self) -> None:
-        """B5.b：same_type_streak ≥ 3 时拒绝。"""
+    def test_b5b_self_reported_streak_without_history_does_not_block(self) -> None:
+        """B5.b：节奏 Agent 自报连续 3 章，但已提交章节里没有这段历史——不采信。
+
+        它曾一票否决：真实模型长跑第 3 章被这样拒掉整章，而节奏 Agent 根本看不到
+        前几章的钩子。「连续 N 章」改由 B1.e 按确定性历史执行（见下一条）。
+        """
         state = _make_state(
             chapter_blueprint={
                 "reader_pull": {
@@ -200,15 +204,34 @@ class TestQualityGateBlueprintB5:
             pacing_plan={
                 "hook_assessment": {
                     "strength": "moderate",
-                    "same_type_streak": 3,  # 连续三章
+                    "same_type_streak": 3,  # 模型自报连续三章
                 }
             },
         )
 
-        with pytest.raises(GateRejectedError) as exc_info:
-            quality_gate_blueprint(state)
+        result = quality_gate_blueprint(state)
 
-        assert "钩子类型连续" in str(exc_info.value)
+        assert result["blueprint_gate"].passed is True
+
+    def test_real_history_still_blocks_a_third_same_hook(self) -> None:
+        """同一条规则按真实历史执行：前两章都是悬念，本章再悬念就拒。"""
+        state = _make_state(
+            chapter_blueprint={
+                "reader_pull": {
+                    "opening_hook": "李明发现线索",
+                    "central_question": "线索指向哪里",
+                    "question_resolution": "ongoing",
+                    "ending_hook": "线索断了",
+                    "hook_type": "suspense",
+                    "expectation_curve": "逐步升级",
+                }
+            },
+            pacing_plan={"hook_assessment": {"strength": "moderate", "same_type_streak": 1}},
+            recent_hook_types=["suspense", "suspense"],
+        )
+
+        with pytest.raises(GateRejectedError, match="连续"):
+            quality_gate_blueprint(state)
 
 
 class TestQualityGateRevisionB2:
