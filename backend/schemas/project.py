@@ -24,6 +24,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from schemas.prose_text import ProseText
+
 _DTO = ConfigDict(extra="forbid", protected_namespaces=(), str_strip_whitespace=True)
 
 
@@ -256,10 +258,10 @@ class ChapterUpdateRequest(BaseModel):
     summary: str | None = Field(default=None, max_length=10_000)
     status: ChapterStatus | None = None
     #: 用户手动编辑的正文。
-    content: str | None = None
+    content: ProseText | None = None
     #: 草稿。与 content 分开：草稿不是事实，不产生历史版本，不进检索
     #: （规格最高原则 13）。
-    draft_content: str | None = None
+    draft_content: ProseText | None = None
     #: 乐观锁：调用方声明「我基于这个时间点的章节做的修改」（就是读取时
     #: 拿到的 updated_at，原样带回）。给了且与当前值不一致 → 整个请求被拒
     #: （409），一个字段都不写。浏览器模式下两个标签页开同一章、修订确认
@@ -328,8 +330,8 @@ class ChapterView(BaseModel):
     created_at: datetime
     updated_at: datetime
     has_draft: bool = False
-    content: str | None = None
-    draft_content: str | None = None
+    content: ProseText | None = None
+    draft_content: ProseText | None = None
     #: 字数对照。仅详情接口填充。
     word_count_report: WordCountReport | None = None
 
@@ -357,7 +359,7 @@ class ChapterVersionDetailView(ChapterVersionView):
     model_config = _DTO
 
     chapter_id: str
-    content: str
+    content: ProseText
 
 
 class GoalItemView(BaseModel):
@@ -491,7 +493,7 @@ class ChapterRestoreView(BaseModel):
     #: 没建快照的原因。必须说出来——「悄悄没留」和「不需要留」对用户是两件事。
     snapshot_skipped_reason: str | None
     #: 取回的正文。一并返回，省掉前端再取一次。
-    content: str
+    content: ProseText
     word_count: int
     #: 面向用户的中文说明（规格 23.1）。
     message: str
@@ -552,7 +554,7 @@ class DiffSegmentView(BaseModel):
     model_config = _DTO
 
     op: Literal["equal", "insert", "delete"]
-    text: str
+    text: ProseText
 
 
 class DiffLineView(BaseModel):

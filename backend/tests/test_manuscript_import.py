@@ -588,10 +588,14 @@ class TestRoutes:
         ]
         detail = client.get(f"/api/chapters/{chapters[0]['chapter_id']}").json()
         assert detail["content"] == ""
-        # 库里存的是原样正文（段首全角缩进保留，见 TestStateManagerImport）；
-        # 接口这一层的 ChapterView 设了 str_strip_whitespace，会剥掉首段缩进——
-        # 那是既有行为，所有章节都一样，不属于导入。
-        assert detail["draft_content"] == BODY.strip()
+        # 接口读回的必须就是库里存的原样正文，段首全角缩进不能丢。此前 ChapterView
+        # 设了 str_strip_whitespace，这里只能断言 BODY.strip()；那是个缺陷，已修
+        # （schemas/prose_text.py、tests/test_prose_whitespace.py）。
+        stored = client.app.state.db.query_scalar(
+            "SELECT draft_content FROM chapters WHERE chapter_id = ?", (chapters[0]["chapter_id"],)
+        )
+        assert detail["draft_content"] == stored
+        assert detail["draft_content"].startswith("　") or not BODY.startswith("　")
 
     def test_commit_appends_to_existing_volume(self, client: TestClient, project: str) -> None:
         volume = client.post(f"/api/projects/{project}/volumes", json={"title": "已有"}).json()
