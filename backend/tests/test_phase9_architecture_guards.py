@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -50,10 +51,17 @@ CANON_WRITE_ALLOWED = {
 }
 
 
+#: SQLite 的冲突子句写法：`INSERT OR IGNORE INTO`、`UPDATE OR REPLACE t`。
+#: 不归一的话，守卫只认 `insert into`，这类写入整个看不见——拆仓储包时发现
+#: `FactRepository` 的 `INSERT OR IGNORE INTO truth_events` 从来没被匹配过，
+#: 它在白名单里的那一行也就从来没起过作用。
+_CONFLICT_CLAUSE = re.compile(r"\b(insert|update) or (?:ignore|replace|abort|fail|rollback)\b")
+
+
 def _write_statements(path: Path) -> list[str]:
     statements: list[str] = []
     for sql in _string_constants(path):
-        normalized = " ".join(sql.lower().split())
+        normalized = _CONFLICT_CLAUSE.sub(r"\1", " ".join(sql.lower().split()))
         if any(
             verb in normalized
             for verb in ("insert into", "update ", "delete from", "replace into")
