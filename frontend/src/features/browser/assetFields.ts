@@ -195,6 +195,11 @@ export const PROFILE_FIELDS: Record<string, AssetField[]> = {
     { key: 'rationale', label: '理由' },
     { key: 'violation_examples', label: '违规示例' },
   ],
+  author_preference: [
+    { key: 'observed_pattern', label: '偏好' },
+    { key: 'suggested_action', label: '希望怎么写' },
+    { key: 'preference_type', label: '分类' },
+  ],
 };
 
 /**

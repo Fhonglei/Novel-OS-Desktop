@@ -137,6 +137,9 @@ CONTEXT_VARIABLES: frozenset[str] = frozenset(
         #: `utils.creative_requirements.render_creative_requirements` 渲染。
         #: 此前这四项能存能改却不进生成链，用户关掉「强制章末钩子」毫无效果。
         "creative_requirements",
+        #: 作者偏好档案里已转正的条目，逐条「偏好——怎么做」（规格第 10 章第 14 类）。
+        #: 取数规则见 `services.author_preferences`，渲染见 `prose_writer._render_author_preferences`。
+        "author_preferences",
         # --- 审校链路（W24 步骤 10-12） ---
         #: 正文初稿（规格 8.1 步骤 9，write_prose 产出）。
         "prose_draft",

@@ -323,6 +323,25 @@ const REDLINE_FIELDS: FormField[] = [
   },
 ];
 
+/*
+ * 作者偏好（规格第 10 章第 14 类）。转正为正式设定后，写手每章都会看到
+ * （`backend/services/author_preferences.py`）。只放作者真正要填的：置信度、
+ * 证据章节是给将来「从修订行为推断偏好」用的，手动录入的条目不需要。
+ */
+const AUTHOR_PREFERENCE_FIELDS: FormField[] = [
+  {
+    key: 'observed_pattern', label: '偏好', kind: 'textarea', required: true,
+    help: '写下你的写作习惯或禁忌。写得越具体，写手越能照做。',
+    placeholder: '对白只用「说」「问」，不用「冷笑道」「沉声道」这类说话动词',
+  },
+  {
+    key: 'suggested_action', label: '希望怎么写', kind: 'textarea',
+    help: '可选。给出替代做法比只说「不要」有效。',
+    placeholder: '情绪靠动作和对白内容表现，不靠说话动词',
+  },
+  { key: 'preference_type', label: '分类', kind: 'text', placeholder: '对白 / 叙述 / 节奏' },
+];
+
 /** asset_type → 录入字段。大纲（`assetType` 为 null）走独立组件，不在这里。 */
 export const FORM_FIELDS: Record<string, FormField[]> = {
   character_relation: [
@@ -349,6 +368,7 @@ export const FORM_FIELDS: Record<string, FormField[]> = {
   foreshadow: FORESHADOW_FIELDS,
   narrative_line: NARRATIVE_LINE_FIELDS,
   redline: REDLINE_FIELDS,
+  author_preference: AUTHOR_PREFERENCE_FIELDS,
 };
 
 /** 这一类能不能用表单录入。不能的类型不该显示新建按钮。 */

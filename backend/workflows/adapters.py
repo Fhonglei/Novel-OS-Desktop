@@ -387,6 +387,7 @@ class ProseWriterAdapter:
             # 后者说明用户建过档案但没填，措辞不同（见 _render_* 两个函数）。
             style_profile=context.get("style_profile"),
             craft_reference=context.get("craft_reference"),
+            author_preferences=context.get("author_preferences") or [],
             job_id=job_id,
             node_name=node_name,
         )

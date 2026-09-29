@@ -1059,6 +1059,7 @@ def make_write_prose(
             # 而那种稿子缺陷类审校查不出问题，只能靠 flat 维度拦。
             "style_profile": state.style_profile,
             "craft_reference": state.craft_reference,
+            "author_preferences": state.author_preferences,
         }
 
         written = prose_writer_port.write(

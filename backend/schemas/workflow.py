@@ -265,6 +265,9 @@ class ChapterWorkflowState(BaseModel):
     #: 创作意图**（核心爽点、主角代价、金手指限制）。只传阈值的话，写手
     #: 知道「每 2400 字要有爽点」却不知道爽点是什么。
     craft_reference: dict[str, Any] | None = None
+    #: 作者偏好（Canon，且不是未确认的推断），由入口查库放进来；同样不进 ContextPacket。
+    #: 取数规则见 `services.author_preferences`。空列表表示作者没录，写手据此明说「无」。
+    author_preferences: list[dict[str, Any]] = Field(default_factory=list)
 
     # ========================================================================
     # 步骤 9 之后（W24 审校节点）

@@ -577,6 +577,7 @@ class ChapterWorkflowExecutor:
             "[executor] job=%s 启动章节工作流（project=%s, chapter=%s）",
             job_id, project_id, chapter_id,
         )
+        from services.author_preferences import injectable_author_preferences
         from services.craft_reference_service import CraftReferenceService
         from services.style_profile_service import StyleProfileService
         craft_service = CraftReferenceService(self._db)
@@ -622,6 +623,7 @@ class ChapterWorkflowExecutor:
                 if craft_current
                 else None
             ),
+            author_preferences=injectable_author_preferences(self._db, project_id),
         ).model_dump()
 
         self._invoke(job_id=job_id, state=state, note="章节规划")

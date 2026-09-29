@@ -156,6 +156,24 @@ def _render_style_profile(profile: dict[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
+def _render_author_preferences(preferences: list[dict[str, Any]] | None) -> str:
+    """把作者偏好渲染成逐条要求。取数与筛选在 `services.author_preferences`。
+
+    每条写成「偏好 → 怎么做」：只给观察到的模式、不给动作，模型只能自己猜
+    该怎么执行。没有偏好时明说没有，不编几条「常见偏好」凑数。
+    """
+    if not preferences:
+        return "（作者没有录入写作偏好。）"
+    lines: list[str] = []
+    for item in preferences:
+        pattern = str(item.get("observed_pattern") or "").strip()
+        if not pattern:
+            continue
+        action = str(item.get("suggested_action") or "").strip()
+        lines.append(f"- {pattern}" + (f"——{action}" if action else ""))
+    return "\n".join(lines) if lines else "（作者没有录入写作偏好。）"
+
+
 def _render_craft_reference(craft: dict[str, Any] | None) -> str:
     """把 CraftReference 渲染成给模型看的文本。
 
@@ -270,6 +288,7 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
         style_profile: dict[str, Any] | None = None,
         craft_reference: dict[str, Any] | None = None,
         creative_requirements: str | None = None,
+        author_preferences: list[dict[str, Any]] | None = None,
         job_id: str | None = None,
         node_name: str | None = None,
     ):
@@ -305,6 +324,7 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
             # None 时同样明说未设置，不编默认值。
             "creative_requirements": creative_requirements
             or "（作者没有设置题材、视角、场景数或章末钩子方面的要求。）",
+            "author_preferences": _render_author_preferences(author_preferences),
             # 渲染成文本而不是 json.dumps：理由见两个 _render_* 函数的说明。
             "style_profile": _render_style_profile(style_profile),
             "craft_reference": _render_craft_reference(craft_reference),
