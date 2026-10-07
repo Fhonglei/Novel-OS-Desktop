@@ -82,7 +82,7 @@ class TestEmptyAndMissing:
         body = events_of(client, job_id)
         assert body["entries"] == []
         assert body["total_count"] == 0
-        assert "还没有产生任何模型调用" in body["message"]
+        assert "已接收，等待执行" in body["message"]
         assert body["job_status"] == "pending"
         assert body["job_type"] == "chapter_generate"
 

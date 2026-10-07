@@ -53,7 +53,6 @@ function walk(dir: string, suffix: string): string[] {
  */
 const TITLE_IS_THE_NEXT_STEP: readonly string[] = [
   // 「选一个 X」型：左栏点一下就是下一步，description 已经说了点哪里。
-  'features/agents/AgentCenter.tsx:选一个 Agent',
   'features/dock/ContextDock.tsx:还没有选中章节',
   'features/knowledge/KnowledgePanel.tsx:没有选中资料',
   'features/browser/AssetProposalsPanel.tsx:选择下一条设定继续确认',

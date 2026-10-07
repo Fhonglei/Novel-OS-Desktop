@@ -283,6 +283,17 @@ def build_inspector_router() -> APIRouter:
     # 审校意见
     # ====================================================================
 
+    @router.get("/projects/{project_id}/agent-center")
+    def agent_center(project_id: str, request: Request,
+                     limit: int = Query(default=30, ge=1, le=100),
+                     offset: int = Query(default=0, ge=0)) -> dict:
+        from services.agent_center import AgentCenterService
+        _require_project(request, project_id)
+        return AgentCenterService(_db(request)).list(
+            project_id, limit, offset,
+            can_resume=getattr(request.app.state, "job_executor", None) is not None,
+        )
+
     @router.get(
         "/chapters/{chapter_id}/findings", response_model=FindingsByChapterResponse
     )
@@ -1165,10 +1176,15 @@ def build_inspector_router() -> APIRouter:
         # 空时间线要说清是哪一种空：任务还没跑到第一次模型调用，
         # 和任务不存在（上面已 404），是两件事。
         if total == 0:
-            message = (
-                "这个任务还没有产生任何模型调用。任务开始执行后，"
-                "每个节点的调用会按先后顺序记在这里。"
-            )
+            message = {
+                "pending": "已接收，等待执行。尚无已记录的模型调用。",
+                "running": "执行中，尚无已完成的模型调用记录。",
+                "paused": "任务已暂停，尚无关联的模型调用记录。",
+                "awaiting_user": "等待作者处理，尚无关联的模型调用记录。",
+                "completed": "任务已结束，但本次模型调用记录缺失。请查看对应成果。",
+                "failed": "任务执行失败，尚无关联的模型调用记录。请查看失败说明。",
+                "cancelled": "任务已停止，尚无关联的模型调用记录。已产生的成果不会因此撤回。",
+            }.get(str(job["status"]), "尚无关联的模型调用记录。")
         else:
             failed = sum(1 for entry in entries if not entry.succeeded)
             message = f"共 {total} 次调用" + (

@@ -255,9 +255,10 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
     props.onOverlayChange(view);
   }
 
-  function openWizard(jobId?: string) {
+  function openWizard(jobId?: string, targetChapterId = props.chapterId) {
     // 普通入口重新选择本章任务；从向导去配置再返回时仍保留原任务。
-    setWorkflowTarget(jobId ? { projectId: props.projectId, chapterId: props.chapterId, jobId } : null);
+    // 跨章节导航的异步回调可能仍持有旧 props，任务目标必须使用调用方已打开的章节。
+    setWorkflowTarget(jobId ? { projectId: props.projectId, chapterId: targetChapterId, jobId } : null);
     openOverlay('wizard');
   }
 

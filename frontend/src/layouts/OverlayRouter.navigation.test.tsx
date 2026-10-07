@@ -15,10 +15,12 @@ vi.mock('@/services/chapterContextClient', () => ({
 }));
 vi.mock('@/services/chapterClient', () => ({ getChapter: vi.fn() }));
 vi.mock('@/features/agents/AgentCenterOverlay', () => ({
-  AgentCenterOverlay: ({ onOpenPrompts, initialAgentId }: {
+  AgentCenterOverlay: ({ onOpenPrompts, initialAgentId, onOpenJob }: {
     onOpenPrompts: (agentId: string) => void; initialAgentId: string | null;
+    onOpenJob?: (jobId: string, chapterId: string) => void;
   }) => <div><p>查看角色：{initialAgentId ?? '初始角色'}</p>
-    <button onClick={() => onOpenPrompts('prose_writer')}>编辑正文写手 Prompt</button></div>,
+    <button onClick={() => onOpenPrompts('prose_writer')}>编辑正文写手 Prompt</button>
+    <button onClick={() => onOpenJob?.('job-other-chapter', 'chapter-2')}>打开指定委派任务</button></div>,
 }));
 vi.mock('@/features/prompts/PromptsWorkspace', () => ({
   PromptsWorkspace: ({ initialAgentId }: { initialAgentId: string | null }) =>
@@ -106,9 +108,10 @@ function RegisterSave({ flush }: { flush: () => Promise<boolean> }) {
   return null;
 }
 
-function Harness({ start, projectId = 'project-1', blockSave = false, onClose = vi.fn(), flush, initialWizardJobId = null }: {
+function Harness({ start, projectId = 'project-1', blockSave = false, onClose = vi.fn(), flush, initialWizardJobId = null, onOpenWizardJob }: {
   start: OverlayView; projectId?: string; blockSave?: boolean; onClose?: () => void;
   flush?: () => Promise<boolean>; initialWizardJobId?: string | null;
+  onOpenWizardJob?: (jobId: string, chapterId?: string) => void;
 }) {
   const [view, setView] = useState<OverlayView | null>(start);
   const [focus, setFocus] = useState<SettingsFocus | null>(null);
@@ -120,6 +123,7 @@ function Harness({ start, projectId = 'project-1', blockSave = false, onClose = 
     {flush && <RegisterSave flush={flush} />}
     <OverlayRouter {...common} view={view} projectId={projectId} settingsFocus={focus}
       initialWizardJobId={initialWizardJobId}
+      onOpenWizardJob={onOpenWizardJob}
       onClose={() => { onClose(); setView(null); }} onOpenView={setView}
       onOpenWizard={() => setView('wizard')}
       onOpenSettings={nextFocus => { setFocus(nextFocus); setView('settings'); }} />
@@ -134,6 +138,21 @@ beforeEach(() => {
 });
 
 describe('跨页带对象与返回位置', () => {
+  it('Agent 中心跨章节跳转显式传递章节与任务，避免异步闭包保留旧章节', async () => {
+    const open = vi.fn();
+    render(<Harness start="agents" onOpenWizardJob={open} />);
+    fireEvent.click(await screen.findByRole('button', { name: '打开指定委派任务' }));
+    await waitFor(() => expect(open).toHaveBeenCalledWith('job-other-chapter', 'chapter-2'));
+    expect(screen.getByText('当前编辑章节：chapter-2')).toBeTruthy();
+  });
+  it('章节保存失败时不打开另一项委派任务', async () => {
+    const open = vi.fn();
+    render(<Harness start="agents" onOpenWizardJob={open} blockSave />);
+    fireEvent.click(await screen.findByRole('button', { name: '打开指定委派任务' }));
+    await act(async () => {});
+    expect(open).not.toHaveBeenCalled();
+    expect(screen.getByText('当前编辑章节：chapter-1')).toBeTruthy();
+  });
   it('设定确认携带具体对象，完成后返回并刷新原列表', async () => {
     render(<Harness start="bible" />);
     fireEvent.click(await screen.findByRole('button', { name: '确认手工角色' }));

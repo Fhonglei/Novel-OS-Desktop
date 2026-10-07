@@ -68,7 +68,7 @@ interface Props {
   initialFindingId?: string | null;
   initialWizardJobId?: string | null;
   /** 用向导打开某个任务（人审在向导里做）。审校已有正文后要跳到这里。 */
-  onOpenWizardJob?: ((jobId: string) => void) | undefined;
+  onOpenWizardJob?: ((jobId: string, chapterId?: string) => void) | undefined;
   onKnowledgeReference?: (reference: import('@/types/knowledge').KnowledgeReference,
     target: import('@/types/knowledge').KnowledgeReferenceTarget, chapterId: string) => void;
   view: OverlayView | null;
@@ -527,6 +527,11 @@ export function OverlayRouter(props: Props) {
       projectId={projectId}
       readiness={props.readiness.readiness}
       initialAgentId={promptAgentId}
+      onOpenJob={props.onOpenWizardJob ? async (jobId, targetChapterId) => {
+        const opened = await chapter.open(targetChapterId);
+        if (opened) props.onOpenWizardJob?.(jobId, targetChapterId);
+      } : undefined}
+      onOpenMemory={() => { setAssetProposalTarget(null); openRelated('asset-proposals'); }}
       onOpenPrompts={agentId => {
         setPromptAgentId(agentId);
         openRelated('prompts');

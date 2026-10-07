@@ -1,219 +1,68 @@
-/*
- * Agent 中心（交接文档阶段 8，设计稿 #scrAgents）。
- *
- * ## 这个文件现在很短，是故意的
- *
- * 这一屏的视觉**全部来自 `mockup.css`**——`.ag-tree` / `.ag-cat` / `.ag-row` /
- * `.ag-item` / `.lanes` / `.lane` / `.lane-lbl` / `.lane-nodes` / `.node` /
- * `.legend` / `.ag-th` / `.ag-tr` / `.dhead` / `.dico` / `.dgrp` / `.kv` /
- * `.chips` / `.dnote` / `.dfoot` 那一整套，在那份文件里都有，而那份文件是
- * 设计稿 <style> 块的原样搬运。
- *
- * 上一版这里有 684 行，其中大部分是 `.ac-lanes` / `.ac-node` / `.ac-list` ——
- * 我照着设计稿的**描述**另造了一套类名去复刻它的数值。那是错的，两点原因：
- *
- * 1. 复刻永远差一点。节点宽 140 vs 146、灰阶差一档、行高继承了全局 1.5
- *    而稿是 1.2——单看每处都「差不多」，叠起来就是「整屏看着不对」。
- * 2. 设计稿改了这边不会跟着改，两边静默分叉，而没有任何测试能发现。
- *
- * 现在组件直接用稿的类名，这里只留 mockup.css **确实没有**的三件东西。
- * 往这个文件里加东西之前先 grep 一遍 mockup.css：多半已经有了。
- */
-
-/*
- * 左栏「全部 AGENT」那一行的小标题。
- *
- * 设计稿里这一行是内联 style 写的（`#scrAgents` 那段 markup 里的
- * `style="display:flex;align-items:center;padding:0 8px 8px;…"`），
- * 没有类名可用，所以在这里给它一个。数值照抄那段内联样式。
- */
-.ov-nav-head {
-  display: flex;
-  align-items: center;
-  padding: 0 8px 8px;
-  color: var(--ink-3);
-  font-size: var(--fs-1);
-  letter-spacing: .09em;
-  text-transform: uppercase;
+.ag-foot { margin-top: 12px; padding: 8px; border-top: 1px solid var(--ac-line); color: var(--ink-3); font-size: var(--fs-1); }
+.ac-summary-warn { display: flex; align-items: center; gap: 8px; color: var(--down); font-weight: 600; }
+.ac-aistyle { display: flex; flex-direction: column; }
+/* Agent 中心布局仅作用于本页。窄窗详情按需覆盖，不挤压任务区域。 */
+.agent-center-shell { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.agent-center-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px 20px; border-bottom: 1px solid var(--ac-line); }
+.agent-center-tabs button { border: 1px solid var(--ac-line); background: transparent; color: var(--ink-2); border-radius: 8px; padding: 8px 16px; cursor: pointer; }
+.agent-center-tabs button[aria-pressed="true"] { background: var(--accent-soft, #ede9fe); color: var(--ink); font-weight: 600; }
+.agent-center-tabs span { margin-left: auto; color: var(--ink-3); font-size: var(--fs-1); }
+.agent-center-shell > .mk > div { flex: 1; min-height: 0; overflow: hidden; }
+.mk .agent-collaboration { display: grid; grid-template-columns: 240px minmax(260px, 1fr) minmax(280px, 350px); height: 100%; min-height: 0; }
+.mk .collaboration-list, .mk .collaboration-main, .mk .collaboration-detail { min-width: 0; overflow: auto; padding: 24px; }
+.mk .collaboration-list, .mk .collaboration-main { border-right: 1px solid var(--ac-line); }
+.mk .collaboration-list { padding: 16px; }
+.mk .collaboration-list select { width: 100%; margin: 8px 0 12px; padding: 8px; border: 1px solid var(--ac-line); border-radius: 6px; background: var(--surface, #fff); color: var(--ink); }
+.mk .collaboration-record { display: flex; flex-direction: column; gap: 8px; width: 100%; border: 1px solid var(--ac-line); border-radius: 8px; padding: 12px; margin: 8px 0; text-align: left; background: transparent; cursor: pointer; }
+.mk .collaboration-record strong { display: flex; justify-content: space-between; gap: 8px; }
+.mk .collaboration-record time, .mk .collaboration-record small { font-size: var(--fs-1); color: var(--ink-3); }
+.mk .collaboration-record.on, .mk .collaboration-card.on, .mk .agent-role-card.on { border-color: var(--accent, #8170ac); background: var(--accent-soft, #f4f1fa); }
+.mk .collaboration-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+.mk .collaboration-cards, .mk .agent-role-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; margin: 14px 0; }
+.mk .collaboration-card { min-width: 0; padding: 16px; border: 1px solid var(--ac-line); border-radius: 10px; }
+.mk .collaboration-card p { overflow-wrap: anywhere; white-space: pre-wrap; }
+.mk .collaboration-dependency { border-left: 2px solid var(--ac-line); padding-left: 12px; font-size: var(--fs-1); }
+.mk .collaboration-detail h3 { margin-top: 24px; }
+.mk .collaboration-detail p, .mk .collaboration-detail dd { overflow-wrap: anywhere; }
+.mk .collaboration-detail dd { margin: 6px 0 14px 10px; }
+.mk .collaboration-prose { white-space: pre-wrap; line-height: 1.8; }
+.mk .collaboration-detail-close { display: none; }
+.mk .agent-directory { display: flex; height: 100%; min-height: 0; }
+.mk .agent-directory-main { flex: 1; min-width: 0; overflow: auto; padding: 24px; }
+.mk .agent-directory-detail { width: 340px; flex-shrink: 0; overflow: auto; padding: 16px; border-left: 1px solid var(--ac-line); }
+.mk .agent-coordinator { padding: 24px; margin: 20px 0; border: 1px solid var(--ac-line); border-radius: 10px; }
+.mk .agent-directory-main > section:not(.agent-coordinator) { display: inline-block; vertical-align: top; width: calc(50% - 16px); margin-right: 16px; }
+.mk .agent-role-card { display: flex; flex-direction: column; gap: 12px; min-height: 130px; padding: 16px; border: 1px solid var(--ac-line); border-radius: 10px; background: transparent; text-align: left; cursor: pointer; }
+.mk .agent-role-card span { color: var(--ink-2); line-height: 1.7; }
+.mk .agent-role-card small { margin-top: auto; }
+.mk .agent-directory .agent-role-card, .mk .agent-collaboration .collaboration-record { align-items: stretch; text-align: left; justify-content: flex-start; }
+.mk .agent-directory .agent-role-card strong { font-size: var(--fs-3); }
+.mk .agent-directory .agent-role-card span { max-width: 48em; }
+@media (min-width: 1100px) {
+  .mk .agent-directory-main > section:not(.agent-coordinator) { width: calc(33.333% - 16px); }
+}
+.mk .agent-directory details, .mk .collaboration-main details, .mk .collaboration-detail details { padding: 12px 0; border-bottom: 1px solid var(--ac-line); }
+.mk .agent-directory summary, .mk .agent-collaboration summary { cursor: pointer; font-weight: 600; }
+@media (max-width: 1250px) {
+  .mk .agent-collaboration { grid-template-columns: 220px minmax(0, 1fr); position: relative; }
+  .mk .collaboration-detail { display: none; }
+  .mk .collaboration-detail.is-open { display: block; position: absolute; inset: 0 0 0 auto; width: min(460px, 100%); background: var(--surface, #fff); box-shadow: -8px 0 30px #0002; z-index: 2; }
+  .mk .collaboration-detail-close { display: inline-flex; }
+  .mk .agent-directory { position: relative; }
+  .mk .agent-directory-detail { position: absolute; inset: 0 0 0 auto; width: min(360px, 100%); background: var(--surface, #fff); box-shadow: -8px 0 30px #0002; z-index: 2; }
+}
+@media (max-width: 650px) {
+  .mk .agent-collaboration { grid-template-columns: minmax(0, 1fr); grid-template-rows: 240px minmax(0, 1fr); }
+  .mk .collaboration-list { max-height: 240px; border-right: 0; border-bottom: 1px solid var(--ac-line); }
+  .mk .collaboration-main { overflow: auto; border-right: 0; }
+  .mk .collaboration-detail.is-open { position: fixed; inset: 60px 0 0; width: 100%; }
+  .mk .agent-directory-main > section:not(.agent-coordinator) { width: 100%; margin-right: 0; }
+  .agent-center-tabs span { display: none; }
+  /* 覆盖层打开时保留作品选择和必要操作；关闭后恢复完整主导航。 */
+  body:has(.agent-center-shell) .top-bar .nav-rail,
+  body:has(.agent-center-shell) .top-actions .status-pill { display: none; }
+  body:has(.agent-center-shell) .top-bar .proj-btn { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
 }
 
-.ov-nav-head .count { margin-left: auto; }
 
-/*
- * 左栏底部的分组计数。
- *
- * mockup.css 里有 `.ag-foot`，但它在 `.mk` 作用域内。`KnowledgePanel`
- * 也用这个类而它**不在** MkScope 里（另外三个用它的组件都在），所以这份
- * 全局定义要留着——删掉的话知识库那一屏的底栏会失去边框与内边距。
- *
- * 数值与 mockup.css 的 `.ag-foot` 一致，只是少了 flex 与 gap：那两条是
- * 给「图标 + 文字」准备的，知识库那边是纯文字。Agent 中心在 .mk 里，
- * 会拿到 mockup.css 那份带 flex 的（0,2,0 胜 0,1,0）。
- */
-.ag-foot {
-  margin-top: 12px;
-  padding: 8px;
-  border-top: 1px solid var(--ac-line);
-  color: var(--ink-3);
-  font-size: var(--fs-1);
-}
-
-/*
- * 底部状态条里的阻断汇总。
- *
- * 稿里这一句是内联 style（`<span><i class="dot err"></i>2 个必需槽位未绑定…`），
- * 同样没有类名。给它一个，因为它是这一屏唯一需要抢视线的东西。
- */
-.ac-summary-warn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--down);
-  font-weight: 600;
-}
-
-/*
- * 列表视图的表格外壳（设计稿 `#acList`）。
- *
- * 稿用的是 div + `.ag-th` / `.ag-tr`（两者都是 `display:grid`）。这里用
- * 真 `<table>`：五列表格数据需要 `<th scope>` 的列头关联才对读屏可用
- * （规格要求无障碍合规），而 div 网格给不了这个。
- *
- * 代价是要显式把 table 的三层 display 打平——否则表格布局算法会与
- * `.ag-tr` 的 grid 打架：`<tbody>` 会给每个 `<tr>` 建一个匿名表格行盒，
- * grid 的列宽就落不到实际单元格上（实测五列全塌成内容宽度）。
- * 打平之后视觉与 grid 列宽由 mockup.css 的 `.ag-th` / `.ag-tr` 接管。
- *
- * 语义不受影响：`display` 不改变 `<table>` / `<th scope>` 的 AOM 角色。
- */
-.ag-list {
-  display: block;
-  width: 100%;
-  border-collapse: collapse;
-}
-
-.ag-list thead,
-.ag-list tbody { display: block; }
-
-/*
- * 表头单元格与行内单元格的对齐。
- *
- * `.ag-th` 与 `.ag-tr` 已经给了栅格与高度，这里只补两件 `<th>` 默认值
- * 会带偏的事：居中对齐（默认 center，稿是左对齐）与粗体（默认 700，
- * 稿的 `.ag-tr .nm` 只在选中时才 600）。
- */
-.ag-list th {
-  font-weight: inherit;
-  text-align: left;
-}
-
-/*
- * 行内那个可点的名字按钮。
- *
- * 必须带 `.mk` 前缀才压得住 mockup.css 的 `button{font:inherit;color:inherit}`
- * ——那条规则编译出来是 `.mk button`（0,1,1），赢过裸类（0,1,0）。这是
- * 一个只有在真浏览器里量 computed style 才看得见的陷阱，同类说明见
- * `components/MkScope.tsx`。
- *
- * 颜色与粗细交给 `.ag-tr .nm` / `.ag-tr.on .nm` 管（那是稿的规则），
- * 这里只负责让按钮本身不带外观。
- */
-.mk .ag-list .nm button {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-/*
- * AI 味检测三层状态的容器（设计稿 `renderDetail` 里 `isAiStyle` 那一支）。
- *
- * 稿里那一支直接输出三个 `.kv` 加一条 `.note.warn`，没有外层容器。这里
- * 包一层是因为 React 侧它是个组件，需要一个挂载点；只给 display，不加
- * 任何视觉——视觉全在 `.kv` 与 `.note` 上。
- */
-.ac-aistyle {
-  display: flex;
-  flex-direction: column;
-}
-
-/* 三栏在窄窗口不能把中栏压成零宽；改为纵向阅读，三个区域仍全部可达。 */
-@media (max-width: 900px) {
-  .agent-center-workspace {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto auto;
-    height: auto;
-    min-height: 100%;
-    overflow: auto;
-  }
-
-  .agent-center-workspace > .ov-nav,
-  .agent-center-workspace > .ov-main,
-  .agent-center-workspace > .ov-side {
-    min-width: 0;
-    min-height: 0;
-    border-left: 0;
-    border-top: 1px solid var(--ac-line);
-  }
-
-  .agent-center-workspace > .ov-nav {
-    border-top: 0;
-    max-height: 230px;
-    overflow: auto;
-  }
-
-  .agent-center-workspace > .ov-main {
-    min-height: 420px;
-  }
-
-  .agent-center-workspace > .ov-side {
-    min-height: 300px;
-  }
-}
-
-/* Agent ����խ�����֣�������Ƹ�����Ĭ��ֵ������������ѹ�� 0�� */
-@media (max-width: 900px) {
-  .mk .ov-split.agent-center-workspace {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto auto;
-    height: auto;
-    min-height: 100%;
-    overflow: auto;
-  }
-
-  .mk .ov-split.agent-center-workspace > .ov-nav,
-  .mk .ov-split.agent-center-workspace > .ov-main,
-  .mk .ov-split.agent-center-workspace > .ov-side {
-    min-width: 0;
-    min-height: 0;
-    border-left: 0;
-    border-top: 1px solid var(--ac-line);
-  }
-
-  .mk .ov-split.agent-center-workspace > .ov-nav {
-    border-top: 0;
-    max-height: 230px;
-    overflow: auto;
-  }
-
-  .mk .ov-split.agent-center-workspace > .ov-main { min-height: 420px; }
-  .mk .ov-split.agent-center-workspace > .ov-side { min-height: 300px; }
-}
-
-/* 状态条独占整行，避免作为第四个栅格项挤进左栏并遮住职责列表。 */
-@media (min-width: 901px) {
-  .mk .ov-split.agent-center-workspace {
-    grid-template-rows: minmax(0, 1fr) auto;
-  }
-}
-
-.mk .agent-center-workspace > .ov-status {
-  grid-column: 1 / -1;
-  height: auto;
-  min-height: 26px;
-  padding-block: 4px;
-  flex-wrap: wrap;
-}
+.mk .collaboration-artifacts { margin-top: 12px; }

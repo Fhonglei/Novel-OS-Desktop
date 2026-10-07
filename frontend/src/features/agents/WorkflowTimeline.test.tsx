@@ -158,7 +158,7 @@ describe('失败与运行中', () => {
       loading: false,
       error: null,
     });
-    expect(screen.getByText('review_editorial · 正在执行')).not.toBeNull();
+    expect(screen.getByText('综合审稿 · 正在执行')).not.toBeNull();
     expect(screen.getByText('三视角审校中')).not.toBeNull();
     expect(document.querySelector('.ac-step.run')).not.toBeNull();
   });

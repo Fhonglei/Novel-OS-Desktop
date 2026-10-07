@@ -20,7 +20,7 @@
  */
 
 import { StateBlock } from '@/components/StateBlock';
-import { JOB_STATUS_LABELS, JOB_TYPE_LABELS } from '@/features/console/jobLabels';
+import { JOB_NODE_LABELS, JOB_STATUS_LABELS, JOB_TYPE_LABELS } from '@/features/console/jobLabels';
 import type { JobNodeEvents, JobStatus, JobView } from '@/types/inspector';
 
 export interface WorkflowState {
@@ -113,14 +113,14 @@ export function WorkflowTimeline({ workflow, onRetry }: {
     {running && <div className="ac-step run">
       <span className="rail"><i className="dot run" aria-hidden="true" /></span>
       <span className="tx">
-        <b>{job.current_node ?? '等待开始'} · 正在执行</b>
+        <b>{job.current_node ? JOB_NODE_LABELS[job.current_node] ?? job.current_node : '等待开始'} · 正在执行</b>
         <span>{job.progress_note ?? '等待下一条调用记录'}</span>
       </span>
       <span className="dur">…</span>
     </div>}
 
     {entries.length === 0 && !running && <p className="hint">
-      {events?.message ?? '这个任务没有产生任何模型调用。'}
+      {loading ? '正在读取调用记录……' : events?.message ?? '没有关联的模型调用记录，无法推断实际使用的模型。'}
     </p>}
 
     {events !== null && events.truncated && <p className="hint">
