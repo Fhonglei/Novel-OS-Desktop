@@ -256,6 +256,14 @@ export function App(props: AppProps = {}) {
         onOpenCanon={() => openOverlayInWorkspace('canon')}
       />
       <HomeDashboard
+        onOrganizationChanged={hiddenProjectId => {
+          if (hiddenProjectId && hiddenProjectId === projectId) {
+            setProjectId('');
+            setChapterId('');
+          }
+          void novelTree.reloadProjects();
+          void novelTree.reloadTree();
+        }}
         onEnterWorkspace={enterWorkspace}
         currentProjectId={currentHomeProjectId}
         currentChapter={currentHomeChapter ? {

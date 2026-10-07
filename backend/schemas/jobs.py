@@ -138,6 +138,7 @@ class JobWorkflowSnapshot(BaseModel):
     blueprint: dict[str, Any] | None = None
     blueprint_hash: str | None = None
     blueprint_source_job_id: str | None = None
+    specialist_checks: list[str] = Field(default_factory=list)
     pacing_plan: dict[str, Any] | None = None
     foreshadow_plan: dict[str, Any] | None = None
     generation_params: dict[str, Any] = Field(default_factory=dict)

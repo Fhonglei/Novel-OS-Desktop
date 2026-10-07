@@ -33,18 +33,15 @@ from datetime import datetime, timezone
 from typing import Any
 
 from database.connection import Database
-from schemas.agent_catalog import UNIMPLEMENTED_NOTE, is_implemented
+from schemas.agent_catalog import ROLE_GROUPS, UNIMPLEMENTED_NOTE, is_implemented, role_group
 from schemas.editorial import AgentCard, AgentGroupView, EditorialStatus
+from schemas.workflow_policy import SPECIALIST_AGENT_IDS
+from workflows.checkpointer import NovelOSCheckpointer
 
 logger = logging.getLogger("novel_os.editorial")
 
-#: 规格第 7 章的四组，含中文标签与显示顺序。
-_GROUPS: tuple[tuple[str, str], ...] = (
-    ("planning", "规划与决策"),
-    ("writing", "写作"),
-    ("review", "审校"),
-    ("memory", "记忆与后处理"),
-)
+#: 当前产品职责；数据库里的历史分组保持不变。
+_GROUPS = ROLE_GROUPS
 
 #: 工作流节点名 → 该节点会用到的 agent_id。
 #:
@@ -58,9 +55,10 @@ _NODE_AGENTS: dict[str, tuple[str, ...]] = {
     "plan_foreshadow": ("foreshadow_tracker",),
     "collect_constraints": ("character_keeper", "worldbuilding_keeper"),
     "write_prose": ("prose_writer",),
-    "review_editorial": (
-        "reviewer_reader", "reviewer_professional", "reviewer_editor",
-    ),
+    "review_editorial": ("reviewer_editor",),
+    "review_specialists": (),
+    "validate_facts": (),
+    "review_selection": ("reviewer_editor",),
     "check_continuity": ("continuity_checker",),
     "check_redline": ("redline_checker",),
     "detect_ai_style": ("ai_style_detector",),
@@ -101,32 +99,32 @@ _NODE_AGENTS: dict[str, tuple[str, ...]] = {
 _DUTIES: dict[str, str] = {
     "chief_editor": "全局质量判断、决定是否进入下一阶段",
     "outline_director": "维护三级大纲，滚动更新近纲",
-    "plot_planner": "设计本章事件链与冲突升级",
+    "plot_planner": "综合大纲、人物动机、节奏与伏笔，形成章节蓝图",
     "character_keeper": "维护人物动机、关系、成长曲线、知识状态",
     "worldbuilding_keeper": "维护世界规则一致性、力量体系、地理与势力",
     "pacing_controller": "控制爽点密度、章末钩子、情绪曲线",
     "foreshadow_tracker": "埋设、追踪、到期提醒、回收校验",
     "narrative_line_keeper": "维护明线暗线主线支线人物线感情线势力线",
     "skeleton_writer": "按 Blueprint 生成场景骨架",
-    "prose_writer": "快速模式下直接生成整章正文",
+    "prose_writer": "根据已确认蓝图完整执笔，保持叙述与文风连贯",
     "dialogue_writer": "精写模式下负责对白",
     "action_writer": "精写模式下负责战斗与动作",
     "psychology_writer": "精写模式下负责内心与情绪",
     "ambience_writer": "精写模式下负责场景与氛围",
     "scene_integrator": "合并多写手输出，统一视角与时序",
     "style_enforcer": "按 StyleProfile 统一语感与句式节奏",
-    "reviewer_reader": "判断好不好看、是否想追更",
-    "reviewer_professional": "判断结构、人物、逻辑、文学质量",
-    "reviewer_editor": "判断商业性、节奏、留存、章末钩子",
+    "reviewer_reader": "旧流程的读者视角审稿；默认综合审稿已包含阅读体验",
+    "reviewer_professional": "旧流程的专业视角审稿；默认综合审稿已包含结构与逻辑",
+    "reviewer_editor": "综合检查设定、人物行为、推进、红线与表达，给出明确修改意见",
     "continuity_checker": "检查与 Canon 的事实冲突",
     "redline_checker": "检查是否违反用户设定的禁止项",
     "ai_style_detector": "检测 AI 腔、模板化、重复句式",
     "naming_normalizer": "检测人名地名术语不一致",
-    "memory_extractor": "提取新增事实与状态变化",
+    "memory_extractor": "定稿后提取新增事实与状态变化；可独立绑定本地小模型或 API 模型",
     "reviser": "按 Findings 生成定点修订",
-    "summarizer": "生成章节摘要、卷摘要、滚动长摘要",
+    "summarizer": "整理章节与卷摘要；可独立绑定本地小模型或 API 模型",
     "roundtable_host": "组织多 Agent 讨论并收敛结论",
-    "setting_structurer": "自然语言转结构化设定提案",
+    "setting_structurer": "输入或讨论设定时整理结构化提案，待作者确认；可独立绑定本地小模型或 API 模型",
     "intent_dispatcher": "判断用户输入意图",
     "conversation_responder": "把查到的数据与你的话组织成回复",
     "agent_router": "根据章节难度决定启用哪些 Agent",
@@ -312,15 +310,14 @@ class EditorialService:
     # ------------------------------------------------------------------
 
     def _agents_in_group(self, group: str) -> list[Any]:
-        return self._db.query_all(
+        rows = self._db.query_all(
             """
             SELECT agent_id, agent_name, agent_group, capability_slot
               FROM agents
-             WHERE agent_group = ?
              ORDER BY rowid
             """,
-            (group,),
         )
+        return [row for row in rows if role_group(row["agent_id"]) == group]
 
     def _active_job(self, project_id: str | None) -> dict[str, Any] | None:
         """当前正在跑的任务。
@@ -329,7 +326,7 @@ class EditorialService:
         但用户需要知道卡在哪个节点。
         """
         sql = """
-            SELECT job_id, project_id, chapter_id, status, current_node,
+            SELECT job_id, project_id, chapter_id, thread_id, status, current_node,
                    created_at, updated_at
               FROM jobs
              WHERE status IN ('running','awaiting_user','paused')
@@ -362,6 +359,18 @@ class EditorialService:
         node = active["current_node"]
         if not node:
             return set()
+        if node in {"review_editorial", "review_specialists"}:
+            checkpoint = NovelOSCheckpointer(self._db, job_id=active["job_id"]).get_tuple(
+                {"configurable": {"thread_id": active["thread_id"]}}
+            )
+            values = dict(checkpoint.checkpoint.get("channel_values", {})) if checkpoint else {}
+            if node == "review_editorial" and values.get("workflow_profile", "legacy") != "compact":
+                return {"reviewer_reader", "reviewer_professional", "reviewer_editor"}
+            if node == "review_specialists":
+                intent = values.get("intent_request") or {}
+                payload = intent.get("payload") if isinstance(intent.get("payload"), dict) else intent
+                return {SPECIALIST_AGENT_IDS[check] for check in payload.get("specialist_checks", [])
+                        if check in SPECIALIST_AGENT_IDS}
         mapped = _NODE_AGENTS.get(node)
         if mapped is None:
             # 未知节点名：不猜。记一条日志，界面上就没有 Agent 显示为 running。

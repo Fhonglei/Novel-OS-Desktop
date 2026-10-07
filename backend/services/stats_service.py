@@ -303,8 +303,19 @@ class StatsService:
             if row["chapter_id"]:
                 chapters.add(row["chapter_id"])
 
+        # 完整审稿轮即使没有意见也保留记录；这里统计历史覆盖，不验证当前稿哈希。
+        # 手动改稿不一定标记旧轮失效，因此不可把计数用作当前稿审阅或提交门禁。
+        review_runs = self._db.query_all(
+            """SELECT r.chapter_id FROM finding_review_rounds r
+                 JOIN chapters c ON c.chapter_id = r.chapter_id
+                 LEFT JOIN finding_review_provenance p ON p.review_id = r.review_id
+                WHERE c.project_id = ? AND p.superseded_at IS NULL""",
+            (project_id,),
+        )
+        chapters.update(row["chapter_id"] for row in review_runs)
         total = len(rows)
         return StatsReview(
+            review_run_count=len(review_runs),
             finding_total=total,
             by_severity=by_severity,
             by_category=dict(by_category.most_common()),
@@ -316,7 +327,8 @@ class StatsService:
             max_revision_round=max(rounds) if rounds else 0,
             avg_revision_round=(sum(rounds) / len(rounds)) if rounds else None,
             note=(
-                "审校意见按章累计，含已解决的，排除换稿后失效的历史意见。修订轮次是同一章反复审校的次数，"
+                "这里统计未标记失效的历史审校记录，不代表当前稿已经审过。改稿后请到审阅面板确认当前稿状态。"
+                "审校次数取完整审稿记录，零意见也计入；覆盖章节兼容历史意见。意见含已解决的，排除换稿后标记失效的历史意见。修订轮次是同一章反复审校的次数，"
                 "轮次高说明那一章改了很多遍，不代表质量差。"
             ),
         )
@@ -386,7 +398,7 @@ class StatsService:
         if review.unresolved_blocker_count:
             return (
                 f"已写 {writing.committed_words:,} 字。"
-                f"有 {review.unresolved_blocker_count} 条未解决的阻断级审校意见等你处理。"
+                f"历史记录有 {review.unresolved_blocker_count} 条未解决的阻断级审校意见，请到审阅面板核对当前稿。"
             )
         if writing.streak_days >= 2:
             return f"已写 {writing.committed_words:,} 字，连续 {writing.streak_days} 天有产出。"

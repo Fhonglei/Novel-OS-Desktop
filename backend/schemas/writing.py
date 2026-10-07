@@ -237,6 +237,16 @@ class ProseDraft(BaseModel):
     paragraph_count: int = Field(default=0, ge=0)
 
 
+class SummaryEvidence(BaseModel):
+    """模型选取的完整原文段落；字符位置使用从零开始的半开区间。"""
+
+    model_config = _CONTRACT
+
+    quote: str = Field(min_length=1, max_length=2400)
+    span_start: int | None = Field(default=None, ge=0)
+    span_end: int | None = Field(default=None, ge=0)
+
+
 class ChapterSummary(BaseModel):
     """章节或选区的摘要（summarize 节点的输出，规格 7.4 摘要 Agent）。
 
@@ -245,9 +255,8 @@ class ChapterSummary(BaseModel):
     那个字段的语义是「**已提交**正文的派生物」——`save_chapter_summary` 的
     注释写明了这一点，提交后闭环负责写它。而工具栏的「总结」跑的是**草稿**。
 
-    草稿摘要写进那个字段，下游会把它当成 Canon 的派生事实读
-    （最高原则 13：草稿不是事实）。所以这个 schema 的结果只回给界面展示，
-    不落库。
+    工具栏结果只展示；提交后路径会保留展示摘要，并核对 evidence 后另存
+    原文摘录记忆。自由 summary/key_points 不得直接进入后续写作上下文。
     """
 
     model_config = _CONTRACT
@@ -257,6 +266,8 @@ class ChapterSummary(BaseModel):
     key_points: list[str] = Field(default_factory=list, max_length=8)
     #: 这次总结覆盖的字数，让用户看出它读的是整章还是一段选区。
     covered_chars: int = Field(default=0, ge=0)
+    #: 工具栏旧输出可以没有证据；提交后记忆必须另经代码核对，不能直接采用 summary。
+    evidence: list[SummaryEvidence] = Field(default_factory=list, max_length=8)
 
 
 # ============================================================================
@@ -487,8 +498,8 @@ class RevisionEdit(BaseModel):
     model_config = _CONTRACT
     edit_id: str = Field(min_length=1, max_length=200)
     span_start: int = Field(ge=0)
-    span_end: int = Field(ge=1)
-    original_text: str = Field(min_length=1, max_length=100_000)
+    span_end: int = Field(ge=0)
+    original_text: str = Field(min_length=0, max_length=100_000)
     revised_text: str = Field(min_length=0, max_length=100_000)
     based_on_finding_ids: list[str] = Field(default_factory=list)
     reason: str = Field(default="", max_length=5000)
@@ -549,7 +560,7 @@ class RevisionPatch(BaseModel):
             original = str(edit.get("original_text", ""))
             start = int(edit.get("span_start", -1))
             end = int(edit.get("span_end", -1))
-            if start < 0 or end <= start:
+            if start < 0 or end < start:
                 raise ValueError("旧版编辑的 offset 非法。")
             # W24 FakeProvider 的旧格式以 token offset 表示；在兼容层只把
             # 区间校正为 original_text 的字符长度，API 新格式仍严格拒绝错位。

@@ -625,3 +625,12 @@ describe('历史遗留的记忆更新', () => {
     expect(screen.getByRole('button', { name: /确认正文与|只确认正文/ })).toBeTruthy();
   });
 });
+
+
+it('手写正文可选择专项复核，未选的专项不发送', async () => {
+  const onReviewChapter = vi.fn().mockResolvedValue(undefined);
+  const user = await load(response({ awaiting_explicit_commit: false }), { onReviewChapter });
+  await user.click(screen.getByRole('checkbox', { name: '连续性专项' }));
+  await user.click(screen.getByRole('button', { name: '审校本章' }));
+  expect(onReviewChapter).toHaveBeenCalledWith(['continuity']);
+});

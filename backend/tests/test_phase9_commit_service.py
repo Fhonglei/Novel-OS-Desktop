@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from database.connection import Database
 from database.state_manager import (
     AssetChange,
     CanonWriteError,
@@ -240,6 +241,44 @@ class TestAtomicCommit:
                 chapter_id, base_draft_hash=_hash("旧版本正文"), selected_proposal_ids=[]
             )
 
+    @pytest.mark.parametrize("new_draft", ["另一窗口刚保存的新正文。", ""])
+    def test_save_after_validation_preserves_new_draft(self, env, monkeypatch, new_draft) -> None:
+        """把另一连接的保存放在预检之后，复现最容易丢稿的提交窗口。"""
+        db, project_id, _volume, chapter_id, _job, _thread = env
+        event_id = _add_candidate_event(db, project_id, chapter_id)
+        service = _service(db)
+        prepared = service.prepare_commit(chapter_id)
+        original_commit = service._state.commit_chapter
+
+        def save_then_commit(*args, **kwargs):
+            other_db = Database(db.path)
+            try:
+                StateManager(other_db).save_chapter_draft(chapter_id, new_draft)
+            finally:
+                other_db.close()
+            return original_commit(*args, **kwargs)
+
+        monkeypatch.setattr(service._state, "commit_chapter", save_then_commit)
+        with pytest.raises(CommitConflictError, match="草稿已变化"):
+            service.commit_chapter(
+                chapter_id,
+                base_draft_hash=prepared.draft_hash,
+                selected_proposal_ids=[item.proposal_id for item in prepared.proposals],
+            )
+
+        chapter = db.query_one("SELECT * FROM chapters WHERE chapter_id = ?", (chapter_id,))
+        assert chapter["draft_content"] == new_draft
+        assert chapter["content"] == ""
+        assert chapter["status"] == "awaiting_confirm"
+        assert db.query_scalar("SELECT status FROM truth_events WHERE event_id = ?", (event_id,)) == "candidate"
+        for table in ("chapter_versions", "postcommit_tasks"):
+            assert db.query_scalar(f"SELECT COUNT(*) FROM {table} WHERE chapter_id = ?", (chapter_id,)) == 0
+        assert db.query_scalar("SELECT COUNT(*) FROM vector_outbox WHERE source_id = ?", (chapter_id,)) == 0
+        assert db.query_scalar(
+            "SELECT COUNT(*) FROM canon_change_decisions WHERE chapter_id = ? AND decision = 'applied'",
+            (chapter_id,),
+        ) == 0
+
     def test_commit_without_explicit_confirmation_gate(self, env) -> None:
         db, _project, _volume, chapter_id, _job, _thread = env
         service = _service(db, StubGate(awaiting=False, decision=None))
@@ -247,6 +286,29 @@ class TestAtomicCommit:
             service.commit_chapter(
                 chapter_id, base_draft_hash=_hash(DRAFT), selected_proposal_ids=[]
             )
+
+    def test_second_commit_after_validation_cannot_duplicate_writes(self, env, monkeypatch) -> None:
+        """两个请求均通过预检时，只有先取得提交事务的请求能写正文和后处理。"""
+        db, _project, _volume, chapter_id, _job, _thread = env
+        service = _service(db)
+        original_commit = service._state.commit_chapter
+
+        def other_request_then_commit(*args, **kwargs):
+            other_db = Database(db.path)
+            try:
+                _service(other_db).commit_chapter(
+                    chapter_id, base_draft_hash=_hash(DRAFT), selected_proposal_ids=[],
+                )
+            finally:
+                other_db.close()
+            return original_commit(*args, **kwargs)
+
+        monkeypatch.setattr(service._state, "commit_chapter", other_request_then_commit)
+        with pytest.raises(CommitConflictError, match="已由其他提交"):
+            service.commit_chapter(chapter_id, base_draft_hash=_hash(DRAFT), selected_proposal_ids=[])
+        assert db.query_scalar("SELECT content FROM chapters WHERE chapter_id = ?", (chapter_id,)) == DRAFT
+        assert db.query_scalar("SELECT COUNT(*) FROM chapter_versions WHERE chapter_id = ?", (chapter_id,)) == 1
+        assert db.query_scalar("SELECT COUNT(*) FROM postcommit_tasks WHERE chapter_id = ?", (chapter_id,)) == 10
 
     def test_commit_requires_approved_human_review(self, env) -> None:
         db, _project, _volume, chapter_id, _job, _thread = env

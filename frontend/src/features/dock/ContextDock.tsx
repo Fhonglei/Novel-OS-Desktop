@@ -111,7 +111,7 @@ export function ContextDock({ chapterId, onOpenReport, onOpenModels }: Props) {
   if (bundle === null) return null;
 
   const { packet, breakdown } = bundle;
-  const hit = breakdown.filter(item => item.entry_count > 0);
+  const hit = breakdown.filter(item => item.section_count > 0);
   const truncatedSections = packet.sections.filter(item => item.truncated);
   const truncation = contextTruncation(packet);
   const truncationHappened = truncation.count > 0;
@@ -187,7 +187,7 @@ export function ContextDock({ chapterId, onOpenReport, onOpenModels }: Props) {
         <b>
           {item.label}
           <span>
-            {item.entry_count} 条
+            {item.section_count} 条
             {item.untrimmable && ' · 不可裁剪'}
             {item.truncated_count > 0 && ` · ${item.truncated_count} 条不完整`}
           </span>
@@ -195,8 +195,7 @@ export function ContextDock({ chapterId, onOpenReport, onOpenModels }: Props) {
         <span className="tk">{n(item.token_count)}</span>
       </div>)}
       {hit.length === 0 && <p className="hint">
-        一类来源都没命中。这一章的上下文是空的——生成时 AI 只有 Prompt，
-        没有任何设定与前情。
+        {packet.sections.length > 0 ? `来源计数暂缺，实际已注入 ${packet.sections.length} 条内容，可打开上下文明细查看。` : '一类来源都没命中。这一章的上下文没有设定与前情。'}
       </p>}
     </div>
 

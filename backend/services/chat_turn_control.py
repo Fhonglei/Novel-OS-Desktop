@@ -54,6 +54,11 @@ class ChatTurnControl:
                 turn.finished = True
                 turn.touched_at = time.monotonic()
 
+    def is_running(self, turn_id: str) -> bool:
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            return bool(turn and turn.started and not turn.finished)
+
     def _prune(self) -> None:
         cutoff = time.monotonic() - 3600
         self._turns = {

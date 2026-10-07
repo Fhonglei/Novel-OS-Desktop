@@ -67,6 +67,9 @@ vi.mock('@/services/chapterContextClient', () => ({
   fetchChapterContext: vi.fn(async () => chapterContextStub()),
 }));
 
+// 执行记录的轮询与审批由 WorkspaceSteps.test 独立覆盖。
+vi.mock('@/features/dock/WorkspaceSteps', () => ({ WorkspaceSteps: () => null, WorkspaceAttachment: () => null }));
+
 const READY: ReadinessReport = {
   ready: true, unbound_required_slots: [], unbound_optional_slots: [],
   blocked_features: [], degraded_features: [], provider_issues: [],
@@ -200,6 +203,8 @@ function mockStream(
 
 beforeEach(() => {
   sessionStorage.clear();
+  // 保持既有讨论模式用例的范围；新的默认执行模式单独验收。
+  sessionStorage.setItem('novel-os:chat-draft:p1', JSON.stringify({ content: '', tags: [], intent: 'answer' }));
   vi.clearAllMocks();
   vi.mocked(listMessages).mockResolvedValue([]);
   mockStream();
@@ -231,6 +236,15 @@ beforeEach(() => {
   vi.mocked(listSessions).mockResolvedValue([
     { session_id: 's1', project_id: 'p1', mode: 'chat', created_at: '2026-08-21T10:00:00' },
   ] as never);
+});
+
+it('新输入默认执行任务，并携带执行权限', async () => {
+  sessionStorage.clear();
+  const user = userEvent.setup();
+  renderDock();
+  await openSession(user);
+  await send(user, '创建下一章并打开');
+  expect(sendMessageAgentic).toHaveBeenCalledWith('s1', '创建下一章并打开', expect.objectContaining({ requested_action: 'execute' }));
 });
 
 describe('带卡片的回复，正文不能被藏起来', () => {
@@ -819,44 +833,20 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
     await user.keyboard('{Control>}{Enter}{/Control}');
   }
 
-  it('未绑定必需槽位：说出缺哪些槽位，三个发起点都发不出去', async () => {
+  it('正文与审稿槽位未配置不阻断独立对话', async () => {
     const user = userEvent.setup();
     renderDock({ readiness: NOT_READY });
-
-    /*
-     * 文案要指名缺什么，不能只说「未就绪」——用户得知道去配哪一项。
-     *
-     * 用 getAllByText 是因为原因当前渲染两处：起手区一次、输入区一次。同
-     * 本文件「等你拍板」那条的理由——这条断言只回答「说没说清缺什么」，
-     * 留几处提示是布局决定，不该由这里顺手判死。
-     */
-    // 同一句拦截只渲染一次（输入区）。起始区再复述一遍是缺陷 B3。
-    expect(screen.getAllByText(/需要先绑定必需槽位：creative_longform、review_reasoning/).length)
-      .toBe(1);
-    expect(screen.getByRole('button', { name: '帮我想这一章的冲突' })
-      .hasAttribute('disabled')).toBe(true);
-
-    await tryEveryEntry(user);
-
-    expect(streamMessage).not.toHaveBeenCalled();
-    // 顺序守卫：被拦下时连空会话都不该建出来。
-    expect(createSession).not.toHaveBeenCalled();
+    const action = screen.getByRole('button', { name: '帮我想这一章的冲突' });
+    expect(action.hasAttribute('disabled')).toBe(false);
+    expect(screen.queryByText(/需要先绑定必需槽位/)).toBeNull();
+    await user.click(action);
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
   });
 
-  it('readiness 还没读到时按未就绪处理，不乐观放行', async () => {
-    const user = userEvent.setup();
+  it('全局就绪状态未返回时也由后端检查对话实际需要的模型', () => {
     renderDock({ readiness: null });
-
-    /*
-     * `null` 是「还没读到」，不是「就绪」。这里若写成乐观放行，UI 在读取
-     * readiness 的那一小段窗口里是可发送的，用户手快就绕过了门禁。
-     */
-    expect(screen.getAllByText(/需要先绑定必需槽位：未读取/).length).toBe(1);
-
-    await tryEveryEntry(user);
-
-    expect(streamMessage).not.toHaveBeenCalled();
-    expect(createSession).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '帮我想这一章的冲突' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.queryByText(/需要先绑定必需槽位/)).toBeNull();
   });
 
   it('云端模型未同意传输告知：拦下并说明是同意问题，不谎报成未绑定', async () => {
@@ -899,23 +889,9 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
     expect(onOpenSettings).toHaveBeenCalledWith('consent');
   });
 
-  it('槽位未绑定时同样给得出「去设置」', async () => {
-    const user = userEvent.setup();
-    const onOpenSettings = vi.fn();
-    renderDock({
-      readiness: {
-        ready: false, unbound_required_slots: ['creative_longform'],
-        unbound_optional_slots: [], blocked_features: [], degraded_features: [],
-        provider_issues: [],
-      },
-      onOpenSettings,
-    });
-
-    const buttons = screen.getAllByRole('button', { name: '去设置' });
-    expect(buttons).toHaveLength(1);
-    await user.click(buttons[0]!);
-
-    expect(onOpenSettings).toHaveBeenCalledWith('assignment');
+  it('无关槽位未绑定时不显示误导性的全局配置拦截', () => {
+    renderDock({ readiness: NOT_READY });
+    expect(screen.queryByRole('button', { name: '去设置' })).toBeNull();
   });
 
   it('本地模型不要求同意云端告知：未同意也照常发送', async () => {
@@ -1018,7 +994,7 @@ describe('⋯ 菜单不挡住会话列表', () => {
     const user = userEvent.setup();
     renderDock();
     await user.click(screen.getByLabelText('更多操作'));
-    await user.click(screen.getByText(/^模型：/));
+    await user.click(screen.getByText(/^对话模型：/));
 
     expect(screen.getByRole('button', { name: '导出这个会话' })).toBeTruthy();
   });

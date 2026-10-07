@@ -262,7 +262,7 @@ def build_memory_router() -> APIRouter:
 
         # 重建完写指纹：不写的话 status() 会继续报 rebuild_required，
         # 用户点了按钮、看到成功、提示却不消失。
-        if indexed > 0 and status.embedding_model is not None:
+        if failed == 0 and status.embedding_model is not None:
             memory.write_fingerprint(
                 wire_model_id=status.embedding_model.wire_model_id,
                 dimensions=status.embedding_model.embedding_dimensions,

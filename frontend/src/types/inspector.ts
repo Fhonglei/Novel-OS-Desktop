@@ -58,6 +58,7 @@ export interface FindingReviewRound {
 }
 
 export interface FindingsByChapter {
+  current_draft_reviewed?: boolean;
   chapter_id: string;
   items: Finding[];
   by_severity: Record<string, number>;
@@ -100,6 +101,7 @@ export interface FindingCategoryStatus {
 
 /** 章节维度状态矩阵。刻意不含任何分数（规格 17.2）。 */
 export interface ChapterFindingMatrix {
+  current_draft_reviewed?: boolean;
   chapter_id: string;
   /** 只含非空格子；空格由前端按 severities × categories 补全。 */
   cells: FindingMatrixCell[];
@@ -118,6 +120,7 @@ export interface ReviewPerspective {
 }
 
 export interface ThreePerspectiveReview {
+  current_draft_reviewed?: boolean;
   chapter_id: string;
   perspectives: ReviewPerspective[];
   message: string;

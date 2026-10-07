@@ -125,85 +125,14 @@ logger = logging.getLogger("novel_os.main")
 APP_VERSION = "0.1.0-phase0"
 
 
-def _replace_runtime_refs(value: Any, replacements: dict[int, Any], seen: set[int] | None = None) -> Any:
-    """在恢复数据库后，将现有服务对象图中的旧运行时引用替换掉。"""
-    if seen is None:
-        seen = set()
-    direct = replacements.get(id(value))
-    if direct is not None:
-        return direct
-    if value is None or isinstance(value, (str, bytes, int, float, bool, Path)):
-        return value
-    marker = id(value)
-    if marker in seen:
-        return value
-    seen.add(marker)
-    if isinstance(value, dict):
-        for key, item in list(value.items()):
-            value[key] = _replace_runtime_refs(item, replacements, seen)
-        return value
-    if isinstance(value, (list, set, tuple)):
-        replaced = [_replace_runtime_refs(item, replacements, seen) for item in value]
-        if isinstance(value, tuple):
-            return tuple(replaced)
-        if isinstance(value, set):
-            value.clear(); value.update(replaced); return value
-        value[:] = replaced
-        return value
-    attributes = getattr(value, "__dict__", None)
-    if isinstance(attributes, dict):
-        for name, item in list(attributes.items()):
-            new_item = _replace_runtime_refs(item, replacements, seen)
-            if new_item is not item:
-                try:
-                    setattr(value, name, new_item)
-                except (AttributeError, TypeError):
-                    pass
-    return value
-
-
 def _rebind_runtime_services(app: FastAPI, old_db: Any, new_db: Any, paths: RuntimePaths) -> None:
-    """切换活动数据库并重建所有持有旧连接的进程内服务。"""
-    from database.job_store import JobStore
-    from services.job_event_bus import JobEventBus
-    from services.job_execution import CancellationRegistry
-    from services.backup_service import BackupService
-    from workflows.executor import ChapterWorkflowExecutor
+    """完整重建运行时后一次性发布，函数闭包与绑定方法也随装配重新创建。"""
+    from runtime.services import build_runtime_services, close_runtime_services
 
-    old_executor = getattr(app.state, "job_executor", None)
-    old_store = getattr(app.state, "job_store", None)
-    old_bus = getattr(app.state, "job_event_bus", None)
-    old_cancel = getattr(app.state, "cancellation_registry", None)
-    if old_executor is not None:
-        old_executor.shutdown()
-    if old_bus is not None:
-        old_bus.close()
-    if old_cancel is not None:
-        old_cancel.clear()
-
-    new_bus = JobEventBus()
-    new_cancel = CancellationRegistry()
-    new_store = JobStore(new_db, event_publisher=new_bus)
-    replacements = {id(old_db): new_db, id(old_store): new_store, id(old_bus): new_bus, id(old_cancel): new_cancel}
-    for name, value in list(app.state._state.items()):
-        if name not in {"db", "job_store", "job_event_bus", "cancellation_registry", "job_executor"}:
-            _replace_runtime_refs(value, replacements)
-
-    deps = getattr(old_executor, "_deps", None)
-    if deps is None:
-        raise RuntimeError("工作流执行器依赖未初始化，无法重建应用服务。")
-    _replace_runtime_refs(deps, replacements)
-    new_executor = ChapterWorkflowExecutor(
-        db=new_db, job_store=new_store, job_event_bus=new_bus,
-        cancellation=new_cancel, deps=deps,
-    )
-    _replace_runtime_refs(app.state._state, {id(old_executor): new_executor})
-    app.state.db = new_db
-    app.state.job_event_bus = new_bus
-    app.state.cancellation_registry = new_cancel
-    app.state.job_store = new_store
-    app.state.job_executor = new_executor
-    app.state.backup_service = BackupService(new_db, paths.backups_dir)
+    close_runtime_services(app.state._state)
+    services = build_runtime_services(new_db, paths, app.state.secret_store)
+    # 路由在每次请求中读取 app.state；构建失败时仍保留原对象集供回滚重建。
+    app.state._state.update(services)
 
 
 def pick_free_port() -> int:
@@ -267,9 +196,6 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         # 迁移失败必须阻止启动：带着不完整的 schema 运行会在写入时
         # 报出难以定位的错误，不如在这里直接失败并给出明确原因。
         from database.migrations.runner import get_current_version, init_database
-        from database.job_store import JobStore
-        from services.job_event_bus import JobEventBus
-        from services.job_execution import CancellationRegistry
         from services.secret_store import SecretStore
 
         logger.info("正在打开数据库 %s", paths.db_path)
@@ -287,285 +213,13 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         # 路径配错时启动即失败，而不是悄悄把密钥写到 C 盘。
         app.state.secret_store = SecretStore(paths.secrets_dir)
         logger.info("密钥存储就绪，目录 %s", paths.secrets_dir)
-        app.state.job_event_bus = JobEventBus()
-        app.state.cancellation_registry = CancellationRegistry()
-        app.state.job_store = JobStore(
-            database, event_publisher=app.state.job_event_bus
-        )
-
-        # 工作流执行器（规格 9.2：检查点与续跑）。Phase 7 W23 起注入。
-        # 注入后 rerun-node / resolve-interrupt / resume-from-checkpoint 三个
-        # 接口不再返回 503，而是调用执行器的对应方法。
-        from workflows.executor import ChapterWorkflowExecutor
-        from workflows.graph import WorkflowDependencies
-        from workflows.adapters import (
-            ConstraintKeeperAdapter,
-            ContextBuilderAdapter,
-            ContextPacketBridgeAdapter,
-            ForeshadowTrackerAdapter,
-            OutlineDirectorAdapter,
-            PacingControllerAdapter,
-            DraftRevisorAdapter,
-            # 人审批准后把整章草稿落到 chapters.draft_content。不接线的话生成
-            # 会「成功但正文不见了」（见 workflows/ports.py DraftWriterPort）。
-            DraftWriterAdapter,
-            AiStyleDetectorAdapter,
-            ProseWriterAdapter,
-            AgentCheckerAdapter,
-            AgentReviewerAdapter,
-            PlanningCrewAdapter,
-            # 提交后闭环第 1 项（规格第 16 章第 1 项、7.4）。
-            ChapterSummarizerAdapter,
-            # 提交后闭环第 2 项（规格 5.4、17.3）。
-            MemoryPatchExtractorAdapter,
-            # 提交后闭环第 9 项（规格第 16 章第 9 项）。
-            NearTermOutlineUpdaterAdapter,
-            # 选区 / 光标分支（规格 6）。
-            ProseContinuerAdapter,
-            SelectionPatchWriterAdapter,
-            SelectionRevisorAdapter,
-            SummarizerAdapter,
-        )
-        from database.state_manager import StateManager
-        from services.revision_patch_service import RevisionPatchService
-        from workflows.editorial_adapter import EditorialReviewCrewAdapter
-        from workflows.agent_factory import WorkflowAgentFactory
-        from services.context_builder import ContextBuilder
-        from providers.crew_llm import build_crew_llm
-        from database.agent_run_audit import AgentRunAuditStore
-        from models.resolver import ModelResolver
-
-        # W24 范围：PlanningCrewAdapter 已实现，替换占位。
-        # 其余 4 个 Agent（outline_director / pacing_controller / foreshadow_tracker /
-        # 两个 constraint_keeper）留待后续步骤实现。
-        resolver = ModelResolver(database)
-        secret_store = app.state.secret_store
-
-        def crew_llm_factory(agent_id: str, job_id: str | None) -> Any:
-            """Crew LLM 工厂，按 agent_id 解析模型。"""
-            return build_crew_llm(
-                agent_id=agent_id,
-                resolver=resolver,
-                secret_store=secret_store,
-                job_id=job_id,
-                audit_callback=AgentRunAuditStore(database).record,
-            )
-
-        # W24：模型仅在节点实际执行时由 workflow 工厂解析与构造；未绑定时
-        # ModelResolver 保持抛出既有中文 ModelNotBoundError，绝不回退。
-        agent_factory = WorkflowAgentFactory(database, secret_store)
-
-        # 向量索引句柄要在 ContextBuilder 之前建好：槽位 10（语义检索补充，
-        # 规格 11.2 第 10 项）需要它。
-        #
-        # 索引是懒建的：ChromaVectorIndex 的构造会拉起 numpy/onnxruntime，
-        # 几百毫秒。未绑定 embedding 时根本不该付这个代价，所以包一层
-        # LazyVectorIndex，第一次真要用时才建。未绑定时它会明确报错，
-        # 由调用方按各自的降级口径处理，不会静默丢数据。
-        from services.embedding_provider import ResolvedEmbedding
-        from services.vector_index import LazyVectorIndex
-
-        app.state.embedding_provider = ResolvedEmbedding(
-            database, resolver=resolver, secret_store=secret_store
-        )
-        app.state.vector_index = LazyVectorIndex(
-            indexes_dir=paths.indexes_dir,
-            embedding=app.state.embedding_provider,
-        )
-
-        # 只有这一处 ContextBuilder 拿到索引句柄。
-        #
-        # 另外四处（chat_router、outline_router、adapters、chat_service）只有
-        # db，于是槽位 10 在那些路径上保持不可用 —— 这是刻意的：对话那条路
-        # 本来就不该注入小说记忆（最高原则 17），其余几处少一类可选补充
-        # 不影响正确性（规格 11.2 末句：语义检索只是补充）。
-        context_builder = ContextBuilder(
-            database, vector_index=app.state.vector_index
-        )
-        context_bridge = ContextPacketBridgeAdapter(context_builder)
-
-        from database.repositories import FactRepository
-        from services.chapter_operations_service import REQUIRED_GENERATION_AGENT_IDS
-        from services.fact_validation_service import FactValidationService
-        fact_validation = FactValidationService(FactRepository(database))
-
-        workflow_deps = WorkflowDependencies(
-            # 预算按共用这份 packet 的全部 Agent 里最紧的槽位取（规格 11.4）。
-            # 用与 readiness 门禁同一份名单：门禁已保证它们启动前都能解析到模型，
-            # 所以「取最小值」不会因为某个槽位没绑而静默落回兜底值。
-            # 两处若各持一份名单必然不同步，一处定义不会。
-            context_builder=ContextBuilderAdapter(
-                context_builder, budget_agent_ids=REQUIRED_GENERATION_AGENT_IDS
-            ),
-            context_packet_bridge=context_bridge,
-            outline_director=OutlineDirectorAdapter(
-                agent_factory.outline_director, agent_factory.audit_store
-            ),
-            # bridge 必须传：六个成员里「世界观」要守世界规则、「人物」要守角色
-            # 认知边界，不传就等于要它们守一份看不见的约束（只收到 packet id）。
-            # 蓝图是正文写手的执行依据，违规的蓝图会直接变成违规的正文。
-            planning_crew=PlanningCrewAdapter(crew_llm_factory, bridge=context_bridge),
-            pacing_controller=PacingControllerAdapter(
-                agent_factory.pacing_controller, agent_factory.audit_store, context_bridge
-            ),
-            foreshadow_tracker=ForeshadowTrackerAdapter(
-                agent_factory.foreshadow_tracker, agent_factory.audit_store, context_bridge
-            ),
-            character_keeper=ConstraintKeeperAdapter(
-                agent_factory.character_keeper, agent_factory.audit_store, context_bridge
-            ),
-            worldbuilding_keeper=ConstraintKeeperAdapter(
-                agent_factory.worldbuilding_keeper, agent_factory.audit_store, context_bridge
-            ),
-            cancellation=app.state.cancellation_registry,
-            # 这几个适配器此前不收 audit_store，于是写正文、AI 味检测、修订、
-            # 选区改写、续写、摘要六个 Agent 的运行全都不进 `agent_runs`——
-            # 实测一次整章生成上游 23 次调用只记下 9 行。首页成本统计、估算器
-            # 校准、降级建议读的都是那张表，少记就是让用户看到的花费系统性偏低。
-            prose_writer=ProseWriterAdapter(
-                agent_factory.prose_writer, context_bridge, agent_factory.audit_store
-            ),
-            # bridge 必须传：不传的话三个审校成员收到的是 `context_packet_id`
-            # 那串 id 而不是包的内容，而它们的 backstory 写着「只依据注入的正文
-            # 和 ContextPacket」——等于对模型说了假话，然后要它判 fact / redline
-            # 这些必须有 Canon 才判得了的类别。详见适配器文档。
-            editorial_reviewer=EditorialReviewCrewAdapter(
-                crew_llm_factory, bridge=context_bridge
-            ),
-            continuity_checker=AgentCheckerAdapter(
-                agent_factory.continuity_checker, agent_factory.audit_store, context_bridge
-            ),
-            redline_checker=AgentCheckerAdapter(
-                agent_factory.redline_checker, agent_factory.audit_store, context_bridge
-            ),
-            ai_style_detector=AiStyleDetectorAdapter(
-                agent_factory.ai_style_detector, agent_factory.audit_store
-            ),
-            draft_revisor=DraftRevisorAdapter(
-                agent_factory.draft_revisor, agent_factory.audit_store
-            ),
-            fact_validation=fact_validation,
-            # 选区 / 光标分支（规格 6）。
-            #
-            # selection_revisor 与 draft_revisor 都调 reviser Agent，但喂给它的
-            # context 形状不同（整章按 findings 修，选区按用户要求改一段），
-            # 所以是两个字段而不是共用一个。
-            selection_revisor=SelectionRevisorAdapter(
-                agent_factory.draft_revisor, agent_factory.audit_store
-            ),
-            prose_continuer=ProseContinuerAdapter(
-                agent_factory.prose_continuer, agent_factory.audit_store
-            ),
-            summarizer=SummarizerAdapter(
-                agent_factory.summarizer, agent_factory.audit_store
-            ),
-            selection_patch_writer=SelectionPatchWriterAdapter(
-                RevisionPatchService(database)
-            ),
-            draft_writer=DraftWriterAdapter(StateManager(database)),
-        )
-        app.state.job_executor = ChapterWorkflowExecutor(
-            db=database,
-            job_store=app.state.job_store,
-            job_event_bus=app.state.job_event_bus,
-            cancellation=app.state.cancellation_registry,
-            deps=workflow_deps,
-        )
-
-        # 章节与选区操作统一由领域服务校验、创建任务并提交执行。
-        from database.repositories import ChapterRepository, JobRepository, ProjectRepository
-        from services.chapter_operations_service import ChapterOperationsService
-
-        app.state.chapter_operations_service = ChapterOperationsService(
-            chapter_repo=ChapterRepository(database),
-            project_repo=ProjectRepository(database),
-            job_repo=JobRepository(database),
-            job_store=app.state.job_store,
-            executor=app.state.job_executor,
-            generation_readiness_gate=resolver,
-        )
-        # Canon 确认提交与提交后闭环（规格第 16 章、18.4、26.6）。
-        #
-        # 这里不启动常驻 worker 线程：规格第 16 章要求每一项独立容错、
-        # 可在 UI 后台任务面板手动重跑，因此执行由显式调用驱动
-        # （`POST /api/postcommit-tasks/run` 批量触发，或逐项 retry），
-        # 而不是一个吞掉异常的后台循环。这是明确的设计决定，理由见
-        # docs/history/phase-9-report.md 的「postcommit 触发方式」一节。
-        from database.postcommit_audit_store import PostcommitAuditStore
-        from database.postcommit_store import PostcommitStore
-        from services.commit_service import CommitService
-        from services.postcommit_service import PostcommitService
-
-        app.state.postcommit_store = PostcommitStore(database)
-        app.state.postcommit_audit_store = PostcommitAuditStore(database)
-        app.state.commit_service = CommitService(database)
-
-        # 派生向量索引（规格 11.2、最高原则 14）。
-        #
-        # `app.state.embedding_provider` 与 `app.state.vector_index` 建在上面
-        # `context_builder` 之前 —— 槽位 10（语义检索补充）要那个句柄。
-        # 提前构造不付代价：LazyVectorIndex 第一次真要用时才拉起 Chroma。
-        #
-        # 下面把同一个句柄交给 PostcommitService。在此之前它用默认的
-        # InMemoryVectorIndex，于是两件事同时成立：重启即失忆，而且用户在 UI 里
-        # 绑定 embedding 之后什么都不会发生（界面显示已绑定，后端一个向量都不产生）。
-
-        # 按知识库绑定 embedding 模型（迁移 022）。
-        #
-        # 与上面那个 LazyVectorIndex 并存而不是替换它：章节、设定资产、Lorebook
-        # 的向量不属于任何知识库，仍然走全局槽位那一条路（PostcommitService 的
-        # VectorIndexAdapter 端口签名里没有库这一维）。router 只服务知识库。
-        #
-        # 它自己也是懒的：不绑任何库时一个 Chroma 句柄都不建。
-        from services.library_embedding import LibraryEmbeddingRouter
-
-        app.state.library_embedding_router = LibraryEmbeddingRouter(
-            database,
-            chroma_dir=app.state.vector_index.chroma_dir,
-            global_embedding=app.state.embedding_provider,
-            secret_store=secret_store,
-        )
-
-        # 三个 Agent 接进提交后闭环的第 1、2 项（下面的第 9 项同理）。
-        #
-        # 这三项此前都只有接缝没有实现方：参数一直是 None（第 1 项是退回节选），
-        # 于是它们在生产里**从未按规格跑过一次**，而库里的 agents 种子行
-        # （迁移 003）自始就在。缺的只是实现与这几行装配。
-        #
-        # 第 1 项最要紧：`chapters.summary` 会被 ContextBuilder 第 9b 档渲染成
-        # 「第 N 章（摘要）」喂给后续章节。原先写进去的是**正文前 500 字**，
-        # 也就是说模型手上那份前情系统性地缺了每一章的后半段——写到几十章后
-        # 表现为「设定莫名其妙变了」。
-        #
-        # 第 2 项的提取结果止于 memory_patches 表，是候选而非 Canon——落 Canon
-        # 要用户在设定变更确认界面逐条勾（最高原则 12、13）。
-        # 大纲导演接进闭环第 9 项（规格第 16 章第 9 项）。同样的病：
-        # `OutlineDirectorService.propose_rolling_near_term_update` 早就写好了
-        # 滚动窗口与受保护章节的全部判定，只是从没有人在提交后闭环里叫它，
-        # 于是第 9 项也在生产里从未成功过。近纲改动仍走提案确认通路。
-        from database.repositories import BibleRepository
-
-        app.state.postcommit_service = PostcommitService(
-            database,
-            store=app.state.postcommit_store,
-            audit_store=app.state.postcommit_audit_store,
-            vector_index=app.state.vector_index,
-            # `postcommit_audit_store` 记的是「第 N 项闭环任务跑没跑」，
-            # `agent_factory.audit_store` 记的是「这次调模型花了多少」。
-            # 两者不能互相替代：提交后闭环这两项各自都真调一次模型。
-            summarizer=ChapterSummarizerAdapter(
-                agent_factory.summarizer, agent_factory.audit_store
-            ),
-            memory_patch_extractor=MemoryPatchExtractorAdapter(
-                agent_factory.memory_extractor, BibleRepository(database),
-                agent_factory.audit_store,
-            ),
-            near_term_outline_updater=NearTermOutlineUpdaterAdapter(
-                agent_factory.outline_director, database
-            ),
-        )
-        from services.backup_service import BackupService
-        app.state.backup_service = BackupService(database, paths.backups_dir)
+        from runtime.services import build_runtime_services
+        try:
+            services = build_runtime_services(database, paths, app.state.secret_store)
+        except Exception:
+            database.close()
+            raise
+        app.state._state.update(services)
         app.state.restore_lock = threading.RLock()
         logger.info("章节工作流执行器、操作服务与提交闭环服务已注入")
 
@@ -573,31 +227,11 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             yield
         finally:
             logger.info("sidecar 正在退出，关闭工作流与数据库")
-            executor = getattr(app.state, "job_executor", None)
-            shutdown = getattr(executor, "shutdown", None)
-            if shutdown is not None:
-                shutdown()
-            event_bus = getattr(app.state, "job_event_bus", None)
-            if event_bus is not None:
-                event_bus.close()
-            registry = getattr(app.state, "cancellation_registry", None)
-            if registry is not None:
-                registry.clear()
-            # 释放向量索引句柄：Windows 上未关闭的 chroma.sqlite3 会让
-            # 索引目录删不掉（重建索引与还原点恢复都要能删它）。
-            index = getattr(app.state, "vector_index", None)
-            if index is not None:
-                index.close()
-            # 按库绑定的那些 collection 句柄也要关（迁移 022）。
-            # 漏掉它们的表现与漏掉上面那个一样：索引目录删不掉，
-            # 而报错出现在「重建索引」而不是这里。
-            router = getattr(app.state, "library_embedding_router", None)
-            if router is not None:
-                router.close()
-            # 停掉 embedding 的后台事件循环线程。
-            embedding = getattr(app.state, "embedding_provider", None)
-            if embedding is not None:
-                embedding.close()
+            from runtime.services import close_runtime_services
+            try:
+                close_runtime_services(app.state._state)
+            except Exception:
+                logger.exception("退出时关闭部分运行时服务失败")
             # 关闭前把 WAL 合并回主库，保证下次备份拿到的是完整文件。
             try:
                 current_db = getattr(app.state, "db", database)
@@ -625,7 +259,11 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
         server.should_exit = True
         return {"status": "shutting_down"}
 
-    # 令牌校验中间件必须最先注册，保证覆盖所有后续路由（规格 19.2）。
+    from runtime.request_lease import RuntimeLeaseMiddleware
+
+    # 认证仍包在外层，未认证请求不会占用数据库还原租约。
+    app.add_middleware(RuntimeLeaseMiddleware)
+    # 令牌校验覆盖所有后续路由（规格 19.2）。
     app.add_middleware(LaunchTokenMiddleware, launch_token=launch_token)
 
     # CORS 必须在令牌中间件**之后**注册，这样它才是更外层。

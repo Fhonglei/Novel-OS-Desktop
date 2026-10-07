@@ -870,3 +870,19 @@
 .context-diagnostics { margin: 12px 0; font-size: var(--fs-2); }
 .context-diagnostics > summary { padding: 8px 0; cursor: pointer; color: var(--ink-2); }
 .context-diagnostics code { overflow-wrap: anywhere; }
+.context-summary-repair { margin-top: var(--s4); padding: var(--s4); border: 1px solid var(--border); border-radius: 8px; }
+.summary-repair-list { list-style: none; padding: 0; margin: var(--s3) 0; display: grid; gap: var(--s2); }
+.summary-repair-list li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--s2); padding: var(--s3); background: var(--panel-2); border-radius: 6px; }
+.summary-repair-list li > div { min-width: 0; flex: 1 1 12rem; }
+.summary-repair-list strong { display: block; overflow-wrap: anywhere; }
+.summary-repair-list span { display: block; margin-top: 4px; color: var(--ink-2); font-size: var(--fs-2); }
+.cx-r.context-excluded-row {
+  grid-template-columns: 26px minmax(96px, .7fr) minmax(0, 1.8fr) 64px;
+  row-gap: var(--s2);
+}
+.context-excluded-row .why {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  line-height: 1.65;
+}
+.context-excluded-row > .mono { grid-column: 4; grid-row: 1; }

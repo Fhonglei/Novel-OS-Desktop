@@ -202,3 +202,18 @@
   .mk .ov-split.agent-center-workspace > .ov-main { min-height: 420px; }
   .mk .ov-split.agent-center-workspace > .ov-side { min-height: 300px; }
 }
+
+/* 状态条独占整行，避免作为第四个栅格项挤进左栏并遮住职责列表。 */
+@media (min-width: 901px) {
+  .mk .ov-split.agent-center-workspace {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+}
+
+.mk .agent-center-workspace > .ov-status {
+  grid-column: 1 / -1;
+  height: auto;
+  min-height: 26px;
+  padding-block: 4px;
+  flex-wrap: wrap;
+}

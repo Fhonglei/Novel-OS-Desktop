@@ -219,16 +219,16 @@ def test_without_the_writer_the_draft_is_stranded(scratch) -> None:
 def test_production_assembly_wires_the_draft_writer() -> None:
     """生产装配必须真的传了 `draft_writer`。
 
-    上面那条测试说明漏接不会报错，所以这里直接扫 `main.py`：图能跑通不等于
+    上面那条测试说明漏接不会报错，所以这里直接扫 `runtime/services.py`：图能跑通不等于
     接线完整，而这条缺陷唯一的表现就是「跑通了但没写」。
     """
     import ast
 
-    source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
-    tree = ast.parse(source, filename="main.py")
+    source = (Path(__file__).resolve().parents[1] / "runtime/services.py").read_text(encoding="utf-8")
+    tree = ast.parse(source, filename="runtime/services.py")
     wired = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.keyword) and node.arg == "draft_writer"
     ]
-    assert wired, "main.py 组装 WorkflowDependencies 时没传 draft_writer"
+    assert wired, "runtime/services.py 组装 WorkflowDependencies 时没传 draft_writer"
     assert any("DraftWriterAdapter" in ast.unparse(node.value) for node in wired)

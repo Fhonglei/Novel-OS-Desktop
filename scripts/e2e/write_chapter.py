@@ -9,7 +9,7 @@
 ## 这个脚本验什么
 
 「章节生成」这条链能不能真的从头跑到尾：模型配置 → 九个槽位绑定 →
-建项目 / 卷 / 章 → 触发生成 → LangGraph 编排 31 个 Agent → 落库 →
+建项目 / 卷 / 章 → 触发生成 → 规划、写作、综合审稿与按需修订 → 落库 →
 读回正文与审稿结论。上游是本地桩（`stub_upstream.py`），所以验的是
 **管线**，不是文笔。
 
@@ -99,6 +99,71 @@ TOKEN = f"e2e-throwaway-{os.urandom(8).hex()}"
 #: 为它去找第二个真上游会把这个脚本的前置条件变复杂，收益却与写作质量无关。
 LIVE = os.environ.get("NOVEL_OS_E2E_LIVE") == "1"
 
+# 配置入口只传非敏感配置与按需取 Key 的函数，明文不经环境变量或日志。
+CORE_ONLY = False
+LIVE_CONFIGURATION: dict | None = None
+LIVE_KEY_LOADER = None
+CURRENT_CHAPTER = 1
+CURRENT_PHASE = "generation"
+COMPACT_CHECKS: list[bool] = []
+CHAPTER_RESULTS: list[dict] = []
+BEFORE_STOP = None
+PENDING_SUMMARY: dict | None = None
+
+
+class DriverResources:
+    """持有隔离进程内的资源，等待正常退出，绝不强杀工作流线程。"""
+
+    def __init__(self) -> None:
+        self.client = None
+        self.listener = None
+        self.server = None
+        self.server_thread = None
+        self.stub_server = None
+        self.app = None
+        self.drained = False
+
+    def stop(self) -> None:
+        if self.drained:
+            return
+        # Uvicorn 停止接受新请求后会等待在途请求，并在 lifespan 中收敛工作流。
+        if self.server is not None:
+            self.server.should_exit = True
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+        if self.server_thread is not None and self.server_thread.ident is not None:
+            last_notice = time.monotonic()
+            while self.server_thread.is_alive():
+                self.server_thread.join(timeout=1)
+                if time.monotonic() - last_notice >= 30:
+                    print("正在等待隔离服务、在途请求与工作流正常退出；模型调用闸门保持关闭。")
+                    last_notice = time.monotonic()
+        # lifespan 会记录并吞掉服务关闭异常；再显式等待执行器，不能仅凭服务线程退出判断。
+        if self.app is not None:
+            api_app = getattr(self.app.state, "api_app", self.app)
+            executor = getattr(api_app.state, "job_executor", None)
+            if executor is not None:
+                executor.shutdown()
+        if self.listener is not None:
+            self.listener.close()
+            self.listener = None
+        # 嵌入桩保留到所有工作流退出之后，shutdown 等待 serve_forever 返回，
+        # server_close 再等待 ThreadingHTTPServer 的在途处理线程结束。
+        if self.stub_server is not None:
+            self.stub_server.shutdown()
+            self.stub_server.server_close()
+            self.stub_server = None
+        self.drained = True
+
+
+RESOURCES = DriverResources()
+
+
+def stop_resources() -> bool:
+    RESOURCES.stop()
+    return RESOURCES.drained
+
 sys.path.insert(0, str(BACKEND))
 # 桩是同目录的兄弟模块。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -118,6 +183,10 @@ def fresh_data_dir() -> Path:
             f"拒绝删除 {target}：端到端实测的数据目录必须在 {scratch} 之内。"
             "请检查 WORK 的取值。"
         )
+    if CORE_ONLY:
+        # 有边界的真实验收永不清理或复用已有目录。
+        target.mkdir(parents=True, exist_ok=False)
+        return target
     if target.exists():
         shutil.rmtree(target, ignore_errors=True)
     target.mkdir(parents=True, exist_ok=True)
@@ -272,7 +341,7 @@ def _await_job(client, job_id: str, *, label: str, budget: int) -> dict:  # noqa
         # 本地断网刻意不在 Provider 层重试（见 providers/retrying.py），恢复靠续跑——
         # 长跑里本机 DNS 抖了一下就让第 2 章整章失败，正好顺带验这条恢复路径。
         detail = str(job.get("error_detail") or "")
-        if (job["status"] == "failed" and resumed < 2
+        if (not CORE_ONLY and job["status"] == "failed" and resumed < 2
                 and any(key in detail for key in ("无法连接到上游", "超时", "限流", "上游暂时"))):
             resumed += 1
             print(f"      {label} 网络类失败，30 秒后从检查点续跑（第 {resumed} 次）：{detail[:120]}")
@@ -320,6 +389,70 @@ def _prompt_corpus(dump_dir: Path, *, exclude: set[str]) -> dict[str, str]:
     return corpus
 
 
+def _stub_generation_params() -> dict:
+    """桩与小规模真实验收固定候选和修订次数，避免验收自行扩增费用。"""
+    return {"generation_params": {
+        "candidate_count": 1, "revision_max_rounds": 0,
+        "chapter_target_words": 3000, "chapter_word_tolerance": 0.2,
+    }} if not LIVE or CORE_ONLY else {}
+
+
+def _compact_calls_ok(client, job_id: str, calls: list[dict], *, planning: int, writing: int = 1) -> bool:  # noqa: ANN001
+    """同时检查实际 HTTP 请求与 Agent 审计，防止旧 Crew 或专项调用悄悄留下。"""
+    events = client.get(f"/api/jobs/{job_id}/node-events?limit=500").json().get("entries", [])
+    if LIVE:
+        expected = {"plot_planner": planning, "prose_writer": writing, "reviewer_editor": writing}
+        counts = {name: sum(entry.get("agent_id") == name for entry in events) for name in expected}
+        ok = counts == expected and all(
+            entry.get("succeeded") and not entry.get("retry_count")
+            for entry in events if entry.get("agent_id") in expected
+        )
+    else:
+        completions = [call for call in calls if call["path"].rstrip("/").endswith("/chat/completions")]
+        expected = {"ChapterPlanBundle": planning, "ProseDraft": writing, "ComprehensiveReviewReport": writing}
+        counts: dict[str, int] = {}
+        for call in completions:
+            title = call.get("schema_title") or "无结构契约（可能来自旧 Crew）"
+            counts[title] = counts.get(title, 0) + 1
+        ok = all(counts.get(title, 0) == count for title, count in expected.items())
+        ok = ok and set(counts).issubset(expected)
+    forbidden = {"outline_director", "pacing_controller", "foreshadow_tracker", "character_keeper",
+                 "worldbuilding_keeper", "reviewer_reader", "reviewer_professional", "continuity_checker",
+                 "redline_checker", "reviser"}
+    unexpected = [entry.get("agent_id") for entry in events if entry.get("agent_id") in forbidden]
+    if unexpected:
+        ok = False
+        print(f"      [x] 普通章节意外调用了额外角色：{unexpected}")
+    print(f"      [{'ok' if ok else 'x'}] 精简流程调用数 {counts}，预期 {expected}")
+    COMPACT_CHECKS.append(ok)
+    return ok
+
+
+def _postcommit_report(client, chapter_id: str, label: str) -> dict:  # noqa: ANN001
+    """回读提交后任务；HTTP 200 只代表 Canon 提交成功。"""
+    response = client.get("/api/postcommit-tasks", params={"chapter_id": chapter_id})
+    if response.status_code != 200:
+        error = f"读取后处理任务失败 {response.status_code}：{response.text[:300]}"
+        print(f"{label} {error}")
+        return {"ok": False, "errors": [error]}
+    payload = response.json()
+    items = payload.get("items") or []
+    statuses = {item["task_type"]: item["status"] for item in items}
+    required = {"summary", "memory_patch", "near_term_outline"}
+    errors = [f"缺少关键任务：{name}" for name in sorted(required - statuses.keys())]
+    errors.extend(
+        f"{item['task_type']}={item['status']}：{item.get('last_error') or '尚未完成'}"
+        for item in items if item["status"] != "completed"
+    )
+    if payload.get("pending_count"):
+        errors.append(f"仍有 {payload['pending_count']} 项后处理未完成")
+    for error in errors:
+        print(f"{label} 后处理失败：{error}")
+    if not errors:
+        print(f"{label} 提交后任务 {len(items)} 项全部完成")
+    return {"ok": not errors, "statuses": statuses, "errors": errors}
+
+
 def commit_and_write_second_chapter(  # noqa: ANN001
     *, client, post, project_id: str, volume_id: str, chapter_id: str,
     data_dir: Path, stub,
@@ -342,6 +475,8 @@ def commit_and_write_second_chapter(  # noqa: ANN001
     提交后回读 Canon（章节摘要、被提升的资产名），从真实内容里取 needle——
     桩换了输出，断言跟着变，验的始终是「第 2 章看不看得见第 1 章」。
     """
+    global CURRENT_CHAPTER, CURRENT_PHASE
+    CURRENT_PHASE = "postcommit"
     dump_dir = data_dir / "prompts"
     print("\n[2章] ---------- 第 1 章入 Canon，再写第 2 章 ----------")
 
@@ -368,6 +503,8 @@ def commit_and_write_second_chapter(  # noqa: ANN001
         print(f"[2章] 提交失败 {committed.status_code} {committed.text[:400]}")
         return False
     print(f"[2章] 第 1 章已提交：接受提案 {len(proposal_ids)} 条")
+    if not _postcommit_report(client, chapter_id, "[2章]")["ok"]:
+        return False
 
     # 回读 Canon，取 needle。这一步顺带验了「提交真的改了库」——
     # 状态没变成 committed 说明提交只是返回了 200。
@@ -424,22 +561,57 @@ def commit_and_write_second_chapter(  # noqa: ANN001
         "chapter_number": 2, "title": "第二章 印上的字",
     })
     second_id = second["chapter_id"]
+    CURRENT_CHAPTER = 2
+    CURRENT_PHASE = "generation"
+    blueprint_fields: dict = {}
+    if not LIVE:
+        # 第 2 章模拟向导：先确认完整规划，再写正文，生成阶段不重复规划。
+        planning_start = len(stub.CALLS)
+        planned = post(f"/api/chapters/{second_id}/blueprint", {
+            "project_id": project_id, "instruction": "接着写。沈砚离开渡口之后的第一件事。",
+        })
+        planning_job_id = planned["job"]["job_id"]
+        planned_job = _await_job(client, planning_job_id, label="[2章蓝图]", budget=600)
+        if planned_job.get("status") != "completed" or not _compact_calls_ok(
+            client, planning_job_id, stub.CALLS[planning_start:], planning=1, writing=0,
+        ):
+            print("[2章] 蓝图规划未完成或调用数不符")
+            return False
+        snapshot = client.get(f"/api/jobs/{planning_job_id}/workflow-state").json()
+        if not snapshot.get("blueprint") or not snapshot.get("blueprint_hash"):
+            print("[2章] 缺少可确认的蓝图或版本指纹")
+            return False
+        blueprint_fields = {"blueprint_job_id": planning_job_id, "blueprint_hash": snapshot["blueprint_hash"]}
+    generation_start = len(stub.CALLS)
     accepted = post(f"/api/chapters/{second_id}/generate", {
         "project_id": project_id,
         # 刻意不在指令里重复第 1 章的任何内容：模型若知道第 1 章发生过什么，
         # 只能来自 Canon。指令里带一遍就把这条断言变成同义反复了。
         "instruction": "接着写。沈砚离开渡口之后的第一件事。",
+        **_stub_generation_params(),
+        **blueprint_fields,
     })
     job_id = accepted["job"]["job_id"]
     print(f"[2章] 第 2 章生成任务 {job_id}")
+    second_started = time.monotonic()
     job = _await_job(client, job_id, label="[2章]",
                      budget=3600 if LIVE else 600)
+    CHAPTER_RESULTS.append({"chapter_number": 2, "chapter_id": second_id, "job_id": job_id,
+                            "status": job.get("status"), "elapsed_seconds": time.monotonic() - second_started})
     print(f"[2章] 第 2 章任务结束：status={job.get('status')}")
     if job.get("error_type"):
         print(f"      error_type={job['error_type']}")
         print(f"      detail={str(job.get('error_detail'))[:1000]}")
 
     ok = job.get("status") == "completed"
+    if not LIVE:
+        ok = _compact_calls_ok(client, job_id, stub.CALLS[generation_start:], planning=0) and ok
+        generated_snapshot = client.get(f"/api/jobs/{job_id}/workflow-state").json()
+        if generated_snapshot.get("blueprint_hash") != blueprint_fields["blueprint_hash"]:
+            ok = False
+            print("[2章] 生成时的蓝图指纹改变，未正确复用已确认蓝图")
+    else:
+        ok = _compact_calls_ok(client, job_id, [], planning=1) and ok
     if LIVE:
         # 真实模式下写作请求直接发往真实上游，桩只收到嵌入请求，拿不到 prompt
         # 全文，于是下面那段「从落盘 prompt 断言」永远是 0 份、永远误报失败
@@ -468,8 +640,8 @@ def commit_and_write_second_chapter(  # noqa: ANN001
         # 结构断言（查包的分档）+ 落盘 prompt 断言 + 反向对照，三者都要。
         #
         # 光有标题命中不够：标题也可能是从卷内章节清单里带过来的，与提交无关。
-        # 所以还要看 `rolling_summary` 这一档——它读 `chapters.summary`，
-        # 而那一列只由提交后闭环写（见 `CommitChapterRequest` 的文档）。
+        # 所以还要看 `rolling_summary` 这一档。最近章节给已提交正文，
+        # 更早章节给核对后的原文证据；自由摘要不作为已验证记忆注入。
         #
         # 两条断言查的是同一件事的两端，缺一不可：
         #   - 分档在不在（`/api/jobs/{job_id}/context-packet` 的 sections）
@@ -481,7 +653,7 @@ def commit_and_write_second_chapter(  # noqa: ANN001
         # 反向对照是这段的关键：同一个标记在第 1 章的 prompt 里必须是 0 次。
         # 第 1 章生成时还没有任何已提交章节，所以它出现即说明标记不专属于
         # 「上一章的 Canon」，那这条断言就不成立。有了这个 0，命中才有意义。
-        marker = "本章摘要"
+        marker = f"### 第 1 章 {first_title}（正文"
         before_corpus = _prompt_corpus(dump_dir, exclude=set()) if before else {}
         baseline = [
             name for name, text in before_corpus.items()
@@ -623,8 +795,12 @@ def _commit_like_a_user(client, chapter_id: str, label: str) -> dict:  # noqa: A
     record["accepted_proposals"] = len(selected)
     postcommit = (response.json().get("postcommit") or {})
     record["postcommit"] = {
-        key: postcommit.get(key) for key in ("succeeded", "failed", "pending") if key in postcommit
+        key: postcommit.get(key)
+        for key in ("completed", "failed", "pending_remaining") if key in postcommit
     }
+    record["postcommit_check"] = _postcommit_report(client, chapter_id, label)
+    if not record["postcommit_check"]["ok"]:
+        return record
 
     after = client.post(f"/api/chapters/{chapter_id}/prepare-commit").json()
     memory = [
@@ -731,7 +907,9 @@ def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> lis
             print(f"{label} 找不到第 {number} 章，停止")
             break
         row["commit_previous"] = _commit_like_a_user(client, previous, label)
-        if not row["commit_previous"].get("committed"):
+        if (not row["commit_previous"].get("committed")
+                or not row["commit_previous"].get("postcommit_check", {}).get("ok")):
+            row["error"] = "上一章提交或后处理未完成，不能继续验收记忆链。"
             rows.append(row)
             break
         if number + 1 in by_number:
@@ -770,6 +948,9 @@ def write_many_chapters(client, post, *, project_id: str, volume_id: str) -> lis
     last = by_number.get(TOTAL_CHAPTERS)
     if last is not None and rows and rows[-1].get("job_status") == "completed":
         rows[-1]["commit_self"] = _commit_like_a_user(client, last, f"[长跑 收尾]")
+        if (not rows[-1]["commit_self"].get("committed")
+                or not rows[-1]["commit_self"].get("postcommit_check", {}).get("ok")):
+            rows[-1]["error"] = "最后一章提交或后处理未完成。"
     (WORK / "many.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     return rows
 
@@ -790,11 +971,16 @@ def resume_long_run(client, post, stub_port: int) -> int:  # noqa: ANN001
     rows = write_many_chapters(client, post, project_id=project["project_id"], volume_id=volume["volume_id"])
     written = sum(1 for row in rows if row.get("job_status") == "completed")
     print(f"[续跑] 结束：已写完到第 {2 + written} 章")
-    return 0 if 2 + written >= TOTAL_CHAPTERS else 6
+    return 0 if 2 + written >= TOTAL_CHAPTERS and not any(row.get("error") for row in rows) else 6
 
 
-def main() -> int:
+def _run() -> int:
     import stub_upstream as stub
+
+    COMPACT_CHECKS.clear()
+    CHAPTER_RESULTS.clear()
+    if CORE_ONLY and (not LIVE or TOTAL_CHAPTERS != 2 or RESUME):
+        raise SystemExit("小规模真实验收仅允许全新两章，不能续跑或改用桩模式。")
 
     if RESUME and (WORK / "novel_os.db").exists():
         data_dir = WORK
@@ -811,6 +997,7 @@ def main() -> int:
         os.environ.pop(stub.DUMP_DIR_ENV, None)
 
     stub_server = stub.serve()
+    RESOURCES.stub_server = stub_server
     stub_port = stub_server.server_address[1]
     print(f"[1/9] 桩上游已起：http://127.0.0.1:{stub_port}")
 
@@ -833,13 +1020,16 @@ def main() -> int:
     import socket
 
     listen = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    RESOURCES.listener = listen
     listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listen.bind(("127.0.0.1", API_PORT))
     api_port = listen.getsockname()[1]
 
     app, entry = build_app_under_test(paths, api_port)
+    RESOURCES.app = app
     config = uvicorn.Config(app, host="127.0.0.1", port=API_PORT, log_level="info")
     server = uvicorn.Server(config)
+    RESOURCES.server = server
     # 信号处理只能装在主线程；uvicorn 在别的线程里跑 run() 会因此抛错。
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
@@ -852,7 +1042,8 @@ def main() -> int:
             print("后端启动失败：", repr(exc))
             traceback.print_exc()
 
-    threading.Thread(target=_serve, daemon=True).start()
+    RESOURCES.server_thread = threading.Thread(target=_serve, daemon=True)
+    RESOURCES.server_thread.start()
 
     # 头名是 `X-Novel-OS-Token`（`utils/auth.py`），不是 Authorization。
     client = httpx.Client(
@@ -860,6 +1051,7 @@ def main() -> int:
         headers={"X-Novel-OS-Token": TOKEN},
         timeout=120.0,
     )
+    RESOURCES.client = client
     for _ in range(80):
         try:
             # 规格 26.1 的健康检查在根路径，不在 /api 下。
@@ -910,23 +1102,35 @@ def main() -> int:
     if LIVE:
         # 真上游只在这里出现一次，且 key 从环境读、立刻被后端 DPAPI 加密落盘，
         # 之后全链只用 api_key_ref（规格 19.1）。脚本自己不留副本、不打印。
-        missing = [k for k in ("NOVEL_OS_E2E_BASE_URL", "NOVEL_OS_E2E_API_KEY",
-                               "NOVEL_OS_E2E_MODEL") if not os.environ.get(k)]
-        if missing:
-            raise SystemExit(f"NOVEL_OS_E2E_LIVE=1 但缺少：{'、'.join(missing)}")
-        provider = post("/api/providers", {
-            "display_name": "真实上游",
-            "provider_type": os.environ.get("NOVEL_OS_E2E_PROTOCOL", "anthropic"),
-            "base_url": os.environ["NOVEL_OS_E2E_BASE_URL"],
-            "api_key": os.environ["NOVEL_OS_E2E_API_KEY"],
-        })
-    print(f"[3/9] Provider 已建：{provider['display_name']}"
-          f"（key 只回显尾四位 {provider.get('api_key_last4')}）")
+        if LIVE_CONFIGURATION is not None:
+            if LIVE_KEY_LOADER is None:
+                raise SystemExit("配置了真实模型，但未提供进程内密钥读取入口。")
+            response = client.post("/api/providers", json={
+                **LIVE_CONFIGURATION["provider"], "api_key": LIVE_KEY_LOADER(),
+            })
+            # 不把失败响应原文或请求体写日志，避免校验错误回显凭据。
+            if response.status_code >= 400:
+                raise SystemExit(f"创建隔离 Provider 失败：HTTP {response.status_code}")
+            provider = response.json()
+            del response
+        else:
+            missing = [k for k in ("NOVEL_OS_E2E_BASE_URL", "NOVEL_OS_E2E_API_KEY",
+                                   "NOVEL_OS_E2E_MODEL") if not os.environ.get(k)]
+            if missing:
+                raise SystemExit(f"NOVEL_OS_E2E_LIVE=1 但缺少：{'、'.join(missing)}")
+            provider = post("/api/providers", {
+                "display_name": "真实上游",
+                "provider_type": os.environ.get("NOVEL_OS_E2E_PROTOCOL", "anthropic"),
+                "base_url": os.environ["NOVEL_OS_E2E_BASE_URL"],
+                "api_key": os.environ["NOVEL_OS_E2E_API_KEY"],
+            })
+    print(f"[3/9] Provider 已建：{provider['display_name']}（不回显密钥）")
 
     chat_model = post("/api/models", {
         "provider_id": provider["provider_id"],
         # wire model ID 原样进上游请求体，所以真实模式必须用站点真有的那个 ID。
-        "wire_model_id": os.environ["NOVEL_OS_E2E_MODEL"] if LIVE else "stub-writer",
+        "wire_model_id": (LIVE_CONFIGURATION["model"]["wire_model_id"] if LIVE_CONFIGURATION
+                          else os.environ["NOVEL_OS_E2E_MODEL"] if LIVE else "stub-writer"),
         "display_name": "实测写手" if LIVE else "桩写手",
         "context_window": 200000,
         # 真实模式给到 16384：正文写手自己想要 8192，而这一档是模型天花板，
@@ -935,13 +1139,14 @@ def main() -> int:
         "max_output_tokens": 16384 if LIVE else 4096,
         "supports_structured": True,
         "supports_streaming": True,
-        "price_input_per_1m": 3.0,
-        "price_output_per_1m": 15.0,
+        "price_input_per_1m": None if LIVE else 3.0,
+        "price_output_per_1m": None if LIVE else 15.0,
         # 服务商私有的请求体字段（迁移 026），例如关掉默认思考：
         # NOVEL_OS_E2E_EXTRA_BODY='{"thinking": {"type": "disabled"}}'。
         # 只在真实模式生效：桩不认识这些字段。
         **({"extra_body": json.loads(os.environ["NOVEL_OS_E2E_EXTRA_BODY"])}
-           if LIVE and os.environ.get("NOVEL_OS_E2E_EXTRA_BODY") else {}),
+            if LIVE and not LIVE_CONFIGURATION and os.environ.get("NOVEL_OS_E2E_EXTRA_BODY") else {}),
+        **(LIVE_CONFIGURATION["model"] if LIVE_CONFIGURATION else {}),
     })
     embed_model = post("/api/models", {
         # 嵌入始终走桩：真实模式下 `provider` 指向中转站，而中转站一般不转发
@@ -969,6 +1174,14 @@ def main() -> int:
     print(f"[5/9] 九个槽位已绑定，readiness.ready={readiness['ready']}")
     if not readiness["ready"]:
         print("     未就绪：", readiness["unbound_required_slots"], readiness["provider_issues"])
+
+    if CORE_ONLY:
+        # 小规模实测失败即停；禁止 Agent 自行增加结构化重试。
+        for agent in client.get("/api/agents").json():
+            agent_id = agent["agent_id"]
+            response = client.patch(f"/api/agents/{agent_id}/limits", json={"max_retries": 1})
+            if response.status_code >= 400:
+                raise SystemExit(f"限制 Agent 尝试次数失败：HTTP {response.status_code}")
 
     # ---------- 项目 / 卷 / 章 ----------
     project = post("/api/projects", {
@@ -1050,297 +1263,302 @@ def main() -> int:
     })
     print(f"[6.5/9] 设定库已录入 {seeded}/3 条 Canon（角色 / 红线 / 世界规则）")
 
-    # ---------- 对话 → 向导这条链 ----------
-    #
-    # ## 为什么要在这里验
-    #
-    # 「生成第 5 章」里的章号要穿过四层才能到向导：意图 Agent 的结构化输出 →
-    # `IntentResult.chapter_number` → 服务层按章号查章 → 卡片 payload 的
-    # `chapter_id`。单测把 provider 换掉了，验的是各层自己；这一步是唯一一次
-    # 让它跑在真 HTTP、真服务、真库上。
-    #
-    # ## 它证明什么、不证明什么
-    #
-    # 证明：**管线**接得住章号，而且解析不到目标时不会发一张点不开的卡。
-    # 不证明：真模型在这段 prompt 下会不会给出 `chapter_number`——桩是靠正则
-    # 取数的（见 `stub_upstream._plausible` 的说明）。那件事只有真上游能答，
-    # 所以下面的措辞一律是「管线」。
-    chat_ok = True
+    chat_ok = None
+    tools_ok = None
+    if not CORE_ONLY:
+        # ---------- 对话 → 向导这条链 ----------
+        #
+        # ## 为什么要在这里验
+        #
+        # 「生成第 5 章」里的章号要穿过四层才能到向导：意图 Agent 的结构化输出 →
+        # `IntentResult.chapter_number` → 服务层按章号查章 → 卡片 payload 的
+        # `chapter_id`。单测把 provider 换掉了，验的是各层自己；这一步是唯一一次
+        # 让它跑在真 HTTP、真服务、真库上。
+        #
+        # ## 它证明什么、不证明什么
+        #
+        # 证明：**管线**接得住章号，而且解析不到目标时不会发一张点不开的卡。
+        # 不证明：真模型在这段 prompt 下会不会给出 `chapter_number`——桩是靠正则
+        # 取数的（见 `stub_upstream._plausible` 的说明）。那件事只有真上游能答，
+        # 所以下面的措辞一律是「管线」。
+        chat_ok = True
 
-    def chat_says(message: str) -> tuple[dict, str]:
-        """开一个会话、发一句话，返回 (响应体, session_id)。
+        def chat_says(message: str) -> tuple[dict, str]:
+            """开一个会话、发一句话，返回 (响应体, session_id)。
 
-        要 session_id 是为了随后再拉一次历史：卡片有三条出口（非流式响应、
-        流式 done 帧、历史读取），而形状不一致的表现是「刚发的卡能点、刷新
-        一下变死钮」。只验发送响应查不出这一类。
-        """
-        session = post("/api/chat/sessions", {"project_id": project_id, "mode": "chat"})
-        body = post(
-            f"/api/chat/sessions/{session['session_id']}/messages",
-            {"content": message, "tags": [], "chapter_id": chapter_id},
-        )
-        return body, session["session_id"]
+            要 session_id 是为了随后再拉一次历史：卡片有三条出口（非流式响应、
+            流式 done 帧、历史读取），而形状不一致的表现是「刚发的卡能点、刷新
+            一下变死钮」。只验发送响应查不出这一类。
+            """
+            session = post("/api/chat/sessions", {"project_id": project_id, "mode": "chat"})
+            body = post(
+                f"/api/chat/sessions/{session['session_id']}/messages",
+                {"content": message, "tags": [], "chapter_id": chapter_id},
+            )
+            return body, session["session_id"]
 
-    def wizard_card_of(cards: list) -> dict | None:
-        for card in cards or []:
-            if card.get("card_type") == "open_chapter_wizard":
-                return card
-        return None
+        def wizard_card_of(cards: list) -> dict | None:
+            for card in cards or []:
+                if card.get("card_type") == "open_chapter_wizard":
+                    return card
+            return None
 
-    # 第 1 章是上面刚建的那一章，所以这句话有一个真实存在的目标。
-    said, said_session = chat_says("生成第 1 章")
-    wizard_cards = [
-        card for card in said.get("cards", [])
-        if card.get("card_type") == "open_chapter_wizard"
-    ]
-    if said.get("intent") != "start_chapter_creation":
-        # 记号一律用 ASCII：Windows 控制台默认 GBK，`✓`/`✗`（U+2713/2717）
-        # 会让 print 抛 UnicodeEncodeError，把脚本在这里整条打断——
-        # 于是「断言不成立」表现成「脚本崩了」，方向完全错。
-        print(f"      [x] 意图判成了 {said.get('intent')}，期望 start_chapter_creation")
-        chat_ok = False
-    elif not wizard_cards:
-        print("      [x] 判成创作意图却没有下发向导卡")
-        chat_ok = False
-    elif wizard_cards[0].get("chapter_id") != chapter_id:
-        # 这正是本轮修的那个洞：卡片 payload 原先是空的，用户到向导里还得
-        # 把同一句话再说一遍。
-        print(f"      [x] 向导卡没带上目标章：{wizard_cards[0].get('chapter_id')!r}"
-              f" ≠ {chapter_id!r}")
-        chat_ok = False
-    else:
-        print(f"      [ok] 「生成第 1 章」-> 向导卡带着 chapter_id={chapter_id[:8]}")
-
-    # 历史读取那条出口。
-    #
-    # 卡片参数存在 `payload` TEXT 列里，而契约里它们是顶层字段，所以三条出口
-    # （非流式响应、流式 done 帧、历史读取）各自都要展开。不一致的表现是
-    # 「刚发出来的卡能点，刷新一下变死钮」——复现要求先刷新，只验发送响应
-    # 永远看不到。这条洞真的发生过（见 test_seam_guards.py::TestCardShapeSeam）。
-    history = client.get(f"/api/chat/sessions/{said_session}/messages")
-    if history.status_code >= 400:
-        print(f"      [x] 拉历史失败 {history.status_code}")
-        chat_ok = False
-    else:
-        replayed = None
-        for msg in history.json():
-            found = wizard_card_of(msg.get("cards", []))
-            if found:
-                replayed = found
-                break
-        if replayed is None:
-            print("      [x] 历史里读不回那张向导卡")
+        # 第 1 章是上面刚建的那一章，所以这句话有一个真实存在的目标。
+        said, said_session = chat_says("生成第 1 章")
+        wizard_cards = [
+            card for card in said.get("cards", [])
+            if card.get("card_type") == "open_chapter_wizard"
+        ]
+        if said.get("intent") != "start_chapter_creation":
+            # 记号一律用 ASCII：Windows 控制台默认 GBK，`✓`/`✗`（U+2713/2717）
+            # 会让 print 抛 UnicodeEncodeError，把脚本在这里整条打断——
+            # 于是「断言不成立」表现成「脚本崩了」，方向完全错。
+            print(f"      [x] 意图判成了 {said.get('intent')}，期望 start_chapter_creation")
             chat_ok = False
-        elif replayed.get("chapter_id") != chapter_id:
-            print(f"      [x] 历史里的向导卡形状不同："
-                  f"chapter_id={replayed.get('chapter_id')!r}")
+        elif not wizard_cards:
+            print("      [x] 判成创作意图却没有下发向导卡")
             chat_ok = False
-        elif "payload" in replayed:
-            # `payload` 是存储列，契约里没有这个字段。外露它就说明这条出口
-            # 没走展开，前端读顶层会拿到 undefined。
-            print("      [x] 历史里的卡外露了 payload，说明没走展开")
+        elif wizard_cards[0].get("chapter_id") != chapter_id:
+            # 这正是本轮修的那个洞：卡片 payload 原先是空的，用户到向导里还得
+            # 把同一句话再说一遍。
+            print(f"      [x] 向导卡没带上目标章：{wizard_cards[0].get('chapter_id')!r}"
+                  f" ≠ {chapter_id!r}")
             chat_ok = False
         else:
-            print("      [ok] 历史读回的卡与发送响应同形（刷新后仍可点）")
+            print(f"      [ok] 「生成第 1 章」-> 向导卡带着 chapter_id={chapter_id[:8]}")
 
-    # 不存在的章：**不该发卡**。发一张点不开的卡比不发更糟——向导自己不能建章，
-    # 而第 1 步的确认文案不会提醒用户章号是回落猜的。
-    missing, _ = chat_says("生成第 998 章")
-    if wizard_card_of(missing.get("cards", [])) is not None:
-        print("      [x] 第 998 章不存在，却仍下发了向导卡")
-        chat_ok = False
-    else:
-        print("      [ok] 不存在的章不发卡，改在正文里说明")
-
-    print(f"[6.8/9] 对话 → 向导管线：{'通' if chat_ok else '有缺口'}")
-
-    # ------------------------------------------------------------------
-    # [6.9/9] 工具循环：AI 自己查设定、提问、提交提案
-    #
-    # ## 为什么这一步必须在 e2e 里跑
-    #
-    # 工具调用的整条链只有走真 socket 才成立：
-    #
-    #   1. `tools` 要真的进请求体。`drop_params=True` 会静默丢掉上游不接受的
-    #      参数，丢掉 tools 的表现是「AI 光说不做」——它收不到工具，只能用
-    #      自然语言描述意图，而调用方在等 tool_calls。没有任何报错。
-    #   2. 只发工具调用时 `content` 是 null，而本项目的适配器原先会把它判成
-    #      EMPTY_RESPONSE。那一行判断在 MockTransport 之外。
-    #   3. 工具结果要以 `role="tool"` 回到下一轮，且 `tool_call_id` 要对得上。
-    #      对不上不报错，只让模型读到错位的数据。
-    #
-    # 三条都是「单测两侧都绿、功能是坏的」那一类。
-    # ------------------------------------------------------------------
-    tools_ok = True
-    calls_before = len(stub.CALLS)
-
-    agentic_session = client.post(
-        "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"},
-    )
-    if agentic_session.status_code >= 400:
-        print(f"      [x] 建工具对话会话失败 {agentic_session.status_code}")
-        tools_ok = False
-        agentic_sid = ""
-    else:
-        agentic_sid = agentic_session.json()["session_id"]
-
-    if agentic_sid and LIVE:
-        # 真实模式：上游是真模型，没有剧本可对。「几个选项」「第几轮提交设定」
-        # 都是模型自己的决定，按桩剧本判失败只会制造误报（2026-09-29 实测：
-        # 真模型给了 4 个选项，被判成「选项数不对」）。这里只验两件与模型无关的事：
-        # 请求链路通、工具调用被解析执行；以及确认之前提案一条都不许多出来。
-        proposals_before = client.get(f"/api/projects/{project_id}/proposals")
-        count_before = len(proposals_before.json()) if proposals_before.status_code < 400 else None
-        live_turn = client.post(
-            f"/api/chat/sessions/{agentic_sid}/agentic",
-            json={"content": "帮我开一本新书，东方玄幻，宗门与灵气那一套。"},
-            timeout=180,
-        )
-        if live_turn.status_code >= 400:
-            print(f"      [x] 工具对话请求失败 {live_turn.status_code}：{live_turn.text[:200]}")
-            tools_ok = False
+        # 历史读取那条出口。
+        #
+        # 卡片参数存在 `payload` TEXT 列里，而契约里它们是顶层字段，所以三条出口
+        # （非流式响应、流式 done 帧、历史读取）各自都要展开。不一致的表现是
+        # 「刚发出来的卡能点，刷新一下变死钮」——复现要求先刷新，只验发送响应
+        # 永远看不到。这条洞真的发生过（见 test_seam_guards.py::TestCardShapeSeam）。
+        history = client.get(f"/api/chat/sessions/{said_session}/messages")
+        if history.status_code >= 400:
+            print(f"      [x] 拉历史失败 {history.status_code}")
+            chat_ok = False
         else:
-            said = live_turn.json()
-            print(f"      [..] 真实模型：stop_reason={said.get('stop_reason')!r} "
-                  f"tools_used={said.get('tools_used')} 选项 {len(said.get('pending_options') or [])} 个 "
-                  f"卡片 {len(said.get('cards') or [])} 张（{said.get('rounds')} 轮）")
-            if not said.get("tools_used") and not said.get("pending_options") and not said.get("cards"):
-                print("      [x] 一次工具都没用、也没有反问或卡片：工具可能没进请求体（AI 光说不做）")
-                tools_ok = False
-            after = client.get(f"/api/projects/{project_id}/proposals")
-            if count_before is not None and after.status_code < 400 and len(after.json()) > count_before:
-                print("      [x] 用户还没确认，提案已经多出来了（违反最高原则 13、17）")
-                tools_ok = False
-            elif tools_ok:
-                print("      [ok] 工具调用链路通，确认之前没有任何设定落库")
-    elif agentic_sid:
-        first = client.post(
-            f"/api/chat/sessions/{agentic_sid}/agentic",
-            json={"content": "帮我开一本新书"},
-            timeout=120,
-        )
-        if first.status_code >= 400:
-            print(f"      [x] 工具对话请求失败 {first.status_code}：{first.text[:200]}")
-            tools_ok = False
+            replayed = None
+            for msg in history.json():
+                found = wizard_card_of(msg.get("cards", []))
+                if found:
+                    replayed = found
+                    break
+            if replayed is None:
+                print("      [x] 历史里读不回那张向导卡")
+                chat_ok = False
+            elif replayed.get("chapter_id") != chapter_id:
+                print(f"      [x] 历史里的向导卡形状不同："
+                      f"chapter_id={replayed.get('chapter_id')!r}")
+                chat_ok = False
+            elif "payload" in replayed:
+                # `payload` 是存储列，契约里没有这个字段。外露它就说明这条出口
+                # 没走展开，前端读顶层会拿到 undefined。
+                print("      [x] 历史里的卡外露了 payload，说明没走展开")
+                chat_ok = False
+            else:
+                print("      [ok] 历史读回的卡与发送响应同形（刷新后仍可点）")
+
+        # 不存在的章：**不该发卡**。发一张点不开的卡比不发更糟——向导自己不能建章，
+        # 而第 1 步的确认文案不会提醒用户章号是回落猜的。
+        missing, _ = chat_says("生成第 998 章")
+        if wizard_card_of(missing.get("cards", [])) is not None:
+            print("      [x] 第 998 章不存在，却仍下发了向导卡")
+            chat_ok = False
         else:
-            said = first.json()
-            # 桩的剧本第 0 轮是 read_settings、第 1 轮是 ask_user，所以这次
-            # 应当停在「等你回答」并带回两个选项。
-            if said.get("stop_reason") != "awaiting_answer":
-                print(f"      [x] 期望停在 awaiting_answer，实际 {said.get('stop_reason')!r}")
-                tools_ok = False
-            elif len(said.get("pending_options") or []) != 2:
-                print(f"      [x] 选项数不对：{said.get('pending_options')}")
-                tools_ok = False
-            elif "read_settings" not in (said.get("tools_used") or []):
-                # 这一条是最要紧的：它证明工具调用真的被解析出来并执行了。
-                print(f"      [x] 没有执行 read_settings：{said.get('tools_used')}")
+            print("      [ok] 不存在的章不发卡，改在正文里说明")
+
+        print(f"[6.8/9] 对话 → 向导管线：{'通' if chat_ok else '有缺口'}")
+
+        # ------------------------------------------------------------------
+        # [6.9/9] 工具循环：AI 自己查设定、提问、提交提案
+        #
+        # ## 为什么这一步必须在 e2e 里跑
+        #
+        # 工具调用的整条链只有走真 socket 才成立：
+        #
+        #   1. `tools` 要真的进请求体。`drop_params=True` 会静默丢掉上游不接受的
+        #      参数，丢掉 tools 的表现是「AI 光说不做」——它收不到工具，只能用
+        #      自然语言描述意图，而调用方在等 tool_calls。没有任何报错。
+        #   2. 只发工具调用时 `content` 是 null，而本项目的适配器原先会把它判成
+        #      EMPTY_RESPONSE。那一行判断在 MockTransport 之外。
+        #   3. 工具结果要以 `role="tool"` 回到下一轮，且 `tool_call_id` 要对得上。
+        #      对不上不报错，只让模型读到错位的数据。
+        #
+        # 三条都是「单测两侧都绿、功能是坏的」那一类。
+        # ------------------------------------------------------------------
+        tools_ok = True
+        calls_before = len(stub.CALLS)
+
+        agentic_session = client.post(
+            "/api/chat/sessions", json={"project_id": project_id, "mode": "chat"},
+        )
+        if agentic_session.status_code >= 400:
+            print(f"      [x] 建工具对话会话失败 {agentic_session.status_code}")
+            tools_ok = False
+            agentic_sid = ""
+        else:
+            agentic_sid = agentic_session.json()["session_id"]
+
+        if agentic_sid and LIVE:
+            # 真实模式：上游是真模型，没有剧本可对。「几个选项」「第几轮提交设定」
+            # 都是模型自己的决定，按桩剧本判失败只会制造误报（2026-09-29 实测：
+            # 真模型给了 4 个选项，被判成「选项数不对」）。这里只验两件与模型无关的事：
+            # 请求链路通、工具调用被解析执行；以及确认之前提案一条都不许多出来。
+            proposals_before = client.get(f"/api/projects/{project_id}/proposals")
+            count_before = len(proposals_before.json()) if proposals_before.status_code < 400 else None
+            live_turn = client.post(
+                f"/api/chat/sessions/{agentic_sid}/agentic",
+                json={"content": "帮我开一本新书，东方玄幻，宗门与灵气那一套。"},
+                timeout=180,
+            )
+            if live_turn.status_code >= 400:
+                print(f"      [x] 工具对话请求失败 {live_turn.status_code}：{live_turn.text[:200]}")
                 tools_ok = False
             else:
-                fills = said["pending_options"][0].get("fills", "")
-                if len(fills) < 8 or fills == said["pending_options"][0].get("label"):
-                    print(f"      [x] 选项的回填话术不成句：{fills!r}")
+                said = live_turn.json()
+                print(f"      [..] 真实模型：stop_reason={said.get('stop_reason')!r} "
+                      f"tools_used={said.get('tools_used')} 选项 {len(said.get('pending_options') or [])} 个 "
+                      f"卡片 {len(said.get('cards') or [])} 张（{said.get('rounds')} 轮）")
+                if not said.get("tools_used") and not said.get("pending_options") and not said.get("cards"):
+                    print("      [x] 一次工具都没用、也没有反问或卡片：工具可能没进请求体（AI 光说不做）")
                     tools_ok = False
-                else:
-                    print(f"      [ok] AI 查了设定并反问，带 2 个选项"
-                          f"（{said.get('rounds')} 轮）")
-
-            # tools 有没有真的进请求体 —— 看桩记下的 tool_count。
-            new_calls = stub.CALLS[calls_before:]
-            with_tools = [c for c in new_calls if int(c.get("tool_count") or 0) > 0]
-            if not with_tools:
-                print("      [x] 桩没有在任何一次请求里看到 tools："
-                      "工具定义被丢掉了，模型收不到工具（表现为「AI 光说不做」）")
+                after = client.get(f"/api/projects/{project_id}/proposals")
+                if count_before is not None and after.status_code < 400 and len(after.json()) > count_before:
+                    print("      [x] 用户还没确认，提案已经多出来了（违反最高原则 13、17）")
+                    tools_ok = False
+                elif tools_ok:
+                    print("      [ok] 工具调用链路通，确认之前没有任何设定落库")
+        elif agentic_sid:
+            first = client.post(
+                f"/api/chat/sessions/{agentic_sid}/agentic",
+                json={"content": "帮我开一本新书"},
+                timeout=120,
+            )
+            if first.status_code >= 400:
+                print(f"      [x] 工具对话请求失败 {first.status_code}：{first.text[:200]}")
                 tools_ok = False
             else:
-                print(f"      [ok] tools 真的进了请求体（{with_tools[0]['tool_count']} 个）")
-
-    # 点选项 → 回填话术当成下一句话发出去 → 桩剧本走到 propose_settings。
-    if agentic_sid and tools_ok and not LIVE:
-        second = client.post(
-            f"/api/chat/sessions/{agentic_sid}/agentic",
-            json={"content": "我想写东方玄幻，宗门与灵气那一套，主角一路突破境界。"},
-            timeout=120,
-        )
-        if second.status_code >= 400:
-            print(f"      [x] 第二轮工具对话失败 {second.status_code}")
-            tools_ok = False
-        else:
-            said2 = second.json()
-            cards = said2.get("cards") or []
-            if said2.get("stop_reason") != "awaiting_confirmation":
-                print(f"      [x] 期望停在 awaiting_confirmation，"
-                      f"实际 {said2.get('stop_reason')!r}")
-                tools_ok = False
-            elif not cards:
-                print("      [x] 说是等确认却没有卡片")
-                tools_ok = False
-            elif not cards[0].get("request_id"):
-                # 没有 request_id 就是死钮 —— 本仓库修过一次的形状
-                # （`append_chat_message` 的文档记着）。
-                print(f"      [x] 确认卡没有 request_id，审批钮是死的：{cards[0]}")
-                tools_ok = False
-            elif "payload" in cards[0]:
-                print("      [x] 卡外露了 payload，说明这条出口没走展开")
-                tools_ok = False
-            else:
-                print(f"      [ok] 提交设定产出待确认卡（request_id="
-                      f"{str(cards[0]['request_id'])[:8]}）")
-
-            # 最要紧的一条：确认之前，设定**不得**已经出现在提案里。
-            #
-            # 查 proposals 而不是 canon：如果闸门失效，桩造的设定会以 candidate
-            # 身份出现在这里 —— 那比直接进 canon 更可能是实际的失效形态
-            # （执行逻辑本身只造 candidate）。
-            pending = client.get(f"/api/projects/{project_id}/proposals")
-            if pending.status_code < 400:
-                leaked = [
-                    a.get("name") for a in pending.json()
-                    if "桩造的" in str(a.get("name") or "")
-                ]
-                if leaked:
-                    print(f"      [x] 用户还没确认，设定已经落成提案了：{leaked}"
-                          "（违反最高原则 13、17）")
+                said = first.json()
+                # 桩的剧本第 0 轮是 read_settings、第 1 轮是 ask_user，所以这次
+                # 应当停在「等你回答」并带回两个选项。
+                if said.get("stop_reason") != "awaiting_answer":
+                    print(f"      [x] 期望停在 awaiting_answer，实际 {said.get('stop_reason')!r}")
+                    tools_ok = False
+                elif len(said.get("pending_options") or []) != 2:
+                    print(f"      [x] 选项数不对：{said.get('pending_options')}")
+                    tools_ok = False
+                elif "read_settings" not in (said.get("tools_used") or []):
+                    # 这一条是最要紧的：它证明工具调用真的被解析出来并执行了。
+                    print(f"      [x] 没有执行 read_settings：{said.get('tools_used')}")
                     tools_ok = False
                 else:
-                    print("      [ok] 确认之前设定没有落库（闸门生效）")
-
-            # 确认之后才落 candidate。
-            if tools_ok and cards and cards[0].get("request_id"):
-                rid = cards[0]["request_id"]
-                confirmed = client.post(f"/api/chat/actions/{rid}/confirm")
-                executed = client.post(
-                    "/api/chat/actions/execute", json={"request_id": rid},
-                )
-                if confirmed.status_code >= 400 or executed.status_code >= 400:
-                    print(f"      [x] 确认或执行失败："
-                          f"{confirmed.status_code}/{executed.status_code}")
-                    tools_ok = False
-                else:
-                    after = client.get(f"/api/projects/{project_id}/proposals")
-                    landed = [
-                        a for a in (after.json() if after.status_code < 400 else [])
-                        if "桩造的" in str(a.get("name") or "")
-                    ]
-                    if not landed:
-                        print("      [x] 确认之后设定仍然没落成提案")
-                        tools_ok = False
-                    elif any(a.get("status") == "canon" for a in landed):
-                        # 一道确认不该直接进 Canon —— 还要在设定库里再批一次。
-                        print("      [x] 一次确认就进了 Canon，跳过了第二道闸门")
+                    fills = said["pending_options"][0].get("fills", "")
+                    if len(fills) < 8 or fills == said["pending_options"][0].get("label"):
+                        print(f"      [x] 选项的回填话术不成句：{fills!r}")
                         tools_ok = False
                     else:
-                        statuses = {a.get("status") for a in landed}
-                        print(f"      [ok] 确认后落成 candidate（{len(landed)} 条，"
-                              f"状态 {statuses}），仍需在设定库再批一次")
+                        print(f"      [ok] AI 查了设定并反问，带 2 个选项"
+                              f"（{said.get('rounds')} 轮）")
 
-    print(f"[6.9/9] 工具循环（AI 自己查设定/提问/提案）：{'通' if tools_ok else '有缺口'}")
+                # tools 有没有真的进请求体 —— 看桩记下的 tool_count。
+                new_calls = stub.CALLS[calls_before:]
+                with_tools = [c for c in new_calls if int(c.get("tool_count") or 0) > 0]
+                if not with_tools:
+                    print("      [x] 桩没有在任何一次请求里看到 tools："
+                          "工具定义被丢掉了，模型收不到工具（表现为「AI 光说不做」）")
+                    tools_ok = False
+                else:
+                    print(f"      [ok] tools 真的进了请求体（{with_tools[0]['tool_count']} 个）")
+
+        # 点选项 → 回填话术当成下一句话发出去 → 桩剧本走到 propose_settings。
+        if agentic_sid and tools_ok and not LIVE:
+            second = client.post(
+                f"/api/chat/sessions/{agentic_sid}/agentic",
+                json={"content": "我想写东方玄幻，宗门与灵气那一套，主角一路突破境界。"},
+                timeout=120,
+            )
+            if second.status_code >= 400:
+                print(f"      [x] 第二轮工具对话失败 {second.status_code}")
+                tools_ok = False
+            else:
+                said2 = second.json()
+                cards = said2.get("cards") or []
+                if said2.get("stop_reason") != "awaiting_confirmation":
+                    print(f"      [x] 期望停在 awaiting_confirmation，"
+                          f"实际 {said2.get('stop_reason')!r}")
+                    tools_ok = False
+                elif not cards:
+                    print("      [x] 说是等确认却没有卡片")
+                    tools_ok = False
+                elif not cards[0].get("request_id"):
+                    # 没有 request_id 就是死钮 —— 本仓库修过一次的形状
+                    # （`append_chat_message` 的文档记着）。
+                    print(f"      [x] 确认卡没有 request_id，审批钮是死的：{cards[0]}")
+                    tools_ok = False
+                elif "payload" in cards[0]:
+                    print("      [x] 卡外露了 payload，说明这条出口没走展开")
+                    tools_ok = False
+                else:
+                    print(f"      [ok] 提交设定产出待确认卡（request_id="
+                          f"{str(cards[0]['request_id'])[:8]}）")
+
+                # 最要紧的一条：确认之前，设定**不得**已经出现在提案里。
+                #
+                # 查 proposals 而不是 canon：如果闸门失效，桩造的设定会以 candidate
+                # 身份出现在这里 —— 那比直接进 canon 更可能是实际的失效形态
+                # （执行逻辑本身只造 candidate）。
+                pending = client.get(f"/api/projects/{project_id}/proposals")
+                if pending.status_code < 400:
+                    leaked = [
+                        a.get("name") for a in pending.json()
+                        if "桩造的" in str(a.get("name") or "")
+                    ]
+                    if leaked:
+                        print(f"      [x] 用户还没确认，设定已经落成提案了：{leaked}"
+                              "（违反最高原则 13、17）")
+                        tools_ok = False
+                    else:
+                        print("      [ok] 确认之前设定没有落库（闸门生效）")
+
+                # 确认之后才落 candidate。
+                if tools_ok and cards and cards[0].get("request_id"):
+                    rid = cards[0]["request_id"]
+                    confirmed = client.post(f"/api/chat/actions/{rid}/confirm")
+                    executed = client.post(
+                        "/api/chat/actions/execute", json={"request_id": rid},
+                    )
+                    if confirmed.status_code >= 400 or executed.status_code >= 400:
+                        print(f"      [x] 确认或执行失败："
+                              f"{confirmed.status_code}/{executed.status_code}")
+                        tools_ok = False
+                    else:
+                        after = client.get(f"/api/projects/{project_id}/proposals")
+                        landed = [
+                            a for a in (after.json() if after.status_code < 400 else [])
+                            if "桩造的" in str(a.get("name") or "")
+                        ]
+                        if not landed:
+                            print("      [x] 确认之后设定仍然没落成提案")
+                            tools_ok = False
+                        elif any(a.get("status") == "canon" for a in landed):
+                            # 一道确认不该直接进 Canon —— 还要在设定库里再批一次。
+                            print("      [x] 一次确认就进了 Canon，跳过了第二道闸门")
+                            tools_ok = False
+                        else:
+                            statuses = {a.get("status") for a in landed}
+                            print(f"      [ok] 确认后落成 candidate（{len(landed)} 条，"
+                                  f"状态 {statuses}），仍需在设定库再批一次")
+
+        print(f"[6.9/9] 工具循环（AI 自己查设定/提问/提案）：{'通' if tools_ok else '有缺口'}")
 
     # ---------- 生成 ----------
     started = time.time()
+    generation_start = len(stub.CALLS)
     accepted = post(f"/api/chapters/{chapter_id}/generate", {
         "project_id": project_id,
         "instruction": "开篇。沈砚夜里在渡口等人，交出七年前埋下的铜印。留一个钩子。",
+        **_stub_generation_params(),
     })
     job_id = accepted["job"]["job_id"]
     print(f"[7/9] 已提交生成任务 {job_id}，等待完成……")
@@ -1386,6 +1604,8 @@ def main() -> int:
         time.sleep(1.0)
 
     elapsed = time.time() - started
+    CHAPTER_RESULTS.append({"chapter_number": 1, "chapter_id": chapter_id, "job_id": job_id,
+                            "status": job.get("status"), "elapsed_seconds": elapsed})
     if job.get("status") not in terminal:
         # 说出「是我不等了」，而不是让读者以为任务失败。这两件事的处置不同：
         # 前者该调 budget_seconds，后者该查 error_detail。
@@ -1396,6 +1616,7 @@ def main() -> int:
     if job.get("error_type"):
         print(f"      error_type={job['error_type']}")
         print(f"      detail={str(job.get('error_detail'))[:2000]}")
+    compact_ok = _compact_calls_ok(client, job_id, stub.CALLS[generation_start:], planning=1)
 
     # ---------- 读回结果 ----------
     print("[9/9] 读回结果：")
@@ -1404,10 +1625,14 @@ def main() -> int:
     print(f"      调用记录 {len(entries)} 条（总 {events.get('total_count')}）")
     for entry in entries:
         flag = "ok" if entry.get("succeeded") else "FAIL"
+        price_known = not LIVE or (LIVE_CONFIGURATION is not None and all(
+            LIVE_CONFIGURATION["model"].get(name) is not None
+            for name in ("price_input_per_1m", "price_output_per_1m")
+        ))
         print(f"        {flag:4} {entry.get('agent_id'):24} "
               f"{entry.get('latency_ms')}ms "
               f"in={entry.get('input_tokens')} out={entry.get('output_tokens')} "
-              f"cost={entry.get('cost')}")
+              f"cost={entry.get('cost') if price_known else '未知'}")
         if not entry.get("succeeded"):
             print(f"             {str(entry.get('error_detail'))[:400]}")
 
@@ -1487,7 +1712,7 @@ def main() -> int:
     # 停在 prepare-commit 时，这个问题问不出来——那一步只算提案，什么都没写。
     # 而「记忆链断了」不会报错：第 2 章照样生成、照样通过审校，只是模型没看见
     # 第 1 章发生过什么。要到几十章后表现为「设定莫名其妙变了」，届时无从追查。
-    chapter2_ok = commit_and_write_second_chapter(
+    chapter2_ok = job.get("status") == "completed" and compact_ok and commit_and_write_second_chapter(
         client=client,
         post=post,
         project_id=project_id,
@@ -1538,7 +1763,7 @@ def main() -> int:
     exit_code = 0
     if job.get("status") != "completed":
         exit_code = 2
-    elif not chat_ok:
+    elif chat_ok is False:
         exit_code = 3
     # 记忆链断了必须让脚本失败，否则这段验证等于只是打印。退出码单独一个：
     # 「第 1 章的 Canon 没传给第 2 章」与「生成链跑不通」的处置完全不同。
@@ -1546,13 +1771,16 @@ def main() -> int:
         exit_code = 4
     # 工具循环单独一个码：它的失败面与上面三条都不同（工具没进请求体、
     # 闸门失效、卡片形状不对），处置也不同。
-    elif not tools_ok:
+    elif tools_ok is False:
         exit_code = 5
     # 长跑没写到目标章数：记忆链撑不住的第一现场，单独一个码。
-    elif TOTAL_CHAPTERS > 2 and sum(
-        1 for row in many_rows if row.get("job_status") == "completed"
-    ) < TOTAL_CHAPTERS - 2:
+    elif TOTAL_CHAPTERS > 2 and (
+        sum(1 for row in many_rows if row.get("job_status") == "completed") < TOTAL_CHAPTERS - 2
+        or any(row.get("error") for row in many_rows)
+    ):
         exit_code = 6
+    elif not compact_ok or not all(COMPACT_CHECKS):
+        exit_code = 7
     summary = {
         "live": LIVE,
         "exit_code": exit_code,
@@ -1562,15 +1790,36 @@ def main() -> int:
         "chat_ok": chat_ok,
         "chapter2_ok": chapter2_ok,
         "chapters_target": TOTAL_CHAPTERS,
-        "chapters_written": 2 + sum(1 for row in many_rows if row.get("job_status") == "completed"),
+        "chapters_written": sum(row["status"] == "completed" for row in CHAPTER_RESULTS)
+                            + sum(1 for row in many_rows if row.get("job_status") == "completed"),
+        "chapters": CHAPTER_RESULTS,
         "tools_ok": tools_ok,
-        "node_event_count": len(events),
-        "prompt_call_count": len(stub.CALLS),
+        "compact_workflow_ok": bool(COMPACT_CHECKS) and all(COMPACT_CHECKS),
+        "node_event_count": len(entries),
+        "prompt_call_count": None if LIVE else len(stub.CALLS),
+        "scope": "two_chapter_core" if CORE_ONLY else "full",
     }
-    (WORK / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"      验收摘要：{WORK / 'summary.json'}（exit_code={exit_code}）")
+    global PENDING_SUMMARY
+    PENDING_SUMMARY = summary
     return exit_code
+
+
+def main() -> int:
+    global RESOURCES, PENDING_SUMMARY
+    RESOURCES = DriverResources()
+    PENDING_SUMMARY = None
+    try:
+        result = _run()
+    finally:
+        if BEFORE_STOP is not None:
+            BEFORE_STOP()
+        stop_resources()
+    if PENDING_SUMMARY is not None:
+        PENDING_SUMMARY["resources_drained"] = True
+        (WORK / "summary.json").write_text(
+            json.dumps(PENDING_SUMMARY, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"      验收摘要：{WORK / 'summary.json'}（exit_code={result}）")
+    return result
 
 
 if __name__ == "__main__":

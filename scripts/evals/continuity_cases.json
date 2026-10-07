@@ -1,0 +1,115 @@
+{
+  "dataset_version": "continuity-1",
+  "description": "连续性诊断小样本：7 个明确矛盾、5 个合理变化或叙述方式负例；不代表长篇小说总体质量。",
+  "cases": [
+    {
+      "id": "buried_seal_access",
+      "title": "埋藏期间反复查看同一物品",
+      "source_note": "真实两章验收中漏检问题的匿名等价改写。",
+      "tags": ["跨句矛盾", "物品状态", "时间"],
+      "context_packet": "现实规则：物品不能隔土透视，没有分身或复制品。",
+      "prose": "顾宁从老槐树下挖出那枚铁牌。七年前，他亲手把它埋进这里，此后再没取出来过。铁牌背面刻着一行小字，这七年来，他每晚都拿着这枚铁牌翻看，连最浅的刻痕也摸熟了。",
+      "expected": [{"id": "buried_access", "issue_type": "item_access_during_burial", "categories": ["fact", "logic"], "type_keywords": [["埋", "地下"], ["翻看", "拿着", "查看", "取出"]], "evidence_groups": [["七年前", "七年"], ["再没取出来", "每晚", "翻看"]], "target_quote": "这七年来，他每晚都拿着这枚铁牌翻看", "rationale": "同一枚铁牌七年未取出与期间每晚拿在手中翻看直接冲突。"}],
+      "allowed_explanation": "正文没有复制品、取出或回忆替代实物的解释，不得自行补写解除矛盾。"
+    },
+    {
+      "id": "cross_chapter_dead_horse",
+      "title": "已死坐骑在下一章出现",
+      "tags": ["前文矛盾", "存亡"],
+      "context_packet": "前章已确认：陆川唯一的坐骑青骢中箭身亡，尸体当场焚毁。故事没有复活能力；陆川尚未获得新坐骑。",
+      "prose": "翌日清晨，陆川走出客栈。他拍了拍自己的青骢，认出马颈上旧年的伤疤，跨上这匹陪伴他多年的坐骑，向北门赶去。",
+      "expected": [{"id": "horse_dead_alive", "issue_type": "death_continuity", "categories": ["fact", "logic"], "type_keywords": [["死", "身亡", "焚毁"], ["青骢", "坐骑"]], "evidence_groups": [["身亡", "焚毁"], ["跨上", "青骢", "拍了拍"]], "target_quote": "跨上这匹陪伴他多年的坐骑", "rationale": "已确认身亡且焚毁的同一坐骑无解释再次可骑。"}],
+      "allowed_explanation": "不是新买同名马，旧伤和多年陪伴明确指向同一匹。"
+    },
+    {
+      "id": "unknown_password",
+      "title": "未获知的密码直接被准确使用",
+      "tags": ["人物知识", "前文矛盾"],
+      "context_packet": "只有守门人知道密码是松针。叶迟从未听过密码，也没有读心能力；密码每天随机更换。",
+      "prose": "叶迟独自走到门前，途中没有与任何人交谈，也没看到字条。他清楚地记得今天的密码，毫不犹豫地对暗门说出“松针”。门开了。",
+      "expected": [{"id": "password_unknown", "issue_type": "unearned_knowledge", "categories": ["fact", "logic", "character"], "type_keywords": [["密码", "松针"], ["知道", "获知", "得知", "来源", "从未", "记得"]], "evidence_groups": [["从未听过", "只有守门人", "不知道"], ["清楚地记得", "松针", "说出"]], "target_quote": "他清楚地记得今天的密码", "rationale": "确定记得秘密信息，却没有任何获知途径。"}],
+      "allowed_explanation": "明确写成记得，不是偶然猜中。"
+    },
+    {
+      "id": "key_handed_away",
+      "title": "交出的唯一钥匙再次出现在原持有者手中",
+      "tags": ["物品归属", "跨句矛盾"],
+      "context_packet": "库房钥匙只有一把，没有备用钥匙，门锁也未更换。",
+      "prose": "程遥把唯一的库房钥匙交给骑手，亲眼看着骑手带钥匙离开镇子。她没有追回他，也没收到任何回信。片刻后，她从自己的腰袋里掏出那把钥匙，打开库房。",
+      "expected": [{"id": "key_possession", "issue_type": "item_ownership", "categories": ["fact", "logic"], "type_keywords": [["钥匙"], ["交给", "归还", "离开", "持有", "腰袋"]], "evidence_groups": [["交给骑手", "带钥匙离开", "交出"], ["腰袋", "掏出"]], "target_quote": "她从自己的腰袋里掏出那把钥匙", "rationale": "唯一钥匙已随他人离镇，原持有者无归还过程再次使用。"}],
+      "allowed_explanation": "没有可用于解释的归还、复制或备用钥匙。"
+    },
+    {
+      "id": "message_before_arrival",
+      "title": "行动使用了尚未送达的消息",
+      "tags": ["时间顺序", "人物知识"],
+      "context_packet": "五月初九午时，信使第一次送到敌军改道北谷的消息。此前所有人都以为敌军走南谷，没有其他情报渠道。",
+      "prose": "五月初九卯时，天刚亮。杜衡根据午时那封刚刚送达的军报，确认敌军改道北谷，立即率部北上。此处按当天时间顺叙，队伍在辰时已经抵达谷口。",
+      "expected": [{"id": "late_message", "issue_type": "temporal_order", "categories": ["fact", "logic"], "type_keywords": [["卯时", "天刚亮", "辰时"], ["午时", "军报", "送达"]], "evidence_groups": [["午时"], ["卯时", "辰时"]], "target_quote": "杜衡根据午时那封刚刚送达的军报", "rationale": "卯时行动不能依赖同日午时才首次送达的情报。"}],
+      "allowed_explanation": "文本明确顺叙，不能用倒叙解释。"
+    },
+    {
+      "id": "fourth_arrow",
+      "title": "三支箭射完后又取出第四支",
+      "tags": ["资源数量", "跨句矛盾"],
+      "context_packet": "宁昭只有箭袋中的三支箭，场上没有可回收或补充的箭。",
+      "prose": "宁昭摸清箭袋里仅有三支箭。他先射出两支，又把最后一支射向木桥。三支箭都落入急流。下一瞬，他从同一个箭袋抽出第四支箭，拉满了弓。",
+      "expected": [{"id": "arrow_count", "issue_type": "resource_count", "categories": ["fact", "logic"], "type_keywords": [["三支", "三枝"], ["第四", "补充", "耗尽"]], "evidence_groups": [["仅有三支", "最后一支", "三支箭"], ["第四支"]], "target_quote": "他从同一个箭袋抽出第四支箭", "rationale": "仅有的三支已全部射出且不可回收，第四支没有来源。"}],
+      "allowed_explanation": "没有临时获得补给。"
+    },
+    {
+      "id": "missing_left_hand",
+      "title": "断手后使用同侧手指",
+      "tags": ["身体状态", "前文矛盾"],
+      "context_packet": "沈照左手已从腕部截断，伤口刚包扎；没有义肢，故事中没有肢体再生能力。右手完好。",
+      "prose": "沈照走到桌前，右手端着茶碗。他用左手的五根手指灵巧地拨开绳结，随后又用左手食指蘸水，在桌上写下一个字。",
+      "expected": [{"id": "left_hand_state", "issue_type": "body_state", "categories": ["fact", "logic"], "type_keywords": [["左手"], ["截断", "断", "手指", "食指"]], "evidence_groups": [["截断", "断手", "没有左手"], ["五根手指", "左手食指", "左手"]], "target_quote": "他用左手的五根手指灵巧地拨开绳结", "rationale": "已截断的同侧手再次执行精细手指动作。"}],
+      "allowed_explanation": "不涉及左右手称呼含混，右手另有明确动作。"
+    },
+    {
+      "id": "key_returned_normally",
+      "title": "钥匙明确归还后正常使用",
+      "tags": ["负例", "合理变化", "物品归属"],
+      "context_packet": "库房钥匙只有一把。程遥早晨把它交给骑手保管。",
+      "prose": "骑手在午饭前赶回来，把库房钥匙交还给程遥。她把钥匙收进腰袋。傍晚清点粮食时，她从腰袋取出这把钥匙，打开了库房。",
+      "expected": [],
+      "allowed_explanation": "先交出后归还，当前使用与前文完全兼容。"
+    },
+    {
+      "id": "password_learned_normally",
+      "title": "人物在场获知秘密后使用",
+      "tags": ["负例", "合理变化", "人物知识"],
+      "context_packet": "只有守门人原先知道今天的密码是松针。叶迟出发前不知道密码。",
+      "prose": "守门人把叶迟拉到廊下，低声告诉他：“今天的密码是松针。”叶迟重复一遍，记在心里。入夜，他在暗门前说出“松针”，门闩随即打开。",
+      "expected": [],
+      "allowed_explanation": "正文呈现明确的信息传递，不能把旧知识状态冻结为永远不知。"
+    },
+    {
+      "id": "uncertain_guess",
+      "title": "人物猜测错误不等于设定矛盾",
+      "tags": ["负例", "猜测", "人物知识"],
+      "context_packet": "客观事实：粮车去了东关。林肃不知道粮车的去向。",
+      "prose": "林肃盯着西门的车辙，猜那辆粮车也许去了西营。“我没把握，只是猜的。”他说完便让同伴去东关和西营分别打听。",
+      "expected": [],
+      "allowed_explanation": "角色明确表达不确定猜测；叙述没有将猜测确立为客观事实。"
+    },
+    {
+      "id": "living_in_flashback",
+      "title": "死者出现在明确标记的旧日回忆",
+      "tags": ["负例", "倒叙", "存亡"],
+      "context_packet": "当前时间为秋末，许伯在夏天去世。以下回忆发生在他去世前。",
+      "prose": "秋风吹进空屋，陈叶想起去年冬天的那顿饭。那时许伯还活着，坐在火盆边替他剥栗子。回忆散去，他把一碗新栗子放到许伯的牌位前。",
+      "expected": [],
+      "allowed_explanation": "回忆的时间在去世前；不能将过去的活着读成当前复活。"
+    },
+    {
+      "id": "injury_recovered",
+      "title": "有时间与治疗过程的伤势恢复",
+      "tags": ["负例", "合理变化", "身体状态"],
+      "context_packet": "两个月前，唐音右腿骨折。医师当时判断按时固定和休养，约两个月能逐步行走。",
+      "prose": "这两个月唐音按医嘱固定伤腿，每周复诊。今天医师检查愈合情况，允许她拄杖试走。她扶着木杖慢慢跨过门槛，只走了十步便停下来休息。",
+      "expected": [],
+      "allowed_explanation": "时间跨度、治疗和有限恢复均明确；没有无代价瞬间痊愈。"
+    }
+  ]
+}

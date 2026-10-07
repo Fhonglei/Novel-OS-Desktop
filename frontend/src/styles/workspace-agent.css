@@ -1,0 +1,13 @@
+.workspace-agent > .dock-body { display: block; overflow-y: auto; overscroll-behavior: contain; }
+.workspace-agent > .dock-body .run-stream { overflow: visible; flex: none; }
+.workspace-steps { border: 1px solid var(--line, #303342); border-radius: var(--r); margin: var(--s2) 0; padding: var(--s2); }
+.workspace-steps-heading { display: flex; justify-content: space-between; color: var(--ink-2); font-size: var(--fs-1); margin-bottom: var(--s2); }
+.workspace-step { padding: var(--s2) 0; font-size: var(--fs-1); }
+.workspace-step summary { cursor: pointer; line-height: 1.6; overflow-wrap: anywhere; }
+.workspace-step summary > span { color: var(--ink-2); margin-right: 5px; }
+.workspace-step.is-pending { border-left: 2px solid #a78bfa; padding-left: 8px; }
+.workspace-step.is-failed summary > span { color: #fb7185; }
+.workspace-step.is-succeeded summary > span { color: #4ade80; }
+.workspace-step pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; padding: 8px; background: var(--bg-1, #10141d); border-radius: 5px; }
+.workspace-step-actions { display: flex; gap: 8px; }
+.workspace-step-detail { padding: 4px 0 0 12px; }

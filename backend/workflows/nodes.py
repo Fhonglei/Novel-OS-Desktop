@@ -101,7 +101,8 @@ def _mark_done(state: ChapterWorkflowState, node_name: str) -> list[str]:
 
 
 def _usable_truth_events(
-    raw_events: list[Any], *, chapter_id: str, prose: str, job_id: str
+    raw_events: list[Any], *, chapter_id: str, prose: str, job_id: str,
+    skips: list[dict[str, Any]] | None = None,
 ) -> list[Any]:
     """把连续性检查器提取的事实转成 TruthEvent，坏的逐条丢弃而不是整章失败。
 
@@ -126,12 +127,16 @@ def _usable_truth_events(
     for index, item in enumerate(raw_events):
         if not isinstance(item, dict):
             logger.warning("job=%s 第 %d 条事实不是对象，已跳过", job_id, index)
+            if skips is not None:
+                skips.append({"conflict_type": "invalid_event_evidence", "reason": f"第 {index + 1} 条候选事实不是对象，未参与校验。", "new_event_id": None, "existing_assertion_id": None})
             continue
         try:
             event = TruthEvent.model_validate({**item, "chapter_id": chapter_id})
-            event.validate_against(prose)
+            event = event.validate_against(prose)
         except ValueError as exc:  # pydantic.ValidationError 是 ValueError 的子类
             logger.warning("job=%s 第 %d 条事实无效，已跳过：%s", job_id, index, exc)
+            if skips is not None:
+                skips.append({"conflict_type": "invalid_event_evidence", "reason": f"第 {index + 1} 条候选事实的字段或引文无法核对，未参与校验：{exc}", "new_event_id": None, "existing_assertion_id": None})
             continue
         usable.append(event)
     return usable
@@ -670,7 +675,8 @@ def quality_gate_blueprint(state: ChapterWorkflowState) -> dict[str, Any]:
 
     # B5：hook_assessment 检查（W24）
     pacing_plan = state.pacing_plan or {}
-    hook_assessment = pacing_plan.get("hook_assessment", {})
+    # PacingPlan 允许未提供钩子评估；结构化序列化会显式保留 null。
+    hook_assessment = pacing_plan.get("hook_assessment") or {}
 
     # B5.a：Schema 的 strength=weak 触发否决
     if hook_assessment.get("strength") == "weak":
@@ -950,7 +956,8 @@ def make_check_continuity(
             )
         fact_events: list[dict[str, Any]] = []
         fact_findings: list[dict[str, Any]] = []
-        if structured and fact_validation is not None:
+        event_skips: list[dict[str, Any]] = []
+        if structured and fact_validation is not None and not state.selection_operation:
             from schemas.facts import TruthEvent
             chapter_number = int((state.chapter_blueprint or {}).get("chapter_number", 1))
             events = _usable_truth_events(
@@ -958,6 +965,7 @@ def make_check_continuity(
                 chapter_id=state.chapter_id or "",
                 prose=state.prose_draft,
                 job_id=state.job_id,
+                skips=event_skips,
             )
             fact_events, fact_findings = fact_validation.persist_and_check(
                 project_id=state.project_id, chapter_id=state.chapter_id or "",
@@ -990,7 +998,7 @@ def make_check_continuity(
             "findings": findings,
             "truth_events": fact_events,
             "fact_conflicts": fact_validation.get_last_conflicts() if fact_validation is not None else [],
-            "fact_validation_skips": fact_validation.get_last_skips() if fact_validation is not None else [],
+            "fact_validation_skips": event_skips + (fact_validation.get_last_skips() if fact_validation is not None else []),
             "reviewed_sources": ["continuity_checker"],
             "completed_nodes": _mark_done(state, node_name),
         }
@@ -1062,6 +1070,7 @@ def make_check_redline(
 def make_write_prose(
     prose_writer_port,  # ProseWriterPort
     cancellation: CancellationRegistry,
+    usage_reader=None,
 ):
     """构造 write_prose 节点，注入正文写手依赖。"""
 
@@ -1118,6 +1127,12 @@ def make_write_prose(
         # 生产写手一次返回一稿；不能仅切片一个元素却声称已按候选数量生成。
         while len(drafts) < requested_count:
             cancellation.check(state.job_id)
+            budget = intent_params(state).get("chapter_token_budget")
+            if budget is not None and usage_reader is not None:
+                usage = usage_reader(state.job_id)
+                if usage["tokens_in"] + usage["tokens_out"] >= int(budget):
+                    # 保留已经付出调用成本的候选，下一节点会明确报告预算耗尽。
+                    break
             extra = prose_writer_port.write(context=context, job_id=state.job_id, node_name=node_name)
             extra_drafts = extra if isinstance(extra, list) else [extra]
             if not extra_drafts:
@@ -1340,9 +1355,13 @@ def aggregate_findings(state: ChapterWorkflowState) -> dict[str, Any]:
     }
 
 
-def make_aggregate_findings(writer: ReviewFindingWriterPort | None):
+def make_aggregate_findings(
+    writer: ReviewFindingWriterPort | None,
+    *,
+    required_nodes: set[str] | None = None,
+):
     """完整汇总后才落库；失败时不提交该轮完成标记，也不覆盖上一轮意见。"""
-    review_nodes = {
+    review_nodes = required_nodes if required_nodes is not None else {
         "review_editorial", "check_continuity", "check_redline", "detect_ai_style",
     }
 
@@ -1384,6 +1403,7 @@ def reset_review_cycle(state: ChapterWorkflowState) -> dict[str, Any]:
     """
     review_nodes = {
         "review_editorial", "check_continuity", "check_redline", "detect_ai_style",
+        "validate_facts", "review_specialists",
         "aggregate_findings", "quality_gate_revision", "revise_draft", "apply_revision",
         "human_review_gate", "prepare_canon_proposals",
     }
@@ -1399,6 +1419,10 @@ def reset_review_cycle(state: ChapterWorkflowState) -> dict[str, Any]:
         "quality_assessment": None,
         "termination_reason": None,
         "human_review_decision": None,
+        "review_truth_events": [],
+        "truth_events": [],
+        "fact_conflicts": [],
+        "fact_validation_skips": [],
     }
 
 
@@ -1482,7 +1506,7 @@ def apply_revision(state: ChapterWorkflowState) -> dict[str, Any]:
 
     应用规则：
     1. edits 按 span_start 降序应用（从后往前），避免偏移量失效。
-    2. 检查 original_text 是否匹配，不匹配时记录警告但仍应用。
+    2. 检查 original_text 与坐标是否合法，不匹配时拒绝应用。
     3. revision_round += 1。
     """
     node_name = "apply_revision"
@@ -1503,6 +1527,11 @@ def apply_revision(state: ChapterWorkflowState) -> dict[str, Any]:
         logger.info("[%s] job=%s 无修订补丁，跳过", node_name, state.job_id)
         return {
             "current_node": node_name,
+            # 精简流程按已请求的修订计轮次；空补丁也已消耗一次模型调用。
+            # 旧检查点沿用原计数语义，避免恢复时改变既有终止条件。
+            "revision_round": state.revision_round + int(
+                state.workflow_profile == "compact" and revision_patch is not None
+            ),
             "completed_nodes": _mark_done(state, node_name),
         }
 
@@ -1522,6 +1551,9 @@ def apply_revision(state: ChapterWorkflowState) -> dict[str, Any]:
         span_end = edit["span_end"]
         original_text = edit["original_text"]
         revised_text = edit["revised_text"]
+
+        if not 0 <= span_start <= span_end <= len(prose):
+            raise ValueError("修订补丁的坐标超出当前草稿，拒绝应用。")
 
         # 检查原文是否匹配
         actual_text = prose[span_start:span_end]
@@ -2063,6 +2095,7 @@ def make_rewrite_selection(
                 "operation": operation,
                 "instruction": instruction,
                 "selected_text": state.selected_text,
+                "full_text": (state.intent_request.get("payload") or {}).get("full_text") or "",
                 "context_packet": packet_text,
                 "user_instruction": (state.intent_request.get("payload") or {}).get(
                     "instruction"

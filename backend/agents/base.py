@@ -161,6 +161,7 @@ class BaseAgent(ABC, Generic[OutputT]):
         # 本次 run 的累计花费从零起算：上限是「单次任务」的上限（规格 3.3），
         # 不是进程生命期的。
         self._spent = 0.0
+        self._run_usage = TokenUsage()
 
         for retry_count in range(self.max_attempts):
             prompt = self._build_prompt_for_retry(base_prompt, retry_count, errors)
@@ -263,6 +264,12 @@ class BaseAgent(ABC, Generic[OutputT]):
         只会让那个 Agent 的成本上限静默失效。
         """
         self._spent = getattr(self, "_spent", 0.0) + self._cost(usage)
+        previous = getattr(self, "_run_usage", TokenUsage())
+        self._run_usage = TokenUsage(
+            input_tokens=previous.input_tokens + usage.input_tokens,
+            output_tokens=previous.output_tokens + usage.output_tokens,
+            cached_tokens=previous.cached_tokens + usage.cached_tokens,
+        )
 
     def _over_budget(self) -> str | None:
         """超限说明，未超限返回 None。
@@ -297,6 +304,10 @@ class BaseAgent(ABC, Generic[OutputT]):
         error_detail: str | None = None,
     ) -> AgentEnvelope[OutputT]:
         """将业务输出、真实 usage 和模型审计元数据封装为信封。"""
+        # 格式失败也已经发生调用；最终信封必须包含之前失败尝试的真实用量。
+        measured = getattr(self, "_run_usage", TokenUsage())
+        if measured.input_tokens or measured.output_tokens or measured.cached_tokens:
+            usage = measured
         return AgentEnvelope(
             job_id=job_id,
             node_name=node_name,

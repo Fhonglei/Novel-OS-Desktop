@@ -180,15 +180,20 @@ class TestOtherTiersUnaffected:
     """另外三档天然是短文本，不该被这道闸碰到。"""
 
     def test_summary_tier_is_not_truncated(self, db: Database) -> None:
+        from database.state_manager import StateManager
+        from utils.summary_evidence import render_memory, text_hash, verify_evidence
+
         _bind_embedding(db, context_window=512)
-        # 故意给一份超过 256 字符的摘要：摘要那一档是「这章讲了什么」的正解，
-        # 截它会直接损害写作上下文的语义检索（第 10 类走的就是它）。
-        summary = "本章摘要：" + "冲突推进到黑风谷。" * 60
+        # 已核对的完整原文证据超过小模型窗口时也不能任意尾切，避免丢掉限定语。
+        source = "他没有离开黑风谷。" + "冲突仍在黑风谷内继续。" * 60
+        summary = "冲突仍在黑风谷内继续。"
         project_id = make_project(db, title="摘要不截测试")
         volume_id = make_volume(db, project_id)
-        chapter_id = make_chapter(db, project_id, volume_id, number=1, status="committed")
-        db.execute(
-            "UPDATE chapters SET summary = ? WHERE chapter_id = ?", (summary, chapter_id)
+        chapter_id = make_chapter(
+            db, project_id, volume_id, number=1, content=source, status="committed"
+        )
+        StateManager(db).save_chapter_summary(
+            chapter_id, summary, evidence=[{"quote": source}], source_content_hash=text_hash(source),
         )
         outbox_id = PostcommitStore(db).enqueue_vector_op(
             project_id=project_id,
@@ -197,4 +202,4 @@ class TestOtherTiersUnaffected:
             operation="upsert",
         )
 
-        assert _indexed_text(db, outbox_id=outbox_id) == summary
+        assert _indexed_text(db, outbox_id=outbox_id) == render_memory(verify_evidence(source, [{"quote": source}]))

@@ -25,6 +25,9 @@ import '@/styles/archive.css';
 interface ArchivePanelProps {
   projectId: string;
   onProjectsChanged: () => void;
+  onBeforeRestore?: () => Promise<boolean>;
+  onRestored?: (() => Promise<void>) | undefined;
+  onRestoreFinished?: () => void;
   onOpenProject?: (projectId: string) => void;
   onOpenChapter?: (chapterId: string) => void;
 }
@@ -62,7 +65,7 @@ function ArchiveCounts({ counts }: { counts: Record<string, number> }) {
 }
 
 export function ArchivePanel({
-  projectId, onProjectsChanged, onOpenProject, onOpenChapter,
+  projectId, onProjectsChanged, onOpenProject, onOpenChapter, onBeforeRestore, onRestored, onRestoreFinished,
 }: ArchivePanelProps) {
   const [busy, setBusy] = useState('');
   const busyRef = useRef(false);
@@ -340,6 +343,8 @@ export function ArchivePanel({
                 <div className="archive-actions">
                   <button className="btn danger" type="button" disabled={busy !== '' || backups.error !== null || !valid}
                     onClick={() => void run(`restore-${point.backup_id}`, async () => {
+                      if (onBeforeRestore && !await onBeforeRestore()) throw new Error('当前草稿尚未保存，未执行还原。');
+                      try {
                       setSafetyBackup(null);
                       const safety = await createBackup('恢复前自动备份');
                       setSafetyBackup(safety);
@@ -347,10 +352,12 @@ export function ArchivePanel({
                         const result = await restoreBackup(point.backup_id);
                         report(`${result.message ?? '还原点已恢复。'} 恢复前状态已保留，需要时可从还原点列表回退。`);
                         setConfirmingRestore(null);
-                        onProjectsChanged();
+                        if (onRestored) await onRestored();
+                        else onProjectsChanged();
                       } finally {
                         await backups.reload();
                       }
+                      } finally { onRestoreFinished?.(); }
                     })}
                   >{busy === `restore-${point.backup_id}` ? '备份并恢复中…' : '确认恢复'}</button>
                   <button className="btn" type="button" disabled={busy !== ''} onClick={() => setConfirmingRestore(null)}>取消</button>

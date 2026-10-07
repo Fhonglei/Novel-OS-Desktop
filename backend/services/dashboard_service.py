@@ -181,6 +181,8 @@ class DashboardService:
                      WHERE c.project_id = p.project_id)
                        AS last_chapter_at
               FROM projects p
+              LEFT JOIN project_visibility pv ON pv.project_id = p.project_id
+             WHERE COALESCE(pv.is_hidden, 0) = 0
              ORDER BY p.updated_at DESC
             """
         )

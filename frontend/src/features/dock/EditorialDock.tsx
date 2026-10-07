@@ -122,6 +122,7 @@ export function EditorialDock({ projectId, onOpenSettings }: EditorialDockProps)
     </header>
 
     <p className="editorial-message">{data.message}</p>
+    <p className="hint">五类核心职责按流程调用，专项检查按需开启。上面的绑定数包含独立对话与旧流程能力，无需全部配置后才开写。</p>
 
     {data.bound_agents === 0 && <button
       type="button"

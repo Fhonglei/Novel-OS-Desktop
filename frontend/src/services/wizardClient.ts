@@ -23,6 +23,15 @@ export interface JobView {
   revision_round?: number;
 }
 export interface JobAcceptedResponse { job: JobView; stream_url: string; }
+export type SpecialistCheck = 'continuity' | 'redline';
+export interface GenerateChapterPayload {
+  project_id: string;
+  instruction?: string | null;
+  blueprint_job_id?: string | null;
+  blueprint_hash?: string | null;
+  generation_params?: GenerationParams;
+  specialist_checks?: SpecialistCheck[];
+}
 export const getJob = (id: string) => callSidecar<JobView>(`/api/jobs/${encodeURIComponent(id)}`);
 export const listUnfinishedJobs = () => callSidecar<JobView[]>('/api/jobs/unfinished');
 export const streamJob = (id: string, signal?: AbortSignal) => callSidecarStream(`/api/jobs/${encodeURIComponent(id)}/stream`, signal);
@@ -32,12 +41,12 @@ export const cancelJob = (id: string) => callSidecar(`/api/jobs/${encodeURICompo
 export const rerunNode = (id: string, node_name: string) => callSidecar(`/api/jobs/${encodeURIComponent(id)}/rerun-node`, { method: 'POST', body: JSON.stringify({ node_name }) });
 export const generateBlueprint = (chapter_id: string, payload: unknown) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/blueprint`, { method: 'POST', body: JSON.stringify(payload) });
 export const saveBlueprint = (chapter_id: string, payload: unknown) => callSidecar(`/api/chapters/${encodeURIComponent(chapter_id)}/blueprint`, { method: 'PUT', body: JSON.stringify(payload) });
-export const generateChapter = (chapter_id: string, payload: unknown) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/generate`, { method: 'POST', body: JSON.stringify(payload) });
+export const generateChapter = (chapter_id: string, payload: GenerateChapterPayload) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/generate`, { method: 'POST', body: JSON.stringify(payload) });
 /**
  * 审校已有正文：不规划、不重写，审完停在人审，批准后可以提交。
  * 手写或导入的章节只有走这一步才能提交（提交闸门要求本章有一次已批准的人审）。
  */
-export const reviewChapter = (chapter_id: string, project_id: string) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/review`, { method: 'POST', body: JSON.stringify({ project_id }) });
+export const reviewChapter = (chapter_id: string, project_id: string, specialist_checks: SpecialistCheck[] = []) => callSidecar<JobAcceptedResponse>(`/api/chapters/${encodeURIComponent(chapter_id)}/review`, { method: 'POST', body: JSON.stringify({ project_id, specialist_checks }) });
 export const getFindings = (id: string) => callSidecar(`/api/jobs/${encodeURIComponent(id)}/findings`);
 
 export interface WorkflowSnapshot {
@@ -47,6 +56,7 @@ export interface WorkflowSnapshot {
   blueprint: ChapterBlueprint | null;
   blueprint_hash: string | null;
   blueprint_source_job_id: string | null;
+  specialist_checks?: SpecialistCheck[];
   pacing_plan: Record<string, unknown> | null;
   foreshadow_plan: Record<string, unknown> | null;
   generation_params: Partial<GenerationParams>;

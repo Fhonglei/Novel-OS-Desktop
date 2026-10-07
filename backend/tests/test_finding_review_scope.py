@@ -60,6 +60,44 @@ def statuses(body):
     return {item["category"]: item for item in body["category_status"]}
 
 
+@pytest.mark.parametrize("endpoint", ["findings", "review", "finding-matrix"])
+def test_current_saved_draft_review_is_separate_from_historical_success(scope_case, endpoint):
+    case = scope_case
+    original = "作者保留的正文"
+    record(case, prose=original, sources=["comprehensive_review"])
+    # 尚无草稿时正式正文可以有明确的审稿来源；零意见也算完成。
+    assert response(case, endpoint)["current_draft_reviewed"] is True
+    case.db.execute("UPDATE chapters SET draft_content = ? WHERE chapter_id = ?", ("手动改过的新稿", case.chapter_id))
+    assert response(case, endpoint)["current_draft_reviewed"] is False
+    # 显式空稿不能回退旧正文并误判已经审过。
+    case.db.execute("UPDATE chapters SET draft_content = '' WHERE chapter_id = ?", (case.chapter_id,))
+    assert response(case, endpoint)["current_draft_reviewed"] is False
+    assert case.repo.list_finding_review_rounds(case.chapter_id, include_history=True)
+
+
+def test_rule_only_does_not_claim_current_draft_completed_full_review(scope_case):
+    case = scope_case
+    record(case, prose="作者保留的正文", sources=["ai_style_detector", "redline_checker"])
+    assert response(case, "findings")["current_draft_reviewed"] is False
+
+
+def test_patch_acceptance_invalidates_current_review_until_new_text_is_reviewed(scope_case):
+    from services.commit_service import CommitService
+    from services.revision_patch_service import RevisionPatchService
+    case = scope_case
+    original = "作者保留的正文"
+    record(case, prose=original, sources=["comprehensive_review"])
+    patches = RevisionPatchService(case.db)
+    patch = patches.create(chapter_id=case.chapter_id, target_finding_id="selection_polish", original_text="保留",
+                           replacement_text="修改", start_offset=2, end_offset=4, reason="作者接受重点打磨",
+                           base_draft_hash=CommitService.draft_hash(original))
+    patches.confirm(patch.patch_id)
+    assert response(case, "findings")["current_draft_reviewed"] is False
+    record(case, prose="作者修改的正文", revision=1, sources=["comprehensive_review"])
+    assert response(case, "findings")["current_draft_reviewed"] is True
+    assert len(case.repo.list_finding_review_rounds(case.chapter_id, include_history=True)) == 2
+
+
 def test_filtering_old_candidate_never_reintroduces_its_blocker_to_current_scope(scope_case):
     case = scope_case
     old = record(case, sources=["reviewer_professional"], findings=[finding()])[0]
@@ -169,3 +207,61 @@ def test_three_perspectives_use_successful_current_members_even_for_empty_rounds
     assert after["reviewer_reader"]["has_run"] is True
     assert after["reviewer_professional"]["has_run"] is False
     assert after["reviewer_editor"]["has_run"] is False
+
+
+def test_comprehensive_round_covers_six_categories_without_fake_specialist_runs(scope_case):
+    case = scope_case
+    record(case, sources=["reviewer_editor", "comprehensive_review"])
+    checked = statuses(response(case))
+    assert {category for category, status in checked.items() if status["checked"]} == {
+        "logic", "character", "pacing", "style", "fact", "redline",
+    }
+    # 筛选真实意见归属后仍需认识综合职责标记；不能把模型身份当成仅编辑视角。
+    filtered = statuses(response(case, source_agent="reviewer_editor"))
+    assert filtered["logic"]["checked"] and filtered["redline"]["checked"]
+    review = response(case, "review")
+    assert review["perspectives"] == [{
+        "agent_id": "comprehensive_review", "label": "综合审稿", "has_run": True, "items": [],
+    }]
+    assert "综合审稿已完成" in review["message"]
+    dimensions = {item["category"]: item for item in response(case, "review-report")["dimensions"]}
+    assert dimensions["fact"]["checked"] and dimensions["redline"]["checked"]
+
+
+def test_legacy_editor_without_marker_does_not_claim_comprehensive_coverage(scope_case):
+    case = scope_case
+    record(case, sources=["reviewer_editor"])
+    checked = statuses(response(case))
+    assert checked["style"]["checked"] and checked["pacing"]["checked"]
+    assert not any(checked[category]["checked"] for category in ["logic", "character", "fact", "redline"])
+    assert [item["agent_id"] for item in response(case, "review")["perspectives"]] == [
+        "reviewer_reader", "reviewer_professional", "reviewer_editor",
+    ]
+
+
+def test_comprehensive_marker_never_leaks_to_a_new_legacy_review(scope_case):
+    case = scope_case
+    record(case, sources=["reviewer_editor", "comprehensive_review"])
+    item = record(
+        case, candidate="候选 B", prose="第二稿", sources=["reviewer_editor"],
+        findings=[finding(source="reviewer_editor", category="style", severity="minor")],
+    )[0]
+    assert not statuses(response(case))["logic"]["checked"]
+    review = response(case, "review")
+    assert all(entry["agent_id"] != "comprehensive_review" for entry in review["perspectives"])
+    editor = next(entry for entry in review["perspectives"] if entry["agent_id"] == "reviewer_editor")
+    assert editor["items"][0]["finding_id"] == item["finding_id"]
+    history = statuses(response(case, include_resolved=True))
+    assert not history["logic"]["checked"] and history["style"]["checked"]
+
+
+def test_fact_rule_marker_only_marks_facts_and_filters_by_real_owner(scope_case):
+    case = scope_case
+    record(case, sources=["fact_validation"])
+    body = response(case, source_agent="continuity_checker")
+    assert body["has_any_run"]
+    checked = statuses(body)
+    assert checked["fact"]["checked"]
+    assert "确定性事实规则校验" in checked["fact"]["scope_note"]
+    assert not any(value["checked"] for category, value in checked.items() if category != "fact")
+    assert response(case, "findings", source_agent="continuity_checker")["has_any_run"]

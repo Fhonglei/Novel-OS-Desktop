@@ -28,7 +28,11 @@ from database.connection import Database
 from database.postcommit_audit_store import PostcommitAuditStore, TaskAuditDraft
 from database.postcommit_store import PostcommitStore
 from database.repositories import BibleRepository
+from database.repositories.summary_evidence import SummaryEvidenceRepository
 from database.state_manager import StateManager, count_chinese_words, utcnow_iso
+from utils.summary_evidence import (
+    SummaryEvidenceError, compose_volume_memory, render_memory, text_hash, verify_evidence,
+)
 # 从 chunker 里取而不是各写一份：同一份文本走知识库那条路与走小说这条路，
 # 必须算出同一个长度上限，否则「为什么这段被截了那段没被截」无从解释。
 from services.knowledge_chunker import (
@@ -100,7 +104,7 @@ class InMemoryVectorIndex:
 _AUDIT_KEY = "_audit_draft"
 
 #: 章节摘要（规格第 16 章第 1 项）。返回 `ChapterSummary` 形状的字典，
-#: 至少要有非空的 `summary`。未注入时任务失败且可重试，**不写节选顶替**，
+#: 必须有非空的展示 summary 与可逐字核对的 evidence。未注入时任务失败且可重试，
 #: 原因见 `_handle_summary`。
 ChapterSummarizer = Callable[[dict[str, Any]], dict[str, Any]]
 MemoryPatchExtractor = Callable[[dict[str, Any]], dict[str, Any]]
@@ -426,33 +430,33 @@ class PostcommitService:
                 "章节摘要需要摘要 Agent，当前未配置摘要器。"
                 "任务保留为 failed，为 extraction_structured 槽位绑定模型后可重试。"
             )
-        summary = self._require_model_summary(chapter)
+        summary, evidence = self._require_model_summary(chapter)
+        memory = render_memory(evidence)
         provenance: dict[str, Any] = {
             "computed_by": "summarizer_agent",
             "is_model_generated": True,
+            "memory_verification": "exact_source_paragraphs",
+            "source_content_hash": text_hash(text),
+            "summary_hash": text_hash(summary),
+            "evidence_count": len(evidence),
+            "memory_chars": len(memory),
         }
 
         # 卷摘要用已提交章节摘要的滚动拼接，不另造一份事实表。
         # 本章摘要还没落库，因此先算出「加上本章之后」的结果再一起写。
-        previous = self._db.query_all(
-            """
-            SELECT chapter_id, chapter_number, summary FROM active_chapters
-            WHERE volume_id = ? AND status = 'committed' AND summary IS NOT NULL
-            ORDER BY chapter_number
-            """,
-            (chapter["volume_id"],),
-        )
+        previous = SummaryEvidenceRepository(self._db).list_volume(chapter["volume_id"])
         labelled = [
-            (int(row["chapter_number"]), str(row["summary"]))
+            (int(row["chapter_number"]), row["memory"].text)
             for row in previous
-            if row["chapter_id"] != chapter["chapter_id"]
+            if row["chapter_id"] != chapter["chapter_id"] and row["memory"].text
         ]
-        labelled.append((int(chapter["chapter_number"]), summary))
-        volume_summary = self._compose_volume_summary(labelled)
+        labelled.append((int(chapter["chapter_number"]), memory))
+        volume_summary = compose_volume_memory(labelled)
 
         # 章节表属于 Canon 记录，写入必须经 State Manager（最高原则 11）。
         StateManager(self._db).save_chapter_summary(
-            chapter["chapter_id"], summary, volume_summary=volume_summary
+            chapter["chapter_id"], summary, volume_summary=volume_summary,
+            evidence=evidence, source_content_hash=text_hash(text),
         )
         # 审计只记事实与长度，不复制正文（规格 19.3 不记录完整正文）。
         self._record_task_note(
@@ -523,13 +527,8 @@ class PostcommitService:
         tail = parts[-1][-cls.VOLUME_SUMMARY_BUDGET :] if parts else ""
         return f"…（前略）{tail}" if tail else ""
 
-    def _require_model_summary(self, chapter: dict[str, Any]) -> str:
-        """调摘要 Agent 并校验产出。
-
-        产出空摘要时报错，不写任何顶替内容：宁可让 `ContextBuilder` 记一条
-        `no_data`（用户看得见），也不要往 `chapters.summary` 里塞一段不是摘要
-        的文本（会被当成有内容注入）。失败可重试。
-        """
+    def _require_model_summary(self, chapter: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+        """同次取得展示摘要及原文证据；不因自由摘要附带引文就认定其内容为事实。"""
         raw = self._summarizer(chapter) if self._summarizer is not None else {}
         if not isinstance(raw, dict):
             raise PostcommitExecutionError("摘要器返回的不是对象。")
@@ -538,7 +537,11 @@ class PostcommitService:
             raise PostcommitExecutionError(
                 "摘要器没有给出摘要内容。任务保留为 failed，可以重试。"
             )
-        return summary
+        try:
+            evidence = verify_evidence(str(chapter.get("content") or ""), raw.get("evidence"))
+        except SummaryEvidenceError as error:
+            raise PostcommitExecutionError(str(error)) from error
+        return summary, evidence
 
     def _handle_memory_patch(self, task: dict[str, Any]) -> None:
         """2. 提取候选 MemoryPatch，绝不直接写 Canon。"""
@@ -807,9 +810,9 @@ class PostcommitService:
         row = self._db.query_one(
             """
             SELECT
-                (SELECT COUNT(*) FROM fact_conflicts
+                (SELECT COUNT(*) FROM active_fact_conflicts
                    WHERE project_id = ? AND resolution = 'open') AS open_conflicts,
-                (SELECT COUNT(*) FROM fact_conflicts
+                (SELECT COUNT(*) FROM active_fact_conflicts
                    WHERE project_id = ? AND resolution = 'open'
                      AND severity = 'blocker') AS open_blockers,
                 (SELECT COUNT(*) FROM chapters
@@ -918,12 +921,17 @@ class PostcommitService:
                 )
             else:
                 text = self._vector_source_text(op)
-                self._vector_index.upsert(
-                    project_id=op["project_id"],
-                    source_type=op["source_type"],
-                    source_id=op["source_id"],
-                    text=text,
-                )
+                if op["source_type"] == "summary" and not text:
+                    self._vector_index.delete(
+                        project_id=op["project_id"], source_type="summary", source_id=op["source_id"]
+                    )
+                else:
+                    self._vector_index.upsert(
+                        project_id=op["project_id"],
+                        source_type=op["source_type"],
+                        source_id=op["source_id"],
+                        text=text,
+                    )
         except Exception as exc:  # noqa: BLE001
             self._store.fail_vector_op(outbox_id, str(exc))
             raise
@@ -954,12 +962,10 @@ class PostcommitService:
                 raise PostcommitExecutionError("向量索引来源 Lorebook 不存在。")
             return f"{row['title']}\n{row['content']}"
         if op["source_type"] == "summary":
-            row = self._db.query_one(
-                "SELECT summary FROM chapters WHERE chapter_id = ?", (op["source_id"],)
-            )
-            if row is None:
-                raise PostcommitExecutionError("向量索引来源摘要不存在。")
-            return str(row["summary"] or "")
+            # 旧索引即使仍命中，读取时也不能绕过证据核验。空文本会走删除路径。
+            return SummaryEvidenceRepository(self._db).get(
+                op["source_id"], project_id=op.get("project_id")
+            ).text
         raise PostcommitExecutionError(f"未知向量来源类型：{op['source_type']}")
 
     def _bounded_for_embedding(self, text: str) -> str:
@@ -1152,6 +1158,13 @@ class PostcommitService:
                 continue
             try:
                 text = self._vector_source_text(op)
+                if op["source_type"] == "summary" and not text:
+                    self._vector_index.delete(
+                        project_id=op["project_id"], source_type="summary", source_id=op["source_id"]
+                    )
+                    self._store.complete_vector_op(op["outbox_id"])
+                    indexed += 1
+                    continue
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "重建索引取文本失败 %s/%s：%s", op["source_type"], op["source_id"], exc

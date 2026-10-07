@@ -41,6 +41,7 @@ import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
 import { contextTruncation } from '@/features/context/contextTruncation';
+import { SummaryRepairPanel } from '@/features/context/SummaryRepairPanel';
 import {
   BUDGET_SOURCE_TEXT, EXCLUDED_REASON_TEXT,
   type ExcludedReason,
@@ -149,6 +150,9 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
   // 留下的真实记忆断层，必须让用户看见。
   const missingSummaries = excluded.filter(item => item.excluded_reason === 'no_data'
     && /summary/.test(item.source_type));
+  const untrustedSummaries = excluded.filter(item => item.excluded_reason === 'unverified_summary'
+    || item.excluded_reason === 'stale_summary');
+  const memoryGaps = missingSummaries.length + untrustedSummaries.length;
 
   /*
    * 是否发生过裁剪。这是这一屏最重要的一个二元判断（规格 11.4），
@@ -160,7 +164,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
   const truncation = contextTruncation(packet);
   const truncationHappened = truncation.count > 0;
   const { droppedTokens, droppedEntirely } = truncation;
-  const hit = breakdown.filter(item => item.entry_count > 0);
+  const hit = breakdown.filter(item => item.section_count > 0);
   const hasContent = hit.length > 0 || packet.sections.length > 0;
   const builtAt = new Date(packet.built_at);
   const builtTime = Number.isNaN(builtAt.getTime()) ? packet.built_at : builtAt.toLocaleString('zh-CN', { hour12: false });
@@ -175,13 +179,13 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
       {/* ── 1 概览。用户扫一眼就要能回答「这次完整吗、丢了多少」 ── */}
       <div className="sec-h" style={{ marginBottom: 10 }}>概览</div>
       <div className="cx-sum">
-        <div className={`cx-cell ${truncationHappened ? 'warn' : hasContent ? 'ok' : ''}`}>
+        <div className={`cx-cell ${truncationHappened || memoryGaps ? 'warn' : hasContent ? 'ok' : ''}`}>
           <label>状态</label>
-          <b style={{ fontSize: 14 }}>{truncationHappened ? '已裁剪' : hasContent ? '完整注入' : '上下文为空'}</b>
+          <b style={{ fontSize: 14 }}>{truncationHappened ? '已裁剪' : hasContent ? memoryGaps ? '前情记忆有缺口' : '完整注入' : '上下文为空'}</b>
           <span>
             {truncationHappened
               ? '部分来源没有进入本次上下文'
-              : hasContent ? '命中的来源全部按序注入，无丢弃' : '没有实际注入的来源'}
+              : hasContent ? memoryGaps ? '部分摘要缺失或证据未通过核验' : '命中的来源全部按序注入，无丢弃' : '没有实际注入的来源'}
           </span>
         </div>
         <div className="cx-cell">
@@ -267,14 +271,14 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
             「语义检索这次没启用」。 */}
         {breakdown.map(item => <div
           key={item.source_type}
-          className={`cx-r${item.entry_count === 0 ? ' dropped' : ''}`}
+          className={`cx-r${item.section_count === 0 ? ' dropped' : ''}`}
           style={{ gridTemplateColumns: SOURCE_COLUMNS }}
         >
           <span className="ord">{item.order}</span>
           <span className="ty">{item.source_type}</span>
           <span className="nm">
             {item.label}
-            {item.entry_count > 0 && <small>{item.entry_count} 条</small>}
+            {item.section_count > 0 && <small>{item.section_count} 条</small>}
           </span>
           <span className="why" style={item.truncated_count > 0
             ? undefined
@@ -283,9 +287,9 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
               ? '不可裁剪'
               : item.truncated_count > 0
                 ? `${item.truncated_count} 条不完整`
-                : item.entry_count === 0 ? '未注入' : '完整'}
+                : item.section_count === 0 ? '未注入' : '完整'}
           </span>
-          <span className="mono">{item.entry_count === 0 ? '—' : n(item.token_count)}</span>
+          <span className="mono">{item.section_count === 0 ? '—' : n(item.token_count)}</span>
           <span />
         </div>)}
       </div>
@@ -356,12 +360,27 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
           「没有内容被裁剪」会读成「该注入的都注进去了」，而实际是一条都没注入。
           没被裁剪的原因是没有内容可裁，这是要去查的情况，不是好消息。
         */
+        : hit.length === 0 && packet.sections.length > 0
+          ? <StateBlock
+              description={`上下文包包含 ${packet.sections.length} 条内容，但来源分类统计缺失或不一致。请查看下方原始片段。`}
+              nextStep="刷新明细后重试；不能据此判定内容未注入。"
+              size="mini"
+              title="来源统计暂不可用"
+              type="empty"
+            />
         : hit.length === 0
           ? <StateBlock
               description={`${breakdown.length} 类来源一条都没命中，所以也无从裁剪。`}
               nextStep="先确认这一章的标签与 Canon 绑定是否为空。"
               size="mini"
               title="没有内容被注入"
+              type="empty"
+            />
+          : memoryGaps > 0 ? <StateBlock
+              description="本次没有因预算裁剪内容，但部分前情摘要缺失或证据未通过核验。"
+              nextStep="可在下方检查前情摘要，逐章重新生成。"
+              size="mini"
+              title="未裁剪，仍有记忆缺口"
               type="empty"
             />
           : <StateBlock
@@ -380,7 +399,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
         <ContextComposition hit={hit} total={packet.total_tokens} />
         {breakdown.length > hit.length && <p className="hint" style={{ marginTop: 12 }}>
           未命中的 {breakdown.length - hit.length} 类：
-          {breakdown.filter(item => item.entry_count === 0).map(item => item.label).join('、')}。
+          {breakdown.filter(item => item.section_count === 0).map(item => item.label).join('、')}。
         </p>}
       </>}
 
@@ -395,8 +414,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
         <div className="cx-tbl">
           {excluded.map((item, index) => <div
             key={`${item.source_type}-${item.source_id ?? index}`}
-            className="cx-r"
-            style={{ gridTemplateColumns: DROP_COLUMNS }}
+            className="cx-r context-excluded-row"
           >
             <span className="ord">—</span>
             <span className="ty">{item.source_type}</span>
@@ -418,6 +436,11 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
         这会在记忆里留下真实的断层。
         {' '}请在任务记录中查看章节提交后的摘要任务及失败原因。
       </p>}
+      {untrustedSummaries.length > 0 && <p className="note warn" role="alert">
+        <b>{untrustedSummaries.length} 条摘要未通过原文核验，本次未使用。</b>
+        {' '}原有摘要仍保留。可在下方检查前情摘要，逐章重新生成；新的证据会用于下一次生成。
+      </p>}
+      <SummaryRepairPanel key={`${packet.project_id}:${chapterId}`} projectId={packet.project_id} chapterId={chapterId} />
     </div>
 
     {/* ── 右栏：预算 / 警告 / 本次构建 / 可做的事 ── */}

@@ -40,12 +40,17 @@ CALLER_OWNED_FIELDS = ("base_draft_hash", "created_at")
 
 def _bridge_executor() -> Any:
     """模块级单例桥执行器，惰性创建。"""
+    return ensure_single_thread_executor(
+        lambda: _BRIDGE_EXECUTOR,
+        _set_bridge_executor,
+        _BRIDGE_LOCK,
+        thread_name_prefix="draft_revisor-bridge",
+    )
+
+
+def _set_bridge_executor(executor: Any) -> None:
     global _BRIDGE_EXECUTOR
-    if _BRIDGE_EXECUTOR is None:
-        with _BRIDGE_LOCK:
-            if _BRIDGE_EXECUTOR is None:
-                _BRIDGE_EXECUTOR = ensure_single_thread_executor("draft_revisor-bridge")
-    return _BRIDGE_EXECUTOR
+    _BRIDGE_EXECUTOR = executor
 
 
 class DraftRevisorAgent(BaseAgent[RevisionPatch]):

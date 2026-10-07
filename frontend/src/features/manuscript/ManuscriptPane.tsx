@@ -25,6 +25,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { MkScope } from '@/components/MkScope';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { AiToolbar } from '@/features/manuscript/AiToolbar';
+import type { OperationReadiness } from '@/types/models';
+import { StyleDiagnosisPanel } from '@/features/manuscript/StyleDiagnosisPanel';
 import { CandBar } from '@/features/manuscript/CandBar';
 import { type AiCommand } from '@/features/manuscript/aiCommands';
 import { DiffView } from '@/features/manuscript/DiffView';
@@ -55,8 +57,10 @@ import { getWorkflowState } from '@/services/wizardClient';
 import { locateFinding, locatePassage, type FindingLocationRequest, type PassageLocationRequest } from '@/features/inspector/findingLocation';
 import type { ChapterDiff, ChapterVersion } from '@/types/chapterVersion';
 import type { RevisionPatch } from '@/types/phase8';
+import { codePointRangeToUtf16, utf16ToCodePointOffset } from '@/utils/textOffsets';
 
 export interface ManuscriptSelection {
+  /** Python Unicode 码点，供 API 使用；编辑器原生坐标只在 ProseSurface 内保留。 */
   start: number;
   end: number;
   text: string;
@@ -144,8 +148,12 @@ interface Props {
    * 需要先配置，不静默失败也不回退到任何内置模型（规格 18.5、3.2）。
    */
   notReady?: string | null;
+  consented?: boolean;
+  operationReadiness?: Record<string, OperationReadiness> | null;
+  workspaceLocked?: boolean;
   /** AI 工具栏的「AI 检查」：打开右坞审阅。 */
   onOpenReview?: () => void;
+  onOpenPatches?: () => void;
   onOpenWizard?: () => void;
   onOpenWorkflow?: ((jobId: string) => void) | undefined;
   findingLocation?: FindingLocationRequest | null;
@@ -177,7 +185,7 @@ export function ManuscriptPane({
   onCreateProject, onCreateVolume, onCreateChapter, onSelectionChange, onAskAboutSelection,
   hasVolumes, chapterSummary, projectId, prose, onProseChange, onWordsChange,
   onSaveStateChange, patchesChangedAt,
-  display, onDisplayChange, notReady = null, onOpenReview, onOpenWizard, onOpenWorkflow, findingLocation = null, passageLocation = null,
+  display, onDisplayChange, workspaceLocked = false, notReady = null, consented = false, operationReadiness, onOpenReview, onOpenPatches, onOpenWizard, onOpenWorkflow, findingLocation = null, passageLocation = null,
 }: Props) {
   const chapter = useChapterContext();
   const [draft, setDraft] = useState('');
@@ -375,7 +383,7 @@ export function ManuscriptPane({
    * 缺 base 的保存不启乐观锁（`expected_updated_at` 在后端是可选的），
    * 所以这里不拦就没有第二道。
    */
-  const writeBlocked = readOnly || loadFailed;
+  const writeBlocked = readOnly || loadFailed || workspaceLocked;
   /**
    * 纸面能不能收字。比 `writeBlocked` 多算一种「载入中」——还不知道内容。
    *
@@ -723,7 +731,7 @@ export function ManuscriptPane({
       return;
     }
     void reloadChapter().then(ok => {
-      if (ok) setNotice('已应用修订记录里的改动，正文已重新载入。');
+      if (ok) setNotice('修订状态已更新，正文已重新载入。');
     });
     // reloadChapter / loadPatches 的引用随 editChapterId 变化，已在依赖里。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -740,6 +748,7 @@ export function ManuscriptPane({
    * 完全可以继续写别的段落。
    */
   const aiCommand = useAiCommand({
+    consented,
     scopeKey: `${projectId}:${editChapterId}`,
     onCompleted: () => { void loadPatches(); },
   });
@@ -752,7 +761,21 @@ export function ManuscriptPane({
    * 本地有未保存改动时，那份和屏幕上的不是同一份文本，切出来的
    * `selected_text` 就是别的字——而这个错误不会报，只会让改写结果对不上。
    */
-  const runAiCommand = useCallback(async (command: AiCommand) => {
+  const [polishGoal, setPolishGoal] = useState('对话自然度');
+  const [polishRequirement, setPolishRequirement] = useState('');
+  const commandNotReady = (command: AiCommand): string | null => {
+    if (command.kind !== 'job') return null;
+    if (notReady) return notReady;
+    if (operationReadiness === undefined) return null;
+    const operation = command.id === 'continue' ? 'chapter_continue' : command.id === 'summarize' ? 'summary' : 'selection_polish';
+    const ready = operationReadiness?.[operation];
+    if (!ready) return '正在读取本次操作的模型配置，请稍候。';
+    if (!ready.ready) return ready.issues.join('；') || '本次操作的模型尚未配置。';
+    if (ready.requires_cloud_consent && !consented) return '本次操作使用云端模型，请先在模型设置中确认云端传输告知。';
+    return null;
+  };
+  const polishNotReady = commandNotReady({ id: 'polish', kind: 'job', target: 'selection', label: '重点打磨', hint: '' });
+  const runAiCommand = useCallback(async (command: AiCommand, instruction?: string) => {
     /*
      * 认编辑章：AI 命令按 offset 切库里那份正文，对象必须是编辑器手上这一章。
      * 预览态本来就不给入口（选区栏与工具栏都吃 readOnly），这里是第二道。
@@ -771,7 +794,7 @@ export function ManuscriptPane({
      * ——而这个错误不会报，只会让结果对不上。
      */
     const ok = await autoSave.flush();
-    if (!ok) {
+    if (!ok || editChapterIdRef.current !== editChapterId) {
       setNotice(null);
       return;
     }
@@ -787,7 +810,11 @@ export function ManuscriptPane({
        * 有选区时接在选区末尾——用户选了一段又点续写，意思是「从这段之后接着写」。
        */
       const snapshot = surfaceRef.current?.snapshot();
-      const cursor = selection?.end ?? snapshot?.selectionEnd ?? draft.length;
+      const cursor = utf16ToCodePointOffset(draftRef.current, snapshot?.selectionEnd ?? draftRef.current.length);
+      if (cursor === null) {
+        setNotice('光标没有落在完整字符边界，请重新定位后续写。');
+        return;
+      }
       await aiCommand.runContinue({
         projectId, chapterId: editChapterId, cursorOffset: cursor,
       });
@@ -809,6 +836,7 @@ export function ManuscriptPane({
       chapterId: editChapterId,
       selectionStart: selection.start,
       selectionEnd: selection.end,
+      ...(instruction ? { instruction } : {}),
     });
   }, [aiCommand, autoSave, editChapterId, sheetReadOnly, projectId, selection, draft.length]);
 
@@ -828,22 +856,18 @@ export function ManuscriptPane({
    * `_validate_against_text` 的判据一致（`revision_patch_service.py`），
    * 只是前端不必再算一次 sha256。
    */
-  const marks = useMemo<ProseMark[]>(() => patches
+  const pendingPatchLocations = useMemo(() => patches
     .filter(patch => patch.status === 'pending')
-    .filter(patch => draft.slice(patch.start_offset, patch.end_offset) === patch.original_text)
-    .map(patch => ({
-      id: patch.patch_id,
-      from: patch.start_offset,
-      to: patch.end_offset,
-      kind: 'pending' as const,
-      title: patch.reason,
-    })), [patches, draft]);
+    .map(patch => {
+      const range = codePointRangeToUtf16(draft, patch.start_offset, patch.end_offset);
+      return { patch, range: range !== null && draft.slice(range.from, range.to) === patch.original_text ? range : null };
+    }), [patches, draft]);
+  const marks = useMemo<ProseMark[]>(() => pendingPatchLocations.flatMap(({ patch, range }) =>
+    range === null ? [] : [{ id: patch.patch_id, ...range, kind: 'pending' as const, title: patch.reason }]),
+  [pendingPatchLocations]);
 
   /** offset 已失效的 pending 补丁条数。要说出来，不能静默少标几处。 */
-  const driftedPatchCount = useMemo(() => patches.filter(patch =>
-    patch.status === 'pending'
-    && draft.slice(patch.start_offset, patch.end_offset) !== patch.original_text,
-  ).length, [patches, draft]);
+  const driftedPatchCount = pendingPatchLocations.filter(item => item.range === null).length;
 
   /** 退出预览时先排队，再由下面的恢复副作用落回编辑章。 */
   const wasPreviewRef = useRef(readOnly);
@@ -1141,6 +1165,7 @@ export function ManuscriptPane({
   const leftVersion = versions.find(item => item.version_id === diffLeftVersionId) ?? null;
 
   return <div className="manuscript" ref={scrollRef} style={{ position: 'relative' }}>
+    <div className="manuscript-heading">
     {/*
       章节头条（设计稿 `.ed-tab`）：当前是哪一章、什么状态、存到什么时候。
       常驻在手稿区顶部，与正文一起滚出去是不行的——「有没有存上」这个问题
@@ -1169,7 +1194,7 @@ export function ManuscriptPane({
           ? (identity === null
               ? '只读预览'
               : CHAPTER_STATUS_LABEL[identity.status] ?? identity.status)
-          : saveStatusText(autoSave.state, autoSave.savedAt)}
+          : saveStatusText(autoSave.state, autoSave.savedAt, autoSave.error)}
       </span>
 
       {/*
@@ -1202,6 +1227,19 @@ export function ManuscriptPane({
         />}
       </span>
     </div></MkScope>}
+
+    {autoSave.emptyBlocked && !readOnly && <div className="sheet-stale-bar manuscript-empty-save" role="alert">
+      <span>{autoSave.error}</span>
+      <button type="button" disabled={sheetReadOnly} onClick={() => {
+        // 清空被阻止后没有保存链在运行，恢复最近成功落盘的本地快照。
+        // 不重新取服务端正文，避免取数期间的新输入被迟到响应覆盖。
+        updateDraft(autoSave.getSavedContent());
+        setLoadTick(count => count + 1);
+        autoSave.reset();
+        chapter.clearSwitchBlocked();
+      }}>恢复上次已保存正文</button>
+    </div>}
+    </div>
 
     <div className="manuscript-scroll">
       <div
@@ -1396,6 +1434,7 @@ export function ManuscriptPane({
                       readOnly={writeBlocked}
                       running={aiCommand.running}
                       notReady={notReady}
+                      commandNotReady={commandNotReady}
                       onRunJob={command => runAiCommand(command)}
                       onInsert={command => setInserting(command.id)}
                       onOpenPanel={() => onOpenReview?.()}
@@ -1404,6 +1443,22 @@ export function ManuscriptPane({
                       } : undefined}
                     />
                     </div>
+
+                    {selection !== null && !writeBlocked && <details className="hint">
+                      <summary>重点打磨选区</summary>
+                      <label>打磨目标<select aria-label="打磨目标" value={polishGoal} onChange={event => setPolishGoal(event.target.value)}>
+                        {['对话自然度', '叙事节奏', '信息密度', '动作描写', '心理描写', '减少重复表达'].map(goal => <option key={goal}>{goal}</option>)}
+                      </select></label>
+                      <label>补充要求<input aria-label="打磨补充要求" value={polishRequirement} maxLength={2000}
+                        onChange={event => setPolishRequirement(event.target.value)} placeholder="例如保留人物口头禅" /></label>
+                      <p>仅修改当前选区，整章作为参考。结果进入修改对比，由你接受或拒绝；会调用修订与审稿模型，用量可在任务记录查看。</p>
+                      <button type="button" className="btn small" disabled={aiCommand.running || Boolean(polishNotReady)} title={polishNotReady ?? undefined}
+                        onClick={() => void runAiCommand({ id: 'polish', label: '重点打磨', kind: 'job', target: 'selection', operation: 'polish', hint: '' },
+                          `重点打磨：${polishGoal}。${polishRequirement.trim()} 保留事实、设定、情节结果与人物立场，只调整选区表达。`)}>生成打磨建议</button>
+                      {polishNotReady && <p>{polishNotReady}</p>}
+                    </details>}
+                    <StyleDiagnosisPanel key={`${projectId}:${editChapterId}`} chapterId={editChapterId}
+                      projectId={projectId} text={draft} flush={() => autoSave.flush()} disabled={writeBlocked || aiCommand.running} consented={consented} />
 
                     {/*
                       候选条（设计稿 `.cand-bar`）。本章有活跃生成任务且已产出
@@ -1480,6 +1535,12 @@ export function ManuscriptPane({
                       </>}
                       {aiCommand.notice !== null && !aiCommand.running && <>
                         <span className="ai-run-note" role="status">{aiCommand.notice}</span>
+                        {onOpenPatches && patches.some(patch => patch.status === 'pending') && <button
+                          type="button" className="btn-sm" onClick={() => {
+                            void autoSave.flush().then(saved => { if (saved) onOpenPatches(); });
+                          }}>
+                          查看修改对比
+                        </button>}
                         <button type="button" className="btn-sm" onClick={aiCommand.dismiss}>
                           知道了
                         </button>
@@ -1608,6 +1669,7 @@ export function ManuscriptPane({
       onAsk={intent => onAskAboutSelection(intent, selection)}
       running={aiCommand.running}
       notReady={notReady}
+      commandNotReady={commandNotReady}
     />}
   </div>;
 }

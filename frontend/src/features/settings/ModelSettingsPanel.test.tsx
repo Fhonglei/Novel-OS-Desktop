@@ -215,7 +215,7 @@ async function ready() {
    * 换成直接等这个 helper 本来就要保证的那件事：Provider 落地、
    * 表单可用。这也不再依赖任何一处文案。
    */
-  const input = await screen.findByLabelText('手动填写 wire model ID') as HTMLInputElement;
+  const input = await screen.findByLabelText('手动填写模型 ID') as HTMLInputElement;
   await waitFor(() => {
     if (input.disabled) throw new Error('Provider 还没落地，输入框仍是 disabled。');
   });
@@ -437,7 +437,7 @@ describe('模型发现流程', () => {
      * 这一串错一个字符上游就 503，是整段表单里唯一错了后面全白填的字段。
      */
     fireEvent.click(screen.getByRole('button', { name: /upstream-model-b/ }));
-    const chosen = screen.getByRole('status', { name: '已选 wire model ID' });
+    const chosen = screen.getByRole('status', { name: '已选 模型 ID' });
     expect(chosen.textContent).toContain('upstream-model-b');
     expect(chosen.textContent).toContain('原样进请求体的 model 字段');
   });
@@ -487,7 +487,7 @@ describe('模型发现流程', () => {
     expect(alert.textContent).toContain('HTTP 404');
     expect(alert.textContent).toContain('https://example.test/v1/models');
     // 关键：失败不等于这个 Provider 用不了，手动通道必须还在。
-    expect((screen.getByLabelText('手动填写 wire model ID') as HTMLInputElement).disabled).toBe(false);
+    expect((screen.getByLabelText('手动填写模型 ID') as HTMLInputElement).disabled).toBe(false);
   });
 
   it('手动填写的 wire ID 提交时标记为 manual', async () => {
@@ -495,7 +495,7 @@ describe('模型发现流程', () => {
     client.createModel.mockResolvedValue(modelStub({ discovered_from: 'manual' }));
     renderPanel();
     await ready();
-    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: ' hand-typed-id ' } });
+    fireEvent.change(screen.getByLabelText('手动填写模型 ID'), { target: { value: ' hand-typed-id ' } });
     fireEvent.change(screen.getByLabelText('上下文窗口'), { target: { value: '128000' } });
     fireEvent.click(screen.getByRole('button', { name: '添加模型配置' }));
 
@@ -511,7 +511,7 @@ describe('模型发现流程', () => {
     renderPanel();
     const submit = await screen.findByRole('button', { name: '添加模型配置' }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
-    expect(screen.getByText('还没有确定 wire model ID，按钮暂不可用。')).toBeTruthy();
+    expect(screen.getByText('还没有确定 模型 ID，按钮暂不可用。')).toBeTruthy();
   });
 
   it('没有 Provider 时模型区与连接测试都说明要先选 Provider，不显示成空列表', async () => {
@@ -637,9 +637,9 @@ describe('一个 Key 下多个模型', () => {
     fireEvent.click(within(modelsSection()).getByRole('button', { name: '编辑模型 real-wire-id' }));
 
     expect(await screen.findByText('编辑模型配置')).toBeTruthy();
-    expect(screen.getByText('wire model ID（不可改）')).toBeTruthy();
+    expect(screen.getByText('模型 ID（不可改）')).toBeTruthy();
     // 编辑态下没有可输入的 wire ID 字段。
-    expect(screen.queryByLabelText('手动填写 wire model ID')).toBeNull();
+    expect(screen.queryByLabelText('手动填写模型 ID')).toBeNull();
     expect(screen.getByRole('button', { name: '保存修改' })).toBeTruthy();
   });
 
@@ -693,14 +693,14 @@ describe('连接测试', () => {
     let complete!: (result: ConnectionTestResult) => void;
     client.testProvider.mockReturnValue(new Promise(resolve => { complete = resolve; }));
     renderPanel(); await ready();
-    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: 'shared-wire' } });
+    fireEvent.change(screen.getByLabelText('手动填写模型 ID'), { target: { value: 'shared-wire' } });
     fireEvent.click(screen.getByRole('button', { name: '先验证这个模型' }));
     await waitFor(() => expect(client.testProvider).toHaveBeenCalledWith('p1', { wireModelId: 'shared-wire' }));
     if (changed === 'provider') {
       fireEvent.change(screen.getByRole('combobox', { name: '选择要往哪个 Provider 里加模型' }), { target: { value: 'p2' } });
-      await waitFor(() => expect((screen.getByLabelText('手动填写 wire model ID') as HTMLInputElement).value).toBe(''));
+      await waitFor(() => expect((screen.getByLabelText('手动填写模型 ID') as HTMLInputElement).value).toBe(''));
     }
-    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: changed === 'wire' ? 'another-wire' : 'shared-wire' } });
+    fireEvent.change(screen.getByLabelText('手动填写模型 ID'), { target: { value: changed === 'wire' ? 'another-wire' : 'shared-wire' } });
     await act(async () => { complete(connectionResult()); });
     expect(screen.queryByText('这个模型可用')).toBeNull();
     expect(screen.queryByText(/点「添加模型配置」把它留下来/)).toBeNull();
@@ -710,7 +710,7 @@ describe('连接测试', () => {
     baseline({ providers: [providerStub()] });
     client.testProvider.mockRejectedValue(new Error('测试网络暂时不可用，请重试。'));
     renderPanel(); await ready();
-    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: 'manual-wire' } });
+    fireEvent.change(screen.getByLabelText('手动填写模型 ID'), { target: { value: 'manual-wire' } });
     fireEvent.click(screen.getByRole('button', { name: '先验证这个模型' }));
     await waitFor(() => expect(client.listProviders).toHaveBeenCalledTimes(2));
     expect(await findAlertContaining('测试网络暂时不可用，请重试。')).toBeTruthy();
@@ -840,7 +840,7 @@ describe('先验证再保存', () => {
     client.testProvider.mockResolvedValue(okResult());
     renderPanel();
     await ready();
-    fireEvent.change(screen.getByLabelText('手动填写 wire model ID'), { target: { value: 'hand-typed' } });
+    fireEvent.change(screen.getByLabelText('手动填写模型 ID'), { target: { value: 'hand-typed' } });
 
     fireEvent.click(screen.getByRole('button', { name: '先验证这个模型' }));
 
@@ -887,26 +887,22 @@ describe('槽位与 Agent 绑定矩阵', () => {
     expect(matrix.getByText(/留空时降级为规则层加统计层/)).toBeTruthy();
   });
 
-  it('readiness 报的未绑定必需槽位在状态列标成功能已停用', async () => {
+  it('readiness 标出缺失槽位，并说明使用时需配置而非全局停用', async () => {
     baseline();
     renderPanel();
     await goToPage('模型路由');
     /*
-      原来那个「缺绑定」小标签已经去掉：新表的状态列直接写「功能已停用」，
-      再挂一个标签等于同一件事说两遍。
-
-      断在 `.is-unbound` 上而不是断文案：这个类由 readiness 的
-      `unbound_required_slots` 驱动（本用例里只有 setting_structuring 一个），
-      而状态列文案是各行按自己有没有绑定算的——baseline 一个绑定都没有，
-      七个必需槽位都写着「功能已停用」，按文案取会一次撞上七个。
-      要守的恰恰是前者：后端报上来的那个槽位，在表里被指出来了。
+      保留 readiness 的缺失行标记，方便定位配置；状态文案只说明该能力
+      使用时需要模型。Agent 独立绑定及不使用该槽位的操作不能被误报停用。
     */
     const region = await screen.findByRole('region', { name: '能力槽位与 Agent 绑定' });
     const flagged = [...region.querySelectorAll<HTMLElement>('.rrow.slot.is-unbound')];
     expect(flagged.length).toBe(1);
     const [row] = flagged;
     expect(row!.querySelector('.slug')?.textContent).toBe('setting_structuring');
-    expect(within(row!).getByText('功能已停用')).toBeTruthy();
+    expect(within(row!).getByText('使用时需配置')).toBeTruthy();
+    expect(within(row!).queryByText('功能已停用')).toBeNull();
+    expect(row!.querySelector('.route-st.wait')).not.toBeNull();
   });
 
   it('推荐模板在生成之后、点应用之前不写任何东西', async () => {
@@ -1519,7 +1515,7 @@ describe('配置检查卡的 readiness 五态', () => {
       baseline({ models: [modelStub()] });
       renderPanel();
       const step = await within(screen.getByRole('region', { name: '生成准备清单' }))
-        .findByRole('button', { name: /绑定必需用途/ });
+        .findByRole('button', { name: /分配写作用途/ });
       await waitFor(() => expect(step.textContent).toContain('1 项未绑定'));
       fireEvent.click(step);
       expect(await screen.findByRole('heading', { name: '模型路由' })).toBeTruthy();
@@ -1533,7 +1529,7 @@ describe('配置检查卡的 readiness 五态', () => {
         判据是模型数，不是「未绑定数 == 7」：写死那个数字会在槽位数变化时
         变成一条永不出现的分支，而那时它恰恰最该出现。
       */
-      expect(await screen.findByText('下一步：添加服务商')).toBeTruthy();
+      expect(await screen.findByText('下一步：连接服务')).toBeTruthy();
       const checklist = within(screen.getByRole('region', { name: '生成准备清单' }));
       expect(checklist.getByRole('button', { name: /选择模型/ }).textContent).toContain('待添加');
       fireEvent.click(checklist.getByRole('button', { name: '继续配置' }));

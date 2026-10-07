@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import uuid
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
 from database.connection import Database
 from database.finding_store import FindingStore
 from database.postcommit_store import PostcommitStore
+from utils.summary_evidence import (
+    EVIDENCE_VERSION, SummaryEvidenceError, render_memory, text_hash, verify_evidence,
+)
 from schemas.bible import (
     ALLOWED_TRANSITIONS,
     ASSET_TYPE_LABELS,
@@ -120,6 +124,10 @@ def count_chinese_words(text: str) -> int:
 
 class CanonWriteError(RuntimeError):
     """Canon 写入被拒绝。面向用户的错误信息必须是中文（规格 23.1）。"""
+
+
+class ChapterCommitConflictError(CanonWriteError):
+    """提交预检后正文或提交状态发生变化，调用方应刷新确认界面。"""
 
 
 class AssetStatusTransitionError(CanonWriteError):
@@ -274,7 +282,7 @@ class StateManager:
             "projects", "volumes", "chapters",
             # 回收站（迁移 018）。必须导入：不导的话还原之后被删的章节会**全部
             # 复活**——「没有 lifecycle 行」就等于「没删过」。
-            "chapter_lifecycle",
+            "chapter_lifecycle", "chapter_summary_evidence",
             "chapter_versions", "chapter_goal_items",
             # 章节级目标字数（迁移 027）。不导的话还原后每章退回作品默认。
             "chapter_word_targets",
@@ -284,7 +292,7 @@ class StateManager:
             "narrative_line_links", "outlines", "outline_narrative_line_links",
             "outline_patch_proposals", "outline_asset_projections", "truth_events",
             "truth_event_causes", "fact_assertions", "fact_assertion_sources",
-            "fact_conflicts", "chapter_metrics", "jobs",
+            "fact_conflicts", "fact_review_rounds", "fact_review_events", "fact_review_conflicts", "chapter_metrics", "jobs",
             # 待办里划掉的标记（迁移 023）。必须导入：不导的话导入端那些早就看过
             # 的失败会重新爬回首页待办，用户得把同一批任务再划一遍。
             "job_dismissals",
@@ -301,6 +309,8 @@ class StateManager:
         }
         # 兼容新增旁表之前的归档；不要修改调用方用于核验 manifest 的原始数据。
         tables = {
+            "chapter_summary_evidence": [],
+            "fact_review_rounds": [], "fact_review_events": [], "fact_review_conflicts": [],
             "finding_supersessions": [], "finding_review_rounds": [],
             "finding_review_provenance": [], "finding_review_members": [], **tables,
         }
@@ -316,7 +326,7 @@ class StateManager:
             "outline_patch_proposals": "patch_id", "truth_events": "event_id",
             "fact_assertions": "assertion_id", "fact_conflicts": "conflict_id",
             "jobs": "job_id", "findings": "finding_id", "memory_patches": "patch_id",
-            "finding_review_rounds": "review_id",
+            "finding_review_rounds": "review_id", "fact_review_rounds": "round_id",
             "revision_patches": "patch_id", "canon_change_decisions": "decision_id",
             "chat_sessions": "session_id", "chat_messages": "message_id",
             "chat_action_cards": "card_id", "chat_action_requests": "request_id",
@@ -344,7 +354,7 @@ class StateManager:
             "card_id", "request_id", "caused_by_id", "subject_id", "object_id", "entity_id",
             "new_event_id", "existing_assertion_id", "source_asset_id", "line_asset_id",
             "committed_chapter_id", "confirmed_request_id", "task_id", "packet_id", "run_id",
-            "item_id", "review_id",
+            "item_id", "review_id", "round_id",
         }
         id_table_by_column = {
             "project_id": "projects", "volume_id": "volumes", "chapter_id": "chapters",
@@ -355,7 +365,7 @@ class StateManager:
             "job_id": "jobs", "finding_id": "findings", "decision_id": "canon_change_decisions",
             "session_id": "chat_sessions", "message_id": "chat_messages", "card_id": "chat_action_cards",
             "request_id": "chat_action_requests", "task_id": "postcommit_tasks",
-            "review_id": "finding_review_rounds",
+            "review_id": "finding_review_rounds", "round_id": "fact_review_rounds",
         }
         order = (
             "projects", "volumes", "chapters",
@@ -363,7 +373,7 @@ class StateManager:
             # （chapter_id），没有自己的新 id 要生成——chapter_id 由
             # relation_columns 那一套重映射。与 bible_asset_lifecycle 同一形态。
             # 排在 chapters 之后：外键指向它。
-            "chapter_lifecycle",
+            "chapter_lifecycle", "chapter_summary_evidence",
             "chapter_versions", "chapter_goal_items",
             # 章节级目标字数（迁移 027）。**不进 primary_keys**：主键就是外键
             # （chapter_id），由 relation_columns 重映射。与 chapter_lifecycle 同形。
@@ -372,7 +382,8 @@ class StateManager:
             "asset_tags", "bible_asset_history", "bible_asset_lifecycle", "lorebook_entries",
             "lorebook_tags", "narrative_lines", "narrative_line_links", "outlines",
             "outline_narrative_line_links", "truth_events", "truth_event_causes",
-            "fact_assertions", "fact_assertion_sources", "fact_conflicts", "chapter_metrics",
+            "fact_assertions", "fact_assertion_sources", "fact_conflicts",
+            "fact_review_rounds", "fact_review_events", "fact_review_conflicts", "chapter_metrics",
             "jobs",
             # 待办划掉标记（迁移 023）。**不进 primary_keys**：主键就是外键
             # （job_id），没有自己的新 id 要生成——job_id 由 relation_columns
@@ -420,7 +431,7 @@ class StateManager:
                             # 运行态 Job 不属于可迁移闭包；保留聊天正文，但解除对
                             # pending/running/paused/awaiting_user 任务的陈旧引用。
                             row[column] = None
-                        elif column in {"project_id", "volume_id", "chapter_id", "asset_id", "line_id", "outline_id", "event_id", "assertion_id", "conflict_id", "job_id", "finding_id", "review_id", "session_id", "message_id", "card_id", "request_id"}:
+                        elif column in {"project_id", "volume_id", "chapter_id", "asset_id", "line_id", "outline_id", "event_id", "assertion_id", "conflict_id", "job_id", "finding_id", "review_id", "round_id", "session_id", "message_id", "card_id", "request_id"}:
                             # 不得沿用本机已有 ID，否则旁表可能改变原项目记录的状态。
                             raise CanonWriteError("导入数据包含无法安全映射的外键。")
                     primary_key = table_primary_keys.get(table)
@@ -458,8 +469,11 @@ class StateManager:
                         row["proposed_by_agent"] = None
                         row["proposed_in_run"] = None
                     elif table == "bible_asset_history":
-                        row["changed_by"] = "import"
-                        row["reason"] = "本地项目归档导入"
+                        # 历史描述原作者与原文依据；导入归因不能覆盖既有证据。
+                        pass
+                    elif table == "knowledge_documents":
+                        # ZIP 只携带提取文本，原文件仍属于源项目。
+                        row["stored_path"] = ""
                     elif table == "bible_asset_lifecycle":
                         row["changed_by"] = "import"
 
@@ -1949,7 +1963,9 @@ class StateManager:
         )
 
     def save_chapter_summary(
-        self, chapter_id: str, summary: str, *, volume_summary: str | None = None
+        self, chapter_id: str, summary: str, *, volume_summary: str | None = None,
+        evidence: list[dict[str, Any]] | None = None,
+        source_content_hash: str | None = None,
     ) -> None:
         """写章节摘要，并可一并刷新卷摘要（规格第 16 章第 1 项）。
 
@@ -1965,14 +1981,35 @@ class StateManager:
         now = utcnow_iso()
         with self._db.transaction():
             row = self._db.query_one(
-                "SELECT volume_id, project_id FROM chapters WHERE chapter_id = ?", (chapter_id,)
+                "SELECT volume_id, project_id, content, status FROM chapters WHERE chapter_id = ?", (chapter_id,)
             )
             if row is None:
                 raise CanonWriteError(f"章节 {chapter_id} 不存在，无法写入摘要。")
+            verified = None
+            if evidence is not None:
+                if row["status"] != "committed":
+                    raise CanonWriteError("只有已提交正文可以生成可追溯摘要记忆。")
+                if source_content_hash != text_hash(row["content"] or ""):
+                    raise CanonWriteError("摘要生成期间正文已经变化，请基于当前正文重新生成。")
+                try:
+                    verified = verify_evidence(row["content"] or "", evidence)
+                except SummaryEvidenceError as error:
+                    raise CanonWriteError(str(error)) from error
             self._db.execute(
                 "UPDATE chapters SET summary = ?, updated_at = ? WHERE chapter_id = ?",
                 (summary, now, chapter_id),
             )
+            # 摘要、证据与版本核对必须同事务；手工/旧调用只保存展示摘要，不沿用旧证据。
+            self._db.execute("DELETE FROM chapter_summary_evidence WHERE chapter_id = ?", (chapter_id,))
+            if verified is not None:
+                self._db.execute(
+                    """INSERT INTO chapter_summary_evidence
+                       (chapter_id, source_content_hash, summary_hash, memory_text,
+                        evidence_json, verification_version, verified_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (chapter_id, source_content_hash, text_hash(summary), render_memory(verified),
+                     json.dumps(verified, ensure_ascii=False), EVIDENCE_VERSION, now),
+                )
             if volume_summary is not None:
                 self._db.execute(
                     "UPDATE volumes SET summary = ?, updated_at = ? WHERE volume_id = ?",
@@ -2016,6 +2053,7 @@ class StateManager:
         fact_assertions: list[FactAssertionInput] | None = None,
         proposal_decision_ids: list[str] | None = None,
         schedule_postcommit: bool = True,
+        expected_draft_hash: str | None = None,
     ) -> CommitResult:
         """提交章节：在同一事务内写入正文与全部 Canon 变更。
 
@@ -2036,6 +2074,8 @@ class StateManager:
                 applied 的决策 id（规格 18.4）。必须已是 `confirmed`，
                 且属于本章——否则整体回滚。
             schedule_postcommit: 是否排入提交后闭环任务（规格第 16 章 10 项）。
+            expected_draft_hash: 提交确认时的草稿哈希，交互式提交必须提供。
+                在写事务内复核，避免预检之后的自动保存被旧正文覆盖。
 
         Returns:
             CommitResult，用于向用户报告实际写入了什么。
@@ -2049,13 +2089,24 @@ class StateManager:
         with self._db.transaction():
             chapter = self._db.query_one(
                 """
-                SELECT chapter_id, project_id, chapter_number, status
+                SELECT chapter_id, project_id, chapter_number, status, content, draft_content
                 FROM chapters WHERE chapter_id = ?
                 """,
                 (chapter_id,),
             )
             if chapter is None:
                 raise CanonWriteError(f"章节 {chapter_id} 不存在，无法提交。")
+
+            if expected_draft_hash is not None:
+                # 预检与写入之间另一窗口仍可能保存。BEGIN IMMEDIATE 和连接锁
+                # 让这次复核与后续正文、事实、版本写入处于同一不可插入写入的事务。
+                if chapter["status"] == "committed":
+                    raise ChapterCommitConflictError("本章已由其他提交请求完成，请刷新确认界面。")
+                current_text = chapter["draft_content"] if chapter["draft_content"] is not None else chapter["content"] or ""
+                if hashlib.sha256(current_text.encode("utf-8")).hexdigest() != expected_draft_hash:
+                    raise ChapterCommitConflictError(
+                        "草稿已变化，提交已取消，新保存的正文已保留。请刷新确认界面后重新提交。"
+                    )
 
             project_id = chapter["project_id"]
             chapter_number = chapter["chapter_number"]
@@ -2546,6 +2597,51 @@ class StateManager:
             )
         if affected == 0:
             raise CanonWriteError(f"项目 {project_id} 不存在。")
+
+    def set_project_visibility(self, project_id: str, is_hidden: bool) -> None:
+        """仅收起日常入口；恢复不需要重建任何数据。"""
+        with self._db.transaction():
+            if is_hidden and self._db.query_one(
+                "SELECT 1 FROM jobs WHERE project_id = ? AND status IN ('pending','running','paused','awaiting_user') LIMIT 1",
+                (project_id,),
+            ):
+                raise CanonWriteError("作品还有未结束的任务，请先完成或取消任务，再隐藏作品。")
+            self._db.execute(
+                "INSERT OR IGNORE INTO project_visibility (project_id, is_hidden) VALUES (?, 0)",
+                (project_id,),
+            )
+            self._db.execute(
+                "UPDATE project_visibility SET is_hidden = ? WHERE project_id = ? AND is_hidden != ?",
+                (int(is_hidden), project_id, int(is_hidden)),
+            )
+            self._db.execute(
+                "UPDATE projects SET updated_at = ? WHERE project_id = ?",
+                (utcnow_iso(), project_id),
+            )
+
+    def move_uncommitted_chapter(self, chapter_id: str, volume_id: str, expected_volume_id: str) -> None:
+        """保留章号、正文和历史；已定稿章的卷摘要语义不能靠改外键迁移。"""
+        with self._db.transaction():
+            chapter = self._db.query_one("SELECT * FROM active_chapters WHERE chapter_id = ?", (chapter_id,))
+            target = self._db.query_one("SELECT * FROM volumes WHERE volume_id = ?", (volume_id,))
+            if chapter is None or target is None:
+                raise CanonWriteError("章节或目标卷不存在，请刷新目录后重试。")
+            if chapter["volume_id"] != expected_volume_id:
+                raise CanonWriteError("章节所属卷已变化，请刷新目录后重试。")
+            if chapter["project_id"] != target["project_id"]:
+                raise CanonWriteError("章节只能移动到同一作品的卷中。")
+            if chapter["status"] == "committed" or chapter["committed_at"] is not None:
+                raise CanonWriteError("已定稿章节关联正式事实与卷摘要，暂不支持跨卷移动。")
+            if chapter["volume_id"] == volume_id:
+                return
+            # 暂停和待确认任务仍保存旧卷上下文，不能在恢复时继续写入旧位置。
+            if self._db.query_one(
+                "SELECT 1 FROM jobs WHERE chapter_id = ? AND status IN ('pending','running','paused','awaiting_user') LIMIT 1",
+                (chapter_id,),
+            ):
+                raise CanonWriteError("章节还有未结束的任务，请先完成或取消任务，再移动。")
+            # 目录移动不改变正文版本锁，避免后台自动保存因纯目录变化被误拒绝。
+            self._db.execute("UPDATE chapters SET volume_id = ? WHERE chapter_id = ?", (volume_id, chapter_id))
 
     def create_volume(
         self,

@@ -57,6 +57,7 @@ export interface StatsWriting {
 }
 
 export interface StatsReview {
+  review_run_count?: number;
   finding_total: number;
   /** 键为 blocker / major / minor，三档恒在，值可为 0。 */
   by_severity: Record<string, number>;

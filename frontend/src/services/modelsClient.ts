@@ -17,6 +17,7 @@ import type {
   ProviderUpdateRequest,
   ProviderView,
   ReadinessReport,
+  OperationReadiness,
 } from '@/types/models';
 
 export function listProviders(): Promise<ProviderView[]> {
@@ -173,4 +174,16 @@ export function updateAgentLimits(
 
 export function getReadiness(): Promise<ReadinessReport> {
   return callSidecar<ReadinessReport>('/api/readiness');
+}
+
+/** 动作前按本次专项与修订预算检查；不将全局槽位完整度当作门禁。 */
+export function getOperationReadiness(operation: string, checks: string[] = [], revisionMaxRounds = 3): Promise<OperationReadiness> {
+  const query = new URLSearchParams({ specialist_checks: checks.join(','), revision_max_rounds: String(revisionMaxRounds) });
+  return callSidecar<OperationReadiness>(`/api/readiness/operations/${encodeURIComponent(operation)}?${query}`);
+}
+
+export async function ensureOperationReady(operation: string, consented: boolean, checks: string[] = [], revisionMaxRounds = 3): Promise<void> {
+  const result = await getOperationReadiness(operation, checks, revisionMaxRounds);
+  if (!result.ready) throw new Error(result.issues.join(' ') || '本次操作的模型尚不可用，请检查用途配置。');
+  if (result.requires_cloud_consent && !consented) throw new Error('本次操作使用云端模型，请先确认云端传输告知。');
 }

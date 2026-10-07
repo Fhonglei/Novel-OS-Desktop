@@ -85,7 +85,7 @@ class ToolKind(str, Enum):
     READ = "read"
     #: 向用户提问。产出选项，循环就此暂停等人回答。
     ASK = "ask"
-    #: 会改数据。必须先落 `chat_action_requests` 等用户确认（规格 4.3）。
+    #: 会改数据或界面。讨论模式禁止；协作提案走确认卡，执行模式由工作台网关按操作审批。
     WRITE = "write"
 
 
@@ -98,6 +98,10 @@ class ToolName(str, Enum):
     """
 
     # ---- 读取（规格 4.2）----
+    DISCOVER_OPERATIONS = "discover_operations"
+    READ_WORKSPACE = "read_workspace"
+    EXECUTE_OPERATION = "execute_operation"
+    OPEN_WORKSPACE_VIEW = "open_workspace_view"
     READ_PROJECT_INFO = "read_project_info"
     READ_SETTINGS = "read_settings"
     READ_OUTLINE = "read_outline"
@@ -120,6 +124,10 @@ class ToolName(str, Enum):
 #: 一个写操作绕过了确认闸门 —— 按 CLAUDE.md 的说法，这类违规会在几十章之后
 #: 表现为「设定莫名其妙变了」，届时极难追查。
 TOOL_KINDS: dict[ToolName, ToolKind] = {
+    ToolName.DISCOVER_OPERATIONS: ToolKind.READ,
+    ToolName.READ_WORKSPACE: ToolKind.READ,
+    ToolName.EXECUTE_OPERATION: ToolKind.WRITE,
+    ToolName.OPEN_WORKSPACE_VIEW: ToolKind.WRITE,
     ToolName.READ_PROJECT_INFO: ToolKind.READ,
     ToolName.READ_SETTINGS: ToolKind.READ,
     ToolName.READ_OUTLINE: ToolKind.READ,
@@ -358,7 +366,36 @@ class ProposeSettingsArgs(BaseModel):
 #: schema 说某字段可选、模型说必填，于是模型按 schema 省略了它，
 #: 然后在校验那一步失败 —— 而错误信息指向模型「参数不对」，
 #: 真正的原因是我们给它的说明书是错的。
+class DiscoverOperationsArgs(BaseModel):
+    model_config = _DTO
+    query: str = Field(default="", max_length=200, description="功能关键词，可用中文或路径词如 chapters、models、export；空串列出全部，使用 offset 翻页。")
+    operation: str | None = Field(default=None, description="功能清单返回的完整 operation。执行前必须用此字段获取输入参数及 Schema。")
+    offset: int = Field(default=0, ge=0)
+
+
+class WorkspaceOperationArgs(BaseModel):
+    model_config = _DTO
+    operation: str = Field(min_length=1, description="从功能清单获取的完整操作标识，不得猜测。")
+    path: dict[str, str] = Field(default_factory=dict, description="路径参数，必须使用读取结果中的真实 ID。")
+    query: dict[str, Any] = Field(default_factory=dict, description="查询参数。")
+    body: dict[str, Any] | None = Field(default=None, description="按输入 Schema 构造的 JSON 请求体。")
+    reason: str = Field(min_length=1, max_length=300, description="给作者看的具体操作说明，写清对象、目的和变更。")
+    wait_seconds: int = Field(default=0, ge=0, le=30, description="读取后台任务状态时可先等待 1 到 30 秒，避免频繁查询；写操作必须为 0。")
+    attachment_id: str | None = Field(default=None, description="本会话作者上传的附件 ID。multipart 功能以 file 字段上传，body 作为表单字段；归档上传功能发送原始文件。")
+
+
+class OpenWorkspaceViewArgs(BaseModel):
+    model_config = _DTO
+    view: Literal["chapter", "settings", "knowledge", "agents", "stats", "bible", "archive", "context", "console", "prompts", "craft", "style", "patches", "canon", "asset-proposals"]
+    chapter_id: str | None = Field(default=None, description="打开章节时填写已查询到的真实章节 ID。")
+    reason: str = Field(min_length=1, max_length=300)
+
+
 TOOL_ARGS: dict[ToolName, type[BaseModel]] = {
+    ToolName.DISCOVER_OPERATIONS: DiscoverOperationsArgs,
+    ToolName.READ_WORKSPACE: WorkspaceOperationArgs,
+    ToolName.EXECUTE_OPERATION: WorkspaceOperationArgs,
+    ToolName.OPEN_WORKSPACE_VIEW: OpenWorkspaceViewArgs,
     ToolName.READ_PROJECT_INFO: ReadProjectInfoArgs,
     ToolName.READ_SETTINGS: ReadSettingsArgs,
     ToolName.READ_OUTLINE: ReadOutlineArgs,
@@ -377,6 +414,10 @@ TOOL_ARGS: dict[ToolName, type[BaseModel]] = {
 #: 写得含糊的后果不是它不调，是它**在错误的时机调** —— 例如把
 #: `propose_settings` 当成保存草稿的地方，一轮提二十条没依据的设定。
 TOOL_DESCRIPTIONS: dict[ToolName, str] = {
+    ToolName.DISCOVER_OPERATIONS: "查找工作台全部业务功能：作品、卷章、正文、大纲、设定、知识库、创作审稿、任务、导入导出、备份、模型与提示词配置。先搜索清单，再用 operation 获取参数要求。",
+    ToolName.READ_WORKSPACE: "调用已发现的 GET 功能读取工作台数据，包括章节目录、任务进度、统计、配置。不允许修改数据。",
+    ToolName.EXECUTE_OPERATION: "执行已发现的工作台功能，复用界面按钮的真实接口。普通草稿任务直接执行；需要确认时界面展示操作，作者批准后自动继续。202 仅代表任务启动，须查询 job 状态，不得宣称已完成。",
+    ToolName.OPEN_WORKSPACE_VIEW: "在工作台打开指定功能页面或章节，方便作者查看结果。打开章节须先查询 ID。",
     ToolName.READ_PROJECT_INFO: (
         "读取本书的基本信息：书名、题材、预计总字数、单章目标字数。"
         "在你需要知道这本书的体裁与规模时调用。"

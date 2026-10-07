@@ -101,6 +101,7 @@ class FindingsByChapterResponse(BaseModel):
     #: 这一章是否有完整审校轮记录或历史持久化意见。
     has_any_run: bool = False
     review_rounds: list[FindingReviewRoundView] = Field(default_factory=list)
+    current_draft_reviewed: bool = False
     message: str
 
 
@@ -244,13 +245,14 @@ class ChapterFindingMatrixResponse(BaseModel):
     categories: list[str] = Field(default_factory=list)
     #: 每个类别的查验状态，与 `categories` 一一对应。
     category_status: list[FindingCategoryStatus] = Field(default_factory=list)
+    current_draft_reviewed: bool = False
     #: 这一章是否已有审校结果；每类是否成功检查另由 category_status 表示。
     has_any_run: bool = False
     message: str
 
 
 class ReviewPerspective(BaseModel):
-    """一个审校视角的结果（读者 / 专业 / 编辑）。"""
+    """综合审稿或历史单视角的结果。"""
 
     model_config = _DTO
 
@@ -262,16 +264,13 @@ class ReviewPerspective(BaseModel):
 
 
 class ThreePerspectiveReviewResponse(BaseModel):
-    """三视角审校（规格 8.1 第 10-12 步）。
-
-    三个视角固定返回，缺的那个用 `has_run=False` 表示——
-    数组里少一项会让用户以为界面坏了。
-    """
+    """审稿结果；保留 API 契约名称，按真实流程返回综合或历史三视角。"""
 
     model_config = _DTO
 
     chapter_id: str
     perspectives: list[ReviewPerspective] = Field(default_factory=list)
+    current_draft_reviewed: bool = False
     message: str
 
 

@@ -11,6 +11,26 @@ class FindingStore:
     def __init__(self, db: Database) -> None:
         self._db = db
 
+    def active_for_draft(self, *, project_id: str, chapter_id: str,
+                         draft_hash: str, finding_ids: list[str]) -> list[dict[str, Any]]:
+        """读取当前正文的未处理意见，拒绝跨章、旧稿与已作废轮次混入修订。"""
+        if not finding_ids:
+            return []
+        placeholders = ",".join("?" for _ in finding_ids)
+        rows = self._db.query_all(
+            "SELECT DISTINCT f.* FROM findings f "
+            "JOIN jobs j ON j.job_id = f.job_id "
+            "JOIN finding_review_members m ON m.finding_id = f.finding_id "
+            "JOIN finding_review_provenance p ON p.review_id = m.review_id "
+            "LEFT JOIN finding_supersessions s ON s.finding_id = f.finding_id "
+            "WHERE j.project_id = ? AND f.chapter_id = ? AND p.source_draft_hash = ? "
+            "AND p.superseded_at IS NULL AND s.finding_id IS NULL AND f.resolved = 0 "
+            f"AND f.finding_id IN ({placeholders})",
+            (project_id, chapter_id, draft_hash, *finding_ids),
+        )
+        by_id = {row["finding_id"]: dict(row) for row in rows}
+        return [by_id[key] for key in dict.fromkeys(finding_ids) if key in by_id]
+
     def record_review(
         self,
         *,

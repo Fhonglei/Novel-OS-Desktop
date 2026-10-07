@@ -106,6 +106,45 @@ class PostcommitStore:
 
     # ---------- postcommit_tasks 状态机 ----------
 
+    def request_summary_rebuild(self, chapter_id: str) -> dict[str, Any] | None:
+        """显式修复摘要证据；不重跑已核验摘要，不触碰其他九类任务。
+
+        导入的已提交章节可能没有历史队列，所以允许只补建 summary 任务。
+        校验与状态推进处于同一写事务，另一请求不能重置 running 任务。
+        """
+        from database.repositories.summary_evidence import SummaryEvidenceRepository
+
+        with self._db.transaction():
+            chapter = self._db.query_one(
+                "SELECT status FROM active_chapters WHERE chapter_id = ?", (chapter_id,)
+            )
+            if chapter is None:
+                raise PostcommitTaskNotFoundError(chapter_id)
+            if chapter["status"] != "committed":
+                raise PostcommitTaskStateError("请先确认提交正文，再生成供后续章节使用的摘要。")
+            current = self._db.query_one(
+                "SELECT task_id, status FROM postcommit_tasks WHERE chapter_id = ? AND task_type = 'summary'",
+                (chapter_id,),
+            )
+            if current is not None and current["status"] == "running":
+                raise PostcommitTaskStateError("这章的摘要正在重建，请等待完成。")
+            if SummaryEvidenceRepository(self._db).get(chapter_id).reason is None:
+                return None
+            now = _now()
+            if current is None:
+                task_id = uuid4().hex
+                self._db.execute(
+                    "INSERT INTO postcommit_tasks (task_id, chapter_id, task_type, status, created_at, updated_at) "
+                    "VALUES (?, ?, 'summary', 'pending', ?, ?)", (task_id, chapter_id, now, now),
+                )
+            else:
+                task_id = current["task_id"]
+                self._db.execute(
+                    "UPDATE postcommit_tasks SET status = 'pending', updated_at = ? WHERE task_id = ?",
+                    (now, task_id),
+                )
+            return self.get(task_id)
+
     def claim(self, task_id: str) -> bool:
         """pending/failed → running，并递增尝试次数。
 

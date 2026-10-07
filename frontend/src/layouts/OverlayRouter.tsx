@@ -26,6 +26,7 @@ import { StateBlock } from '@/components/StateBlock';
 import type { OutlineChapterTarget } from '@/features/browser/outlineChapters';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { NAV_DESTINATIONS } from '@/layouts/navDestinations';
+import { ensureOperationReady } from '@/services/modelsClient';
 import { reviewChapter } from '@/services/wizardClient';
 import { OverlayHost } from '@/layouts/OverlayHost';
 import { getChapter } from '@/services/chapterClient';
@@ -81,6 +82,8 @@ interface Props {
   cloudTransmission: CloudTransmissionConsentController;
   onRefreshStudioProvider: () => Promise<void>;
   onProjectsChanged: () => void;
+  onWorkspaceRestored?: () => Promise<void>;
+  onRestoringChange?: (busy: boolean) => void;
   /**
    * 冷启动向导建好了项目：刷新列表**并选中它**。
    *
@@ -96,6 +99,7 @@ interface Props {
    * 否则下一次自动保存会把刚应用的补丁覆盖回去。
    */
   onPatchesChanged: () => void;
+  onReviewChanged?: (() => void) | undefined;
   /** 通用设置要的几样：主题档位、排版偏好、显示开关、项目概况。 */
   theme: ThemeController;
   prose: ProsePreferences;
@@ -225,6 +229,7 @@ function headerStatus(view: OverlayView, readiness: ReadinessController): React.
     所以这里写「必需槽位已全部绑定」而不是「九个槽位已就绪」——
     后者会让用户以为向量检索与 AI 味检测也配好了。
   */
+  if (report.operations) return <span>按实际用途检查模型配置</span>;
   if (report.ready) return <span><i className="dot" aria-hidden="true" /> 必需槽位已全部绑定</span>;
   return <span>
     <i className="dot err" aria-hidden="true" />
@@ -401,6 +406,7 @@ export function OverlayRouter(props: Props) {
       onOpenReview={() => openRelated('patches')}
       onEditDraft={onClose}
       onCommitted={() => { props.onPatchesChanged(); void chapter.refresh(); }}
+      onReviewChanged={props.onReviewChanged}
       />
     </div>}
 
@@ -448,13 +454,15 @@ export function OverlayRouter(props: Props) {
       onEditDraft={onClose}
       /* 手写 / 导入的章节没跑过生成任务，提交闸门永远是关的：就地发起审校，
          再用向导打开这个任务去做人审。没接向导出口时不渲染那个按钮。 */
-      onReviewChapter={props.onOpenWizardJob ? async () => {
-        const accepted = await reviewChapter(chapterId, projectId);
+      onReviewChapter={props.onOpenWizardJob ? async checks => {
+        if (!await chapter.prepareToLeave()) throw new Error('草稿保存失败，未开始审稿。请处理保存错误后重试。');
+        if (props.readiness.readiness?.operations) await ensureOperationReady('chapter_review', props.cloudTransmission.consented, checks);
+        const accepted = await reviewChapter(chapterId, projectId, checks);
         props.onOpenWizardJob?.(accepted.job.job_id);
       } : undefined}
       disabled={props.operation.busy}
       onBusyChange={busy => (busy
-        ? props.operation.beginBusy('Canon 变更确认')
+        ? props.operation.beginBusy('正文与设定确认')
         : props.operation.endBusy())}
       onNotice={props.operation.reportNotice}
       onError={props.operation.reportError}
@@ -464,16 +472,31 @@ export function OverlayRouter(props: Props) {
     {view === 'archive' && <ArchivePanel
       projectId={projectId}
       onProjectsChanged={props.onProjectsChanged}
+      onBeforeRestore={async () => {
+        if (props.operation.busy) throw new Error('请等待当前任务结束后再还原工作台。');
+        props.onRestoringChange?.(true);
+        props.operation.beginBusy('还原工作台');
+        try {
+          if (await chapter.prepareToLeave()) return true;
+        } catch (error) {
+          props.onRestoringChange?.(false);
+          props.operation.endBusy();
+          throw error;
+        }
+        props.onRestoringChange?.(false);
+        props.operation.endBusy();
+        return false;
+      }}
+      onRestored={props.onWorkspaceRestored}
+      onRestoreFinished={() => { props.onRestoringChange?.(false); props.operation.endBusy(); }}
       onOpenProject={props.onProjectCreated}
       onOpenChapter={id => { void chapter.open(id).then(opened => { if (opened) onClose(); }); }}
     />}
 
     {view === 'coldstart' && <ColdstartWizard
       onClose={onClose}
-      onCreated={project => {
-        props.onProjectsChanged();
-        props.onProjectCreated(project.project_id);
-      }}
+      onProjectsChanged={props.onProjectsChanged}
+      onCreated={project => props.onProjectCreated(project.project_id)}
       onOpenModels={() => props.onOpenView('settings')}
       onOpenManuscriptImport={() => props.onOpenView('manuscript-import')}
     />}

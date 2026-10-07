@@ -37,9 +37,9 @@ class StoryHealthRepository:
         row = self._db.query_one(
             """
             SELECT
-                (SELECT COUNT(*) FROM fact_conflicts
+                (SELECT COUNT(*) FROM active_fact_conflicts
                    WHERE project_id = ? AND resolution = 'open') AS open_conflicts,
-                (SELECT COUNT(*) FROM fact_conflicts
+                (SELECT COUNT(*) FROM active_fact_conflicts
                    WHERE project_id = ? AND resolution = 'open'
                      AND severity = 'blocker') AS open_blocker_conflicts,
                 (SELECT COUNT(*) FROM active_chapters

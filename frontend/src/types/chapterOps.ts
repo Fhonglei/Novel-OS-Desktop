@@ -24,6 +24,7 @@ export type SelectionOperation = 'polish' | 'rewrite' | 'expand';
  * 「end 必须大于 start」那条校验，因为续写的区间是零宽的）。
  */
 export interface ContinueProseRequest {
+  cloud_consented?: boolean;
   project_id: string;
   chapter_id: string;
   /** 光标位置。纯字符串字符偏移量，与 RevisionPatch 同一口径。 */
@@ -38,6 +39,7 @@ export interface ContinueProseRequest {
  * 「想总结选区但漏了一半」静默按整章处理会让用户拿到一份他没要的摘要。
  */
 export interface SummarizeChapterRequest {
+  cloud_consented?: boolean;
   project_id: string;
   chapter_id: string;
   selection_start?: number | null;
@@ -58,6 +60,7 @@ export interface ChapterSummaryResult {
 }
 
 export interface SelectionOperationRequest {
+  cloud_consented?: boolean;
   project_id: string;
   chapter_id: string;
   /** 纯字符串字符偏移量。与 RevisionPatch 同一口径。 */

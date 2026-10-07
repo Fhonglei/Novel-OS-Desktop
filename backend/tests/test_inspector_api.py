@@ -398,8 +398,9 @@ class TestAiStyleFindings:
         """
         body = client.get(f"/api/chapters/{chapter_id}/ai-style").json()
         assert body["slot_bound"] is False
-        assert "还没有绑定模型" in body["message"]
-        assert "降级" in body["message"]
+        assert "无需绑定模型" in body["message"]
+        assert "不代表当前稿已检查" in body["message"]
+        assert "不产出整改项" not in body["message"]
 
     def test_bound_slot_with_no_findings_says_checked(
         self, client: TestClient, db: Database, project_id: str, chapter_id: str
@@ -407,12 +408,17 @@ class TestAiStyleFindings:
         bind_slot(db, "ai_style_detection")
         job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
         before = client.get(f"/api/chapters/{chapter_id}/ai-style").json()
-        assert "尚无已完成" in before["message"]
+        assert "不代表当前稿已检查" in before["message"]
+        add_agent_run(db, agent_id="ai_style_detector", node_name="manual_style_diagnosis", capability_slot="ai_style_detection")
+        manual = client.get(f"/api/chapters/{chapter_id}/ai-style").json()
+        assert manual["message"] == before["message"] and manual["items"] == []
         add_agent_run(db, job_id=job_id, agent_id="ai_style_detector", capability_slot="ai_style_detection")
 
         body = client.get(f"/api/chapters/{chapter_id}/ai-style").json()
         assert body["slot_bound"] is True
-        assert "没有发现 AI 味问题" in body["message"]
+        assert "不代表当前稿已检查" in body["message"]
+        assert "没有发现 AI 味问题" not in body["message"]
+        assert "可选文风诊断" in body["message"]
 
     def test_auto_fixable_count(
         self, client: TestClient, db: Database, project_id: str, chapter_id: str

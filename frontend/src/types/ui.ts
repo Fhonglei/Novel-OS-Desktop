@@ -119,7 +119,7 @@ export const OVERLAY_TITLES: Record<OverlayView, string> = {
   craft: '创作基线',
   style: '文风档案',
   patches: '修订记录',
-  canon: 'Canon 变更确认',
+  canon: '正文与设定确认',
   archive: '导出与还原点',
   settings: '模型与设置',
   bible: '设定',

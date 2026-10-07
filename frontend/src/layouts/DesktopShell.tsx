@@ -21,7 +21,7 @@
  * 那是用户在宽屏留下的偏好，窄窗口临时开一下坞不该改掉它。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { MkScope } from '@/components/MkScope';
 import { PaneDivider } from '@/components/PaneDivider';
@@ -51,7 +51,7 @@ import type { ReadinessController } from '@/hooks/useReadiness';
 import type { ThemeController } from '@/hooks/useTheme';
 import type { TopBarStats } from '@/hooks/useTopBarStats';
 import type { DockMode } from '@/types/layout';
-import type { ProviderType, ReadinessReport } from '@/types/models';
+import type { ProviderType } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 import { OVERLAY_TITLES, type OverlayView, type SettingsFocus } from '@/types/ui';
 
@@ -133,22 +133,6 @@ const NAV_BY_OVERLAY: Partial<Record<OverlayView, NavDestination>> = {
 };
 
 /**
- * AI 命令为什么现在不能用。null 表示可用。
- *
- * 与 AI 坞那条门禁同一份判据（`AiDock` 的 `blocked`），但**只看槽位不看云端
- * 传输同意**：选区改写走的是 `/api/selection/*`，后端 `_assert_generation_ready`
- * 已经把槽位这一关挡在前面，而云端传输同意那一关由后端在真正发请求前判断。
- * 前端在这里重复一遍云端同意判断，会在「本地模型」场景下错误地禁用按钮。
- */
-function aiBlockedReason(readiness: ReadinessReport | null): string | null {
-  if (readiness === null) return '还没读到模型就绪状态。请稍后重试。';
-  if (readiness.ready) return null;
-  const slots = readiness.unbound_required_slots;
-  if (slots.length === 0) return null;
-  return `需要先在「模型配置」里绑定这些能力槽位：${slots.join('、')}。`;
-}
-
-/**
  * 工作区的章节上下文边界。
  *
  * 外壳本身也要参与「离开前先保存」这条通路（例如归档还原后切到新项目），
@@ -157,16 +141,17 @@ function aiBlockedReason(readiness: ReadinessReport | null): string | null {
  * 使用同一个 `prepareToLeave()`。
  */
 export function DesktopShell(props: DesktopShellProps) {
-  return <ChapterContextProvider
+  const [workspaceVersion, setWorkspaceVersion] = useState(0);
+  return <ChapterContextProvider key={workspaceVersion}
     chapterId={props.chapterId}
     projectId={props.projectId}
     onChapterIdChange={props.onChapterIdChange}
   >
-    <DesktopShellContent {...props} />
+    <DesktopShellContent {...props} onWorkspaceReset={() => setWorkspaceVersion(value => value + 1)} />
   </ChapterContextProvider>;
 }
 
-function DesktopShellContent(props: DesktopShellProps) {
+function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () => void }) {
   const chapter = useChapterContext();
   const { layout, theme, operation, novelTree } = props;
   const {
@@ -199,6 +184,7 @@ function DesktopShellContent(props: DesktopShellProps) {
   const [dockDrawerOpen, setDockDrawerOpen] = useState(false);
   const currentProject = novelTree.projects.find(item => item.project_id === props.projectId);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [restoreInProgress, setRestoreInProgress] = useState(false);
   const [bibleSection, setBibleSection] = useState('characters');
   /** 打开设定库时要定位到哪一条（`view_character` 卡的 target_id）。 */
   const [bibleAssetId, setBibleAssetId] = useState<string | null>(null);
@@ -225,11 +211,21 @@ function DesktopShellContent(props: DesktopShellProps) {
    * 用计数器而不是布尔量：连续确认两条补丁要能各触发一次重载。
    */
   const [patchesChangedAt, setPatchesChangedAt] = useState(0);
+  const [reviewChangedAt, setReviewChangedAt] = useState(0);
   const [saveInfo, setSaveInfo] = useState<{
     state: Parameters<typeof StatusLine>[0]['saveState'];
     savedAt: string | null;
     error: string | null;
   }>({ state: 'clean', savedAt: null, error: null });
+  const previousSave = useRef({ state: saveInfo.state, savedAt: saveInfo.savedAt });
+  useEffect(() => {
+    const previous = previousSave.current;
+    previousSave.current = { state: saveInfo.state, savedAt: saveInfo.savedAt };
+    if (saveInfo.state === 'saved' && (previous.state !== 'saved' || previous.savedAt !== saveInfo.savedAt)) {
+      // 保存成功才失效审阅快照；按键和保存失败不会产生轮询，也不会反向重载正文。
+      setReviewChangedAt(value => value + 1);
+    }
+  }, [saveInfo.state, saveInfo.savedAt]);
 
   /**
    * 打开 / 关闭覆盖层。第二参只在打开设置时有意义：拦截提示带进来的落点。
@@ -242,6 +238,17 @@ function DesktopShellContent(props: DesktopShellProps) {
    * 同意」关掉之后再从齿轮进来，同意钮还会被自动聚焦。
    */
   function openOverlay(view: OverlayView | null, focus: SettingsFocus | null = null) {
+    if (restoreInProgress) return;
+    if (view === 'canon') {
+      void chapter.prepareToLeave().then(saved => {
+        if (!saved) return;
+        chapter.cancelPreview();
+        setInitialFindingId(null);
+        setSettingsFocus(null);
+        props.onOverlayChange(view);
+      });
+      return;
+    }
     if (view === null) setWorkflowTarget(null);
     if (view !== 'patches') setInitialFindingId(null);
     setSettingsFocus(view === 'settings' ? focus : null);
@@ -272,6 +279,7 @@ function DesktopShellContent(props: DesktopShellProps) {
    * 回到手稿，不是跳到另一个页面（shell.css 原则 1：中栏永不被替换）。
    */
   function navigate(id: NavDestination) {
+    if (restoreInProgress) return;
     const meta = navMetaOf(id);
     if (id === 'home') { props.onGoHome(); return; }
     if (id === 'write') { openOverlay(null); return; }
@@ -539,6 +547,16 @@ function DesktopShellContent(props: DesktopShellProps) {
         openOverlay('bible');
       }}
       onActionResult={result => {
+        if (result.workspace_changed === true) {
+          void novelTree.reloadTree();
+          void novelTree.reloadProjects();
+          void props.readiness.refresh();
+          setPatchesChangedAt(count => count + 1);
+          const navigation = result.navigation as { view?: string; chapter_id?: string } | undefined;
+          if (navigation?.view === 'chapter' && navigation.chapter_id) void chapter.open(navigation.chapter_id);
+          else if (navigation?.view && navigation.view in OVERLAY_TITLES) openOverlay(navigation.view as OverlayView);
+          else void chapter.prepareToLeave().then(saved => { if (saved) return chapter.refresh(); });
+        }
         if (result.card_type === 'open_canon_confirm_ui') openOverlay('canon');
         else if (result.card_type === 'polish_selection' || result.card_type === 'rewrite_selection') openOverlay('patches');
         else if (result.card_type === 'review_chapter') revealDock('inspector');
@@ -558,7 +576,7 @@ function DesktopShellContent(props: DesktopShellProps) {
         openOverlay('bible');
         if (narrow) setDockDrawerOpen(false);
       }}
-      refreshKey={patchesChangedAt}
+      refreshKey={patchesChangedAt + reviewChangedAt}
       onLocateFinding={finding => {
         setFindingLocation(previous => ({ finding, sequence: (previous?.sequence ?? 0) + 1 }));
         if (narrow) setDockDrawerOpen(false);
@@ -627,7 +645,7 @@ function DesktopShellContent(props: DesktopShellProps) {
         onOpenCanon={() => openOverlay('canon')}
       />
 
-      <div className="shell-main">
+      <div className="shell-main" inert={restoreInProgress}>
         <aside
           className={`side-pane left-pane ${leftCollapsed ? 'is-collapsed' : ''}`}
           style={{ gridColumn: 1 }}
@@ -691,7 +709,9 @@ function DesktopShellContent(props: DesktopShellProps) {
         />}
 
         <section className="center-pane" aria-label="手稿" style={{ gridColumn: 3 }}>
-          <ManuscriptPane
+          <ManuscriptPane workspaceLocked={restoreInProgress} consented={props.cloudTransmission.consented}
+            onOpenPatches={() => openOverlay('patches')}
+            operationReadiness={props.readiness.readiness?.operations ?? null}
             findingLocation={findingLocation}
             passageLocation={passageLocation}
             projectId={props.projectId}
@@ -731,7 +751,7 @@ function DesktopShellContent(props: DesktopShellProps) {
               就绪状态由外壳持有，传下去而不是让手稿再读一份——读第二份会在
               刷新时刻不同时显示两种就绪状态。
             */
-            notReady={aiBlockedReason(props.readiness.readiness)}
+            notReady={null}
             /* 「AI 检查」打开右坞审阅，那是已有的审校通路，不是新东西。 */
             onOpenReview={() => revealDock('inspector')}
             onOpenWizard={() => openWizard()}
@@ -873,6 +893,16 @@ function DesktopShellContent(props: DesktopShellProps) {
         cloudTransmission={props.cloudTransmission}
         onRefreshStudioProvider={props.onRefreshStudioProvider}
         onProjectsChanged={() => void novelTree.reloadProjects()}
+        onRestoringChange={setRestoreInProgress}
+        onWorkspaceRestored={async () => {
+          // 还原改变了整个数据库身份空间，清空选择并重挂编辑器，防止旧缓冲再次写回。
+          props.onChapterIdChange('');
+          props.onProjectIdChange('');
+          props.onOverlayChange(null);
+          props.onWorkspaceReset();
+          await Promise.all([novelTree.reloadProjects(), props.readiness.refresh(), props.onRefreshStudioProvider()]);
+          operation.reportNotice('工作台已还原，正文、目录、上下文与模型缓存已重新加载。请重新选择作品。');
+        }}
         onProjectCreated={async projectId => {
           // 归档导入或冷启动建好项目后会切换当前项目；先把纸上的草稿落盘，
           // 保存失败就停在原项目，不能让切项目动作把正在写的字带走。
@@ -885,6 +915,7 @@ function DesktopShellContent(props: DesktopShellProps) {
           props.onChapterIdChange('');
         }}
         onPatchesChanged={() => { setPatchesChangedAt(count => count + 1); void novelTree.reloadTree(); }}
+        onReviewChanged={() => setReviewChangedAt(count => count + 1)}
         onChaptersImported={() => void novelTree.reloadTree()}
         theme={theme}
         prose={prose.preferences}

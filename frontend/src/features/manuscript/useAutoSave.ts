@@ -25,6 +25,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 /** 空闲多久后自动保存。1.2 秒：够短不丢字，够长不会每敲一个字发一次。 */
 export const AUTOSAVE_IDLE_MS = 1200;
 
+export const EMPTY_DRAFT_SAVE_ERROR = '清空未保存。为保护原稿，整章清空不会自动落盘；请恢复上次已保存正文，或继续输入后再保存。';
+
 export type SaveState = 'clean' | 'dirty' | 'saving' | 'saved' | 'failed';
 
 export interface AutoSaveController {
@@ -33,6 +35,10 @@ export interface AutoSaveController {
   savedAt: string | null;
   /** 保存失败的中文原因。 */
   error: string | null;
+  /** 因整章清空而阻止保存，供纸面显示恢复入口。 */
+  emptyBlocked: boolean;
+  /** 最近一次成功落盘的正文；恢复清空时使用，不回退到初次载入版本。 */
+  getSavedContent: () => string;
   /** 内容变化时调用。 */
   markDirty: () => void;
   /**
@@ -117,10 +123,8 @@ export function useAutoSave({
    * （`state_manager` 提交时把 `draft_content` 置 NULL）这些情况下空内容是
    * 正常的初始态，一律拦会让「本来就空」的章节保存不了。
    *
-   * 真想清空整章的用户不会因此受阻：删到空的同时几乎总会接着写新内容，那时
-   * 保存照常。而「先清空、就这样离开、并且指望它被存成空章」这个意图，与
-   * 「撤销撤过头了」在数据上完全同形，无法区分——两者取其一时，保住已有正文
-   * 是唯一可接受的选择。
+   * 拦截后必须明确提示未保存，并阻止切章。用户可以恢复最近一次已保存正文，
+   * 或继续输入后正常保存；不能把被拦截的清空报告成 clean 或保存成功。
    */
   const blockedAsEmpty = useCallback(
     (content: string) => content === '' && (hadContentOnLoad?.() ?? false),
@@ -153,11 +157,15 @@ export function useAutoSave({
       if (chapterIdRef.current !== chapterId) return true;
       const content = getContent();
       // 与已落盘的一致就不发请求。切章时这一条让「没改过」的章节不白发一次 PUT。
-      if (content === savedContentRef.current) return true;
-      if (blockedAsEmpty(content)) {
-        // 状态回到 clean：不能留在 dirty，否则状态线一直说「即将保存」而永不发生。
+      if (content === savedContentRef.current) {
         setState('clean');
+        setError(null);
         return true;
+      }
+      if (blockedAsEmpty(content)) {
+        setState('failed');
+        setError(EMPTY_DRAFT_SAVE_ERROR);
+        return false;
       }
       setState('saving');
       setError(null);
@@ -222,7 +230,7 @@ export function useAutoSave({
        * 不无限循环：这里最多再起一条，之后就是普通的落盘路径。
        */
       const content = getContent();
-      if (content === savedContentRef.current || blockedAsEmpty(content)) return true;
+      if (content === savedContentRef.current) return true;
     }
 
     const chain = runSaveChain();
@@ -238,6 +246,7 @@ export function useAutoSave({
   const markDirty = useCallback(() => {
     if (!chapterId) return;
     setState(current => (current === 'saving' ? current : 'dirty'));
+    setError(null);
     // 不必再记「保存期间改过」：runSaveChain 每轮重新读内容，标志位已删。
     clearTimer();
     timerRef.current = window.setTimeout(() => { void doSave(); }, AUTOSAVE_IDLE_MS);
@@ -262,5 +271,10 @@ export function useAutoSave({
   // 卸载时摘掉定时器，否则组件走了还会发一次保存。
   useEffect(() => clearTimer, [clearTimer]);
 
-  return { state, savedAt, error, markDirty, flush: doSave, reset };
+  const getSavedContent = useCallback(() => savedContentRef.current, []);
+
+  return {
+    state, savedAt, error, emptyBlocked: error === EMPTY_DRAFT_SAVE_ERROR,
+    getSavedContent, markDirty, flush: doSave, reset,
+  };
 }

@@ -34,6 +34,7 @@ from database.repositories import BibleRepository, FactRepository
 from database.state_manager import (
     AssetChange,
     CanonWriteError,
+    ChapterCommitConflictError,
     CommitResult,
     FactAssertionInput,
     StateManager,
@@ -74,6 +75,8 @@ class GateState:
     awaiting_explicit_commit: bool
     human_review_decision: str | None
     selected_draft_hash: str | None
+    reviewed_draft_hash: str | None = None
+    operation: str | None = None
 
 
 class CheckpointGateReader:
@@ -108,6 +111,9 @@ class CheckpointGateReader:
             awaiting_explicit_commit=bool(values.get("awaiting_explicit_commit")),
             human_review_decision=values.get("human_review_decision"),
             selected_draft_hash=values.get("selected_draft_hash"),
+            reviewed_draft_hash=(hashlib.sha256(values["prose_draft"].encode("utf-8")).hexdigest()
+                                 if values.get("prose_draft") is not None else None),
+            operation=(values.get("intent_request") or {}).get("operation"),
         )
 
 
@@ -159,17 +165,21 @@ class CommitService:
         return dict(row)
 
     def _latest_job(self, chapter_id: str, project_id: str) -> dict[str, Any] | None:
-        row = self._db.query_one(
+        rows = self._db.query_all(
             """
-            SELECT job_id, thread_id, project_id, chapter_id, status
+            SELECT job_id, thread_id, project_id, chapter_id, status, job_type
             FROM jobs
             WHERE chapter_id = ? AND project_id = ?
+              AND job_type IN ('chapter_generate', 'chapter_review', 'chapter_revise')
             ORDER BY created_at DESC, job_id DESC
-            LIMIT 1
             """,
             (chapter_id, project_id),
         )
-        return dict(row) if row is not None else None
+        for row in rows:
+            gate = self._gate.read(job_id=row["job_id"], thread_id=row["thread_id"])
+            if gate.operation != "blueprint_generate":
+                return dict(row)
+        return None
 
     def _decisions(self, chapter_id: str) -> dict[str, dict[str, Any]]:
         rows = self._db.query_all(
@@ -179,7 +189,10 @@ class CommitService:
         return {row["proposal_id"]: dict(row) for row in rows}
 
     def _current_text(self, chapter: dict[str, Any]) -> str:
-        return chapter["draft_content"] or chapter["content"] or ""
+        return chapter["draft_content"] if chapter["draft_content"] is not None else chapter["content"] or ""
+
+    def _review_changed(self, chapter: dict[str, Any], gate: GateState) -> bool:
+        return bool(gate.reviewed_draft_hash and gate.reviewed_draft_hash != self.draft_hash(self._current_text(chapter)))
 
     # ------------------------------------------------------------------
     # prepare-commit
@@ -207,12 +220,12 @@ class CommitService:
                 resolution_reason=row["resolution_reason"],
                 created_at=row["created_at"],
             )
-            for row in self._facts.list_open_conflicts(project_id)
-            if row["chapter_id"] == chapter_id
+            for row in ([] if self._review_changed(chapter, gate) else self._facts.current_conflicts(
+                project_id, chapter_id, self.draft_hash(self._current_text(chapter))))
         ]
         blocker_count = sum(1 for item in conflicts if item.severity == "blocker")
 
-        proposals = self._collect_proposals(chapter, conflicts)
+        proposals = [] if self._review_changed(chapter, gate) and chapter["status"] != "committed" else self._collect_proposals(chapter, conflicts)
         text = self._current_text(chapter)
 
         return PrepareCommitResponse(
@@ -263,6 +276,11 @@ class CommitService:
                 f"存在 {blocker_count} 条 blocker 级事实冲突，必须先逐条处理"
                 "（修改正文或标记为有意为之）才能提交。"
             )
+        if gate.reviewed_draft_hash and gate.reviewed_draft_hash != self.draft_hash(text):
+            return (
+                "当前草稿在审稿后有修改，旧审稿意见与候选事实不再适用于当前版本。"
+                "你可以重新审稿，也可以核对当前正文后明确确认提交；不会沿用旧稿事实。"
+            )
         if not proposals:
             return (
                 "本章没有待确认的 Canon 变更提案。"
@@ -294,9 +312,7 @@ class CommitService:
         proposals: list[CanonChangeProposal] = []
 
         # 1 候选 TruthEvent（规格 14.1）。只取 candidate：canon 的已经写过了。
-        for event in self._facts.list_events_for_chapter(chapter_id):
-            if event["status"] != "candidate":
-                continue
+        for event in self._facts.current_candidate_events(chapter_id, self.draft_hash(self._current_text(chapter))):
             conflict = conflict_by_event.get(event["event_id"])
             proposals.append(
                 self._make_proposal(
@@ -754,8 +770,7 @@ class CommitService:
 
         conflicts = [
             item
-            for item in self._facts.list_open_conflicts(chapter["project_id"])
-            if item["chapter_id"] == chapter_id
+            for item in ([] if self._review_changed(chapter, gate) else self._facts.current_conflicts(chapter["project_id"], chapter_id, base_draft_hash))
         ]
         blockers = [item for item in conflicts if item["severity"] == "blocker"]
         if blockers:
@@ -796,7 +811,10 @@ class CommitService:
                 truth_events=truth_events,
                 fact_assertions=fact_assertions,
                 proposal_decision_ids=decision_ids,
+                expected_draft_hash=base_draft_hash,
             )
+        except ChapterCommitConflictError as exc:
+            raise CommitConflictError(str(exc)) from exc
         except CanonWriteError as exc:
             raise CommitBlockedError(str(exc)) from exc
 

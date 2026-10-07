@@ -49,6 +49,45 @@ UNIMPLEMENTED_AGENT_IDS: frozenset[str] = frozenset(
 #: 给未实现 Agent 的统一说明。UI 上各处用同一句，避免同一件事说出几种版本。
 UNIMPLEMENTED_NOTE = "规划中，尚未实现：编排图不会调用它，给它绑定模型不会生效。"
 
+#: 产品中的五类核心职责。设定整理、事实提取与摘要能力各自保留模型绑定。
+CORE_ROLE_AGENTS: dict[str, tuple[str, ...]] = {
+    "plot": ("plot_planner",),
+    "prose": ("prose_writer",),
+    "review": ("reviewer_editor",),
+    "revision": ("reviser",),
+    "memory": ("memory_extractor", "summarizer", "setting_structurer"),
+}
+
+ROLE_GROUPS: tuple[tuple[str, str], ...] = (
+    ("plot", "剧情规划"),
+    ("prose", "正文写手"),
+    ("review", "综合审稿"),
+    ("revision", "定向修订"),
+    ("memory", "设定与记忆整理"),
+    ("conversation", "独立对话助手"),
+    ("specialist", "按需专项检查"),
+    ("legacy", "已有辅助与旧流程"),
+)
+
+_CONVERSATION_AGENT_IDS = frozenset({
+    "conversation_responder", "intent_dispatcher",
+})
+_SPECIALIST_AGENT_IDS = frozenset({
+    "continuity_checker", "redline_checker", "ai_style_detector",
+})
+
+
+def role_group(agent_id: str) -> str:
+    """按当前职责展示，不改变数据库分组、实现状态或旧绑定。"""
+    for group, agent_ids in CORE_ROLE_AGENTS.items():
+        if agent_id in agent_ids:
+            return group
+    if agent_id in _CONVERSATION_AGENT_IDS:
+        return "conversation"
+    if agent_id in _SPECIALIST_AGENT_IDS:
+        return "specialist"
+    return "legacy"
+
 
 def is_implemented(agent_id: str) -> bool:
     """该 Agent 有没有实现。未知 id 当作已实现——判据只负责标出已知的那 11 个。"""

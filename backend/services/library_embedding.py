@@ -44,7 +44,7 @@ from typing import Any
 from database.connection import Database
 from database.model_config_store import ModelConfigStore
 from services.embedding_provider import EmbeddingNotBoundError, ResolvedEmbedding
-from services.vector_index import DEFAULT_COLLECTION, ChromaVectorIndex
+from services.vector_index import DEFAULT_COLLECTION, ChromaVectorIndex, embedding_index_identity
 
 logger = logging.getLogger(__name__)
 
@@ -257,11 +257,13 @@ class LibraryEmbeddingRouter:
                 "到「模型与设置」看一眼，或者把这个库改回用全局 embedding 模型。"
             )
 
-        name = collection_name_for(binding["model_config_id"])
+        # 配置 ID 不变时仍可能原地更换模型；不能复用旧向量空间。
+        identity = embedding_index_identity(embedding)
+        name = collection_name_for(identity)
         index = self._indexes.get(name)
         if index is None:
             index = ChromaVectorIndex(
-                self._chroma_dir, embedding=embedding, collection_name=name
+                self._chroma_dir, embedding=embedding, collection_name=name, expected_identity=identity,
             )
             self._indexes[name] = index
         return index

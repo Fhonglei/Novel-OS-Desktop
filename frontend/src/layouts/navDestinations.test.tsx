@@ -63,7 +63,7 @@ describe('三条信息架构边界', () => {
     expect(knowledge.overlay).not.toBe('bible');
   });
 
-  it('Agent 中心的 hint 说明它是只读的', () => {
+  it('Agent 中心说明核心职责与可调整配置', () => {
     /*
      * 阶段 8 之前这里断言的是 `pending` 文案里含「编辑部」——用来区分
      * 「管人」与「看他们干活」两件事。那条说明随 pending 字段一起去掉了
@@ -73,7 +73,8 @@ describe('三条信息架构边界', () => {
      * 这里改成钉住 hint 里的「只读」：用户点进去之前就该知道这一页不能改，
      * 否则他会带着「去改权限」的预期进来。
      */
-    expect(navMetaOf('agents').hint).toContain('只读');
+    expect(navMetaOf('agents').hint).toContain('五类核心职责');
+    expect(navMetaOf('agents').hint).toContain('高级角色配置');
     expect(navMetaOf('agents').pending).toBeUndefined();
   });
 

@@ -38,8 +38,8 @@ type PanelId = 'findings' | 'review' | 'aiStyle' | 'foreshadow' | 'lines' | 'con
 
 const PANEL_LABELS: Record<PanelId, string> = {
   findings: '本章审校意见',
-  review: '三视角审校',
-  aiStyle: 'AI 味整改',
+  review: '审稿来源与历史视角',
+  aiStyle: '文风规则与统计',
   foreshadow: '伏笔提醒',
   lines: '叙事线状态',
   context: '上下文来源',
@@ -59,11 +59,16 @@ export function ReviewDock({
   const chapterId = chapter.displayChapterId;
   const [reviewScope, setReviewScope] = useState(DEFAULT_REVIEW_SCOPE);
   useEffect(() => { setReviewScope(DEFAULT_REVIEW_SCOPE); }, [chapterId]);
-  const [summary, setSummary] = useState<{ chapterId: string; total: number; blockers: number; checked: boolean } | null>(null);
+  const [summary, setSummary] = useState<{ chapterId: string; refreshKey: number; total: number; blockers: number; checked: boolean } | null>(null);
   const onSummary = useCallback((next: { total: number; blockers: number; checked: boolean }) => {
-    setSummary({ ...next, chapterId });
-  }, [chapterId]);
-  const currentSummary = summary?.chapterId === chapterId ? summary : null;
+    setSummary({ ...next, chapterId, refreshKey });
+  }, [chapterId, refreshKey]);
+  const currentSummary = summary?.chapterId === chapterId && summary.refreshKey === refreshKey ? summary : null;
+  const [loadState, setLoadState] = useState<{ chapterId: string; refreshKey: number; loading: boolean; error: string | null } | null>(null);
+  const onLoadState = useCallback((state: { loading: boolean; error: string | null }) => {
+    setLoadState({ ...state, chapterId, refreshKey });
+  }, [chapterId, refreshKey]);
+  const summaryError = loadState?.chapterId === chapterId && loadState.refreshKey === refreshKey ? loadState.error : null;
   /**
    * 为审阅动作打开目标章节。
    *
@@ -109,7 +114,7 @@ export function ReviewDock({
         <span className="volume-name">{PANEL_LABELS[id]}</span>
         {id === 'findings' && currentSummary && <span className="round-tag">{currentSummary.total}</span>}
       </button>
-      {expanded && <div style={{ padding: '0 var(--s2) var(--s2)' }}>{content}</div>}
+      {(expanded || id === 'findings') && <div hidden={!expanded} style={{ padding: '0 var(--s2) var(--s2)' }}>{content}</div>}
     </div>;
   }
 
@@ -134,7 +139,7 @@ export function ReviewDock({
     <section className="review-next-step">
       <p aria-live="polite">{currentSummary
         ? `${currentSummary.total} 条待处理意见 · ${currentSummary.blockers} 条阻塞`
-        : chapterId ? '正在读取本章审阅状态…' : '先选择要审阅的章节'}
+        : chapterId ? summaryError ? '本章审阅状态读取失败，请展开本章审校意见重试。' : '正在读取本章审阅状态…' : '先选择要审阅的章节'}
       </p>
       {currentSummary && !currentSummary.checked && <p className="hint">尚未审校，不代表已经通过。</p>}
       <div className="actions">
@@ -154,10 +159,10 @@ export function ReviewDock({
           选一章之后这里会显示它的审校意见。
         </p>
       : <>
-          {section('findings', <FindingsPanel chapterId={chapterId} refreshKey={refreshKey} onSummary={onSummary}
+          {section('findings', <FindingsPanel chapterId={chapterId} refreshKey={refreshKey} onSummary={onSummary} onLoadState={onLoadState}
             scope={reviewScope} onScopeChange={setReviewScope} {...actions} />)}
-          {section('review', <ReviewPanel chapterId={chapterId} {...actions} />)}
-          {section('aiStyle', <AiStylePanel chapterId={chapterId} {...actions} />)}
+          {section('review', <ReviewPanel chapterId={chapterId} refreshKey={refreshKey} {...actions} />)}
+          {section('aiStyle', <AiStylePanel chapterId={chapterId} refreshKey={refreshKey} {...actions} />)}
           {section('foreshadow', <ForeshadowPanel projectId={projectId} />)}
           {section('lines', <NarrativeLinePanel projectId={projectId} />)}
           {section('context', <ContextSourcePanel chapterId={chapterId} />)}

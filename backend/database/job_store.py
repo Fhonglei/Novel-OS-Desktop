@@ -277,6 +277,26 @@ class JobStore:
         self._publish(event)
         return self.get_required(job_id)
 
+    def sync_audit_usage(self, job_id: str) -> dict[str, Any]:
+        """以已落库审计为准重新汇总；恢复检查点或重复读取不会再加一次账。"""
+        with self._db.transaction():
+            current = self.get_required(job_id)
+            usage = self._db.query_one(
+                "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, "
+                "COALESCE(SUM(cost), 0) AS cost FROM agent_runs WHERE job_id = ?", (job_id,),
+            )
+            self._db.execute(
+                "UPDATE jobs SET tokens_used = ?, cost_used = ?, updated_at = ? WHERE job_id = ?",
+                (usage["tokens"], usage["cost"], _now(), job_id),
+            )
+            event = self._make_event(
+                job_id, JobEventType.TOKENS,
+                tokens_delta=usage["tokens"] - current["tokens_used"],
+                cost_delta=usage["cost"] - current["cost_used"],
+            )
+        self._publish(event)
+        return self.get_required(job_id)
+
     def finish(
         self,
         job_id: str,

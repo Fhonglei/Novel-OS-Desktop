@@ -202,6 +202,15 @@ class ReviewFindingWriterPort(Protocol):
         ...
 
 
+class ComprehensiveReviewerPort(Protocol):
+    """一次审稿同时返回意见和待确定性校验的候选事实。"""
+
+    def review_structured(
+        self, *, context: dict[str, Any], job_id: str, node_name: str
+    ) -> dict[str, Any]:
+        ...
+
+
 @runtime_checkable
 class CheckerPort(Protocol):
     """检测端口（规格 8.1 第 11-12 步，连续性与红线）。

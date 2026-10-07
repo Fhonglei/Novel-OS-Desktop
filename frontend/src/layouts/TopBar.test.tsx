@@ -691,7 +691,7 @@ describe('顶栏状态胶囊', () => {
   /* Canon 胶囊是唯一需要用户拍板的一项，为 0 时不该占位。 */
   it('没有待确认设定时不显示 Canon 胶囊', () => {
     renderTopBar({ projectId: 'p1', stats: { pendingCanon: 0 } });
-    expect(screen.queryByRole('button', { name: /^Canon/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^待确认/ })).toBeNull();
   });
 
   it('有待确认设定时显示条数并可点开', async () => {

@@ -134,6 +134,10 @@ export function BindingMatrix({
       。最后一级不会回退到任何内置模型。
     </p>
     <p className="hint">
+      默认按五类核心职责运行，按实际操作检查模型。先配置剧情规划、正文写手、综合审稿与定向修订；
+      设定与记忆整理可在记忆页单独选择本地小模型或 API 模型，专项复核按需配置。
+    </p>
+    <p className="hint">
       温度与 top_p 在 <b>Agent 级</b>，不在模型级：同一个模型在正文写手是 0.9、
       在连续性检查是 0.1。所以这张表只管「用哪个模型」，不管采样参数。
     </p>
@@ -226,7 +230,9 @@ function SlotRows({
     ? { cls: 'done', text: '正常' }
     : optional
       ? { cls: 'wait', text: '降级运行' }
-      : { cls: 'err', text: '功能已停用' };
+      : agents.length > 0 && unresolved === 0
+        ? { cls: 'done', text: '使用独立绑定' }
+        : { cls: 'wait', text: '使用时需配置' };
 
   /*
    * 例外提示。都是「表格的格子装不下、但不知道就会走弯路」的事。
@@ -263,7 +269,7 @@ function SlotRows({
       key: 'unresolved',
       body: <>
         这个槽位下有 <b>{unresolved} 个 Agent 解析不出模型</b>，
-        相关功能会被阻断，不会回退到任何内置模型。
+        使用这些能力时需要配置；不会阻断不使用它们的操作，也不会回退到任何内置模型。
       </>,
     });
   }

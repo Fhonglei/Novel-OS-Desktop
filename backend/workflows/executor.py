@@ -19,10 +19,9 @@ LangGraph 的 checkpointer 是 `compile()` 的参数，不是 `invoke()` 的
 
 ## 续跑为什么不重跑整章
 
-`ChapterWorkflowState.completed_nodes` 记录已成功的节点。续跑时
-LangGraph 用同一 `thread_id` 从最后一个检查点恢复 state，
-`_skip_completed` 让已完成节点直接返回空更新（不再调用下游 Agent），
-因此不会重复消耗 token、不会重复写库。
+精简流程用同一 `thread_id` 与 `invoke(None)` 恢复持久化的待执行节点，
+不把修订循环重新送进入口。旧流程保留 `completed_nodes` 跳过已完成节点的
+原有恢复方式；显式指定精简流程检查点时，图版本与执行位置都取该检查点。
 
 ## 职责边界
 
@@ -92,6 +91,12 @@ W26_NODE_SEQUENCE: tuple[str, ...] = (
     "detect_ai_style", "aggregate_findings", "quality_gate_revision", "revise_draft",
     "apply_revision", "reset_review_cycle", "human_review_gate", "prepare_canon_proposals",
 )
+COMPACT_NODE_SEQUENCE: tuple[str, ...] = (
+    "confirm_intent", "build_context", "plan_chapter", "quality_gate_blueprint",
+    "write_prose", "review_editorial", "validate_facts", "detect_ai_style", "review_specialists",
+    "aggregate_findings", "quality_gate_revision", "revise_draft", "apply_revision",
+    "reset_review_cycle", "human_review_gate", "prepare_canon_proposals",
+)
 class WorkflowNotResumableError(WorkflowDomainError):
     """任务没有可用于续跑的检查点。"""
 
@@ -120,9 +125,11 @@ class ChapterWorkflowExecutor:
         self._job_store = job_store
         self._event_bus = job_event_bus
         self._cancellation = cancellation
+        from database.agent_run_audit import AgentRunAuditStore
         self._deps = replace(
             deps,
             finding_writer=deps.finding_writer or WorkflowFindingWriter(StateManager(db)),
+            usage_reader=deps.usage_reader or AgentRunAuditStore(db).usage_for_job,
         )
         # 读路径走 Repository，写路径走 JobStore（jobs 表的唯一写入者，
         # 架构守卫 TestJobsSoleWriter 强制这一点）。
@@ -138,20 +145,41 @@ class ChapterWorkflowExecutor:
     def _checkpointer(self, job_id: str) -> NovelOSCheckpointer:
         return NovelOSCheckpointer(self._db, job_id=job_id)
 
-    def _compile(self, job_id: str) -> Any:
+    def _compile(self, job_id: str, *, checkpoint_id: str | None = None) -> Any:
         """按 job 编译图，绑定该 job 的 checkpointer。"""
-        return build_chapter_workflow_graph(
-            self._deps, checkpointer=self._checkpointer(job_id)
+        checkpointer = self._checkpointer(job_id)
+        row = self._job_store.get_required(job_id)
+        configurable = {"thread_id": row["thread_id"]}
+        if checkpoint_id is not None:
+            configurable["checkpoint_id"] = checkpoint_id
+        checkpoint = checkpointer.get_tuple({"configurable": configurable})
+        # 拓扑属于任务版本；升级应用后不能把旧任务的待执行节点换成新图。
+        profile = (
+            checkpoint.checkpoint.get("channel_values", {}).get("workflow_profile", "legacy")
+            if checkpoint else self._new_workflow_profile()
         )
+        deps = self._deps
+        if deps.fact_validation_factory is not None:
+            deps = replace(deps, fact_validation=deps.fact_validation_factory())
+        return build_chapter_workflow_graph(
+            deps, checkpointer=checkpointer, workflow_profile=profile,
+        )
+
+    def _new_workflow_profile(self) -> str:
+        return "compact" if self._deps.compact_planner is not None else "legacy"
 
     def _run_graph(
         self, job_id: str, graph: Any, value: Any, *, thread_id: str,
+        checkpoint_id: str | None = None,
     ) -> dict[str, Any]:
         """三个执行入口共用真实节点观察器，检查点读写不接运行回调。"""
         progress = WorkflowProgress(self._job_store, job_id)
         try:
             self._cancellation.check(job_id)
-            result = graph.invoke(value, config=progress.config(thread_id))
+            config = progress.config(thread_id)
+            if checkpoint_id is not None:
+                config["configurable"]["checkpoint_id"] = checkpoint_id
+            result = graph.invoke(value, config=config)
             # 人审和确定性末尾节点也要尊重执行期间收到的暂停、取消请求。
             self._cancellation.check(job_id)
             return result
@@ -216,7 +244,7 @@ class ChapterWorkflowExecutor:
         """
         if not node_name:
             raise WorkflowDomainError("重跑节点必须指定节点名。")
-        if node_name not in W26_NODE_SEQUENCE:
+        if node_name not in {*W26_NODE_SEQUENCE, *COMPACT_NODE_SEQUENCE}:
             raise WorkflowDomainError(
                 f"节点「{node_name}」不在本阶段已实现的节点列表内，无法重跑。"
             )
@@ -229,9 +257,21 @@ class ChapterWorkflowExecutor:
             if existing is not None and not existing.done():
                 raise WorkflowDomainError("任务仍在执行，请等待暂停或失败后再重跑节点。")
             state = self._load_state(job_id)
+            sequence = COMPACT_NODE_SEQUENCE if state.get("workflow_profile") == "compact" else W26_NODE_SEQUENCE
+            if node_name not in sequence:
+                raise WorkflowDomainError("该节点不属于本任务的创作流程，不能重跑。")
+            if node_name in state.get("completed_nodes", []) and node_name in {
+                "write_prose", "revise_draft", "apply_revision", "rewrite_selection", "continue_prose",
+                "update_outline", "plan_chapter", "plan_pacing", "plan_foreshadow", "collect_constraints",
+            }:
+                raise WorkflowDomainError(
+                    "该正文节点已经完成，不能使用失败节点重试重复生成。"
+                    "请通过章节的重新生成或定向修订入口创建新稿，再审阅新结果。"
+                )
             if node_name in state.get("completed_nodes", []) and node_name in {
                 "review_editorial", "check_continuity", "check_redline", "detect_ai_style",
                 "aggregate_findings",
+                "validate_facts", "review_specialists",
             }:
                 review_state = ChapterWorkflowState.model_validate({
                     key: state[key] for key in ChapterWorkflowState.model_fields if key in state
@@ -386,8 +426,8 @@ class ChapterWorkflowExecutor:
     ) -> None:
         """从最后一个成功节点续跑（规格 9.2）。
 
-        不重跑整章：恢复出的 state 带着 `completed_nodes`，
-        已完成节点在 `_skip_completed` 里直接返回，不再调用 Agent。
+        精简流程直接继续检查点的待执行节点，避免修订完成后再次进入修订入口。
+        旧流程仍依赖恢复 state 的 `completed_nodes` 跳过已完成 Agent。
 
         `completed` 与 `cancelled` 是终态，必须在**跑图之前**就拒绝。
         原先的实现只对 `failed / paused / awaiting_user` 去问
@@ -422,7 +462,12 @@ class ChapterWorkflowExecutor:
             JobStatus.AWAITING_USER.value,
         }:
             self._job_store.resume_from_checkpoint(job_id)
-        self._invoke(job_id=job_id, state=state, note="从检查点续跑")
+        self._cancellation.clear_pause(job_id)
+        compact = state.get("workflow_profile") == "compact"
+        self._invoke(
+            job_id=job_id, state=state, note="从检查点续跑",
+            resume_pending=compact, checkpoint_id=checkpoint_id if compact else None,
+        )
 
     def submit_resume_from_checkpoint(
         self, job_id: str, checkpoint_id: str | None,
@@ -447,8 +492,10 @@ class ChapterWorkflowExecutor:
                 if row['status'] != JobStatus.RUNNING.value:
                     self._job_store.resume_from_checkpoint(job_id)
                 self._cancellation.clear_pause(job_id)
+                compact = state.get("workflow_profile") == "compact"
                 self._futures[job_id] = self._pool.submit(
                     self._invoke, job_id=job_id, state=state, note="从检查点续跑",
+                    resume_pending=compact, checkpoint_id=checkpoint_id if compact else None,
                 )
 
     # ========================================================================
@@ -594,6 +641,10 @@ class ChapterWorkflowExecutor:
         payload = intent_request.get("payload") or {}
         confirmed_blueprint = payload.get("confirmed_blueprint")
         planned_nodes = ["update_outline", "plan_chapter"] if confirmed_blueprint else []
+        profile = self._new_workflow_profile()
+        if profile == "compact":
+            # 精简规划节点负责复用已确认计划与刷新只读约束，因此仍要进入该节点。
+            planned_nodes = []
         if payload.get("confirmed_pacing_plan") is not None:
             planned_nodes.append("plan_pacing")
         if payload.get("confirmed_foreshadow_plan") is not None:
@@ -602,7 +653,7 @@ class ChapterWorkflowExecutor:
         # 待审稿，规划与写作节点标为已完成，它们按 `already_done` 直接跳过。
         # 蓝图网关也跳过——它检查的是「规划齐不齐」，而这条路本来就没有规划。
         existing_draft = payload.get("existing_draft") if (
-            intent_request.get("operation") == "chapter_review"
+            intent_request.get("operation") in {"chapter_review", "chapter_revise"}
         ) else None
         review_seed: dict[str, Any] = {}
         if existing_draft:
@@ -629,11 +680,18 @@ class ChapterWorkflowExecutor:
                 "selected_candidate_id": candidate_id,
                 "selected_draft_hash": draft_hash,
             }
+            if intent_request.get("operation") == "chapter_revise":
+                review_seed.update({
+                    "findings": payload.get("revision_findings", []),
+                    "human_review_feedback": payload.get("instruction"),
+                    "human_review_decision": "revise",
+                })
         state = ChapterWorkflowState(
             job_id=job_id,
             project_id=project_id,
             thread_id=thread_id,
             chapter_id=chapter_id,
+            workflow_profile=profile,
             intent_request=intent_request,
             review_batch_id=uuid4().hex,
             chapter_blueprint=confirmed_blueprint,
@@ -669,18 +727,22 @@ class ChapterWorkflowExecutor:
         self._invoke(job_id=job_id, state=state, note="章节规划")
 
     def _invoke(
-        self, *, job_id: str, state: dict[str, Any], note: str, resume_pending: bool = False
+        self, *, job_id: str, state: dict[str, Any], note: str, resume_pending: bool = False,
+        checkpoint_id: str | None = None,
     ) -> None:
         """跑图并按异常类型收尾 job 状态。
 
         异常分类对应规格 23.1 的错误归因：网关拒绝、依赖未接线、
         取消、其他异常各有独立的 error_type，UI 才能给出不同提示。
         """
-        graph = self._compile(job_id)
+        graph = self._compile(job_id) if checkpoint_id is None else self._compile(
+            job_id, checkpoint_id=checkpoint_id,
+        )
 
         try:
             result = self._run_graph(
                 job_id, graph, None if resume_pending else state, thread_id=state["thread_id"],
+                checkpoint_id=checkpoint_id,
             )
         except JobPauseRequested:
             logger.info("[executor] job=%s 已在节点安全边界暂停（%s）", job_id, note)

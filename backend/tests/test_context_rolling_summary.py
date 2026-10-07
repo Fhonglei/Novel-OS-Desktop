@@ -58,7 +58,7 @@ HUGE_BUDGET = 2_000_000
 
 def _prose(number: int) -> str:
     """确定性正文。带章号，便于断言「注入的是哪一章」。"""
-    return f"第 {number} 章正文开头。" + f"这是第 {number} 章的内容片段。" * 8
+    return f"第 {number} 章正文开头。" + f"这是第 {number} 章的内容片段。" * 8 + f"\n主角在第 {number} 章推进了一件事。"
 
 
 def _summary_text(number: int) -> str:
@@ -119,6 +119,7 @@ def novel(db: Database) -> dict:
     # 手抄一份：手抄的那份会在生产改了之后悄悄留在旧行为上，于是 fixture 造出
     # 的上下文和真实运行时的上下文不是一回事，而断言全在 fixture 这一侧。
     from services.postcommit_service import PostcommitService
+    from utils.summary_evidence import text_hash
 
     for volume_number, first, last in VOLUME_LAYOUT:
         labelled: list[tuple[int, str]] = []
@@ -130,6 +131,8 @@ def novel(db: Database) -> dict:
                 chapters[number],
                 _summary_text(number),
                 volume_summary=PostcommitService._compose_volume_summary(labelled),
+                evidence=[{"quote": _prose(number).splitlines()[-1]}],
+                source_content_hash=text_hash(_prose(number)),
             )
 
     # 第 30 章要有红线与章节目标：它们不可裁剪，是裁剪次序断言的锚点。
@@ -296,10 +299,10 @@ class TestVolumeSummaryTier:
             assert "章" in header, f"卷摘要缺少章号区间标记：{header}"
             assert "非整卷综述" in header, f"卷摘要措辞暗示了模型综述：{header}"
 
-    def test_volume_without_summary_is_not_injected(
+    def test_volume_memory_rebuilt_from_evidence_without_free_summary(
         self, builder: ContextBuilder, novel: dict, db: Database
     ) -> None:
-        """卷摘要为空的卷不进 9a——没有内容可注入。"""
+        """卷自由摘要为空仍可由当前有效的章节证据构造，不依赖旧综述。"""
         db.execute(
             "UPDATE volumes SET summary = NULL WHERE volume_id = ?",
             (novel["volumes"][1],),
@@ -309,7 +312,7 @@ class TestVolumeSummaryTier:
         volume_ids = {
             s.source_id for s in rolling(packet) if s.source_id.startswith("volume:")
         }
-        assert volume_ids == {f"volume:{novel['volumes'][2]}"}
+        assert volume_ids == {f"volume:{novel['volumes'][1]}", f"volume:{novel['volumes'][2]}"}
 
     def test_draft_chapters_never_become_summaries(
         self, builder: ContextBuilder, novel: dict, db: Database
@@ -511,14 +514,10 @@ class TestTrimOrder:
             & {ContextSourceType.REDLINE, ContextSourceType.CHAPTER_GOAL}
         )
 
-    def test_tail_truncated_section_is_marked_truncated(
+    def test_evidence_section_is_dropped_whole_when_budget_is_tight(
         self, builder: ContextBuilder, novel: dict
     ) -> None:
-        """尾部截断的 section 必须把 truncated 置 True 并进 truncated_sources。
-
-        一条摘要被截半是有害的，但本轮不改 PARTIALLY_TRUNCATABLE 的粒度
-        （那是契约变更）。至少要让 UI 能显示「这段不完整」。
-        """
+        """证据摘要不能尾切丢掉限定语；预算不足时整条排除并记录。"""
         full = build(builder, novel)
         last = full.sections[-1]
         # 溢出量小于末段 token 数 → 走尾部截断而不是整条丢弃。
@@ -528,13 +527,8 @@ class TestTrimOrder:
         )
 
         partial = [t for t in packet.truncated_sources if not t.dropped_entirely]
-        assert partial, "应当有一段被尾部截断"
-        truncated_ids = {t.source_id for t in partial}
-        marked = {s.source_id for s in packet.sections if s.truncated}
-        assert truncated_ids <= marked, (
-            "进了 truncated_sources 的段落必须同时把 section.truncated 置 True，"
-            f"否则 UI 无法显示「这段不完整」。缺失：{truncated_ids - marked}"
-        )
+        assert not partial
+        assert any(t.source_id == last.source_id and t.dropped_entirely for t in packet.truncated_sources)
 
 
 class TestRenderedReadingOrder:
@@ -789,7 +783,7 @@ class TestPacketInvariants:
         不会被当成新格式复用；排查时也能一眼看出是哪一版装的。
         """
         packet = build(builder, novel)
-        assert packet.builder_version.startswith("ctx-2/")
+        assert packet.builder_version.startswith("ctx-3/")
 
     def test_cache_key_isolates_contract_versions(
         self, builder: ContextBuilder, novel: dict
@@ -802,7 +796,7 @@ class TestPacketInvariants:
             tags=[], recent_chapter_count=2, foreshadow_lookahead=10,
         )
         builder_version = builder.builder_version
-        assert "ctx-2" in builder_version
+        assert "ctx-3" in builder_version
         # 换掉版本号必须换出不同的键。
         original = ContextBuilder.builder_version
         try:

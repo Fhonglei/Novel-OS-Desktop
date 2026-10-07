@@ -24,7 +24,7 @@ import type { ChapterContextResponse } from '@/features/chapter/chapterContextTy
 import type { SettingsFocus } from '@/types/ui';
 
 /** 这一条消息想要什么。 */
-export type SendIntent = 'answer' | 'prose' | 'workflow';
+export type SendIntent = 'answer' | 'prose' | 'workflow' | 'execute';
 
 interface Props {
   draftKey?: string;
@@ -240,6 +240,7 @@ export function Composer({
         disabled={running}
         onChange={event => setIntent(event.target.value as SendIntent)}
       >
+        <option value="execute">执行任务</option>
         <option value="answer">只回答</option>
         <option value="prose">协作提案</option>
         <option value="workflow">写作操作</option>
@@ -270,7 +271,7 @@ export function Composer({
       期待的却是一段正文，这个误解要在他按发送之前就消掉。
     */}
     <p className="composer-hint">
-      {intent === 'workflow'
+      {intent === 'execute' ? '可连续操作工作台；重要变更确认后继续。Ctrl+Enter 发送。' : intent === 'workflow'
         ? '准备生成、审校或选区修改，确认后才执行。'
         : intent === 'prose' ? 'AI 可查询、追问并整理设定提案，批准后才创建候选。'
         : '仅回答与讨论。输入 @ 附加引用，Ctrl+Enter 发送。'}
@@ -288,7 +289,7 @@ export function Composer({
 }
 
 function readDraft(key?: string): { content: string; tags: string[]; intent: SendIntent } {
-  const empty = { content: '', tags: [], intent: 'answer' as const };
+  const empty = { content: '', tags: [], intent: 'execute' as const };
   if (!key) return empty;
   try {
     const value: unknown = JSON.parse(sessionStorage.getItem(key) ?? 'null');
@@ -297,7 +298,7 @@ function readDraft(key?: string): { content: string; tags: string[]; intent: Sen
     return {
       content: typeof draft.content === 'string' ? draft.content : '',
       tags: Array.isArray(draft.tags) ? draft.tags.filter((tag): tag is string => typeof tag === 'string') : [],
-      intent: draft.intent === 'prose' || draft.intent === 'workflow' ? draft.intent : 'answer',
+      intent: draft.intent === 'prose' || draft.intent === 'workflow' || draft.intent === 'execute' ? draft.intent : 'answer',
     };
   } catch { return empty; }
 }

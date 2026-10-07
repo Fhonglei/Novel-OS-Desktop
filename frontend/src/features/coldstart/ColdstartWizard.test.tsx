@@ -14,7 +14,7 @@
  *    这个字段。有那个框，用户会以为 Agent 读得到那句话。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -41,12 +41,14 @@ beforeEach(() => {
 function renderWizard(overrides: {
   onClose?: () => void;
   onCreated?: (project: { project_id: string; title: string }) => void;
+  onProjectsChanged?: () => void;
   onOpenModels?: () => void;
   onOpenManuscriptImport?: () => void;
 } = {}) {
   return render(<ColdstartWizard
     onClose={overrides.onClose ?? (() => { /* noop */ })}
     onCreated={overrides.onCreated ?? (() => { /* noop */ })}
+    {...(overrides.onProjectsChanged === undefined ? {} : { onProjectsChanged: overrides.onProjectsChanged })}
     onOpenModels={overrides.onOpenModels ?? (() => { /* noop */ })}
     {...(overrides.onOpenManuscriptImport === undefined
       ? {} : { onOpenManuscriptImport: overrides.onOpenManuscriptImport })}
@@ -151,7 +153,8 @@ describe('只提交用户真的填了的参数', () => {
 describe('项目在第 2 步就落库', () => {
   it('建成后通知外面选中它，并进第 3 步', async () => {
     const onCreated = vi.fn();
-    const { container } = renderWizard({ onCreated });
+    const onProjectsChanged = vi.fn();
+    const { container } = renderWizard({ onCreated, onProjectsChanged });
     await toParams();
     await userEvent.click(screen.getByRole('button', { name: '创建项目' }));
 
@@ -159,6 +162,24 @@ describe('项目在第 2 步就落库', () => {
       expect.objectContaining({ project_id: 'p-new' }),
     ));
     await waitFor(() => expect(currentSection(container)).toBe('生成卷纲'));
+    expect(onProjectsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('创建中离开后仍刷新落库结果，但不抢走后来选择的项目', async () => {
+    let finish!: (project: Awaited<ReturnType<typeof createProject>>) => void;
+    mockedCreate.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const onCreated = vi.fn();
+    const onProjectsChanged = vi.fn();
+    const { unmount } = renderWizard({ onCreated, onProjectsChanged });
+    await toParams();
+    await userEvent.click(screen.getByRole('button', { name: '创建项目' }));
+    expect(mockedCreate).toHaveBeenCalledTimes(1);
+    unmount();
+    await act(async () => {
+      finish({ project_id: 'late-project', title: '晚到的新作品', volume_count: 0, chapter_count: 0 });
+    });
+    expect(onProjectsChanged).toHaveBeenCalledTimes(1);
+    expect(onCreated).not.toHaveBeenCalled();
   });
 
   it('建失败时留在第 2 步，说明原因', async () => {

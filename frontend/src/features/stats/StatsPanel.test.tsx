@@ -185,17 +185,17 @@ describe('数据统计', () => {
     mockedFetch.mockResolvedValue(statsStub());
     render(<StatsPanel projectId="p1" />);
 
-    expect(await screen.findByText('提交前必须处理')).toBeTruthy();
+    expect(await screen.findByText('到审阅面板核对当前稿意见')).toBeTruthy();
   });
 
-  it('没有阻断项时说清是「没有卡住提交的意见」', async () => {
+  it('没有阻断项时只说明历史记录，不代替当前稿门禁', async () => {
     // 0 不能只显示一个 0——那读起来像「这项没数据」。
     mockedFetch.mockResolvedValue(statsStub({
       review: { ...statsStub().review, unresolved_blocker_count: 0 },
     }));
     render(<StatsPanel projectId="p1" />);
 
-    expect(await screen.findByText('没有卡住提交的意见')).toBeTruthy();
+    expect(await screen.findByText('历史记录中没有未解决阻断项')).toBeTruthy();
   });
 
   it('部分接受单独成一档显示', async () => {
@@ -312,4 +312,16 @@ describe('数据统计', () => {
     expect(axis).toBeTruthy();
     expect(screen.getByText('2026-08-25')).toBeTruthy();
   });
+});
+
+
+it('完整审稿零意见显示历史口径，不宣称当前稿已审', async () => {
+  const value = statsStub();
+  value.review = { ...value.review, finding_total: 0, review_run_count: 1, reviewed_chapter_count: 1 };
+  mockedFetch.mockResolvedValue(value);
+  render(<StatsPanel projectId="p1" />);
+  expect(await screen.findByText('有历史审校记录，暂无可统计意见')).toBeTruthy();
+  expect(screen.getByText(/改稿后需在审阅面板确认当前稿是否已审/)).toBeTruthy();
+  expect(screen.queryByText('已审校，当前无意见')).toBeNull();
+  expect(screen.queryByText('还没有审校记录')).toBeNull();
 });

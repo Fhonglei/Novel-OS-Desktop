@@ -13,6 +13,13 @@ describe('审阅原文定位', () => {
   it('依据来源稿校验位置，正确转换含表情文字的字符偏移', () => {
     expect(locateFinding('夜🌙藏铜印', finding, '夜🌙藏铜印')).toEqual({ from: 4, to: 6, moved: false });
   });
+  it('同一转换规则覆盖扩展汉字及改稿后的唯一定位', () => {
+    const source = '甲😀𠮷乙丙丁';
+    const target = { ...finding, span_start: 2, span_end: 4 };
+    expect(locateFinding(source, target, source)).toEqual({ from: 3, to: 6, moved: false });
+    expect(locateFinding(`序：${source}`, target, source)).toEqual({ from: 5, to: 8, moved: true });
+    expect(locateFinding(source, { ...target, span_end: 99 }, source)).toBeNull();
+  });
   it('改稿后用唯一片段重定位，不套用旧偏移', () => {
     expect(locateFinding('清晨，夜色藏铜印', finding, '夜色藏铜印')).toEqual({ from: 6, to: 8, moved: true });
   });

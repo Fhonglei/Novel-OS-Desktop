@@ -6,7 +6,7 @@
  * 本轮故障的根因不是后端：用户在「模型名称」里手输了人类可读的显示名
  * 「Claude Opus 5」，中转站按字面值找不到渠道，返回 503。
  * 缺陷本质是 **UI 没有提供模型发现**——只给了一个自由文本框，
- * 就等于要求用户凭记忆写出上游 API 要求的精确 wire model ID。
+ * 就等于要求用户凭记忆写出上游 API 要求的精确 模型 ID。
  *
  * 所以这里的选项一律来自 `POST /api/providers/{id}/models/discover`
  * 拉回的真实 `wire_model_id`，用户从列表里挑，不再手打。
@@ -25,7 +25,7 @@ import type { DiscoveredModel } from '@/types/models';
 interface ModelPickerProps {
   /** 上游拉回来的模型列表。空数组表示还没拉过或拉回来是空的。 */
   models: DiscoveredModel[];
-  /** 当前选中的 wire model ID。 */
+  /** 当前选中的 模型 ID。 */
   value: string;
   onChange: (wireModelId: string) => void;
   /** 正在拉取。 */
@@ -83,7 +83,7 @@ export function ModelPicker({
 
     {/* 失败原因必须可见并保留手动通道，而不是把整块变成不可用。 */}
     {error !== null && <p className="error-note" role="alert">
-      获取模型列表失败：{error}　可改用下方手动填写 wire model ID。
+      获取模型列表失败：{error}　可改用下方手动填写 模型 ID。
     </p>}
 
     {loading && <p className="hint" role="status">正在向该 Provider 请求可用模型列表……</p>}
@@ -114,9 +114,9 @@ export function ModelPicker({
     {value !== '' && <p
       className="picker-chosen"
       role="status"
-      aria-label="已选 wire model ID"
+      aria-label="已选 模型 ID"
     >
-      <span className="picker-chosen-label">已选 wire model ID</span>
+      <span className="picker-chosen-label">已选 模型 ID</span>
       <code className="picker-chosen-id">{value}</code>
       <span className="picker-chosen-note">原样进请求体的 model 字段</span>
     </p>}

@@ -38,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 #: 工作流状态契约版本。改字段语义或 reducer 行为都必须改这个值，
 #: 让「为什么旧检查点续跑出来的状态不对」可追溯（规格 9.2）。
-WORKFLOW_STATE_CONTRACT_VERSION = "wf-1"
+WORKFLOW_STATE_CONTRACT_VERSION = "wf-2"
 
 
 def _merge_current_node(left: str | None, right: str | None) -> str | None:
@@ -91,6 +91,10 @@ def _merge_usage(
     """
     left = left or {}
     right = right or {}
+    if right.get("__absolute__"):
+        # 并行节点会读取同一审计账本；绝对快照取最大值，不能重复累加。
+        return {key: max(left.get(key, 0.0), right.get(key, 0.0))
+                for key in ("tokens_in", "tokens_out", "cached_tokens", "cost")}
     return {
         "tokens_in": left.get("tokens_in", 0.0) + right.get("tokens_in", 0.0),
         "tokens_out": left.get("tokens_out", 0.0) + right.get("tokens_out", 0.0),
@@ -156,6 +160,10 @@ class ChapterWorkflowState(BaseModel):
     chapter_id: str | None = None
     #: 状态契约版本，续跑时用来判断旧检查点是否兼容。
     contract_version: str = WORKFLOW_STATE_CONTRACT_VERSION
+    #: 无此字段的旧检查点继续走原图；新任务由执行器明确写入 compact。
+    workflow_profile: str = "legacy"
+    #: 综合审稿提取的候选事实，校验后才写入 truth_events，不能直接进入 Canon。
+    review_truth_events: list[dict[str, Any]] = Field(default_factory=list)
 
     #: 当前节点名。每个节点入口更新，供 jobs 表的 current_node 与续跑定位
     #: （规格 9.2：续跑必须从最后一个成功节点开始）。

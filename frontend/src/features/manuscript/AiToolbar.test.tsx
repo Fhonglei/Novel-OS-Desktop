@@ -46,6 +46,13 @@ function setup(overrides: Partial<Parameters<typeof AiToolbar>[0]> = {}) {
 const button = (name: string) => screen.getByRole('button', { name: new RegExp(name) });
 
 describe('续写与总结现在通了', () => {
+  it('按命令禁用缺模型或云端操作，保留本机总结和本地工具', () => {
+    setup({ commandNotReady: command => command.id === 'continue' ? '续写需要云端告知' : command.operation ? '选区修订未配置模型' : null });
+    expect((button('续写') as HTMLButtonElement).disabled).toBe(true);
+    expect((button('改写') as HTMLButtonElement).disabled).toBe(true);
+    expect((button('总结') as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByText('续写需要云端告知')).toBeTruthy();
+  });
   it('两者都不再标「未通」，也不再有受阻说明', () => {
     /*
      * 曾经卡在两道关上：`jobs.job_type` 的 CHECK 约束（迁移 017 重建整表解决），

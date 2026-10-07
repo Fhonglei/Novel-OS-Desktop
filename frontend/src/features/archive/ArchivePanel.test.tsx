@@ -587,3 +587,37 @@ describe('还原点', () => {
     expect(mocked.createRestorePoint).not.toHaveBeenCalled();
   });
 });
+
+
+it('慢保存结束前不得备份或还原，保存失败保留当前工作台', async () => {
+  mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+  let finish!: (saved: boolean) => void;
+  const before = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+  const restored = vi.fn(async () => {});
+  render(<ArchivePanel projectId="p1" onProjectsChanged={vi.fn()} onBeforeRestore={before} onRestored={restored} />);
+  fireEvent.click(await screen.findByRole('button', { name: '恢复' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
+  await waitFor(() => expect(before).toHaveBeenCalledTimes(1));
+  expect(mocked.createRestorePoint).not.toHaveBeenCalled();
+  expect(mocked.restoreBackup).not.toHaveBeenCalled();
+  finish(false);
+  expect(await screen.findByText('当前草稿尚未保存，未执行还原。')).toBeTruthy();
+  expect(restored).not.toHaveBeenCalled();
+  expect(mocked.restoreBackup).not.toHaveBeenCalled();
+});
+
+it('还原成功发送独立工作台失效事件，不复用仅刷新作品列表的回调', async () => {
+  const events: string[] = [];
+  mocked.listRestorePoints.mockResolvedValue([restorePoint()]);
+  mocked.createRestorePoint.mockImplementation(async () => { events.push('backup'); return restorePoint(); });
+  mocked.restoreBackup.mockImplementation(async () => { events.push('restore'); return { message: '成功' }; });
+  const onProjectsChanged = vi.fn();
+  render(<ArchivePanel projectId="p1" onProjectsChanged={onProjectsChanged}
+    onBeforeRestore={async () => { events.push('saved'); return true; }}
+    onRestored={async () => { events.push('invalidate-workspace'); }}
+    onRestoreFinished={() => { events.push('unlock'); }} />);
+  fireEvent.click(await screen.findByRole('button', { name: '恢复' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
+  await waitFor(() => expect(events).toEqual(['saved', 'backup', 'restore', 'invalidate-workspace', 'unlock']));
+  expect(onProjectsChanged).not.toHaveBeenCalled();
+});

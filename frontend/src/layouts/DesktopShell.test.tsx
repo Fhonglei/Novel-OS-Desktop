@@ -46,8 +46,9 @@ import type { OverlayView } from '@/types/ui';
 vi.mock('@/features/phase8/Phase8Workspace', () => ({ Phase8Workspace: () => <div>Phase 8 验证面板</div> }));
 vi.mock('@/features/phase9/CanonConfirmPanel', () => ({ CanonConfirmPanel: () => <div>Canon 验证面板</div> }));
 vi.mock('@/features/archive/ArchivePanel', () => ({
-  ArchivePanel: ({ onOpenProject }: { onOpenProject?: (projectId: string) => void }) => (
-    <button type="button" onClick={() => onOpenProject?.('project-imported')}>打开导入项目</button>
+  ArchivePanel: ({ onOpenProject, onRestored }: { onOpenProject?: (projectId: string) => void; onRestored?: () => Promise<void> }) => (
+    <><button type="button" onClick={() => onOpenProject?.('project-imported')}>打开导入项目</button>
+    <button type="button" onClick={() => void onRestored?.()}>模拟数据库还原完成</button></>
   ),
 }));
 
@@ -153,12 +154,14 @@ function renderShell(
   } = {},
 ) {
   const onOverlayChange = vi.fn();
+  const onRefreshStudioProvider = vi.fn(async () => {});
+  const tree = novelTreeStub();
   const rendered = render(<DesktopShell
     projectId="project-1"
     chapterId="chapter-1"
     onProjectIdChange={handlers.onProjectIdChange ?? vi.fn()}
     onChapterIdChange={handlers.onChapterIdChange ?? vi.fn()}
-    novelTree={novelTreeStub()}
+    novelTree={tree}
     overlay={overlay}
     onOverlayChange={onOverlayChange}
     sidecarStatus="ready"
@@ -171,7 +174,7 @@ function renderShell(
     readiness={readiness}
     cloudTransmission={cloudTransmission}
     studioProviderType={null}
-    onRefreshStudioProvider={vi.fn(async () => {})}
+    onRefreshStudioProvider={onRefreshStudioProvider}
     activeModelName={null}
     onGoHome={vi.fn()}
     createProjectRequested={false}
@@ -181,7 +184,7 @@ function renderShell(
     onPaletteHandled={vi.fn()}
     topBarStats={topBarStatsStub()}
   />);
-  return { layout, onOverlayChange, ...rendered };
+  return { layout, onOverlayChange, onRefreshStudioProvider, tree, ...rendered };
 }
 
 describe('DesktopShell', () => {
@@ -619,4 +622,50 @@ describe('窄窗口下右坞变成抽屉', () => {
     expect(base).toMatch(/overflow-x:\s*clip/);
     expect(base).not.toMatch(/overflow-x:\s*auto/);
   });
+});
+
+
+it('命令面板的确认入口也等待草稿保存，失败不进入确认清单', async () => {
+  const user = userEvent.setup();
+  const { onOverlayChange } = renderShell();
+  await waitFor(() => expect(proseReadOnly()).toBe(false));
+  saveChapterDraft.mockRejectedValue(new Error('保存接口暂时不可用'));
+  setProse('命令入口前尚未保存的正文');
+  await user.keyboard('{Control>}k{/Control}');
+  await user.click(screen.getByText('正文与设定确认'));
+  await waitFor(() => expect(saveChapterDraft).toHaveBeenCalled());
+  expect(onOverlayChange).not.toHaveBeenCalledWith('canon');
+  expect(screen.getByText(/当前章节的草稿没保存成功/)).toBeTruthy();
+});
+
+it('命令面板等待慢保存成功后才打开当前稿确认清单', async () => {
+  const user = userEvent.setup();
+  const { onOverlayChange } = renderShell();
+  await waitFor(() => expect(proseReadOnly()).toBe(false));
+  let finishSave!: (value: Record<string, unknown>) => void;
+  saveChapterDraft.mockImplementation(() => new Promise(resolve => { finishSave = resolve; }));
+  setProse('慢保存完成前不能读取旧稿确认清单。');
+  await user.keyboard('{Control>}k{/Control}');
+  await user.click(screen.getByText('正文与设定确认'));
+  await waitFor(() => expect(saveChapterDraft).toHaveBeenCalled());
+  expect(onOverlayChange).not.toHaveBeenCalledWith('canon');
+  await act(async () => { finishSave({}); });
+  await waitFor(() => expect(onOverlayChange).toHaveBeenCalledWith('canon'));
+});
+
+
+it('整库还原完成会清空选择、重挂手稿并刷新模型来源', async () => {
+  const onProjectIdChange = vi.fn();
+  const onChapterIdChange = vi.fn();
+  const { onRefreshStudioProvider, tree } = renderShell(createLayout(), 'archive', { onProjectIdChange, onChapterIdChange });
+  await waitFor(() => expect(proseReadOnly()).toBe(false));
+  getChapter.mockClear();
+  readiness.refresh = vi.fn(async () => {});
+  fireEvent.click(await screen.findByRole('button', { name: '模拟数据库还原完成' }));
+  await waitFor(() => expect(onRefreshStudioProvider).toHaveBeenCalledTimes(1));
+  expect(onProjectIdChange).toHaveBeenCalledWith('');
+  expect(onChapterIdChange).toHaveBeenCalledWith('');
+  expect(tree.reloadProjects).toHaveBeenCalled();
+  expect(readiness.refresh).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(getChapter).toHaveBeenCalled());
 });

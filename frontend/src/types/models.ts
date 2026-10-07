@@ -86,6 +86,8 @@ export interface CompatibilityWarning {
 }
 
 export interface ResolvedModel {
+  /** 由服务端按实际端点判定，本机兼容协议也可为 true。 */
+  is_local?: boolean;
   model_config_id: string;
   /** 历史字段，与 wire_model_id 同值。 */
   model_name: string;
@@ -150,7 +152,15 @@ export interface AgentModelStatus {
   error: string | null;
 }
 
+export interface OperationReadiness {
+  ready: boolean;
+  requires_cloud_consent: boolean;
+  issues: string[];
+  consumers: { agent_id: string; model_config_id: string; wire_model_id: string; is_local: boolean }[];
+}
+
 export interface ReadinessReport {
+  operations?: Record<string, OperationReadiness>;
   ready: boolean;
   unbound_required_slots: CapabilitySlot[];
   unbound_optional_slots: CapabilitySlot[];

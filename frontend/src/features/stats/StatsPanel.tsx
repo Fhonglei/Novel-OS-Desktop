@@ -226,14 +226,14 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
 
     {/* ── 审校链路 ────────────────────────────────────────────── */}
     <section className="sec">
-      <h3 className="sec-h">审校</h3>
+      <h3 className="sec-h">历史审校统计</h3>
       <p className="sec-desc">{review.note}</p>
       {review.finding_total === 0
         ? <StateBlock
           type="empty"
           size="mini"
-          title="还没有审校记录"
-          description="这个项目还没跑过审校，所以没有意见可以统计。这不等于「零问题」。"
+          title={(review.review_run_count ?? 0) > 0 ? '有历史审校记录，暂无可统计意见' : '还没有审校记录'}
+          description={(review.review_run_count ?? 0) > 0 ? `可统计的历史记录包含 ${review.review_run_count} 次审稿，覆盖 ${review.reviewed_chapter_count} 章。改稿后需在审阅面板确认当前稿是否已审，不能据此判断当前稿没有问题。` : '这个项目没有可统计的审校记录。这不等于「零问题」。'}
           nextStep="生成一章正文后审校会自动跟着跑；也可以在右栏「审阅」里对当前章单独发起。"
         />
         : <>
@@ -256,11 +256,11 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
               </div>
             </div>
             <div className="metric">
-              <div className="metric-label">未解决阻断项</div>
+              <div className="metric-label">记录中的未解决阻断项</div>
               <MetricValue value={num(review.unresolved_blocker_count)} empty="—" />
-              {/* 阻断项是门禁（规格 17.2），有就得处理，所以标黄。 */}
+              {/* 历史阻断项只提示去审阅核对，不能用统计计数代替当前稿提交门禁。 */}
               <div className={`metric-note ${review.unresolved_blocker_count > 0 ? 'warn' : 'neutral'}`}>
-                {review.unresolved_blocker_count > 0 ? '提交前必须处理' : '没有卡住提交的意见'}
+                {review.unresolved_blocker_count > 0 ? '到审阅面板核对当前稿意见' : '历史记录中没有未解决阻断项'}
               </div>
             </div>
             <div className="metric">

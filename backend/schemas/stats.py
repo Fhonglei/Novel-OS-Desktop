@@ -113,6 +113,7 @@ class StatsReview(BaseModel):
     unresolved_count: int
     resolved_ratio: float | None
     unresolved_blocker_count: int
+    review_run_count: int = 0
     reviewed_chapter_count: int
     max_revision_round: int
     avg_revision_round: float | None

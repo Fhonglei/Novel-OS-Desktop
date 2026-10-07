@@ -1,6 +1,16 @@
 agent_id: reviewer_editor
 current_version: v1
+current_versions:
+  comprehensive: v4
 versions:
+  - version: v4
+    created_at: "2026-10-07"
+    note: "按实体、时间、物品与人物知识交叉核对，明确双侧证据和候选事实语气"
+    usage: comprehensive
+  - version: v3
+    created_at: "2026-10-06"
+    note: "一次综合审稿并保留候选事实提取"
+    usage: comprehensive
   - version: v2
     created_at: "2026-09-12"
     note: "协作节点的独立用途模板"

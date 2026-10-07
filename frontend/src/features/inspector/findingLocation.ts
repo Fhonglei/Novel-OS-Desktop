@@ -1,4 +1,5 @@
 import type { Finding } from '@/types/inspector';
+import { codePointRangeToUtf16 } from '@/utils/textOffsets';
 
 export interface FindingLocationRequest { finding: Finding; sequence: number }
 export interface PassageLocationRequest { chapterId: string; excerpt: string; sequence: number }
@@ -19,12 +20,11 @@ export function locateFinding(content: string, finding: Finding, source: string 
   const end = finding.span_end;
   let excerpt: string | null = null;
   if (source !== null && start !== null && end !== null && start >= 0 && end > start) {
-    const points = Array.from(source);
-    if (end <= points.length) {
-      excerpt = points.slice(start, end).join('');
+    const range = codePointRangeToUtf16(source, start, end);
+    if (range !== null) {
+      excerpt = source.slice(range.from, range.to);
       if (source === content) {
-        const from = points.slice(0, start).join('').length;
-        return { from, to: from + excerpt.length, moved: false };
+        return { ...range, moved: false };
       }
     }
   }

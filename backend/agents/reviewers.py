@@ -32,12 +32,17 @@ def _bridge_executor() -> Any:
     可选的，此前这个文件漏了它，于是 `review_editorial` 节点（三视角审校）
     一调用就 `TypeError`。详见 checkers.py 里同名函数的说明。
     """
+    return ensure_single_thread_executor(
+        lambda: _BRIDGE_EXECUTOR,
+        _set_bridge_executor,
+        _BRIDGE_LOCK,
+        thread_name_prefix="reviewers-bridge",
+    )
+
+
+def _set_bridge_executor(executor: Any) -> None:
     global _BRIDGE_EXECUTOR
-    if _BRIDGE_EXECUTOR is None:
-        with _BRIDGE_LOCK:
-            if _BRIDGE_EXECUTOR is None:
-                _BRIDGE_EXECUTOR = ensure_single_thread_executor("reviewers-bridge")
-    return _BRIDGE_EXECUTOR
+    _BRIDGE_EXECUTOR = executor
 
 
 class ReviewerAgent(BaseAgent[ReviewReport]):

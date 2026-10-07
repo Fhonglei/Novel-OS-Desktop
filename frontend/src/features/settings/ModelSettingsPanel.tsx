@@ -46,6 +46,7 @@ import { MkScope } from '@/components/MkScope';
 import { BindingMatrix } from '@/features/settings/BindingMatrix';
 import { ConfigCheck } from '@/features/settings/ConfigCheck';
 import { MemorySection } from '@/features/settings/MemorySection';
+import { MemoryModelBindings } from '@/features/settings/MemoryModelBindings';
 import { FallbackPage } from '@/features/settings/FallbackPage';
 import { ModelCenterRail } from '@/features/settings/ModelCenterRail';
 import { ModelSetupChecklist } from '@/features/settings/ModelSetupChecklist';
@@ -967,7 +968,25 @@ export function ModelSettingsPanel({
           记忆系统单独一页而不是挤进任务分配：embedding 的判断依据与聊天模型
           完全不同（只看维度与最大输入长度），且换模型要重建向量库。
         */}
-        {page === 'memory' && <MemorySection disabled={busy} projectId={projectId} />}
+        {page === 'memory' && <>
+          <MemoryModelBindings
+            providers={providers}
+            models={models}
+            bindings={bindingsBySlot}
+            agents={agents}
+            disabled={busy || loading || configurationError !== null}
+            onBindSlot={(slot, modelConfigId) => void mutate('保存整理模型', async () => {
+              await bindCapabilitySlot(slot, {
+                model_config_id: modelConfigId,
+                context_budget: bindingsBySlot.get(slot)?.context_budget ?? null,
+              });
+              return '整理模型已保存。';
+            })}
+            onOpenProviders={() => setPage('api')}
+            onOpenAssignment={() => setPage('assignment')}
+          />
+          <MemorySection disabled={busy} projectId={projectId} />
+        </>}
 
         {page === 'fallback' && <FallbackPage models={models} disabled={busy} />}
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import hashlib
 
 import pytest
 from fastapi.testclient import TestClient
@@ -90,6 +91,23 @@ def _assert_accepted(response, expected_type: str) -> str:
     return body["job"]["job_id"]
 
 
+def _seed_review_finding(client, app, project_id, chapter_id, text="已有的正文。"):
+    from database.finding_store import FindingStore
+
+    client.put(f"/api/chapters/{chapter_id}", json={"content": text})
+    accepted = client.post(f"/api/chapters/{chapter_id}/review", json={"project_id": project_id}).json()
+    job_id = accepted["job"]["job_id"]
+    FindingStore(app.state.db).record_review(
+        project_id=project_id, chapter_id=chapter_id, job_id=job_id, review_id="review-1",
+        findings=[{"finding_id": "f1", "job_id": job_id, "chapter_id": chapter_id,
+                   "source_agent": "reviewer_editor", "category": "logic", "severity": "major",
+                   "finding_kind": "defect", "description": "人物动机缺少依据", "auto_fixable": True,
+                   "revision_round": 0}],
+        review_provenance={"review_batch_id": "batch-1", "source_draft_hash": hashlib.sha256(text.encode()).hexdigest(),
+                           "revision_round": 0, "checked_sources": ["comprehensive_review"]},
+    )
+
+
 def test_generate_chapter_gate_receives_complete_agent_set(api, chapter):
     client, _, recorder = api
     project_id, chapter_id = chapter
@@ -101,6 +119,29 @@ def test_generate_chapter_gate_receives_complete_agent_set(api, chapter):
     gate = client.app.state.chapter_operations_service.generation_readiness_gate
     assert gate.agent_ids == list(REQUIRED_GENERATION_AGENT_IDS)
     assert len(recorder.calls) == 1
+
+
+def test_blueprint_preflight_only_needs_planning_model(api, chapter):
+    client, app, _ = api
+    project_id, chapter_id = chapter
+    response = client.post(f"/api/chapters/{chapter_id}/blueprint", json={"project_id": project_id})
+    _assert_accepted(response, "chapter_generate")
+    assert app.state.chapter_operations_service.generation_readiness_gate.agent_ids == ["plot_planner"]
+
+
+def test_zero_revision_generation_does_not_require_reviser_or_memory(api, chapter):
+    client, app, _ = api
+    project_id, chapter_id = chapter
+    response = client.post(f"/api/chapters/{chapter_id}/generate", json={
+        "project_id": project_id,
+        "generation_params": {"candidate_count": 1, "revision_max_rounds": 0,
+                              "chapter_target_words": 3000, "chapter_word_tolerance": 0.2},
+        "specialist_checks": ["continuity"],
+    })
+    _assert_accepted(response, "chapter_generate")
+    assert app.state.chapter_operations_service.generation_readiness_gate.agent_ids == [
+        "plot_planner", "prose_writer", "reviewer_editor", "continuity_checker",
+    ]
 
 
 def test_generate_chapter_unready_is_503_without_job_or_executor_call(api, chapter):
@@ -248,11 +289,13 @@ def test_one_off_generation_params_still_win_over_chapter_target(api, chapter):
 def test_chapter_operations_dispatch_all_parameters(
     api, chapter, path, payload, job_type, operation
 ):
-    client, _, recorder = api
+    client, app, recorder = api
     project_id, chapter_id = chapter
     if path == "review":
         # 审校的是已有正文：空章节会被 409 拒掉（见 test_review_existing_draft）。
         client.put(f"/api/chapters/{chapter_id}", json={"content": "已有的正文。"})
+    elif path == "revise":
+        _seed_review_finding(client, app, project_id, chapter_id)
     response = client.post(
         f"/api/chapters/{chapter_id}/{path}",
         json={"project_id": project_id, **payload},
@@ -261,6 +304,43 @@ def test_chapter_operations_dispatch_all_parameters(
     assert recorder.calls[-1]["intent_request"]["operation"] == operation
     for key, value in payload.items():
         assert recorder.calls[-1]["intent_request"]["payload"][key] == value
+
+
+def test_revision_freezes_current_draft_and_selected_findings(api, chapter):
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    _seed_review_finding(client, app, project_id, chapter_id)
+    response = client.post(f"/api/chapters/{chapter_id}/revise", json={
+        "project_id": project_id, "finding_ids": ["f1"], "instruction": "保留结尾，只补动机",
+    })
+    _assert_accepted(response, "chapter_revise")
+    payload = recorder.calls[-1]["intent_request"]["payload"]
+    assert payload["existing_draft"] == "已有的正文。"
+    assert payload["instruction"] == "保留结尾，只补动机"
+    assert payload["revision_findings"][0]["finding_id"] == "f1"
+    assert payload["revision_max_rounds"] == 1
+    assert app.state.chapter_operations_service.generation_readiness_gate.agent_ids == ["reviser", "reviewer_editor"]
+
+
+@pytest.mark.parametrize("invalid_reason", ["changed_draft", "resolved", "superseded", "unknown"])
+def test_revision_rejects_stale_or_unrelated_findings_without_starting_job(api, chapter, invalid_reason):
+    from database.finding_store import FindingStore
+
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    _seed_review_finding(client, app, project_id, chapter_id)
+    if invalid_reason == "changed_draft":
+        app.state.db.execute("UPDATE chapters SET draft_content = ? WHERE chapter_id = ?", ("已改变的正文", chapter_id))
+    elif invalid_reason == "resolved":
+        app.state.db.execute("UPDATE findings SET resolved = 1 WHERE finding_id = ?", ("f1",))
+    elif invalid_reason == "superseded":
+        FindingStore(app.state.db).supersede_for_job(recorder.calls[-1]["job_id"], reason="候选已变更")
+    count = len(recorder.calls)
+    response = client.post(f"/api/chapters/{chapter_id}/revise", json={
+        "project_id": project_id, "finding_ids": ["other" if invalid_reason == "unknown" else "f1"],
+    })
+    assert response.status_code == 409
+    assert len(recorder.calls) == count
 
 
 @pytest.mark.parametrize("path", ["polish", "rewrite", "expand"])
@@ -286,7 +366,29 @@ def test_selection_operations_use_draft_and_preserve_range(api, chapter, path):
     payload = recorder.calls[-1]["intent_request"]["payload"]
     assert payload["source_kind"] == "draft"
     assert payload["selected_text"] == "草稿正文"
+    assert payload["full_text"] == "草稿正文用于选区"
     assert payload["source_hash"]
+
+
+@pytest.mark.parametrize("path", ["polish", "rewrite", "expand", "continue", "summarize"])
+def test_selection_family_rechecks_explicit_cloud_consent(api, chapter, path):
+    from types import SimpleNamespace
+    client, app, recorder = api
+    project_id, chapter_id = chapter
+    app.state.db.execute("UPDATE chapters SET draft_content = ? WHERE chapter_id = ?", ("草稿正文用于选区", chapter_id))
+    service = app.state.chapter_operations_service
+    service.generation_readiness_gate = SimpleNamespace(
+        assert_ready_for=lambda agents: None,
+        operation_readiness=lambda operation: SimpleNamespace(ready=True, issues=[], requires_cloud_consent=True))
+    payload = {"project_id": project_id, "chapter_id": chapter_id, "cloud_consented": False}
+    if path == "continue":
+        payload["cursor_offset"] = 2
+    elif path != "summarize":
+        payload.update(selection_start=0, selection_end=2)
+    assert client.post(f"/api/selection/{path}", json=payload).status_code == 409
+    assert recorder.calls == []
+    service.generation_readiness_gate.operation_readiness = lambda operation: SimpleNamespace(ready=True, issues=[], requires_cloud_consent=False)
+    assert client.post(f"/api/selection/{path}", json=payload).status_code == 202
 
 
 def test_continue_slices_preceding_text_and_uses_zero_width_selection(api, chapter):

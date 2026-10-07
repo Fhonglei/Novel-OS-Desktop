@@ -1,5 +1,5 @@
 import type { FindingQuery } from '@/services/inspectorClient';
-import type { Finding } from '@/types/inspector';
+import type { Finding, FindingReviewRound } from '@/types/inspector';
 
 export interface ReviewScope {
   history: boolean;
@@ -57,9 +57,20 @@ export function findingMatchesScope(finding: Finding, scope: ReviewScope): boole
  * 永远不会有来源是它的意见，预留标签只会让人以为有模型在查命名。
  * 设定库内的命名冲突是确定性检查，在「命名一致性」面板里，不产出意见。
  */
-export function reviewSourceLabel(source: string): string {
+export function reviewSourceLabel(source: string, checkedSources: readonly string[] = []): string {
+  if (source === 'reviewer_editor' && checkedSources.includes('comprehensive_review')) return '综合审稿';
+  if (source === 'continuity_checker' && checkedSources.includes('fact_validation')) {
+    return checkedSources.includes('continuity_checker') ? '连续性 / 事实规则检查' : '事实规则检查';
+  }
   return ({ reviewer_reader: '读者视角', reviewer_professional: '专业视角', reviewer_editor: '编辑视角',
     continuity_checker: '连续性检查', redline_checker: '红线检查', ai_style_detector: 'AI 味检测',
+    comprehensive_review: '综合审稿', fact_validation: '事实规则检查',
     reviser: '修订', character_keeper: '角色检查',
     pacing_controller: '节奏检查', foreshadow_tracker: '伏笔检查' } as Record<string, string>)[source] ?? source;
+}
+
+/** 只采用这条意见所属审校轮的职责标记，不能把新稿的综合身份套给旧意见。 */
+export function findingSourceLabel(finding: Finding, rounds: readonly FindingReviewRound[] = []): string {
+  const round = finding.review_id ? rounds.find(item => item.review_id === finding.review_id) : undefined;
+  return reviewSourceLabel(finding.source_agent, round?.checked_sources);
 }

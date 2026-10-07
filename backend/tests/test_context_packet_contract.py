@@ -199,7 +199,6 @@ class TestUntrimmable:
         """
         assert PARTIALLY_TRUNCATABLE == {
             ContextSourceType.ROLLING_SUMMARY,
-            ContextSourceType.SEMANTIC_SEARCH,
         }
         assert not (PARTIALLY_TRUNCATABLE & UNTRIMMABLE)
 

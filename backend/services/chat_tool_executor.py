@@ -22,8 +22,8 @@
 一个点了没反应的死钮（那正是 `append_chat_message` 文档里记着的、已经修过
 一次的缺陷）；二是同一件事有两条实现路径，将来只会改其中一条。
 
-所以本层对写入工具的产出是「一张待确认卡 + `AWAITING_USER`」，闸门由既有
-路径保证。这也意味着：**本层没有任何一行代码能让设定进入 Canon。**
+设定提案仍产出待确认卡。工作台执行工具委托 WorkspaceAgentGateway，由它记录步骤、
+等待必要审批，再调用原业务接口；本层不直接操作小说数据库。
 """
 
 from __future__ import annotations
@@ -89,6 +89,7 @@ class ChatToolExecutor:
         query_service: Any,
         bible_repo: Any,
         chapter_repo: Any,
+        workspace_gateway: Any = None,
     ) -> None:
         """
         Args:
@@ -102,6 +103,7 @@ class ChatToolExecutor:
         self._query = query_service
         self._bible_repo = bible_repo
         self._chapter_repo = chapter_repo
+        self._workspace = workspace_gateway
 
     # ========================================================================
     # 入口
@@ -133,6 +135,22 @@ class ChatToolExecutor:
             # 解析或校验失败，已经组好 FAILED 结果。
             return parsed.model_copy(update={"call_id": call_id})
 
+        if name in {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW}:
+            try:
+                if self._workspace is None:
+                    raise ValueError("工作台执行入口尚未就绪，请重新打开助手。")
+                if name is ToolName.DISCOVER_OPERATIONS:
+                    data = self._workspace.discover(**parsed.model_dump())
+                elif name is ToolName.OPEN_WORKSPACE_VIEW:
+                    data = self._workspace.navigate(**parsed.model_dump())
+                else:
+                    data = self._workspace.call(**parsed.model_dump(), read_only=name is ToolName.READ_WORKSPACE)
+                if data.get("status") == "deferred_restore":
+                    return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.AWAITING_ANSWER,
+                                      pending_question=data["message"], message=data["message"])
+                return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.OK, data=data)
+            except ValueError as exc:
+                return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.FAILED, message=str(exc))
         handler = self._handlers()[name]
         try:
             return handler(project_id, parsed, call_id)
@@ -472,7 +490,8 @@ class ChatToolExecutor:
         在构造后调用一次，把「加了工具忘接线」从运行期 KeyError 提前到
         启动期 —— 那种 KeyError 会在用户正好触发那个工具时才出现。
         """
-        missing = sorted(n.value for n in ToolName if n not in self._handlers())
+        workspace_tools = {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW}
+        missing = sorted(n.value for n in ToolName if n not in self._handlers() and n not in workspace_tools)
         if missing:
             raise ChatToolExecutorError(
                 f"这些工具没有接处理函数：{missing}。"

@@ -38,6 +38,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+from contextlib import contextmanager
 from typing import Any
 
 from database.connection import Database
@@ -76,6 +78,28 @@ class SettingImportError(RuntimeError):
 
 class SessionNotFoundError(SettingImportError):
     """会话不存在。与「块不存在」分开，因为下一步动作不同。"""
+
+
+# 路由每次请求会重建服务，锁必须跨服务实例共享。模型调用期间不持数据库锁，
+# 其他作品可继续保存；同一会话的并发推进与删除明确报忙而不重复扣费。
+_SESSION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_SESSION_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _session_operation(db: Database, session_id: str):
+    key = (str(db.path.resolve()), session_id)
+    with _SESSION_LOCKS_GUARD:
+        lock = _SESSION_LOCKS.setdefault(key, threading.Lock())
+        acquired = lock.acquire(blocking=False)
+    if not acquired:
+        raise SettingImportError("这次导入正在处理，请等待当前块完成后再操作。")
+    try:
+        yield
+    finally:
+        with _SESSION_LOCKS_GUARD:
+            lock.release()
+            _SESSION_LOCKS.pop(key, None)
 
 
 class SettingImportService:
@@ -183,6 +207,12 @@ class SettingImportService:
     def run_chunk(
         self, session_id: str, *, chunk_id: str | None = None
     ) -> SettingImportChunkResult:
+        with _session_operation(self._db, session_id):
+            return self._run_chunk(session_id, chunk_id=chunk_id)
+
+    def _run_chunk(
+        self, session_id: str, *, chunk_id: str | None = None
+    ) -> SettingImportChunkResult:
         """跑一块。不指定 `chunk_id` 时取序号最小的待办块。
 
         一次只跑一块，由前端循环推进。这样进度天然可见，失败也天然只影响
@@ -279,6 +309,10 @@ class SettingImportService:
         )
 
     def cancel(self, session_id: str) -> SettingImportSessionView:
+        with _session_operation(self._db, session_id):
+            return self._cancel(session_id)
+
+    def _cancel(self, session_id: str) -> SettingImportSessionView:
         """停下这次导入。已抽出的提案不动，剩下的块留在 pending。
 
         不删已抽出的提案：它们是用户的东西，删掉等于替他决定了「这些不要」。
@@ -293,6 +327,10 @@ class SettingImportService:
         return self.get_session(session_id)
 
     def retry_failed(self, session_id: str) -> SettingImportSessionView:
+        with _session_operation(self._db, session_id):
+            return self._retry_failed(session_id)
+
+    def _retry_failed(self, session_id: str) -> SettingImportSessionView:
         """把失败的块放回待办。
 
         只重置 `failed`，不动 `skipped`：skipped 意味着那块确实没有设定，
@@ -312,6 +350,10 @@ class SettingImportService:
         return self.get_session(session_id)
 
     def delete_session(self, session_id: str) -> str:
+        with _session_operation(self._db, session_id):
+            return self._delete_session(session_id)
+
+    def _delete_session(self, session_id: str) -> str:
         """删掉这次导入的记录。已抽出的提案**不删**。
 
         提案已经是设定库里的 candidate，属于用户；导入会话只是「怎么抽出来的」

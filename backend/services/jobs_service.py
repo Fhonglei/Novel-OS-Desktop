@@ -223,6 +223,8 @@ class JobsService:
             "fact_conflicts": [],
             "fact_validation_skips": [],
             "truth_events": [],
+            "review_truth_events": [],
+            "reviewed_sources": ["__replace_completed__"],
             "revision_round": int(candidate.get("revision_round", 0)),
             "defect_blocker_history": [],
             "completed_nodes": [
@@ -231,6 +233,7 @@ class JobsService:
                     node for node in values.get("completed_nodes", [])
                     if node not in {
                         "review_editorial", "check_continuity", "check_redline", "detect_ai_style",
+                        "validate_facts", "review_specialists",
                         "aggregate_findings", "quality_gate_revision", "revise_draft", "apply_revision",
                         "reset_review_cycle", "human_review_gate", "prepare_canon_proposals",
                     }
@@ -259,6 +262,7 @@ class JobsService:
             "blueprint": blueprint,
             "blueprint_hash": blueprint_fingerprint(blueprint) if blueprint else None,
             "blueprint_source_job_id": params.get("blueprint_job_id"),
+            "specialist_checks": params.get("specialist_checks", []),
             "pacing_plan": values.get("pacing_plan"),
             "foreshadow_plan": values.get("foreshadow_plan"),
             "generation_params": {key: params[key] for key in (

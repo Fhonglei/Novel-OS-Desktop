@@ -9,14 +9,14 @@
  *
  * ## 取哪个 Agent 的模型
  *
- * 取 `intent_dispatcher`：AI 坞里发出的每一句话都先过它。
+ * 取 `conversation_responder`：普通工具对话由它回答；意图分发角色不代表实际对话消费者。
  *
  * ## 为什么是一个 hook 而不是两个
  *
  * 原先是 `useActiveModel` 与 `useStudioProviderType` 两个文件，各自 `listAgents()`
  * 一次，各自在 `App.tsx` 里被调用一次——首屏因此发两遍 `/api/agents`，取回
  * 同一份数据，从同一个 Agent 里读两个字段。两边的注释都写明在读同一个
- * `intent_dispatcher`，也就是说这个重复是知情的，只是没人合。
+ * `conversation_responder`，也就是说这个重复是知情的，只是没人合。
  *
  * 没有走「加一层缓存让两个 hook 共享」：模型绑定会被设置面板改，缓存就得跟着
  * 每条修改路径失效，那份维护成本换不来省下的一个首屏请求。
@@ -84,7 +84,7 @@ export function useActiveModel(): ActiveModelController {
     setProviderType(null);
     try {
       const agents = await listAgents();
-      const dispatcher = agents.find(agent => agent.agent_id === 'intent_dispatcher');
+      const dispatcher = agents.find(agent => agent.agent_id === 'conversation_responder');
       const resolved = dispatcher?.resolution?.resolved_model;
       if (resolved === undefined) {
         setWireModelId(null);
@@ -99,7 +99,7 @@ export function useActiveModel(): ActiveModelController {
         setError('当前 AI Studio 模型的 Provider 类型无法确定，云端功能将按需要告知处理。');
         return;
       }
-      setProviderType(resolved.provider_type);
+      setProviderType(resolved.is_local === true ? 'local' : resolved.provider_type === 'local' ? 'custom' : resolved.provider_type);
       setError(null);
     } catch (caught) {
       setWireModelId(null);

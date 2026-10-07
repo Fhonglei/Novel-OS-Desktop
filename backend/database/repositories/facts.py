@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from typing import Any
+from contextlib import contextmanager
+from uuid import uuid4
 
 from database.connection import Database
 
@@ -15,6 +17,53 @@ class FactRepository:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+
+    @contextmanager
+    def review_transaction(self):
+        """只有整轮校验成功才替换当前提案，数据库故障时保留上一完整轮。"""
+        with self._db.transaction():
+            yield
+
+    def activate_review(self, *, project_id: str, chapter_id: str, draft_hash: str,
+                        event_ids: list[str], conflict_ids: list[str], now: str) -> str:
+        round_id = uuid4().hex
+        self._db.execute("UPDATE fact_review_rounds SET active = 0 WHERE chapter_id = ?", (chapter_id,))
+        self._db.execute(
+            "INSERT INTO fact_review_rounds VALUES (?, ?, ?, ?, 1, ?)",
+            (round_id, project_id, chapter_id, draft_hash, now),
+        )
+        self._db.execute_many("INSERT INTO fact_review_events VALUES (?, ?)", [(round_id, key) for key in event_ids])
+        self._db.execute_many("INSERT INTO fact_review_conflicts VALUES (?, ?)", [(round_id, key) for key in conflict_ids])
+        return round_id
+
+    def current_review(self, chapter_id: str) -> dict[str, Any] | None:
+        row = self._db.query_one("SELECT * FROM fact_review_rounds WHERE chapter_id = ? AND active = 1", (chapter_id,))
+        return dict(row) if row else None
+
+    def current_candidate_events(self, chapter_id: str, draft_hash: str) -> list[dict[str, Any]]:
+        review = self.current_review(chapter_id)
+        if review is None:
+            # 升级前的提案没有版本信息，保留兼容；新轮一经产生就不再混用旧集合。
+            return [row for row in self.list_events_for_chapter(chapter_id) if row["status"] == "candidate"]
+        if review["draft_hash"] != draft_hash:
+            return []
+        return [dict(row) for row in self._db.query_all(
+            "SELECT e.* FROM truth_events e JOIN fact_review_events r ON r.event_id = e.event_id "
+            "WHERE r.round_id = ? AND e.status = 'candidate' ORDER BY e.created_at, e.event_id",
+            (review["round_id"],),
+        )]
+
+    def current_conflicts(self, project_id: str, chapter_id: str, draft_hash: str) -> list[dict[str, Any]]:
+        review = self.current_review(chapter_id)
+        if review is None:
+            return [row for row in self.list_open_conflicts(project_id) if row["chapter_id"] == chapter_id]
+        if review["draft_hash"] != draft_hash:
+            return []
+        return [dict(row) for row in self._db.query_all(
+            "SELECT c.* FROM fact_conflicts c JOIN fact_review_conflicts r ON r.conflict_id = c.conflict_id "
+            "WHERE r.round_id = ? AND c.resolution = 'open' ORDER BY c.created_at, c.conflict_id",
+            (review["round_id"],),
+        )]
 
     def get_active_facts(
         self, project_id: str, entity_id: str, *, as_of_chapter: int | None = None
@@ -80,7 +129,7 @@ class FactRepository:
         """
         rows = self._db.query_all(
             """
-            SELECT * FROM fact_conflicts
+            SELECT * FROM active_fact_conflicts
             WHERE project_id = ? AND resolution = 'open'
             ORDER BY CASE severity
                        WHEN 'blocker' THEN 0 WHEN 'major' THEN 1 ELSE 2 END,
@@ -108,15 +157,33 @@ class FactRepository:
                 seen.setdefault(name, []).append(row["asset_id"])
         return ids, {name: found[0] for name, found in seen.items() if len(found) == 1}
 
-    def existing_event_ids(self, event_ids: list[str]) -> set[str]:
+    def asset_details(self, project_id: str) -> dict[str, dict[str, Any]]:
+        """供字段级实体归属检查使用，不让模型声明实体类型。"""
+        return {row["asset_id"]: dict(row) for row in self._db.query_all(
+            "SELECT asset_id, name, asset_type FROM active_bible_assets WHERE project_id = ?",
+            (project_id,),
+        )}
+
+    def event_details(self, event_ids: list[str], project_id: str) -> dict[str, dict[str, Any]]:
+        if not event_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in event_ids)
+        return {row["event_id"]: dict(row) for row in self._db.query_all(
+            f"SELECT * FROM truth_events WHERE project_id = ? AND event_id IN ({placeholders})",
+            [project_id, *event_ids],
+        )}
+
+    def existing_event_ids(self, event_ids: list[str], *, project_id: str | None = None) -> set[str]:
         if not event_ids:
             return set()
         placeholders = ", ".join("?" for _ in event_ids)
         return {
             row["event_id"]
             for row in self._db.query_all(
-                f"SELECT event_id FROM truth_events WHERE event_id IN ({placeholders})",
-                list(event_ids),
+                f"SELECT event_id FROM truth_events WHERE event_id IN ({placeholders})"
+                + " AND (status = 'canon' OR NOT EXISTS (SELECT 1 FROM fact_review_events r WHERE r.event_id = truth_events.event_id))"
+                + (" AND project_id = ?" if project_id else ""),
+                [*event_ids, *([project_id] if project_id else [])],
             )
         }
 

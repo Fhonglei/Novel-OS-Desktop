@@ -36,7 +36,10 @@ export interface FindingActions {
   readOnly?: boolean;
 }
 
-export function FindingItem({ finding, onLocate, onRevise, readOnly = false }: { finding: Finding } & FindingActions) {
+export function FindingItem({ finding, sourceLabel, onLocate, onRevise, readOnly = false }: {
+  finding: Finding;
+  sourceLabel?: string;
+} & FindingActions) {
   const [open, setOpen] = useState(false);
   const hasMore = Boolean(finding.evidence) || Boolean(finding.suggestion);
   const historical = readOnly || finding.resolved || Boolean(finding.superseded_at);
@@ -60,7 +63,7 @@ export function FindingItem({ finding, onLocate, onRevise, readOnly = false }: {
 
     <p className="finding-desc">{finding.description}</p>
     <p className="chapter-meta finding-provenance" title={finding.source_draft_hash ?? undefined}>
-      {reviewSourceLabel(finding.source_agent)} · {reviewVersionLabel(finding)}
+      {sourceLabel ?? reviewSourceLabel(finding.source_agent)} · {reviewVersionLabel(finding)}
     </p>
 
     {/* 能定位到原文的才显示位置。定位不到的意见（例如「整章节奏偏慢」）

@@ -154,7 +154,7 @@ describe('数量与分类来自真实 API', () => {
      */
     const status = document.querySelector('.ov-status');
     expect(status?.textContent).toContain('共 8 个 Agent');
-    expect(status?.textContent).toContain('4 组');
+    expect(status?.textContent).toContain('5 组');
     /*
      * getAllByText：改成三栏之后，组名在左侧分组树与中栏清单里各出现一次。
      * 这条断言只回答「四个组名都在不在」，出现几次是布局决定的，
@@ -164,7 +164,7 @@ describe('数量与分类来自真实 API', () => {
      * 组名以后端为准：`inspector_router.py` / `editorial_service.py` /
      * 规格书 27.4 / 迁移 003 / 设计稿 GROUP_CN 全写「记忆与后处理」。
      */
-    for (const label of ['规划与决策', '写作', '审校', '记忆与后处理']) {
+    for (const label of ['剧情规划', '正文写手', '按需专项检查', '设定与记忆整理', '已有辅助与旧流程']) {
       expect(screen.getAllByText(label).length).toBeGreaterThan(0);
     }
   });
@@ -185,7 +185,7 @@ describe('数量与分类来自真实 API', () => {
      * 两处都该有，所以用 getAllByText。
      */
     expect(screen.getAllByText('labs').length).toBeGreaterThanOrEqual(1);
-    expect(document.querySelector('.ov-status')?.textContent).toContain('5 组');
+    expect(document.querySelector('.ov-status')?.textContent).toContain('6 组');
   });
 
   it('清单为空时按「迁移没跑完」报，不显示成正常空态', () => {
@@ -241,7 +241,8 @@ describe('未实现的 Agent', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(toggle.closest('.ag-cat')?.classList.contains('shut')).toBe(true);
     /* 四个已知组里不再出现它们。 */
-    const planning = screen.getByRole('button', { name: /规划与决策/ }).closest('.ag-cat')!;
+    const tree = screen.getByRole('navigation', { name: 'Agent 分组' });
+    const planning = within(tree).getByRole('button', { name: /剧情规划/ }).closest('.ag-cat')!;
     expect(within(planning as HTMLElement).queryByText('代号 chief_editor')).toBeNull();
 
     await user.click(toggle);
@@ -256,7 +257,7 @@ describe('未实现的 Agent', () => {
 
     const lanes = [...document.querySelectorAll('.lane-lbl')].map(node => node.textContent);
     expect(lanes).not.toContain('调度');
-    expect(lanes).toContain('策划');
+    expect(lanes).toContain('剧情规划');
     expect(document.querySelector('.lanes')?.textContent).not.toContain('chief_editor');
 
     await user.click(screen.getByRole('button', { name: '列表' }));
@@ -437,6 +438,27 @@ describe('只读边界与无效按钮', () => {
 });
 
 describe('解析状态', () => {
+  it('设定整理归入第五职责，并说明在输入设定时生成待确认提案', () => {
+    renderCenter({ agents: [agentStub('setting_structurer', 'memory')] });
+    const tree = screen.getByRole('navigation', { name: 'Agent 分组' });
+    expect(within(tree).getByRole('button', { name: /设定与记忆整理/ })).toBeTruthy();
+    expect(within(tree).queryByRole('button', { name: /独立对话助手/ })).toBeNull();
+    const detail = screen.getByRole('complementary', { name: 'Agent 详情' });
+    expect(within(detail).getByText(/输入或讨论设定时整理结构化提案，待作者确认/)).toBeTruthy();
+    expect(within(detail).queryByText(/定稿后整理事实与摘要/)).toBeNull();
+  });
+
+  it('记忆与旧流程未配置不计入开写核心缺失数，也不改成未实现', () => {
+    renderCenter({ agents: [
+      agentStub('memory_extractor', 'memory', { resolvedBy: null }),
+      agentStub('narrative_line_keeper', 'planning', { resolvedBy: null }),
+      agentStub('prose_writer', 'writing'),
+    ] });
+    expect(document.querySelector('.ov-status')?.textContent).not.toContain('个核心职责解析不出模型');
+    expect(screen.getByRole('navigation', { name: 'Agent 分组' }).textContent).toContain('设定与记忆整理');
+    expect(screen.queryByRole('button', { name: /规划中（未实现）/ })).toBeNull();
+  });
+
   it('解析不出模型的说明会阻断，且不回退内置模型', () => {
     renderCenter({ agents: [agentStub('blocked_one', 'writing', { resolvedBy: null })] });
     /*
@@ -447,18 +469,18 @@ describe('解析状态', () => {
     const detail = document.querySelector('.ov-side');
     const text = detail?.textContent ?? '';
     expect(text).toContain('未绑定模型');
-    expect(text).toContain('阻断');
+    expect(text).toContain('需配置模型');
     expect(text).toContain('不会回退到任何内置模型');
   });
 
   it('顶部汇总解析不出模型的个数', () => {
     renderCenter({
       agents: [
-        agentStub('a', 'writing', { resolvedBy: null }),
+        agentStub('prose_writer', 'writing', { resolvedBy: null }),
         agentStub('b', 'writing'),
       ],
     });
-    expect(screen.getByText(/1 个解析不出模型/)).toBeTruthy();
+    expect(screen.getByText(/1 个核心职责解析不出模型/)).toBeTruthy();
   });
 
   it('显示 wire_model_id 与解析来源', () => {
@@ -721,7 +743,7 @@ describe('左栏搜索', () => {
 
     // 搜 prose 时 plot_planner 不在树里，但它仍然是被阻断的那一个。
     await user.type(screen.getByLabelText('搜索 Agent'), 'prose');
-    expect(screen.getByText(/1 个解析不出模型/)).toBeTruthy();
+    expect(screen.getByText(/1 个核心职责解析不出模型/)).toBeTruthy();
   });
 });
 

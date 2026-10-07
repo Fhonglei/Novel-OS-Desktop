@@ -34,6 +34,7 @@ interface Props {
   running: boolean;
   /** 必需槽位未绑定的原因。null 表示已就绪。 */
   notReady: string | null;
+  commandNotReady?: ((command: AiCommand) => string | null) | undefined;
   /** 执行一个 job 类命令。 */
   onRunJob: (command: AiCommand) => void;
   /** 插入类命令：打开选择器。 */
@@ -44,7 +45,7 @@ interface Props {
 }
 
 export function AiToolbar({
-  hasChapter, hasSelection, readOnly, running, notReady,
+  hasChapter, hasSelection, readOnly, running, notReady, commandNotReady,
   onRunJob, onInsert, onOpenPanel, onGenerate,
 }: Props) {
   /** 展开说明的那个受阻命令。一次只展开一个。 */
@@ -61,7 +62,7 @@ export function AiToolbar({
    * 「按钮能不能点」传达了——没选区时选区类自然是灰的。
    */
   function renderTool(command: AiCommand) {
-    const blocker = commandBlocker(command, state);
+    const blocker = commandBlocker(command, { ...state, notReady: commandNotReady?.(command) ?? notReady });
     // 受阻仍可点（点开是说明）；仅状态不满足时才真禁用。
     const isBlocked = command.blocked !== undefined;
     return <button
@@ -88,6 +89,8 @@ export function AiToolbar({
 
   const explained = [...CURSOR_COMMANDS, ...SELECTION_COMMANDS, ...LOCAL_COMMANDS]
     .find(command => command.id === explaining);
+  const readinessReasons = [...new Set([...CURSOR_COMMANDS, ...(hasSelection ? SELECTION_COMMANDS : [])]
+    .map(command => commandNotReady?.(command)).filter((reason): reason is string => Boolean(reason)))];
 
   return <MkScope><div className="ed-toolbar" role="toolbar" aria-label="AI 工具栏">
     {onGenerate && <button type="button" className="tool" disabled={!hasChapter || readOnly || running}
@@ -97,6 +100,7 @@ export function AiToolbar({
     {hasSelection && SELECTION_COMMANDS.map(renderTool)}
     <span className="toolbar-sep" aria-hidden="true" />
     {LOCAL_COMMANDS.map(renderTool)}
+    {readinessReasons.map(reason => <span key={reason} className="hint">{reason}</span>)}
 
     {/*
       未就绪时把「去哪配」放在工具栏最右（设计稿的 first 态就是这么画的）：

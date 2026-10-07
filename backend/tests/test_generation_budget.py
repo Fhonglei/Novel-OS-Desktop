@@ -22,7 +22,9 @@ token 的预算，与用户给槽位绑了什么模型完全无关——上一�
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,12 +38,16 @@ from schemas.context import (
     ContextSourceType,
 )
 from schemas.model_config import CapabilitySlot, ProviderType
-from services.chapter_operations_service import REQUIRED_GENERATION_AGENT_IDS
+from schemas.workflow import ChapterWorkflowState
+from schemas.workflow_policy import (
+    LEGACY_GENERATION_AGENT_IDS, REQUIRED_GENERATION_AGENT_IDS, required_agents_for_operation,
+)
 from services.context_builder import (
     ContextBuilder,
     UntrimmableBudgetError,
 )
 from workflows.adapters import ContextBuilderAdapter
+from workflows.compact_nodes import make_compact_context
 from workflows.ports import ContextBuilderPort
 from tests.conftest_db import (
     make_asset,
@@ -99,7 +105,7 @@ def bind_all_slots(
 
 def _prose(number: int) -> str:
     """确定性正文，规模接近真实一章（约 3000 字）。"""
-    return f"第 {number} 章。" + "他把手按在门环上，铜面冰冷，风里有铁锈的味道。" * 130
+    return f"第 {number} 章。" + "他把手按在门环上，铜面冰冷，风里有铁锈的味道。" * 130 + "\n" + _summary(number)
 
 
 def _summary(number: int) -> str:
@@ -141,6 +147,7 @@ def novel(db: Database) -> dict:
     # 卷摘要直接调生产那支拼接函数，不在测试里手抄——手抄的那份会在生产改了
     # 之后留在旧行为上，于是 fixture 造的上下文和真实运行时的不是一回事。
     from services.postcommit_service import PostcommitService
+    from utils.summary_evidence import text_hash
 
     for _volume_number, first, last in VOLUME_LAYOUT:
         labelled: list[tuple[int, str]] = []
@@ -152,6 +159,8 @@ def novel(db: Database) -> dict:
                 chapters[number],
                 _summary(number),
                 volume_summary=PostcommitService._compose_volume_summary(labelled),
+                evidence=[{"quote": _prose(number).splitlines()[-1]}],
+                source_content_hash=text_hash(_prose(number)),
             )
 
     # 红线与章节目标：不可裁剪项，UntrimmableBudgetError 的断言锚点。
@@ -177,9 +186,9 @@ def builder(db: Database) -> ContextBuilder:
 
 @pytest.fixture
 def adapter(builder: ContextBuilder) -> ContextBuilderAdapter:
-    """按生产装配的形态构造 adapter（见 main.py 的 WorkflowDependencies）。"""
+    """生产默认保留旧图消费者，新图由 build_for_agents 按操作覆盖。"""
     return ContextBuilderAdapter(
-        builder, budget_agent_ids=REQUIRED_GENERATION_AGENT_IDS
+        builder, budget_agent_ids=LEGACY_GENERATION_AGENT_IDS
     )
 
 
@@ -273,43 +282,45 @@ class TestGenerationPathResolvesRealBudget:
 class TestBudgetTakesTightestConsumer:
     """一份 packet 多个消费者时取最紧的那个。"""
 
+    @pytest.mark.parametrize(("consumers", "small_slot"), [
+        (REQUIRED_GENERATION_AGENT_IDS, CapabilitySlot.PLANNING_REASONING),
+        (LEGACY_GENERATION_AGENT_IDS, CapabilitySlot.EXTRACTION_STRUCTURED),
+    ], ids=["compact", "legacy"])
     def test_smallest_window_among_consumers_wins(
-        self, builder: ContextBuilder, db: Database
+        self, builder: ContextBuilder, db: Database, consumers, small_slot
     ) -> None:
-        """extraction_structured 绑小窗口模型时，它决定预算。
-
-        这是本轮最关键的一条。同一份 `packet.render()` 会喂给横跨 5 个槽位的
-        Agent：只按 prose_writer（creative_longform，常绑大窗口）取预算，
-        会装出一份小窗口节点根本收不下的 packet，而失败发生在生成中途、
-        在另一个节点上，报的是「上下文超长」——根因几乎不可能被想到。
-        """
-        bind_all_slots(db, overrides={CapabilitySlot.EXTRACTION_STRUCTURED: 32_000})
+        """新旧流程都按其真实消费者中最小窗口裁剪，不只看正文写手。"""
+        bind_all_slots(db, overrides={small_slot: 32_000})
 
         only_prose = builder.resolve_budget(agent_id="prose_writer")
-        tightest = builder.resolve_budget_for_consumers(REQUIRED_GENERATION_AGENT_IDS)
+        tightest = builder.resolve_budget_for_consumers(consumers)
 
         assert only_prose.capability_slot == "creative_longform"
         assert only_prose.budget_limit == EXPECTED_FROM_WINDOW
 
-        assert tightest.capability_slot == "extraction_structured"
+        assert tightest.capability_slot == small_slot.value
         assert tightest.budget_limit == int(32_000 * (1 - MODEL_WINDOW_RESERVE_RATIO))
         assert tightest.budget_limit < only_prose.budget_limit
 
         # 若按 prose_writer 取，会超出 32k 窗口——这正是要避免的。
         assert only_prose.budget_limit > 32_000
 
+    @pytest.mark.parametrize(("consumers", "small_slot"), [
+        (REQUIRED_GENERATION_AGENT_IDS, CapabilitySlot.REVIEW_REASONING),
+        (LEGACY_GENERATION_AGENT_IDS, CapabilitySlot.CONTINUITY_CHECK),
+    ], ids=["compact", "legacy"])
     def test_note_explains_which_consumer_bound_the_budget(
-        self, builder: ContextBuilder, db: Database
+        self, builder: ContextBuilder, db: Database, consumers, small_slot
     ) -> None:
         """note 要说清是哪个槽位定的、怎么算的、为什么取最小值。
 
         规格 23.1：错误与状态信息必须说明「发生了什么、可以怎么做」。
         预算从 8000 跳到几万会直接体现在账单上，用户必须能查出原因。
         """
-        bind_all_slots(db, overrides={CapabilitySlot.CONTINUITY_CHECK: 64_000})
-        note = builder.resolve_budget_for_consumers(REQUIRED_GENERATION_AGENT_IDS).note
+        bind_all_slots(db, overrides={small_slot: 64_000})
+        note = builder.resolve_budget_for_consumers(consumers).note
 
-        assert "continuity_check" in note
+        assert small_slot.value in note
         assert "最紧" in note
         assert "上下文窗口" in note  # 计算依据
         assert str(int(64_000 * (1 - MODEL_WINDOW_RESERVE_RATIO))) in note
@@ -337,6 +348,69 @@ class TestBudgetTakesTightestConsumer:
         second = builder.resolve_budget_for_consumers(REQUIRED_GENERATION_AGENT_IDS)
 
         assert first.model_dump() == second.model_dump()
+
+
+class TestCompactContextUsesOnlyActualConsumers:
+    """经真实新节点、适配器与预算器验证，不能仅测试名单函数自身。"""
+
+    @pytest.mark.parametrize(("operation", "checks", "expected_ids", "expected_slot", "expected_window"), [
+        ("chapter_review", [], ("reviewer_editor",), "review_reasoning", 128_000),
+        ("chapter_summarize", [], ("summarizer",), "extraction_structured", 64_000),
+        ("chapter_review", ["continuity"], ("reviewer_editor", "continuity_checker"), "continuity_check", 32_000),
+    ], ids=["review_only", "summary_only", "review_with_continuity"])
+    def test_compact_node_overrides_legacy_default_budget_scope(
+        self, adapter, builder, novel, db, monkeypatch,
+        operation, checks, expected_ids, expected_slot, expected_window,
+    ) -> None:
+        bind_all_slots(db, overrides={
+            CapabilitySlot.PLANNING_REASONING: 8_000,
+            CapabilitySlot.CREATIVE_LONGFORM: 8_000,
+            CapabilitySlot.CONTINUITY_CHECK: 32_000,
+            CapabilitySlot.EXTRACTION_STRUCTURED: 64_000,
+            CapabilitySlot.REVIEW_REASONING: 128_000,
+        })
+        observed = []
+        original = adapter.build_for_agents
+        built_packets = []
+        original_builder = builder.build
+
+        def recording_build(**kwargs):
+            observed.append(tuple(kwargs["budget_agent_ids"]))
+            return original(**kwargs)
+
+        def recording_packet(**kwargs):
+            packet = original_builder(**kwargs)
+            built_packets.append(packet)
+            return packet
+
+        monkeypatch.setattr(adapter, "build_for_agents", recording_build)
+        monkeypatch.setattr(builder, "build", recording_packet)
+        payload = {"specialist_checks": checks}
+        state = ChapterWorkflowState(
+            job_id=novel["job_id"], project_id=novel["project_id"], thread_id="compact-budget-test",
+            chapter_id=novel["chapters"][TARGET_CHAPTER], workflow_profile="compact",
+            intent_request={"operation": operation, "payload": payload},
+        )
+        result = make_compact_context(adapter, SimpleNamespace(check=lambda job_id: None))(state)
+        assert observed == [expected_ids]
+        assert observed[0] == required_agents_for_operation(operation, payload)
+        packet = builder.get_packet(packet_id=result["context_packet_id"], project_id=novel["project_id"])
+        assert packet.budget_limit == int(expected_window * (1 - MODEL_WINDOW_RESERVE_RATIO))
+        # 预算说明在构建结果里；持久化表仅保存预算数，不伪称它保存了完整说明。
+        assert len(built_packets) == 1
+        assert built_packets[0].packet_id == packet.packet_id
+        plan = built_packets[0].budget_plan
+        assert plan is not None
+        assert plan.capability_slot == expected_slot
+        assert expected_slot in plan.note
+        assert "上下文窗口" in plan.note
+        assert str(packet.budget_limit) in plan.note
+        if checks:
+            assert "最紧" in plan.note
+        # 旧图仍会用规划和写手；新图绝不能被这两个无关的 8k 窗口拖小。
+        legacy = builder.resolve_budget_for_consumers(LEGACY_GENERATION_AGENT_IDS)
+        assert legacy.budget_limit == int(8_000 * (1 - MODEL_WINDOW_RESERVE_RATIO))
+        assert packet.budget_limit > legacy.budget_limit
 
 
 class TestRollingSummaryFinallyReachesTheModel:
@@ -383,18 +457,27 @@ class TestRollingSummaryFinallyReachesTheModel:
             "预算解析没有生效，或预算仍然不足。"
         )
 
-    def test_nothing_is_trimmed_when_budget_is_adequate(
+    def test_only_volume_length_cap_is_reported_when_total_budget_is_adequate(
         self, adapter: ContextBuilderAdapter, builder: ContextBuilder,
         novel: dict, db: Database
     ) -> None:
-        """30 章、200k 窗口下不该有任何裁剪。
-
-        改动前同一份语料在 8000 预算下裁掉 7 项。
-        """
+        """总预算足够时仅有卷摘要自身长度上限的省略，并且不能藏掉这类裁剪。"""
         bind_all_slots(db)
         result = build_via_adapter(adapter, novel)
 
-        assert result["truncated_sources"] == []
+        # Adapter只返回裁剪项的字符串摘要；详细字段要核对真正落库的JSON。
+        stored = db.query_scalar(
+            "SELECT truncated_sources FROM context_packets WHERE packet_id = ?",
+            (result["packet_id"],),
+        )
+        assert isinstance(stored, str)
+        truncated = json.loads(stored)
+        assert truncated
+        assert all(
+            item["source_id"].startswith("volume:") and not item["dropped_entirely"]
+            and "卷摘要长度上限" in item["label"]
+            for item in truncated
+        )
 
     def test_packet_is_content_bound_not_budget_bound(
         self, adapter: ContextBuilderAdapter, builder: ContextBuilder,

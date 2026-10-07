@@ -12,15 +12,15 @@ import { listAgents } from '@/services/modelsClient';
 vi.mock('@/services/modelsClient', () => ({ listAgents: vi.fn() }));
 
 const agent = (providerType: string | null, wireModelId = 'wire-model-id') => ({
-  agent_id: 'intent_dispatcher', agent_name: '意图分发', agent_group: '对话',
+  agent_id: 'conversation_responder', agent_name: '意图分发', agent_group: '对话',
   capability_slot: 'conversation_reasoning',
   requires_structured_output: true, requires_streaming: false,
   implemented: true,
   resolution: providerType
     ? {
-      agent_id: 'intent_dispatcher', capability_slot: 'conversation_reasoning',
+      agent_id: 'conversation_responder', capability_slot: 'conversation_reasoning',
       resolved_by: 'capability_slot',
-      resolved_model: { provider_type: providerType, wire_model_id: wireModelId },
+      resolved_model: { provider_type: providerType, is_local: providerType === 'local', wire_model_id: wireModelId },
     }
     : null,
   error: providerType ? null : '未绑定',
@@ -80,4 +80,15 @@ describe('useActiveModel', () => {
     expect(result.current.wireModelId).toBe('still-shown');
     expect(result.current.providerType).toBeNull();
   });
+});
+
+
+it('对话与分发独立绑定时只取实际回复者，本机兼容协议无需云端告知', async () => {
+  const local = agent('openai_compatible', 'local-response');
+  local.resolution!.resolved_model.is_local = true;
+  vi.mocked(listAgents).mockResolvedValue([{ ...agent('anthropic', 'cloud-dispatch'), agent_id: 'intent_dispatcher' }, local] as never);
+  const { result } = renderHook(() => useActiveModel());
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.wireModelId).toBe('local-response');
+  expect(result.current.providerType).toBe('local');
 });

@@ -157,6 +157,7 @@ class ProjectView(BaseModel):
     model_config = _DTO
 
     project_id: str
+    is_hidden: bool = False
     title: str
     genre: str
     target_total_words: int | None
@@ -206,6 +207,17 @@ class VolumeUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     summary: str | None = Field(default=None, max_length=5000)
     status: VolumeStatus | None = None
+
+
+class ProjectVisibilityRequest(BaseModel):
+    model_config = _DTO
+    is_hidden: bool
+
+
+class ChapterMoveRequest(BaseModel):
+    model_config = _DTO
+    volume_id: str = Field(min_length=1)
+    expected_volume_id: str = Field(min_length=1)
 
 
 class VolumeView(BaseModel):

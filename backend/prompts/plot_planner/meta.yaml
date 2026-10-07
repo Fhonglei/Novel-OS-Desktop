@@ -1,6 +1,12 @@
 agent_id: plot_planner
 current_version: v1
+current_versions:
+  compact: v2
 versions:
+- version: v2
+  note: 一次完成剧情、节奏、伏笔与设定约束
+  created_at: '2026-10-06'
+  usage: compact
 - version: v1
   note: 协作规划模板
   created_at: '2026-09-12'

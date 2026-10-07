@@ -111,6 +111,7 @@ def test_unimplemented_agents_are_not_referenced_by_production_paths() -> None:
     files = [
         *(_BACKEND / "agents").rglob("*.py"),
         *(_BACKEND / "workflows").rglob("*.py"),
+        *(_BACKEND / "runtime").rglob("*.py"),
         _BACKEND / "main.py",
     ]
     offenders: dict[str, list[str]] = {}

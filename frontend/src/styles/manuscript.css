@@ -34,15 +34,20 @@
  * 两者的可用高度锁在视口高，于是 flex 去压所有能压的项——实测头条从 39px
  * 被压到 26.8px，字和标签跟着挤扁。
  *
- * `sticky` + `z-index` 让它盖在纸上面而不是被纸压住。选择器带 `.manuscript`
- * 是为了压过设计稿的 `.mk .ed-tab`（同特异度，本文件在 mockup.css 之后）。
+ * 章节头与清空恢复提示共同固定，不用写死头条高度或在输入时强制滚动。
+ * 提示留在纸外，CodeMirror 为光标滚动正文时不会把恢复按钮送到头条背后。
  */
-.manuscript .ed-tab {
+.manuscript-heading {
+  display: flex;
+  flex-direction: column;
   position: sticky;
   top: 0;
   z-index: 1;
   flex: none;
+  background: var(--bg);
 }
+
+.manuscript .ed-tab { flex: none; }
 
 /*
  * 纸所在的滚动内容层。它和章节头条分开：头条固定在 `.manuscript` 顶部，纸的上下
@@ -149,6 +154,18 @@
   background: var(--sheet-warn);
   color: var(--sheet);
 }
+
+/* 清空提示在常驻头部内；窄窗口可换行，实色背景遮住其下滚动的正文。 */
+.manuscript-empty-save {
+  flex: none;
+  flex-wrap: wrap;
+  margin: 0;
+  border-radius: 0;
+  background: var(--sheet);
+}
+
+.manuscript-empty-save span { flex: 1 1 20rem; }
+.manuscript-empty-save button { min-height: 28px; }
 
 /* 回滚成功之类的说明。与 .op-error 分开——这些不是错误。 */
 .sheet-notice {

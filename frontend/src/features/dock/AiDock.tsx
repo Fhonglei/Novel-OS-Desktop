@@ -19,6 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { gateIntercept } from '@/components/InterceptBar';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { Composer, type SendIntent } from '@/features/dock/Composer';
+import { WorkspaceSteps, WorkspaceAttachment } from '@/features/dock/WorkspaceSteps';
 import { ContextBar } from '@/features/dock/ContextBar';
 import { ProposalCard, proposalFromCard } from '@/features/dock/ProposalCard';
 import { isRunActive, RUN_STATES, type RunState } from '@/features/dock/runStates';
@@ -45,6 +46,10 @@ import type { SettingsFocus } from '@/types/ui';
  * 显示「未知操作」更好排查。
  */
 const TOOL_LABELS: Record<string, string> = {
+  discover_operations: '查找功能',
+  read_workspace: '读取工作台',
+  execute_operation: '执行操作',
+  open_workspace_view: '打开页面',
   read_project_info: '看了本书信息',
   read_settings: '查了现有设定',
   read_outline: '看了大纲',
@@ -106,7 +111,8 @@ interface Props {
   /** 当前选区。@提及的「选区」项与选中即问都要它。 */
   hasSelection: boolean;
   /**
-   * 选区偏移。润色/重写卡的契约要 `span_start`/`span_end`，光知道
+   * 选区偏移使用 Python Unicode 码点，由 ProseSurface 输出时转换。
+   * 润色/重写卡的契约要 `span_start`/`span_end`，光知道
    * 「有没有选区」造不出合法 payload。
    *
    * 与 `hasSelection` 并存而不是合并：那个布尔在没有选区时也要用来禁用
@@ -226,9 +232,12 @@ export function AiDock({
     abortRef.current?.abort();
   }, []);
 
-  const needsConsent = requiresCloudConsent(providerType);
-  const intercept = gateIntercept({
-    readiness, needsConsent, consented,
+  const conversationReadiness = readiness?.operations?.conversation;
+  const needsConsent = conversationReadiness?.requires_cloud_consent ?? requiresCloudConsent(providerType);
+  const intercept = conversationReadiness && !conversationReadiness.ready
+    ? { reason: conversationReadiness.issues.join(' ') || '对话模型尚不可用。', focus: 'assignment' as const }
+    : gateIntercept({
+    readiness, needsConsent, consented, checkModelReadiness: false,
     slotPrefix: '需要先绑定必需槽位：',
   });
   const blocked = intercept?.reason ?? '';
@@ -322,6 +331,10 @@ export function AiDock({
   async function submitAgentic(
     target: ChatSession, content: string, tags: string[], intent: SendIntent, focus: ChatMessageFocus,
   ): Promise<boolean> {
+    if (intent === 'execute' && !await chapter.prepareToLeave()) {
+      report('当前正文尚未保存成功，请先处理保存问题再执行任务。', true);
+      return false;
+    }
     const controller = new AbortController();
     const turn = { sessionId: target.session_id, turnId: crypto.randomUUID(), cancelled: false };
     abortRef.current = controller;
@@ -330,7 +343,7 @@ export function AiDock({
     setRunState('thinking');
     try {
       const result = await sendMessageAgentic(target.session_id, content, {
-        tags, requested_action: intent === 'answer' ? 'answer' : 'prose', ...focus, turn_id: turn.turnId, signal: controller.signal,
+        tags, requested_action: intent === 'execute' ? 'execute' : intent === 'answer' ? 'answer' : 'prose', ...focus, turn_id: turn.turnId, signal: controller.signal,
       });
 
       // 历史是唯一来源：后端已经把 assistant 消息与卡片落库了。
@@ -339,7 +352,7 @@ export function AiDock({
       setMessages(updated);
       if (result.stop_reason === 'cancelled') {
         setRunState('stopped');
-        report('服务端已停止本轮，未保存新的助手回复或提案。已发出的模型调用仍按实际用量记账。');
+        report('服务端已停止本轮后续操作。已完成的操作保留在执行记录中；已启动的后台任务可在任务面板停止。');
         return false;
       }
       setMessageChapters(current => ({
@@ -479,7 +492,7 @@ export function AiDock({
       ...(effectiveSelection?.text !== undefined ? { selection_text: effectiveSelection.text } : {}),
     };
     // 写作操作复用完整意图分发；协作提案继续保留工具循环的自主查询与提案能力。
-    if (agenticMode && intent !== 'workflow') return submitAgentic(target, content, tags, intent, focus);
+    if (intent === 'execute' || (agenticMode && intent !== 'workflow')) return submitAgentic(target, content, tags, intent, focus);
 
     setRunState('thinking');
     try {
@@ -700,20 +713,23 @@ export function AiDock({
       用户没有被挡住，把他的焦点拽到某个控件上等于替他决定要看哪里。
       不能直接 `onClick={onOpenSettings}`——那会把 click 事件当成 focus 传下去。
     */}
-    <p className="hint">模型：{readiness?.ready ? '按槽位绑定' : '未绑定'}
+    <p className="hint">对话模型：{conversationReadiness ? conversationReadiness.ready ? conversationReadiness.requires_cloud_consent ? '含云端服务' : '本机服务' : '配置待检查' : providerType === 'local' ? '本机服务' : providerType ? '已解析模型' : '尚未解析'}
       <button type="button" className="btn-quiet" onClick={() => onOpenSettings(null)}>去设置</button>
     </p>
   </>;
 
   const running = isRunActive(runState);
 
-  return <div className="dock">
+  return <div className="dock workspace-agent">
     {/*
       不用 `.dock-head`：外壳已经用它承载五态标签。这里是助手自己的工具行
       （会话 + 更多），做成次级栏头，避免两个 45px 高的栏头把对话区挤没。
     */}
     <div className="dock-subhead">
       <span className="tree-head-title">AI 助手</span>
+      <WorkspaceAttachment disabled={!projectId || running}
+        getSession={async () => (session ?? await start())?.session_id ?? null}
+        onUploaded={filename => setComposerSeed({ content: `请处理附件《${filename}》：`, tags: [] })} />
       <button
         type="button"
         className="btn small"
@@ -798,6 +814,8 @@ export function AiDock({
     </div>}
 
     <div className="dock-body">
+      {session && <WorkspaceSteps sessionId={session.session_id} running={running}
+        onChanged={result => { onActionResult?.({ ...result, workspace_changed: true }); }} />}
       {/* 流式气泡也算「有内容」：第一句话就流式时，`messages` 还是空的，
           光看它会把起手示例留在屏幕上，正在生成的字反而没有地方显示。 */}
       {session === null || (messages.length === 0 && streamingText === '')
@@ -972,6 +990,17 @@ export function AiDock({
     </fieldset>}
 
     <ContextBar onOpenDetail={onOpenContext} />
+
+    <div className="actions" style={{ padding: '0 var(--s2)' }}>
+      <button type="button" className="btn small" disabled={running}
+        onClick={() => setComposerSeed({
+          content: '请围绕当前章节进行圆桌讨论：结合已有设定，给出两到三个不同的后续方案，比较收益、代价和主要分歧，再说明推荐理由。只讨论建议，暂不提交设定或改写正文。',
+          tags: [],
+        })}>
+        圆桌讨论
+      </button>
+      <span className="hint">填写讨论要求后发送</span>
+    </div>
 
     <Composer
       draftKey={`novel-os:chat-draft:${projectId}`}

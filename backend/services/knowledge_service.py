@@ -363,6 +363,8 @@ class KnowledgeService:
         if document is None:
             raise KnowledgeError("找不到这份资料，可能已被删除。")
 
+        self.rebuild_document_chunks(document_id)
+
         # 这份资料属于哪个库决定用哪个 embedding 与哪个 collection（迁移 022）。
         # `category` 就是 library_id（见迁移 021 文件头）。
         project_id = str(document["project_id"])
@@ -377,33 +379,95 @@ class KnowledgeService:
 
         text = str(document["extracted_text"] or "")
         rows = self._db.query_all(
-            "SELECT chunk_id, seq, start_offset, end_offset FROM knowledge_chunks "
+            "SELECT chunk_id, seq, start_offset, end_offset, index_status FROM knowledge_chunks "
             "WHERE document_id = ? AND index_status != 'indexed' ORDER BY seq",
             (document_id,),
         )
 
-        indexed = failed = 0
+        # Chroma 的批量入口同时批量嵌入和落盘，不能失败后再自动逐块重发：
+        # 上游可能已计费，只是本地落盘失败。失败批保留为 failed，由作者重试。
+        # 同时限制条数和文本总量，避免把整本资料塞进一次嵌入请求。
+        from services.vector_index import VectorUpsertItem
+        bulk_upsert = getattr(target, "upsert_many", None)
+        batches: list[list[VectorUpsertItem]] = []
+        batch: list[VectorUpsertItem] = []
+        batch_chars = 0
         for row in rows:
             piece = text[int(row["start_offset"]):int(row["end_offset"])]
-            try:
-                # source_type 用 `lorebook`？不。它会污染 outbox 的排障语义。
-                # 知识库块直接写向量库，不经 outbox——见模块文档。
-                target.upsert(
-                    project_id=project_id,
-                    source_type="knowledge_chunk",
-                    source_id=str(row["chunk_id"]),
-                    text=piece,
-                )
-            except Exception as exc:  # noqa: BLE001
-                # 一块失败不影响别的块：413（单条超限）通常只发生在个别块上，
-                # 整份放弃会让其余可用的内容也检索不到。
-                failed += 1
-                self._mark_chunk(str(row["chunk_id"]), "failed", str(exc))
-                logger.warning("知识库切块 %s 索引失败：%s", row["chunk_id"], exc)
+            item = VectorUpsertItem(project_id=project_id, source_type="knowledge_chunk",
+                                    source_id=str(row["chunk_id"]), text=piece)
+            # 作者再次点击重试时才拆开旧失败批，隔离永久超限等单块错误。
+            # 同一次请求内绝不从批量失败自动降为逐块，避免隐含的重复计费。
+            if row["index_status"] == "failed":
+                if batch:
+                    batches.append(batch)
+                    batch = []
+                    batch_chars = 0
+                batches.append([item])
                 continue
-            indexed += 1
-            self._mark_chunk(str(row["chunk_id"]), "indexed", None)
+            if batch and (not callable(bulk_upsert) or len(batch) >= 32 or batch_chars + len(piece) > 4096):
+                batches.append(batch)
+                batch = []
+                batch_chars = 0
+            batch.append(item)
+            batch_chars += len(piece)
+        if batch:
+            batches.append(batch)
+
+        indexed = failed = 0
+        for batch in batches:
+            try:
+                if len(batch) > 1 and callable(bulk_upsert):
+                    bulk_upsert(batch)
+                else:
+                    item = batch[0]
+                    target.upsert(project_id=item.project_id, source_type=item.source_type,
+                                  source_id=item.source_id, text=item.text)
+            except Exception as exc:  # noqa: BLE001
+                # 其他批仍可完成；当前批不能假定部分向量已成功，需明确标记待重试。
+                failed += len(batch)
+                with self._db.transaction():
+                    for item in batch:
+                        self._mark_chunk(item.source_id, "failed", str(exc))
+                logger.warning("知识库一批 %s 个切块索引失败：%s", len(batch), exc)
+                continue
+            indexed += len(batch)
+            with self._db.transaction():
+                for item in batch:
+                    self._mark_chunk(item.source_id, "indexed", None)
+        if failed == 0 and self._embedding_binding(project_id, library_id) is None:
+            from services.vector_index import LazyVectorIndex
+            if isinstance(self._vector_index, LazyVectorIndex):
+                from services.memory_service import MemoryService
+                memory = MemoryService(self._db, indexes_dir=self._vector_index.chroma_dir.parent)
+                model = memory._bound_model()
+                if model is not None:
+                    memory.write_fingerprint(wire_model_id=model.wire_model_id, dimensions=model.embedding_dimensions)
         return (indexed, failed)
+
+    def rebuild_document_chunks(self, document_id: str) -> int:
+        """从 SQLite 提取文本幂等补齐切块，归档没有原文件也能恢复检索。"""
+        with self._db.transaction():
+            row = self._db.query_one(
+                "SELECT project_id, extracted_text FROM knowledge_documents WHERE document_id = ?",
+                (document_id,),
+            )
+            if row is None:
+                raise KnowledgeError("找不到这份资料，可能已被删除。")
+            count = self._db.query_scalar("SELECT COUNT(*) FROM knowledge_chunks WHERE document_id = ?", (document_id,))
+            if count:
+                return int(count)
+            plan = plan_chunks(str(row["extracted_text"] or ""), max_input_tokens=self._max_input_tokens())
+            now = utcnow_iso()
+            for chunk in plan.chunks:
+                self._db.execute(
+                    "INSERT INTO knowledge_chunks (chunk_id, document_id, project_id, seq, "
+                    "start_offset, end_offset, char_count, estimated_tokens, index_status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                    (new_id(), document_id, row["project_id"], chunk.seq, chunk.start, chunk.end,
+                     chunk.char_count, chunk.estimated_tokens, now, now),
+                )
+            return len(plan.chunks)
 
     def _mark_chunk(self, chunk_id: str, status: str, error: str | None) -> None:
         with self._db.transaction():
@@ -836,7 +900,17 @@ class KnowledgeService:
             "WHERE project_id = ? AND category = ?",
             (project_id, library_id),
         )
+        self._drop_library_vectors(project_id, library_id)
         with self._db.transaction():
+            self._db.execute(
+                "UPDATE knowledge_chunks SET index_status = 'pending', index_error = NULL "
+                "WHERE document_id IN (SELECT document_id FROM knowledge_documents WHERE project_id = ? AND category = ?)",
+                (project_id, library_id),
+            )
+            self._db.execute(
+                "DELETE FROM knowledge_library_embeddings WHERE project_id = ? AND library_id = ?",
+                (project_id, library_id),
+            )
             self._db.execute(
                 "UPDATE knowledge_documents SET category = ?, updated_at = ? "
                 "WHERE project_id = ? AND category = ?",
@@ -846,10 +920,11 @@ class KnowledgeService:
                 "DELETE FROM knowledge_libraries WHERE project_id = ? AND library_id = ?",
                 (project_id, library_id),
             )
+            self._db.execute("DELETE FROM knowledge_index_routes WHERE project_id = ? AND library_id = ?", (project_id, library_id))
 
         message = f"已删除知识库「{row['name']}」。"
         if moved:
-            message += f"它下面的 {len(moved)} 份资料已移到「外部资料」，没有被删掉。"
+            message += f"它下面的 {len(moved)} 份资料已移到「外部资料」，没有被删掉；切块已标为待索引，请按目标库模型重建。"
         else:
             message += "它下面没有资料。"
         return KnowledgeLibraryDeleteResult(
@@ -1050,21 +1125,69 @@ class KnowledgeService:
         if not chunks:
             return 0
         index = self._index_for_library(project_id, library_id)
+        return self._queue_vector_cleanup(project_id, library_id, [str(row["chunk_id"]) for row in chunks], index)
+
+    def _queue_vector_cleanup(self, project_id: str, library_id: str, chunk_ids: list[str], index: Any) -> int:
+        from services.library_embedding import collection_name_for
+        from services.vector_index import DEFAULT_COLLECTION
+        route = self._db.query_one(
+            "SELECT collection_name FROM knowledge_index_routes WHERE project_id = ? AND library_id = ?",
+            (project_id, library_id),
+        )
+        binding = self._embedding_binding(project_id, library_id)
+        legacy = collection_name_for(binding["model_config_id"]) if binding else DEFAULT_COLLECTION
+        name = str(route["collection_name"]) if route else getattr(index, "collection_name", legacy)
+        for chunk_id in chunk_ids:
+            self._db.execute(
+                "INSERT OR IGNORE INTO knowledge_vector_cleanup (project_id, source_id, collection_name) VALUES (?, ?, ?)",
+                (project_id, chunk_id, name),
+            )
+        return self._drain_vector_cleanup(project_id, index)
+
+    def _drain_vector_cleanup(self, project_id: str, index: Any) -> int:
         if index is None:
             return 0
         removed = 0
-        for row in chunks:
+        for row in self._db.query_all("SELECT * FROM knowledge_vector_cleanup WHERE project_id = ?", (project_id,)):
             try:
-                index.delete(
-                    project_id=project_id,
-                    source_type="knowledge_chunk",
-                    source_id=str(row["chunk_id"]),
-                )
-            except Exception as exc:  # noqa: BLE001 —— 删不掉不阻断改绑（原则 14）
-                logger.warning("清理旧向量失败（chunk=%s）：%s", row["chunk_id"], exc)
-                continue
-            removed += 1
+                kwargs = dict(project_id=project_id, source_type="knowledge_chunk", source_id=str(row["source_id"]))
+                if hasattr(index, "delete_from_collection"):
+                    index.delete_from_collection(str(row["collection_name"]), **kwargs)
+                elif str(row["collection_name"]) == getattr(index, "collection_name", str(row["collection_name"])):
+                    index.delete(**kwargs)
+                else:
+                    continue
+                self._db.execute("DELETE FROM knowledge_vector_cleanup WHERE project_id = ? AND source_id = ? AND collection_name = ?",
+                                 (project_id, row["source_id"], row["collection_name"]))
+                removed += 1
+            except Exception as exc:
+                self._db.execute("UPDATE knowledge_vector_cleanup SET last_error = ? WHERE project_id = ? AND source_id = ? AND collection_name = ?",
+                                 (str(exc), project_id, row["source_id"], row["collection_name"]))
         return removed
+
+    def _sync_library_route(self, project_id: str, library_id: str, index: Any) -> Any:
+        if index is None:
+            return None
+        from services.library_embedding import collection_name_for
+        from services.vector_index import DEFAULT_COLLECTION
+        name = getattr(index, "collection_name", DEFAULT_COLLECTION)
+        with self._db.transaction():
+            route = self._db.query_one("SELECT collection_name FROM knowledge_index_routes WHERE project_id = ? AND library_id = ?", (project_id, library_id))
+            binding = self._embedding_binding(project_id, library_id)
+            old = str(route["collection_name"]) if route else (collection_name_for(binding["model_config_id"]) if binding else DEFAULT_COLLECTION)
+            if old != name:
+                self._db.execute(
+                    "INSERT OR IGNORE INTO knowledge_vector_cleanup (project_id, source_id, collection_name) "
+                    "SELECT c.project_id, c.chunk_id, ? FROM knowledge_chunks c JOIN knowledge_documents d ON d.document_id = c.document_id "
+                    "WHERE d.project_id = ? AND d.category = ?", (old, project_id, library_id),
+                )
+                self._db.execute(
+                    "UPDATE knowledge_chunks SET index_status = 'pending', index_error = NULL WHERE document_id IN "
+                    "(SELECT document_id FROM knowledge_documents WHERE project_id = ? AND category = ?)", (project_id, library_id),
+                )
+            self._db.execute("INSERT OR REPLACE INTO knowledge_index_routes (project_id, library_id, collection_name) VALUES (?, ?, ?)", (project_id, library_id, name))
+        self._drain_vector_cleanup(project_id, index)
+        return index
 
     def _index_for_library(self, project_id: str, library_id: str) -> Any:
         """这个库该用哪个索引句柄。
@@ -1079,14 +1202,18 @@ class KnowledgeService:
         取不到句柄时返回 None 而不是抛异常：调用方要么是索引路径（那里本来就
         有「未绑定就跳过」的分支），要么是清理路径（删不掉不该阻断改绑）。
         """
+        from services.vector_index import LazyVectorIndex
+        if isinstance(self._vector_index, LazyVectorIndex):
+            from services.memory_service import MemoryService
+            MemoryService(self._db, indexes_dir=self._vector_index.chroma_dir.parent).synchronize_index_identity()
         if self._embedding_router is None:
-            return self._vector_index
+            return self._sync_library_route(project_id, library_id, self._vector_index)
         try:
             routed = self._embedding_router.index_for(project_id, library_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning("取索引句柄失败（library=%s）：%s", library_id, exc)
             return None
-        return routed if routed is not None else self._vector_index
+        return self._sync_library_route(project_id, library_id, routed if routed is not None else self._vector_index)
 
     def _reject_duplicate_name(
         self, project_id: str, name: str, *, exclude_library_id: str | None
@@ -1580,7 +1707,7 @@ class KnowledgeService:
         让整个删除失败，用户就卡住了。
         """
         row = self._db.query_one(
-            "SELECT project_id, stored_path, title FROM knowledge_documents "
+            "SELECT project_id, category, stored_path, title FROM knowledge_documents "
             "WHERE document_id = ?",
             (document_id,),
         )
@@ -1597,17 +1724,9 @@ class KnowledgeService:
 
         # 先删向量，再删库。反过来的话库记录没了而向量还在，
         # 检索会命中一条查不到出处的结果。
-        if self._vector_index is not None:
-            for chunk_id in chunk_ids:
-                try:
-                    self._vector_index.delete(
-                        project_id=str(row["project_id"]),
-                        source_type="knowledge_chunk",
-                        source_id=chunk_id,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    # 向量库是可重建索引（原则 14），删不掉不阻断。
-                    logger.warning("删除知识库向量 %s 失败：%s", chunk_id, exc)
+        project_id, library_id = str(row["project_id"]), str(row["category"] or FALLBACK_LIBRARY_ID)
+        index = self._index_for_library(project_id, library_id)
+        self._queue_vector_cleanup(project_id, library_id, chunk_ids, index)
 
         with self._db.transaction():
             # knowledge_chunks 有 ON DELETE CASCADE，删文档即连带。
@@ -1616,9 +1735,13 @@ class KnowledgeService:
             )
 
         removed_file = False
-        stored = self._dir / str(row["stored_path"])
+        relative = str(row["stored_path"] or "")
+        stored = (self._dir / relative).resolve()
+        owner = (self._dir / project_id).resolve()
         try:
-            if stored.is_file():
+            # 旧归档可能仍含源项目路径；仅删除本作品目录内且没有其他记录引用的文件。
+            shared = self._db.query_scalar("SELECT COUNT(*) FROM knowledge_documents WHERE stored_path = ?", (relative,))
+            if relative and stored.is_relative_to(owner) and not shared and stored.is_file():
                 stored.unlink()
                 removed_file = True
         except OSError as exc:

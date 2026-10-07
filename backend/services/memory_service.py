@@ -79,6 +79,7 @@ class MemoryService:
     # ------------------------------------------------------------------
 
     def status(self, project_id: str | None = None) -> MemorySystemStatus:
+        self.synchronize_index_identity()
         bound = self._bound_model()
         index = self._index_status(bound)
         available = self._available_models()
@@ -151,6 +152,15 @@ class MemoryService:
                 f"索引里的向量是 {index.indexed_dimensions} 维，"
                 f"当前模型是 {bound.embedding_dimensions} 维，两者不可比。"
                 "需要重建索引后语义检索才准确。"
+            )
+
+        fingerprint = self._read_fingerprint()
+        identity = self._current_identity()
+        if index.available and (fingerprint is None or fingerprint.get("identity") != identity):
+            rebuild = True
+            dimension_note = (dimension_note or "") + (
+                "索引的模型身份与当前绑定不一致或尚未记录；即使维度相同，向量也不能混用。"
+                "请逐个重建受影响作品和知识资料的索引。"
             )
 
         if not index.available:
@@ -243,6 +253,44 @@ class MemoryService:
                 """,
                 (CapabilitySlot.EMBEDDING.value, model_config_id, now),
             )
+        self.synchronize_index_identity()
+
+    def _current_identity(self) -> str | None:
+        from database.model_config_store import ModelConfigStore
+        from services.vector_index import model_index_identity
+        model = self._bound_model()
+        resolved = ModelConfigStore(self._db).load_resolved_model(model.model_config_id) if model else None
+        return model_index_identity(resolved) if resolved is not None else None
+
+    def synchronize_index_identity(self) -> None:
+        """模型切换覆盖所有作品，只排待建任务；绝不在绑定时自动调用模型。"""
+        identity = self._current_identity()
+        if identity is None:
+            return
+        name = f"novel_os_global_{identity}"
+        with self._db.transaction():
+            old = self._db.query_scalar(
+                "SELECT collection_name FROM knowledge_index_routes WHERE project_id = '' AND library_id = ''"
+            )
+            if old == name:
+                return
+            from database.postcommit_store import PostcommitStore
+            store = PostcommitStore(self._db)
+            sources = self._db.query_all(
+                "SELECT project_id, 'chapter' AS source_type, chapter_id AS source_id FROM chapters WHERE status = 'committed' "
+                "UNION ALL SELECT project_id, 'summary', chapter_id FROM chapters WHERE summary IS NOT NULL AND TRIM(summary) != '' "
+                "UNION ALL SELECT project_id, 'bible_asset', asset_id FROM active_bible_assets WHERE status = 'canon' "
+                "UNION ALL SELECT project_id, 'lorebook', entry_id FROM lorebook_entries WHERE enabled = 1"
+            )
+            for row in sources:
+                store.enqueue_vector_op(project_id=row["project_id"], source_type=row["source_type"],
+                                        source_id=row["source_id"], operation="upsert")
+            self._db.execute(
+                "UPDATE knowledge_chunks SET index_status = 'pending', index_error = NULL WHERE document_id IN "
+                "(SELECT d.document_id FROM knowledge_documents d WHERE NOT EXISTS "
+                "(SELECT 1 FROM knowledge_library_embeddings e WHERE e.project_id = d.project_id AND e.library_id = d.category))"
+            )
+            self._db.execute("INSERT OR REPLACE INTO knowledge_index_routes (project_id, library_id, collection_name) VALUES ('', '', ?)", (name,))
 
     # ------------------------------------------------------------------
     # 指纹
@@ -255,9 +303,20 @@ class MemoryService:
         payload = {
             "wire_model_id": wire_model_id,
             "dimensions": dimensions,
+            "identity": self._current_identity(),
             "written_at": datetime.now(timezone.utc).isoformat(),
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        pending = self._db.query_scalar("SELECT COUNT(*) FROM vector_outbox WHERE status IN ('pending', 'failed', 'processing')")
+        knowledge_pending = self._db.query_scalar(
+            "SELECT COUNT(*) FROM knowledge_chunks c JOIN knowledge_documents d ON d.document_id = c.document_id "
+            "WHERE c.index_status != 'indexed' AND NOT EXISTS (SELECT 1 FROM knowledge_library_embeddings e "
+            "WHERE e.project_id = d.project_id AND e.library_id = d.category)"
+        )
+        if pending or knowledge_pending:
+            return
+        partial = path.with_suffix(".json.partial")
+        partial.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        partial.replace(path)
 
     def _read_fingerprint(self) -> dict[str, Any] | None:
         path = self._chroma_dir() / FINGERPRINT_FILE

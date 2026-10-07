@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -93,6 +94,7 @@ class BackupService:
         before_close: Callable[[], None] | None = None,
         after_replace: Callable[[Path], None] | None = None,
         after_rollback: Callable[[Path], None] | None = None,
+        before_rollback: Callable[[], None] | None = None,
     ) -> dict[str, str | int]:
         """安全恢复活动数据库，绝不在活动文件上半写入。
 
@@ -106,6 +108,8 @@ class BackupService:
         guard = self._backups_dir / f"restore-guard-{uuid.uuid4().hex}.db"
         temp = active.with_name(f".{active.name}.{uuid.uuid4().hex}.restore")
         replaced = False
+        closing_started = False
+        recovery_failed = False
         try:
             self._db.backup_to(guard)
             source = self._backups_dir / str(target_meta["filename"])
@@ -122,6 +126,7 @@ class BackupService:
                     raise BackupError("临时恢复数据库校验失败，未替换活动数据库。")
             finally:
                 staged.close()
+            closing_started = True
             if before_close is not None:
                 before_close()
             self._db.close()
@@ -131,14 +136,25 @@ class BackupService:
                 after_replace(active)
             return {**target_meta, "status": "completed", "guard_filename": guard.name}
         except Exception as exc:
-            if replaced:
+            if closing_started:
                 try:
-                    os.replace(guard, active)
+                    if before_rollback is not None:
+                        before_rollback()
+                    if replaced:
+                        # 保护副本不能作为 replace 的源：重新接线也可能失败，
+                        # 此时必须仍有一份独立、完整的恢复前数据库可供人工恢复。
+                        shutil.copyfile(guard, temp)
+                        os.replace(temp, active)
                     if after_rollback is not None:
                         after_rollback(active)
                 except Exception as rollback_exc:
-                    raise BackupError(f"恢复失败且保护备份回退失败：{rollback_exc}") from exc
+                    recovery_failed = True
+                    raise BackupError(
+                        f"恢复失败且保护备份回退失败：{rollback_exc}。"
+                        f"恢复前数据库已保留在 {guard}，请保留此文件并重启后恢复。"
+                    ) from exc
             raise BackupError(f"恢复失败，已保留活动数据库或回退保护备份：{exc}") from exc
         finally:
             temp.unlink(missing_ok=True)
-            guard.unlink(missing_ok=True)
+            if not recovery_failed:
+                guard.unlink(missing_ok=True)

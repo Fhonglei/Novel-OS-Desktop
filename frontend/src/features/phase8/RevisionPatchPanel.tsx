@@ -95,6 +95,7 @@ function inEditorOrigin(findingId: string): string | null {
   if (!findingId.startsWith(IN_EDITOR_PREFIX)) return null;
   let rest = findingId;
   while (rest.startsWith(IN_EDITOR_PREFIX)) rest = rest.slice(IN_EDITOR_PREFIX.length);
+  if (rest === 'polish') return '重点打磨';
   const label = JOB_TYPE_LABELS[rest] ?? JOB_TYPE_LABELS[`${IN_EDITOR_PREFIX}${rest}`];
   return label ?? '正文里的改写';
 }
@@ -244,7 +245,7 @@ export function RevisionPatchPanel({
                 ? `${findingCategoryLabel(finding.category)} · ${finding.description}`
                 : inEditorOrigin(patch.target_finding_id) !== null
                   ? `${inEditorOrigin(patch.target_finding_id)} · 你在正文里发起`
-                  : `意见 ${patch.target_finding_id}`}</span>
+                  : '来源意见暂未读到'}</span>
               <time>{displayTime(patch.created_at)}</time>
             </span>
           </button>;
@@ -574,25 +575,25 @@ function PatchSummary({
     </div>}
 
     <div className="ctx-grp">
-      <h4>Canon 状态</h4>
+      <h4>正式正文与设定</h4>
       {/*
         这一组不给计数。补丁只改 `draft_content`，从不写 Canon
         （`revision_patch_service.py:3`），所以对这一屏来说 Canon 状态
         恒为「无变更」。给一个数字反而会让人以为修订会带出 Canon 提案。
       */}
       <div className="kv">
-        <span>本屏修订</span><strong><span className="cn cn-none">无 Canon 变更</span></strong>
+        <span>本屏修订</span><strong><span className="cn cn-none">未改正式正文与设定</span></strong>
       </div>
       <p className="hint" style={{ marginTop: 7 }}>
-        修订只改草稿正文。人物、设定、伏笔状态的变更是 Canon，
-        由审校与提交流程单独产出，在 Canon 确认里逐条过——冲突项默认不勾选。
+        修订只改草稿正文。正式正文与人物、设定、伏笔状态的变更，
+        需要通过提交流程单独确认，冲突项默认不勾选。
       </p>
       {onOpenCanon !== undefined && <button
         type="button"
         className="btn small primary"
         style={{ width: '100%', marginTop: 9 }}
         onClick={onOpenCanon}
-      >打开 Canon 确认</button>}
+      >打开正文与设定确认</button>}
     </div>
 
     <div className="ctx-grp" style={{ borderBottom: 0 }}>
@@ -681,7 +682,7 @@ function PatchDetail({
         「无 Canon 变更」是四种 Canon 措辞之一。补丁只改草稿，
         所以这里永远是这一种——写出来是为了让用户知道设定没跟着变。
       */}
-      <span className="cn cn-none">无 Canon 变更</span>
+      <span className="cn cn-none">未改正式正文与设定</span>
     </div>
 
     <div className="ctx-grp" style={{
@@ -690,7 +691,7 @@ function PatchDetail({
       background: 'var(--ac-card)',
       marginBottom: 14,
     }}>
-      <h4>针对的审校意见</h4>
+      <h4>{origin !== null ? '修改要求' : '针对的审校意见'}</h4>
       {/*
         意见本文与补丁的理由是两句不同的话，取到就两句都给。
 
@@ -725,15 +726,22 @@ function PatchDetail({
         去数据库里搜——但不能管它叫 `finding_id`，那会让人以为 findings 表里
         有这一行、然后去找一个不存在的东西。
       */}
-      <div className="kv" style={{ marginTop: 9 }}>
-        <span>{origin !== null ? '来源标记（合成）' : 'finding_id'}</span>
+      <details style={{ marginTop: 9 }}>
+      <summary className="hint">技术详情</summary>
+      <div className="kv">
+        <span>{origin !== null ? '原始来源标记' : '意见编号'}</span>
         <strong className="mono" style={{ fontSize: 10 }}>{patch.target_finding_id}</strong>
+      </div>
+      <div className="kv">
+        <span>修订编号</span>
+        <strong className="mono" style={{ fontSize: 10 }}>{patch.patch_id}</strong>
       </div>
       {/* 检出 Agent（稿 3139）。它是意见的字段，不是补丁的。 */}
       {finding !== null && <div className="kv">
-        <span>检出 Agent</span>
+        <span>检出来源</span>
         <strong className="mono" style={{ fontSize: 10 }}>{finding.source_agent}</strong>
       </div>}
+      </details>
       {/*
         意见自己的解决状态要显示：它与补丁状态**不是同一件事**。
         一条意见可能被别的补丁解决了，也可能应用了这条补丁仍未解决
@@ -782,7 +790,7 @@ function PatchDetail({
       <div className="dv-f">
         <span className="grow">
           {isPending
-            ? '应用后只改草稿，不写 Canon。草稿随时可以再改回来。'
+            ? '应用后只改草稿，不写正式正文与设定。草稿随时可以再改回来。'
             : patch.status === 'rejected'
               ? '这条已拒绝，草稿没有被改动。'
               : patch.status === 'applied'
@@ -812,9 +820,9 @@ function PatchDetail({
     */}
     <p className="note" style={{ marginTop: 14 }}>
       <b>两件事要分开看。</b>
-      「应用到草稿」改的是正文，随时可以再改回来；而人物、设定、伏笔状态的变更是
-      Canon，必须单独走 Canon 确认，且冲突项默认不勾选。
-      这条修订不涉及任何 Canon 变更。
+      「应用到草稿」改的是草稿正文，随时可以再改回来；正式正文与人物、设定、伏笔状态的变更，
+      必须单独走正文与设定确认，且冲突项默认不勾选。
+      这条修订不会修改正式正文与设定。
     </p>
 
     <SiblingPatches
@@ -903,7 +911,7 @@ function SiblingPatches({ current, siblings, findingIndex, onSelect }: {
           */}
           <span className="mono">{patch.start_offset.toLocaleString('zh-CN')}</span>
           <span>{patch.status === 'applied'
-            ? <span className="cn cn-none">已应用 · 无 Canon</span>
+            ? <span className="cn cn-none">已应用到草稿</span>
             : patch.status === 'rejected'
               ? <span className="cn cn-rejected">已拒绝</span>
               : patch.status === 'pending'

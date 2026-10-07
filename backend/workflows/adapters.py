@@ -248,6 +248,15 @@ class ContextBuilderAdapter:
     def build(
         self, *, project_id: str, chapter_id: str | None, job_id: str
     ) -> dict[str, Any]:
+        return self.build_for_agents(
+            project_id=project_id, chapter_id=chapter_id, job_id=job_id,
+            budget_agent_ids=self._budget_agent_ids,
+        )
+
+    def build_for_agents(
+        self, *, project_id: str, chapter_id: str | None, job_id: str,
+        budget_agent_ids: Sequence[str],
+    ) -> dict[str, Any]:
         """组装 ContextPacket，返回节点需要的三项摘要。
 
         Raises:
@@ -265,7 +274,7 @@ class ContextBuilderAdapter:
         packet = self._builder.build(
             chapter_id=chapter_id,
             job_id=job_id,
-            budget_agent_ids=self._budget_agent_ids,
+            budget_agent_ids=budget_agent_ids,
         )
 
         # project_id 只用于日志核对：ContextBuilder 从 chapter 反查项目，
@@ -481,7 +490,11 @@ class SelectionRevisorAdapter:
         envelope = agent.revise_draft(
             prose_draft=context["selected_text"],
             findings=findings,
-            chapter_blueprint={"context_packet": context.get("context_packet") or ""},
+            chapter_blueprint={
+                "context_packet": context.get("context_packet") or "",
+                "full_chapter_reference": context.get("full_text") or "",
+                "revision_boundary": "整章仅作上下文参考；只修改选区，不新增或改变人物、事实、设定与事件结果。",
+            },
             job_id=job_id,
             node_name=node_name,
         )
@@ -491,12 +504,20 @@ class SelectionRevisorAdapter:
                 "改写 Agent 未能产出结果："
                 f"{envelope.error_detail or '未提供失败详情。'}"
             )
-        edits = envelope.output.edits
-        if not edits:
-            raise WorkflowDomainError("改写 Agent 没有给出任何改动。")
-        # 选区改写只要一处结果：整段选区换成新文。多个 edit 时取拼接，
-        # 因为它们描述的都是这一段之内的改动。
-        return {"revised_text": "".join(item.revised_text for item in edits)}
+        patch = envelope.output
+        selected_text = context["selected_text"]
+        # 模型补丁只覆盖选区内的一处；必须保留该处前后未修改的原文。
+        import hashlib
+        if (patch.base_draft_hash != hashlib.sha256(selected_text.encode("utf-8")).hexdigest()
+                or patch.end_offset > len(selected_text)
+                or selected_text[patch.start_offset:patch.end_offset] != patch.original_text):
+            raise WorkflowDomainError("改写补丁与当前选区不一致，请重新选择文本后重试。")
+        revised = (
+            selected_text[:patch.start_offset]
+            + patch.replacement_text
+            + selected_text[patch.end_offset:]
+        )
+        return {"revised_text": revised}
 
 
 class ProseContinuerAdapter:
@@ -582,8 +603,8 @@ class ChapterSummarizerAdapter:
 
     def __call__(self, chapter: dict[str, Any]) -> dict[str, Any]:
         """`PostcommitService` 的 `ChapterSummarizer` 契约：章节 → 摘要字典。"""
-        text = str(chapter.get("content") or "").strip()
-        if not text:
+        text = str(chapter.get("content") or "")
+        if not text.strip():
             raise WorkflowDomainError(
                 "本章正文为空，无法生成摘要。已提交的章节不应为空，"
                 "请检查这一章的内容是否正常。"
@@ -596,6 +617,8 @@ class ChapterSummarizerAdapter:
                 f"目标 {self.TARGET_CHARS} 字左右。"
                 "必须交代这一章**结束时**的状态：谁在哪里、发生了什么变化、"
                 "留下了什么未解决的事。只写这一章里确实写到的内容，不要推测后续。"
+                "同一次输出 evidence，逐字摘录关键事件和结尾状态所在的完整原文段落。"
+                "后续记忆只使用核对过的原文证据，自由摘要不会作为已验证事实。"
             ),
             node_name="postcommit_summary",
         )

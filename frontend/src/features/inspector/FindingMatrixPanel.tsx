@@ -37,7 +37,7 @@ import { useEffect, useMemo, useState } from 'react';
 
 import { FindingItem, PanelShell, type FindingActions } from '@/features/inspector/FindingItem';
 import { ReviewScopeFilters } from '@/features/inspector/ReviewScopeFilters';
-import { DEFAULT_REVIEW_SCOPE, reviewScopeQuery, type ReviewScopeProps } from '@/features/inspector/reviewScope';
+import { DEFAULT_REVIEW_SCOPE, findingSourceLabel, reviewScopeQuery, type ReviewScopeProps } from '@/features/inspector/reviewScope';
 /*
  * 表头与行名的文案来自共用表。这一屏原来自己写的两份取值是对的（与后端一致），
  * 但另两处组件各写了一份不同的——统一到一处，别处改了这里才不会漂。
@@ -124,6 +124,7 @@ export function FindingMatrixPanel({ chapterId, refreshKey = 0, scope: sharedSco
       : null}
   >
     {data && <>
+      {data.current_draft_reviewed === false && <p className="hint">当前保存稿尚未完成审稿。下方矩阵统计所选记录的检查范围，不代表当前稿已通过。</p>}
       <p className="hint">{data.message}</p>
 
       <div className="finding-matrix-scroll" tabIndex={0} role="region" aria-label="审校覆盖矩阵，可横向滚动">
@@ -246,7 +247,8 @@ export function FindingMatrixPanel({ chapterId, refreshKey = 0, scope: sharedSco
         {pickedFindings.length > 0
           ? <ul className="finding-group">
               {pickedFindings.map(item => (
-                <FindingItem key={item.finding_id} finding={item} {...actions} readOnly={scope.history} />
+                <FindingItem key={item.finding_id} finding={item}
+                  sourceLabel={findingSourceLabel(item, findings.data?.review_rounds)} {...actions} readOnly={scope.history} />
               ))}
             </ul>
           : !findings.loading && <p className="hint">

@@ -21,7 +21,7 @@ function bundle(): ContextPacketBundle {
         reason: 'budget_exceeded', dropped_tokens: 300, dropped_entirely: false }],
     },
     breakdown: [{ source_type: 'rolling_summary', label: '前情摘要', order: 9,
-      entry_count: 1, token_count: 500, truncated_count: 1, untrimmable: false }],
+      section_count: 1, token_count: 500, truncated_count: 1, untrimmable: false }],
   };
 }
 

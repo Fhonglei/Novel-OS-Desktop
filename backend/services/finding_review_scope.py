@@ -5,6 +5,24 @@ from __future__ import annotations
 from typing import Any
 
 
+def current_draft_reviewed(db: Any, chapter_id: str) -> bool:
+    """历史意见可以保留，但只有当前保存稿的完整审稿来源才能证明当前稿已审。"""
+    from database.repositories import JobRepository
+    from services.commit_service import CommitService
+    chapter = db.query_one("SELECT content, draft_content FROM chapters WHERE chapter_id = ?", (chapter_id,))
+    if chapter is None:
+        return False
+    text = chapter["draft_content"] if chapter["draft_content"] is not None else chapter["content"] or ""
+    if not text.strip():
+        return False
+    draft_hash = CommitService.draft_hash(text)
+    sources: set[str] = set()
+    for row in JobRepository(db).list_finding_review_rounds(chapter_id):
+        if row.get("source_draft_hash") == draft_hash:
+            sources.update(row.get("checked_sources") or [])
+    return "comprehensive_review" in sources or {"reviewer_reader", "reviewer_professional", "reviewer_editor"}.issubset(sources)
+
+
 def select_review_rounds(
     rounds: list[dict[str, Any]],
     *,

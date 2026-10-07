@@ -32,6 +32,7 @@ from prompt_registry import (
 )
 from schemas.chat import ConversationReply, IntentResult, SettingProposal
 from schemas.commit import MemoryPatchProposal
+from schemas.compact_workflow import ChapterPlanBundle, ComprehensiveReviewReport
 from schemas.outline import OutlinePatch
 from schemas.writing import (
     AiStyleReport,
@@ -318,10 +319,17 @@ class TestPromptExamples:
         校验前先补上生产代码会注入的调用方字段（见 `_CALLER_OWNED_STUBS`）：
         prompt 让模型别给这些值，正例也就不该有。
         """
-        contract = OUTPUT_CONTRACTS[agent_id]
         checked = 0
 
         for version_file in _version_files(PROMPTS_DIR / agent_id):
+            from prompt_versions import version_usage
+
+            usage = version_usage(agent_id, version_file.stem, _load_meta(PROMPTS_DIR / agent_id))
+            contract = (
+                ChapterPlanBundle if agent_id == "plot_planner" and usage == "compact"
+                else ComprehensiveReviewReport if agent_id == "reviewer_editor" and usage == "comprehensive"
+                else OUTPUT_CONTRACTS[agent_id]
+            )
             text = version_file.read_text(encoding="utf-8")
             for info, block in _FENCE_PATTERN.findall(text):
                 if info != "json":

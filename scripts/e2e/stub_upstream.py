@@ -166,6 +166,34 @@ def _build(
     return None
 
 
+def _summary_from_prompt(prompt: str) -> dict[str, Any]:
+    """从真实摘要输入取完整原文证据，不能用占位句冒充已核验记忆。"""
+    begin = "<summary_source_text>\n"
+    end = "\n</summary_source_text>"
+    _, found, after = prompt.partition(begin)
+    source, closed, _ = after.rpartition(end)
+    if not found or not closed or not source.strip():
+        raise ValueError("摘要桩没有找到 summarizer 模板的原始正文边界，拒绝伪造证据。")
+    paragraphs = [match for match in re.finditer(r"[^\r\n]+", source) if match.group().strip()]
+    selected = paragraphs[-1]
+    start, finish = selected.span()
+    if finish - start > 2000:
+        # 整章没有换行时按完整句子选结尾，生产验证器会附带相邻句。
+        boundaries = [start]
+        boundaries.extend(start + match.end() for match in re.finditer(r'[。！？!?]+[”’」』"\']*', selected.group()))
+        if source[boundaries[-1]:finish].strip():
+            boundaries.append(finish)
+        start, finish = boundaries[-2:]
+    quote = source[start:finish]
+    if not quote.strip() or len(quote) > 2000:
+        raise ValueError("摘要桩无法在长度上限内选择完整原文片段。")
+    return {
+        "summary": "本地桩摘录的章节结尾：" + quote[:1800],
+        "key_points": [], "covered_chars": len(source),
+        "evidence": [{"quote": quote, "span_start": start, "span_end": finish}],
+    }
+
+
 def _schema_in_prompt(prompt: str) -> dict[str, Any] | None:
     """从 prompt 里抠出一段 JSON Schema。
 
@@ -276,6 +304,58 @@ _PROSE = (
 _HOOK_TYPES = ("suspense", "crisis", "twist", "promise", "emotion")
 
 
+def _outline_patch_from_prompt(prompt: str) -> dict[str, Any]:
+    """按真实大纲任务构造提案，避免把示例 ID 当成当前项目。"""
+    task = None
+    for match in re.finditer(r'\{\s*"project_id"\s*:', prompt):
+        try:
+            candidate, _ = json.JSONDecoder().raw_decode(prompt[match.start():])
+        except ValueError:
+            continue
+        if isinstance(candidate, dict) and {
+            "project_id", "patch_id", "required_level", "objective", "target_status",
+        }.issubset(candidate):
+            task = candidate
+            break
+    if task is None:
+        raise ValueError("本地桩未找到真实的 OutlineDirectorTask，不能伪造大纲归属与范围。")
+
+    draft = {
+        "level": task["required_level"],
+        "name": "本地桩后续章节规划",
+        "content": "依据已提交正文继续追查渡口线索，后续安排待作者确认。",
+        "covers_from": task.get("covers_from"),
+        "covers_to": task.get("covers_to"),
+        "volume_number": task.get("volume_number"),
+        "beats": ["沿已有线索推进调查，并核对相关人物的行动。"],
+        "narrative_lines": task.get("narrative_lines") or [],
+    }
+    item: dict[str, Any] = {
+        "operation": "create", "draft": draft, "target_status": task["target_status"],
+    }
+    # 滚动任务已有可更新近纲时，沿用快照中的 ID 与 revision。
+    for existing in task.get("existing_outlines") or []:
+        if (
+            task["required_level"] == "near_term"
+            and existing.get("level") == "near_term"
+            and existing.get("status") == "plan"
+            and existing.get("covers_from") is not None
+            and existing.get("covers_to") is not None
+            and existing["covers_from"] <= task["covers_to"]
+            and existing["covers_to"] >= task["covers_from"]
+        ):
+            item.update(
+                operation="update", asset_id=existing["asset_id"],
+                expected_revision=existing["revision"],
+            )
+            break
+    return {
+        "project_id": task["project_id"], "patch_id": task["patch_id"],
+        "items": [item], "reason": "本地桩核验大纲归属、章节范围与待确认提案通路。",
+        "requires_user_confirm": True,
+    }
+
+
 def _obey_hook_history(payload: Any, prompt: str) -> Any:
     """像一个听话的模型：prompt 说「必须换一种 hook_type」时就换一种。
 
@@ -285,7 +365,8 @@ def _obey_hook_history(payload: Any, prompt: str) -> Any:
     """
     if "必须换一种 hook_type" not in prompt or not isinstance(payload, dict):
         return payload
-    reader_pull = payload.get("reader_pull")
+    blueprint = payload.get("chapter_blueprint", payload)
+    reader_pull = blueprint.get("reader_pull") if isinstance(blueprint, dict) else None
     if not isinstance(reader_pull, dict):
         return payload
     marker = prompt.split("前几章的章末钩子类型（从近到远）：", 1)[-1]
@@ -320,6 +401,7 @@ class Handler(BaseHTTPRequestHandler):
                 "max_tokens": body.get("max_tokens") or body.get("max_completion_tokens"),
                 "temperature": body.get("temperature"),
                 "has_schema": "response_format" in body,
+                "schema_title": (((body.get("response_format") or {}).get("json_schema") or {}).get("schema") or {}).get("title"),
                 #: 这次请求带了几个工具。驱动脚本靠它断言「工具真的进了请求体」
                 #: —— `drop_params=True` 会静默丢参数，而丢掉 tools 的表现是
                 #: 「AI 光说不做」且没有任何报错。
@@ -538,7 +620,36 @@ class Handler(BaseHTTPRequestHandler):
         fmt = body.get("response_format") or {}
         schema = (fmt.get("json_schema") or {}).get("schema")
         prompt = " ".join(str(m.get("content", "")) for m in body.get("messages", []))
+        if isinstance(schema, dict) and schema.get("title") == "ChapterPlanBundle":
+            blueprint = json.loads(json.dumps(_NAMED_SHAPES[0][1]))
+            # 编辑过的蓝图仍归作者所有；补齐计划时不能被桩默认场景覆盖。
+            for match in re.finditer(r'"confirmed_blueprint"\s*:\s*', prompt):
+                try:
+                    confirmed, _ = json.JSONDecoder().raw_decode(prompt[match.end():])
+                except ValueError:
+                    continue
+                if isinstance(confirmed, dict) and confirmed:
+                    blueprint = confirmed
+                    break
+            payload = {
+                "chapter_blueprint": blueprint,
+                "pacing_plan": {"tension_curve": [0.4, 0.8]},
+                "foreshadow_plan": {"plant": [], "payoff": [], "items": []},
+                "character_constraints": [{
+                    "kind": "knowledge", "rule": "沈砚只能依据已经获知的信息行动。", "severity": "major",
+                }],
+                "worldbuilding_constraints": [],
+            }
+            return json.dumps(_obey_hook_history(payload, prompt), ensure_ascii=False)
+        if isinstance(schema, dict) and schema.get("title") == "ComprehensiveReviewReport":
+            # 明确给出两份空清单，验证综合输出协议；桩不对文笔质量作判断。
+            return json.dumps({
+                "perspective": "comprehensive", "findings": [], "truth_events": [],
+                "summary": "本地桩验证综合审稿输出结构。",
+            }, ensure_ascii=False)
         wants_array = False
+        if isinstance(schema, dict) and schema.get("title") == "OutlinePatch":
+            return json.dumps(_outline_patch_from_prompt(prompt), ensure_ascii=False)
         if not (isinstance(schema, dict) and schema):
             schema = _schema_in_prompt(prompt)
             # prompt 里给的 Schema 描述的是「一个元素」，外层要的可能是数组
@@ -546,6 +657,10 @@ class Handler(BaseHTTPRequestHandler):
             # 措辞判断，别自己假定。
             wants_array = bool(schema) and ("JSON 数组" in prompt or "JSON array" in prompt)
         if isinstance(schema, dict) and schema:
+            if schema.get("title") == "ChapterSummary" or {
+                "summary", "key_points", "covered_chars", "evidence"
+            } <= set(schema.get("properties", {})):
+                return json.dumps(_summary_from_prompt(prompt), ensure_ascii=False)
             payload = _walk_required(schema, prompt)
             payload = _obey_hook_history(self._plausible(payload, body), prompt)
             if wants_array:

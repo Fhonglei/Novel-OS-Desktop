@@ -112,7 +112,12 @@ def novel(db: Database) -> dict:
         "UPDATE chapters SET chapter_goal = ? WHERE chapter_id = ?",
         ("第 30 章要让林烬回到书院旧址。", target),
     )
-    StateManager(db).save_chapter_summary(early, "林烬在书院里第一次拔剑，云长老默许。")
+    from utils.summary_evidence import text_hash
+    StateManager(db).save_chapter_summary(
+        early, "林烬在书院里第一次拔剑，云长老默许。",
+        evidence=[{"quote": "林烬在书院里第一次拔剑。"}],
+        source_content_hash=text_hash("林烬在书院里第一次拔剑。"),
+    )
     return {"project_id": project_id, "early": early, "target": target}
 
 
@@ -443,11 +448,29 @@ class TestSupplementNotSubstitute:
             status="canon",
         )
 
-        packet = build(db, novel, index, budget_limit=120)
+        baseline = build(db, novel, FakeIndex([]))
+        complete = build(db, novel, index)
+        first_hit = semantic(complete)[0]
+        # 预算随真实高优先级内容计算；移除自由摘要后旧的120预算已能容纳一整条命中。
+        # 临界值少1 token时，语义补充应全部让位，前九类的内容保持完整。
+        packet = build(db, novel, index, budget_limit=baseline.total_tokens + first_hit.token_count - 1)
 
         assert semantic(packet) == []
         assert packet.sections_of(ContextSourceType.REDLINE)
         assert packet.sections_of(ContextSourceType.CHAPTER_GOAL)
+        assert [(s.source_type, s.source_id, s.content) for s in packet.sections] == [
+            (s.source_type, s.source_id, s.content) for s in baseline.sections
+        ]
+        assert {item.source_id for item in packet.truncated_sources} == set(ids)
+        assert all(item.dropped_entirely for item in packet.truncated_sources)
+
+        # 再多1 token，恰好保留最相关的完整一条，不能把次要来源挤进来或裁掉高优先级。
+        just_fits = build(db, novel, index, budget_limit=baseline.total_tokens + first_hit.token_count)
+        assert [s.source_id for s in semantic(just_fits)] == [first_hit.source_id]
+        assert semantic(just_fits)[0].content == first_hit.content
+        assert [(s.source_type, s.source_id, s.content) for s in just_fits.sections if s.source_type is not ContextSourceType.SEMANTIC_SEARCH] == [
+            (s.source_type, s.source_id, s.content) for s in baseline.sections
+        ]
 
 
 class TestQueryComposition:

@@ -29,7 +29,7 @@
  * 不是等四步走完才落库。中途关掉不会丢掉已填的东西。
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { Icon } from '@/components/IconSprite';
 import { StateBlock } from '@/components/StateBlock';
@@ -57,8 +57,10 @@ const POV_MODES: Array<{ value: string; label: string; desc: string }> = [
 ];
 
 interface ColdstartWizardProps {
-  /** 建好之后选中它并刷新顶栏。 */
+  /** 向导仍打开时选中新建项目。 */
   onCreated: (project: ProjectSummary) => void;
+  /** 创建落库后刷新列表，离开向导也不能漏掉已经成功的结果。 */
+  onProjectsChanged?: () => void;
   /** 关掉这一屏。 */
   onClose: () => void;
   /** 去模型配置（第 3 步被阻断时）。 */
@@ -82,9 +84,14 @@ const STEPS: Array<{ title: string; hint: string }> = [
 ];
 
 export function ColdstartWizard({
-  onCreated, onClose, onOpenModels, onOpenManuscriptImport,
+  onCreated, onProjectsChanged, onClose, onOpenModels, onOpenManuscriptImport,
 }: ColdstartWizardProps) {
   const [step, setStep] = useState<StepIndex>(0);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
 
   // 第 1 步
   const [title, setTitle] = useState('');
@@ -143,17 +150,21 @@ export function ColdstartWizard({
     setBusy('create');
     try {
       const project = await createProject(trimmedTitle, collectParams());
+      onProjectsChanged?.();
+      // 请求已落库仍需更新列表，但晚到结果不能抢走作者后来选中的作品。
+      if (!aliveRef.current) return;
       setCreated(project);
       onCreated(project);
       setStep(2);
     } catch (caught) {
+      if (!aliveRef.current) return;
       /*
         建不出来就留在这一步，把原因说出来，别跳到第 3 步——
         第 3 步要 project_id，跳过去只会是一屏点不动的按钮。
       */
       setCreateFailed(caught instanceof Error ? caught.message : '创建项目失败。');
     } finally {
-      setBusy('');
+      if (aliveRef.current) setBusy('');
     }
   }
 
@@ -163,8 +174,10 @@ export function ColdstartWizard({
     setBusy('outline');
     try {
       const result = await proposeFirstVolumeOutline(created.project_id);
+      if (!aliveRef.current) return;
       setOutlineNote(result.message ?? '卷纲提案已生成，去大纲界面确认。');
     } catch (caught) {
+      if (!aliveRef.current) return;
       /*
         这一步失败不算向导失败：项目已经建好了。
         所以错误就地显示并留下「跳过」，不往上抛——抛上去会让整屏变成错误态，
@@ -172,7 +185,7 @@ export function ColdstartWizard({
       */
       setOutlineFailed(caught instanceof Error ? caught.message : '生成卷纲失败。');
     } finally {
-      setBusy('');
+      if (aliveRef.current) setBusy('');
     }
   }
 

@@ -24,7 +24,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 # ============================================================================
 # 枚举
@@ -276,6 +276,12 @@ class ResolvedModel(BaseModel):
     #: 见 `ModelConfig.extra_body`。适配器按它合并请求体。
     extra_body: dict[str, Any] | None = None
 
+    @computed_field
+    @property
+    def is_local(self) -> bool:
+        """协议类型不能代表数据去向，统一使用实际回环地址判断。"""
+        return _is_keyless_base_url(self.base_url)
+
 
 class CompatibilityWarning(BaseModel):
     """兼容性警告（规格 3.4）。
@@ -372,6 +378,24 @@ class AgentModelStatus(BaseModel):
         return self.resolution is not None
 
 
+class OperationConsumer(BaseModel):
+    model_config = _BASE
+    agent_id: str
+    model_config_id: str
+    wire_model_id: str
+    is_local: bool
+
+
+class OperationReadiness(BaseModel):
+    model_config = _BASE
+    ready: bool
+    requires_cloud_consent: bool
+    issues: list[str] = Field(default_factory=list)
+    consumers: list[OperationConsumer] = Field(default_factory=list)
+    # 配置声明和实际连接/结构化/章节效果是不同证据，不预先声称验证通过。
+    validation_scope: str = "配置检查；连接、结构化输出与实际任务效果需分别验证。"
+
+
 class ReadinessReport(BaseModel):
     """整体就绪状态（规格 26.1 `GET /api/readiness`）。
 
@@ -396,6 +420,7 @@ class ReadinessReport(BaseModel):
     #: （Provider 卡片 vs 任务分配页的槽位下拉），混在一处用户只知道
     #: 「有问题」，不知道该点哪里。
     binding_issues: list[str] = Field(default_factory=list)
+    operations: dict[str, OperationReadiness] = Field(default_factory=dict)
 
 
 class ConnectionTestResult(BaseModel):

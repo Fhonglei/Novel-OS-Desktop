@@ -39,12 +39,24 @@ from schemas.model_config import (
     CapabilitySlot,
     CompatibilityWarning,
     ModelResolution,
+    OperationConsumer,
+    OperationReadiness,
     ReadinessReport,
     ResolvedBy,
     ResolvedModel,
 )
 
 logger = logging.getLogger("novel_os.resolver")
+
+OPERATION_ALIASES = {
+    "style_diagnosis": ("ai_style_detector",),
+    "conversation": ("conversation_responder",),
+    "setting_structuring": ("setting_structurer",),
+    "memory_extract": ("memory_extractor",),
+    "summary": ("summarizer",),
+}
+OPERATION_NAMES = (*OPERATION_ALIASES, "blueprint_generate", "chapter_generate",
+                   "chapter_review", "chapter_revise", "selection_polish", "chapter_continue")
 
 
 class ModelResolutionError(RuntimeError):
@@ -543,7 +555,53 @@ class ModelResolver:
             degraded_features=degraded,
             provider_issues=self._collect_provider_issues(),
             binding_issues=self._collect_binding_issues(),
+            operations={name: self.operation_readiness(name) for name in OPERATION_NAMES},
         )
+
+    def operation_readiness(
+        self, operation: str, *, specialist_checks: list[str] | None = None,
+        revision_max_rounds: int = 3, job_id: str | None = None,
+    ) -> OperationReadiness:
+        """与工作流共用消费者清单，独立覆盖与本次任务覆盖均参与解析。"""
+        from schemas.workflow_policy import required_agents_for_operation
+
+        if operation not in OPERATION_NAMES:
+            raise ValueError("未知操作，请选择对话、章节写作、审稿或记忆整理。")
+        checks = specialist_checks or []
+        if set(checks) - {"continuity", "redline"}:
+            raise ValueError("专项检查仅支持连续性和红线。")
+        agent_ids = OPERATION_ALIASES.get(operation) or required_agents_for_operation(
+            operation, {"specialist_checks": checks, "revision_max_rounds": revision_max_rounds},
+        )
+        consumers: list[OperationConsumer] = []
+        issues: list[str] = []
+        for agent_id in agent_ids:
+            try:
+                resolution = self.resolve(agent_id, job_id=job_id)
+                model = resolution.resolved_model
+                consumers.append(OperationConsumer(
+                    agent_id=agent_id, model_config_id=model.model_config_id,
+                    wire_model_id=model.wire_model_id, is_local=model.is_local,
+                ))
+                issues.extend(self._operation_config_issues(resolution))
+            except ModelResolutionError as exc:
+                issues.append(exc.message)
+        return OperationReadiness(
+            ready=not issues, consumers=consumers, issues=issues,
+            requires_cloud_consent=any(not item.is_local for item in consumers),
+        )
+
+    @staticmethod
+    def _operation_config_issues(resolution: ModelResolution) -> list[str]:
+        model = resolution.resolved_model
+        issues: list[str] = []
+        if model.provider_type.value in {"local", "custom"}:
+            issues.append("该服务协议尚未实现；本机服务请使用 OpenAI 兼容接口。")
+        if not model.is_local and not model.api_key_ref:
+            issues.append("远程模型服务尚未配置 API Key，请先连接服务。")
+        issues.extend(warning.message for warning in resolution.warnings
+                      if warning.kind == "structured_output_unsupported")
+        return issues
 
     def _collect_binding_issues(self) -> list[str]:
         """复查**已经在库里**的槽位绑定。
@@ -704,4 +762,7 @@ class ModelResolver:
             ModelNotBoundError: 第一个解析不出来的 Agent。
         """
         for agent_id in agent_ids:
-            self.resolve(agent_id)
+            resolution = self.resolve(agent_id)
+            issues = self._operation_config_issues(resolution)
+            if issues:
+                raise ModelResolutionError("；".join(issues))

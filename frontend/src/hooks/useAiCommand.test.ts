@@ -147,7 +147,8 @@ describe('轮询', () => {
     expect(onCompleted).toHaveBeenCalledTimes(1);
     expect(result.current.running).toBe(false);
     // 规格 25.1 不放宽项：先显示 diff、逐条确认，不直接改正文。
-    expect(result.current.notice).toContain('逐条确认');
+    expect(result.current.notice).toContain('逐条接受或拒绝');
+    expect(result.current.notice).toContain('接受后才会写进草稿');
     expect(result.current.error).toBeNull();
   });
 

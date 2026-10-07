@@ -42,7 +42,7 @@ class _Audit:
 
 
 class _Edit:
-    """一处改动。`SelectionRevisorAdapter` 会拿 `revised_text` 拼结果。"""
+    """非修订调用共用的最小兼容产出。"""
 
     revised_text = "改写后的一段。"
 
@@ -80,7 +80,19 @@ class _Agent:
 
     def __getattr__(self, name: str):
         def call(**kwargs: Any) -> Any:
-            return _envelope()
+            envelope = _envelope()
+            if name == "revise_draft":
+                import hashlib
+                from schemas.writing import RevisionPatch
+                prose = kwargs["prose_draft"]
+                # 记账测试也使用真实补丁契约，避免无坐标假输出绕过正文保护。
+                envelope.output = RevisionPatch(
+                    patch_id="audit-patch", target_finding_id="f", original_text=prose,
+                    replacement_text="改写后的一段。", start_offset=0, end_offset=len(prose),
+                    reason="审计测试", base_draft_hash=hashlib.sha256(prose.encode("utf-8")).hexdigest(),
+                    created_at="2026-10-06T00:00:00+00:00",
+                )
+            return envelope
         return call
 
 
@@ -234,22 +246,22 @@ MUST_BE_AUDITED = (
 
 @pytest.mark.parametrize("adapter_name", MUST_BE_AUDITED)
 def test_production_assembly_passes_the_audit_store(adapter_name: str) -> None:
-    """扫 `main.py`：这些适配器构造时必须带上 `audit_store`。
+    """扫 `runtime/services.py`：这些适配器构造时必须带上 `audit_store`。
 
     单测适配器会记账不足以说明生产在记账——上一个版本的适配器根本不收这个参数，
     而所有单测都是绿的。
     """
-    tree = ast.parse((BACKEND_ROOT / "main.py").read_text(encoding="utf-8"), filename="main.py")
+    tree = ast.parse((BACKEND_ROOT / "runtime/services.py").read_text(encoding="utf-8"), filename="runtime/services.py")
     calls = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == adapter_name
     ]
-    assert calls, f"main.py 没有构造 {adapter_name}"
+    assert calls, f"runtime/services.py 没有构造 {adapter_name}"
     for call in calls:
         rendered = ast.unparse(call)
         assert "audit_store" in rendered, (
-            f"{adapter_name} 在 main.py 的这次构造没传审计入口，"
+            f"{adapter_name} 在 runtime/services.py 的这次构造没传审计入口，"
             f"它调的模型不会进成本统计：{rendered}"
         )

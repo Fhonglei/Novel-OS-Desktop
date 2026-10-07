@@ -35,12 +35,10 @@
  * `max_cost` / `max_retries` 从迁移 001 起就有列，此前只是没接口——
  * 而没有写入路径的成本闸门等于不存在。
  *
- * ## 数量与分类只能来自真实 API
+ * ## 数量与实现状态来自真实 API
  *
- * 四组 31 个：planning 8 · writing 8 · review 7 · memory 8。
- * 前 30 个来自迁移 003，memory 组的第 8 个是迁移 019 的 conversation_responder。
- * 组名从 `agent_group` 读，不在前端写死一份清单——写死的那份必然与库里
- * 漂移，而漂移的表现是「界面上有这个 Agent，实际不存在」。
+ * 后端保留历史注册表与模型绑定，展示按五类核心职责、独立对话、按需专项和
+ * 旧流程分组。分组只描述使用方式，不把已实现的辅助角色改成未实现。
  *
  * ## 两个折叠区必须独立
  *
@@ -50,6 +48,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 
+import { isWritingCore, roleGroup, roleNote, ROLE_GROUP_LABELS, ROLE_GROUP_ORDER } from '@/features/agents/roleCatalog';
 import { Icon, type IconName } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { StateBlock } from '@/components/StateBlock';
@@ -61,73 +60,19 @@ import { updateAgentLimits } from '@/services/modelsClient';
 import { listPrompts } from '@/services/promptsClient';
 import type { AgentModelStatus } from '@/types/models';
 
-/**
- * 四组的中文名。key 与 `agents.agent_group` 的取值一致（迁移 003）。
- *
- * 未知组名原样显示：那说明库里加了新组而这里没跟上，显示原值比
- * 悄悄归到「其他」更容易被发现。
- */
-const GROUP_LABEL: Record<string, string> = {
-  planning: '规划与决策',
-  writing: '写作',
-  review: '审校',
-  memory: '记忆与后处理',
-};
-
-/**
- * 分组沿用应用的线框图标体系，树、列表、泳道与详情共用映射。
- */
+/** 当前职责与数据库的历史分组分开：旧绑定和调用记录仍可查询。 */
+const GROUP_LABEL = ROLE_GROUP_LABELS;
+const GROUP_ORDER = ROLE_GROUP_ORDER;
 const GROUP_ICONS: Record<string, IconName> = {
-  planning: 'layers',
-  writing: 'book',
-  review: 'search',
-  memory: 'db',
+  plot: 'layers', prose: 'book', review: 'search', revision: 'diff',
+  memory: 'db', conversation: 'users', specialist: 'search', legacy: 'layers',
 };
-
-/** 组的显示顺序＝创作流程顺序：先规划、再写、再审、最后落记忆。 */
-const GROUP_ORDER = ['planning', 'writing', 'review', 'memory'];
-
-/** 三级解析来源的中文名。与绑定矩阵同一套措辞，不另造。 */
 const RESOLVED_BY_LABEL: Record<string, string> = {
-  run_override: '本次任务临时指定',
-  agent_binding: 'Agent 单独绑定',
-  capability_slot: '继承槽位绑定',
+  run_override: '本次任务临时指定', agent_binding: 'Agent 单独绑定', capability_slot: '继承槽位绑定',
 };
-
-/**
- * 调度组（设计稿 LANES 的第一道）。
- *
- * 这两个 Agent 在 `agent_group` 上分属 planning 与 memory，但它们做的是
- * 「派活」而不是「干活」：总编拆解目标分派任务，Router 挑本章参与的 Agent。
- * 稿把它们抽成单独一道，因为泳道图回答的是「谁把结果交给谁」——调度层
- * 混在策划与记忆道里，那条线就看不出来了。
- *
- * 写 id 而不是从数据推：这层语义在库里没有字段。库里没有的东西只能在
- * 前端标注，那就标注得能被发现——这两个 id 若哪天改名，下面的 `LANES`
- * 会因为筛不到而让「调度」道整道消失（不会显示成空道），而不是静默错分。
- *
- * **目前这两个都未实现**（后端 `implemented: false`），泳道只画已实现的
- * Agent，所以「调度」道现在整道不出现。这是对的：画出来就是在声称「有人
- * 在派活」，而实际每章所有节点都跑、放行由确定性质量网关决定。哪天实现了，
- * 后端把 `implemented` 翻成 true，这一道自己回来，这里不用改。
- */
-const DISPATCH_AGENT_IDS = ['chief_editor', 'agent_router'];
-
-/**
- * 五条泳道（设计稿的 `LANES`）。
- *
- * 不是按 `agent_group` 分四道——那样总编与 Router 会混进策划道和记忆道。
- * 判定函数只读 `agent_id` 与 `agent_group`，两个字段都来自真实 API。
- */
-const LANES: Array<[string, (agent: AgentModelStatus) => boolean]> = [
-  ['调度', agent => DISPATCH_AGENT_IDS.includes(agent.agent_id)],
-  ['策划', agent => agent.agent_group === 'planning'
-    && !DISPATCH_AGENT_IDS.includes(agent.agent_id)],
-  ['执笔', agent => agent.agent_group === 'writing'],
-  ['质检', agent => agent.agent_group === 'review'],
-  ['记忆', agent => agent.agent_group === 'memory'
-    && !DISPATCH_AGENT_IDS.includes(agent.agent_id)],
-];
+const LANES: Array<[string, (agent: AgentModelStatus) => boolean]> = GROUP_ORDER.map(group => [
+  GROUP_LABEL[group]!, agent => roleGroup(agent) === group,
+]);
 
 /** 任务执行状态与模型配置分开，不能用模型已绑定推断任务已完成。 */
 type AgentState = 'done' | 'run' | 'off' | 'err' | 'wait';
@@ -157,9 +102,9 @@ function configurationOf(agent: AgentModelStatus) {
    */
   if (!agent.implemented) return { className: 'off', label: '未实现' };
   if (agent.resolution !== null) return { className: 'done', label: '可运行' };
-  return isOptionalSlot(agent.capability_slot)
-    ? { className: 'off', label: '可选能力未配置' }
-    : { className: 'err', label: '需配置模型' };
+  if (isOptionalSlot(agent.capability_slot)) return { className: 'off', label: '可选能力未配置' };
+  if (!isWritingCore(agent.agent_id)) return { className: 'off', label: '使用时需配置' };
+  return { className: 'err', label: '需配置模型' };
 }
 
 /** 运行角色由后端解析节点映射；成功与失败只认本次任务最近一条调用记录。 */
@@ -328,9 +273,10 @@ export function AgentCenter({
 
     const byGroup = new Map<string, AgentModelStatus[]>();
     for (const agent of matched) {
-      const list = byGroup.get(agent.agent_group) ?? [];
+      const group = roleGroup(agent);
+      const list = byGroup.get(group) ?? [];
       list.push(agent);
-      byGroup.set(agent.agent_group, list);
+      byGroup.set(group, list);
     }
     const known = GROUP_ORDER.filter(name => byGroup.has(name));
     const unknown = [...byGroup.keys()].filter(name => !GROUP_ORDER.includes(name)).sort();
@@ -368,7 +314,7 @@ export function AgentCenter({
       type="error"
       title="Agent 清单是空的"
       /* 空清单不是正常状态：Agent 随迁移 003 种入库，空了说明迁移没跑完。 */
-      description="Agent 定义随数据库迁移种入，正常情况下有四组共三十个。清单为空说明迁移没有跑完。"
+      description="Agent 定义随数据库迁移种入，按五类核心职责及辅助能力展示。清单为空说明迁移没有跑完。"
       nextStep="重启应用让迁移重跑一次；若仍为空，看控制台里的启动日志。"
       action={<button type="button" className="btn primary small" onClick={onRetry}>重试</button>}
     />;
@@ -377,7 +323,7 @@ export function AgentCenter({
   const selected = agents.find(item => item.agent_id === selectedId) ?? null;
   /* 两个统计都只算已实现的：未实现的永远解析不出「能跑」，算进来这条红字永远清不掉。 */
   const blockedTotal = implementedAgents.filter(item => item.resolution === null
-    && !isOptionalSlot(item.capability_slot)).length;
+    && isWritingCore(item.agent_id)).length;
   const optionalUnbound = implementedAgents.filter(item => item.resolution === null
     && isOptionalSlot(item.capability_slot)).length;
 
@@ -419,7 +365,7 @@ export function AgentCenter({
       {/* 分组树（设计稿 `.ag-tree` / `.ag-cat` / `.ag-row` / `.ag-item`）。 */}
       <div className="ag-tree">
         {groups.map(group => {
-          const open = expandedGroups.has(group.name);
+          const open = expandedGroups.has(group.name) || query.trim() !== '';
           return <div key={group.name} className={`ag-cat${open ? '' : ' shut'}`}>
             <button
               type="button"
@@ -560,6 +506,7 @@ export function AgentCenter({
               <div>
                 <span className="lbl">Agent 协作关系</span>
                 <h4>系统中的 Agent 长期怎么协作</h4>
+                <p className="hint">五类核心职责：剧情规划、正文写手、综合审稿、定向修订、设定与记忆整理。专项复核按需调用。</p>
               </div>
               <span className="chev sp" aria-hidden="true">▾</span>
             </button>
@@ -609,7 +556,7 @@ export function AgentCenter({
                         >
                           <b>
                             <span className="emo" aria-hidden="true">
-                              <Icon name={GROUP_ICONS[agent.agent_group] ?? 'users'} small />
+                              <Icon name={GROUP_ICONS[roleGroup(agent)] ?? 'users'} small />
                             </span>
                             {agent.agent_name}
                           </b>
@@ -668,7 +615,7 @@ export function AgentCenter({
                   >
                     <th scope="row" className="nm">
                       <i className="emo" aria-hidden="true">
-                        <Icon name={GROUP_ICONS[agent.agent_group] ?? 'users'} small />
+                        <Icon name={GROUP_ICONS[roleGroup(agent)] ?? 'users'} small />
                       </i>
                       <button
                         type="button"
@@ -678,7 +625,7 @@ export function AgentCenter({
                         {agent.agent_name}
                       </button>
                     </th>
-                    <td>{GROUP_LABEL[agent.agent_group] ?? agent.agent_group}</td>
+                    <td>{GROUP_LABEL[roleGroup(agent)] ?? roleGroup(agent)}</td>
                     <td>
                       <div className={`st-txt ${config.className}`}>配置：{config.label}</div>
                       <div className={`st-txt ${state}`}>任务：{STATE_LABEL[state]}</div>
@@ -696,7 +643,7 @@ export function AgentCenter({
           </div>
         </div>
         <p className="hint" style={{ marginTop: 8 }}>
-          与「当前工作流」是两件事：这里是长期协作结构，上面是本次任务的执行进度。
+          普通章节按规划、写作、综合审稿、必要时修订推进。设定提案在输入设定时整理，事实与摘要在定稿后整理；对话与专项能力按需调用。
           组之间不直接互调，产出经 LangGraph 的 state 传递；写入 Canon 必须经
           用户确认（最高原则 11、12）。两个区域可以同时展开或分别收起。
         </p>
@@ -742,9 +689,9 @@ export function AgentCenter({
       {blockedTotal > 0
         ? <span className="ac-summary-warn">
             <i className="dot err" aria-hidden="true" />
-            {blockedTotal} 个解析不出模型，相关功能会被阻断
+            {blockedTotal} 个核心职责解析不出模型，使用这些职责前需要配置
           </span>
-        : <span>{optionalUnbound > 0 ? '必需模型已配置' : '全部已解析出模型'}</span>}
+        : <span>核心职责未发现缺失绑定，具体操作由服务端预检</span>}
       {optionalUnbound > 0 && <span>{optionalUnbound} 个可选能力未配置，可降级运行</span>}
     </footer>
     </div>
@@ -798,7 +745,7 @@ function AgentDetail({
 
   /* 头部（设计稿 `.dhead`）：图标方块 + 名字 + mono id + 状态点。 */
   const head = <div className="dhead">
-      <div className="dico" aria-hidden="true"><Icon name={GROUP_ICONS[agent.agent_group] ?? 'users'} /></div>
+      <div className="dico" aria-hidden="true"><Icon name={GROUP_ICONS[roleGroup(agent)] ?? 'users'} /></div>
       <div className="who">
         <h2>{agent.agent_name}</h2>
         <p>{agent.agent_id}</p>
@@ -876,7 +823,7 @@ function AgentDetail({
                     两者用同一句「已停用」会让用户去排查一个不存在的故障。
                   */}
                   <strong className={optional ? 'st-txt off' : 'st-txt err'}>
-                    {optional ? '降级运行，不影响其余功能' : '该 Agent 的相关功能被阻断'}
+                    {optional ? '降级运行，不影响其余功能' : isWritingCore(agent.agent_id) ? '使用该核心职责前需配置模型' : '使用该辅助能力前需配置模型'}
                   </strong>
                 </div>
                 {!optional && <p className="dnote">
@@ -928,7 +875,7 @@ function AgentDetail({
         </div>
         <div className="kv">
           <span>是否可留空</span>
-          <strong>{optional ? '可留空（降级运行）' : '必需'}</strong>
+          <strong>{optional ? '可留空（降级运行）' : '使用该能力时需要'}</strong>
         </div>
       </div>
     </div>
@@ -957,6 +904,8 @@ function AgentDetail({
       就有列，之前只是没人读也没接口写，于是成本闸门永远不可能触发。
     */}
     <AgentLimits agent={agent} onSaved={onLimitsSaved} />
+
+    <p className="hint">{roleNote(agent.agent_id)}</p>
 
     {/* Prompt。版本号来自 `GET /api/prompts`，读不到显示「—」。 */}
     <div className="dgrp">

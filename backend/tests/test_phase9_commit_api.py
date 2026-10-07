@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from database.state_manager import StateManager
 from main import create_app, generate_launch_token
 from services.commit_service import CommitService, GateState
 from tests.conftest_db import make_asset
@@ -115,6 +116,32 @@ class TestPrepareCommitEndpoint:
 
 
 class TestCommitEndpoint:
+    def test_save_during_commit_returns_409_and_keeps_new_draft(self, tmp_path: Path, monkeypatch) -> None:
+        with _client(tmp_path) as client:
+            _project, chapter_id = _seed(client)
+            state = client.app.state.commit_service._state
+            original_commit = state.commit_chapter
+            new_draft = "作者在另一个窗口保存了这段新文字。"
+
+            def save_then_commit(*args, **kwargs):
+                StateManager(client.app.state.db).save_chapter_draft(chapter_id, new_draft)
+                return original_commit(*args, **kwargs)
+
+            monkeypatch.setattr(state, "commit_chapter", save_then_commit)
+            response = client.post(
+                f"/api/chapters/{chapter_id}/commit",
+                json={"base_draft_hash": CommitService.draft_hash(DRAFT),
+                      "selected_proposal_ids": [], "explicit_confirmation": True},
+            )
+            assert response.status_code == 409
+            assert response.json()["detail"]["error"] == "conflict"
+            chapter = client.app.state.db.query_one(
+                "SELECT content, draft_content, status FROM chapters WHERE chapter_id = ?", (chapter_id,),
+            )
+            assert chapter["draft_content"] == new_draft
+            assert chapter["content"] == ""
+            assert chapter["status"] == "awaiting_confirm"
+
     def test_commit_succeeds_and_schedules_tasks(self, tmp_path: Path) -> None:
         with _client(tmp_path) as client:
             _project, chapter_id = _seed(client)

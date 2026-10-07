@@ -51,7 +51,7 @@ function breakdownStub(hits: Record<string, number> = {}): SourceTypeBreakdownEn
     source_type: type,
     label,
     order: index + 1,
-    entry_count: hits[type] ?? 0,
+    section_count: hits[type] ?? 0,
     token_count: (hits[type] ?? 0) * 100,
     truncated_count: 0,
     untrimmable: type === 'redline',
@@ -98,6 +98,18 @@ function renderReport(chapterId = 'c35') {
 }
 
 describe('四种状态', () => {
+  it('分类统计缺失时仍保留真实片段，不误报未注入', async () => {
+    mockedFetch.mockResolvedValueOnce({
+      packet: packetStub({ sections: [{ source_type: 'redline', source_id: 'rule-1',
+        content: '不得更改既定事实。', token_count: 12, status: 'canon', group_priority: 1, truncated: false }] }),
+      breakdown: [],
+    });
+    renderReport();
+    expect(await screen.findByText('来源统计暂不可用')).toBeTruthy();
+    expect(screen.queryByText('没有内容被注入')).toBeNull();
+    expect(screen.getByText('不得更改既定事实。')).toBeTruthy();
+  });
+
   it('未选章节时说明要先选，不发请求', () => {
     renderReport('');
     expect(screen.getByText(/还没有选中章节/)).toBeTruthy();
@@ -137,6 +149,25 @@ describe('四种状态', () => {
 });
 
 describe('裁剪必须可见（规格 11.4）', () => {
+  it.each(['no_data', 'unverified_summary', 'stale_summary'] as const)(
+    '摘要因 %s 未注入时，不把预算充足显示成记忆完整', async (reason) => {
+      mockedFetch.mockResolvedValue({
+        packet: packetStub({ source_manifest: [{
+          source_type: 'chapter_summary', source_id: 'c1', label: '第一章', status: 'canon',
+          original_tokens: 0, injected: false, section_index: null,
+          excluded_reason: reason, excluded_detail: null,
+        }] }),
+        breakdown: breakdownStub({ redline: 1 }),
+      });
+      renderReport();
+      expect(await screen.findByText('前情记忆有缺口')).toBeTruthy();
+      expect(screen.queryByText('完整注入')).toBeNull();
+      expect(screen.queryByText('没有内容被裁剪')).toBeNull();
+      expect(screen.getByText('未裁剪，仍有记忆缺口')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '检查前情摘要' })).toBeTruthy();
+    },
+  );
+
   it('未裁剪时状态是「完整注入」', async () => {
     mockedFetch.mockResolvedValue({
       packet: packetStub(), breakdown: breakdownStub({ redline: 6, chapter_goal: 4 }),

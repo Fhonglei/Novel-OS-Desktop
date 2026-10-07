@@ -1,22 +1,7 @@
-"""摘要 Agent（规格 7.4「摘要 Agent」）。
+"""摘要 Agent（规格 7.4）：同一次生成展示摘要与原文证据。
 
-把整章或一段选区压缩成摘要与要点。
-
-## 结果只展示，不落库
-
-`chapters.summary` 那个字段的语义是「**已提交**正文的派生物」——
-`StateManager.save_chapter_summary` 的注释写明了这一点，写它的是提交后闭环
-（规格第 16 章）。而这个 Agent 跑的是**草稿**。
-
-草稿摘要写进那个字段，下游会把它当成 Canon 的派生事实读（最高原则 13：
-草稿不是事实）。所以这里产出的 `ChapterSummary` 只回给界面，不进 State Manager。
-
-## 与提交后闭环那份确定性摘要的关系
-
-`postcommit_service._handle_summary` 现在用的是确定性截断（前 500 字加省略号），
-它自己的注释写着「真实摘要模型应以注入 handler 覆盖本实现」。本 Agent 就是那个
-真实实现的候选，但**接进提交后闭环是另一件事**——那条路会写 Canon 派生字段，
-要单独评估。本轮只接工具栏的「总结」按钮。
+工具栏结果只展示。提交后由 StateManager 核对正文版本、引文与边界，
+自由 summary/key_points 不作为已验证事实；后续记忆只使用核对过的正文摘录。
 """
 
 from __future__ import annotations
@@ -38,12 +23,17 @@ _BRIDGE_LOCK = threading.Lock()
 
 def _bridge_executor() -> Any:
     """模块级单例桥执行器，惰性创建。"""
+    return ensure_single_thread_executor(
+        lambda: _BRIDGE_EXECUTOR,
+        _set_bridge_executor,
+        _BRIDGE_LOCK,
+        thread_name_prefix="summarizer-bridge",
+    )
+
+
+def _set_bridge_executor(executor: Any) -> None:
     global _BRIDGE_EXECUTOR
-    if _BRIDGE_EXECUTOR is None:
-        with _BRIDGE_LOCK:
-            if _BRIDGE_EXECUTOR is None:
-                _BRIDGE_EXECUTOR = ensure_single_thread_executor("summarizer-bridge")
-    return _BRIDGE_EXECUTOR
+    _BRIDGE_EXECUTOR = executor
 
 
 class SummarizerAgent(BaseAgent[ChapterSummary]):
@@ -104,8 +94,8 @@ class SummarizerAgent(BaseAgent[ChapterSummary]):
                     model_name=self.model_id.split("/", 1)[-1],
                     system_prompt=None,
                     messages=[{"role": "user", "content": prompt}],
-                    # 摘要上限 2000 字符 + 8 条要点，2048 token 够用。
-                    max_output_tokens=self._output_tokens(2048),
+                    # 同一次返回展示摘要与完整段落证据，不额外调用默认验证模型。
+                    max_output_tokens=self._output_tokens(4096),
                     temperature=float(load_prompt_metadata(self.agent_id)["temperature_hint"]),
                     response_schema=self.output_schema.model_json_schema(),
                 )

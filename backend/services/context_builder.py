@@ -54,6 +54,8 @@ from database.repositories import (
     ProjectRepository,
 )
 from database.state_manager import StateManager, utcnow_iso
+from database.repositories.summary_evidence import SummaryEvidenceRepository
+from utils.summary_evidence import MEMORY_NOTICE, compose_volume_memory
 from models.resolver import ModelResolutionError, ModelResolver
 from schemas.context import (
     BUILDER_CONTRACT_VERSION,
@@ -208,6 +210,7 @@ class ContextBuilder:
         self._projects = ProjectRepository(db)
         self._packets = ContextPacketRepository(db)
         self._facts = FactRepository(db)
+        self._summary_evidence = SummaryEvidenceRepository(db)
         self._resolver = ModelResolver(db)
         self._vector_index = vector_index
 
@@ -672,11 +675,8 @@ class ContextBuilder:
         """
         kind = "正文·上一章，本章紧接它的结尾" if is_previous else "正文"
         header = f"### 第 {chapter['chapter_number']} 章 {chapter['title']}（{kind}）"
-        summary = chapter.get("summary")
         body = chapter.get("content") or ""
         parts = [header]
-        if summary:
-            parts.append(f"本章摘要：{summary}")
         if body:
             parts.append(body)
         return "\n".join(parts)
@@ -694,11 +694,8 @@ class ContextBuilder:
     def _render_volume_summary(volume: dict) -> str:
         """9a：之前某一卷的卷摘要。
 
-        措辞不得暗示这是模型综述。`volumes.summary` 是本卷已提交章节摘要的
-        确定性拼接：每段带 `【第 N 章】` 前缀，超预算时整章整章地从最早处丢
-        （`postcommit_service._compose_volume_summary`）。单章摘要本身可能是
-        模型写的，但**这一层的拼接不是**：它没有跨章归纳，也没有取舍。说成
-        「本卷综述」会让用户以为这是一份经过归纳的整卷梗概，从而高估它的完整性。
+        只接收当前章节证据重新组合的原文摘录，不直接信任历史 volumes.summary。
+        每段带章号，超预算时整章丢弃；这不是经过模型归纳的整卷梗概。
 
         文案里那句「可能只保留了靠后部分」因此是可核对的：章号前缀让模型和用户
         都能看出保留了哪几章。曾经这里是尾部硬截断，切口会落在某一章摘要中间，
@@ -1021,15 +1018,16 @@ class ContextBuilder:
                 if number in recent_numbers:
                     continue  # 已在 9c 给了全文，再给摘要是重复占预算。
 
-                summary = (row["summary"] or "").strip()
+                memory = self._summary_evidence.get(row["chapter_id"], project_id=project_id)
+                summary = memory.text
                 title = row["title"]
                 if not summary:
                     # 已提交却没有摘要：记忆链上的真实缺口，必须显式可见。
                     gathered.missing.append(_MissingSource(
                         source_type=ContextSourceType.ROLLING_SUMMARY,
                         source_id=f"chapter:{number}",
-                        label=f"第 {number} 章 {title}（摘要缺失）",
-                        reason="no_data",
+                        label=f"第 {number} 章 {title}（{self._summary_reason_label(memory.reason)}）",
+                        reason=memory.reason or "no_data",
                     ))
                     continue
 
@@ -1053,13 +1051,50 @@ class ContextBuilder:
             for row in self._projects.list_previous_volume_summaries(
                 project_id, before_volume_id=volume_id
             ):
+                labelled = []
+                for entry in self._summary_evidence.list_volume(row["volume_id"]):
+                    memory = entry["memory"]
+                    if memory.text:
+                        labelled.append((int(entry["chapter_number"]), memory.text))
+                    else:
+                        gathered.missing.append(_MissingSource(
+                            source_type=ContextSourceType.ROLLING_SUMMARY,
+                            source_id=f"chapter:{entry['chapter_number']}",
+                            label=f"第 {entry['chapter_number']} 章 {entry['title']}（{self._summary_reason_label(memory.reason)}）",
+                            reason=memory.reason or "no_data",
+                        ))
+                # 卷字段可能是旧模型自由综述；每次由当前可核对的章节证据重新组合。
+                trusted_volume = compose_volume_memory(labelled)
+                if not trusted_volume:
+                    gathered.missing.append(_MissingSource(
+                        source_type=ContextSourceType.ROLLING_SUMMARY,
+                        source_id=f"volume:{row['volume_id']}",
+                        label=f"第 {row['volume_number']} 卷 {row['title']}（卷摘要无可核验的章节证据）",
+                        reason="unverified_summary" if row.get("summary") else "no_data",
+                    ))
+                    continue
+                row = {**row, "summary": trusted_volume}
                 content = self._render_volume_summary(row)
+                omitted = [
+                    (number, text) for number, text in labelled
+                    if f"【第 {number} 章】{text}" not in trusted_volume
+                ]
+                if omitted:
+                    gathered.pre_truncated.append(TruncatedSource(
+                        source_type=ContextSourceType.ROLLING_SUMMARY,
+                        source_id=f"volume:{row['volume_id']}",
+                        label=f"第 {row['volume_number']} 卷（卷摘要长度上限省略 {len(omitted)} 章证据）",
+                        reason="budget_exceeded",
+                        dropped_tokens=sum(self._estimator.estimate(text) for _, text in omitted),
+                        dropped_entirely=False,
+                    ))
                 add(_Candidate(
                     section=ContextSection(
                         source_type=ContextSourceType.ROLLING_SUMMARY,
                         source_id=f"volume:{row['volume_id']}",
                         content=content,
                         token_count=self._estimator.estimate(content),
+                        truncated=bool(omitted),
                         group_priority=self._rolling_priority(
                             _ROLLING_TIER_VOLUME_SUMMARY, int(row["volume_number"])
                         ),
@@ -1083,7 +1118,7 @@ class ContextBuilder:
                 "disabled_by_user",
                 "本次请求把最近章节数设为 0，因此不注入最近几章的正文。"
                 "更早章节的摘要与之前各卷的卷摘要不受这个设置影响，"
-                f"但第 {chapter_number} 章之前的已提交章节恰好都没有摘要"
+                f"但第 {chapter_number} 章之前的已提交章节没有可核验的摘要"
                 "（缺失的章节已逐条列在来源清单里），所以这一类整体为空。"
                 "把最近章节数调回非 0 可立刻拿到最近几章正文；"
                 "补齐摘要需要重跑对应章节的提交后闭环任务。",
@@ -1091,7 +1126,7 @@ class ContextBuilder:
         elif gathered.missing:
             gathered.unavailable[ContextSourceType.ROLLING_SUMMARY] = (
                 "no_data",
-                f"第 {chapter_number} 章之前的已提交章节都没有摘要，之前各卷也没有卷摘要，"
+                f"第 {chapter_number} 章之前的章节与各卷没有可核验的摘要（缺失、未核验或已过期），"
                 "因此没有前情可注入。摘要由提交后闭环任务生成，"
                 "缺失的章节已逐条列在来源清单里，可重跑对应任务补齐。",
             )
@@ -1103,6 +1138,10 @@ class ContextBuilder:
                 f"第 {chapter_number} 章之前没有已提交的章节，"
                 "因此没有前情可注入。草稿不计入（草稿不是事实）。",
             )
+
+    @staticmethod
+    def _summary_reason_label(reason: str | None) -> str:
+        return {"unverified_summary": "摘要未核验", "stale_summary": "摘要证据已过期"}.get(reason, "摘要缺失")
 
     # ---------- 第 10 类取数：语义检索补充 ----------
 
@@ -1243,6 +1282,16 @@ class ContextBuilder:
             if distance > self._SEMANTIC_MAX_DISTANCE:
                 continue
 
+            if source_type == "summary":
+                memory = self._summary_evidence.get(source_id, project_id=project_id)
+                if memory.reason in {"unverified_summary", "stale_summary"}:
+                    gathered.missing.append(_MissingSource(
+                        source_type=ContextSourceType.SEMANTIC_SEARCH,
+                        source_id=source_id,
+                        label=self._summary_reason_label(memory.reason),
+                        reason=memory.reason,
+                    ))
+
             rendered = self._render_semantic_hit(source_type, source_id, project_id)
             if rendered is not None and rendered[3] in already:
                 # 去重键命中：这一条前 9 类已经给过了，只是 id 口径不同。
@@ -1329,7 +1378,7 @@ class ContextBuilder:
             row = self._chapters.get(source_id)
             if row is None or row.get("status") != "committed":
                 return None
-            summary = str(row.get("summary") or "").strip()
+            summary = self._summary_evidence.get(source_id, project_id=project_id).text
             if not summary:
                 return None
             label = f"第 {row['chapter_number']} 章摘要"
@@ -1482,6 +1531,9 @@ class ContextBuilder:
         没头没尾的正文，模型分不清它属于哪一章、是全文还是残段。
         """
         content = section.content
+        # 证据只能整条取舍。按尾部字符裁剪会重新丢掉否定/猜测限定语。
+        if MEMORY_NOTICE in content:
+            return "", 0
         if section.source_type is not ContextSourceType.ROLLING_SUMMARY or not content.startswith("###"):
             return self._truncate(content, max_tokens)
         first_line, _, body = content.partition("\n")
@@ -1831,6 +1883,7 @@ class ContextBuilder:
         }
 
         sections: list[ContextSection] = []
+        partial_sources = {(item.source_type, item.source_id) for item in truncated if not item.dropped_entirely}
         for item in self._packets.list_sections(packet_id):
             kind = ContextSourceType(item["source_type"])
             sections.append(ContextSection(
@@ -1839,6 +1892,7 @@ class ContextBuilder:
                 content=item["content"],
                 token_count=item["token_count"],
                 status=status_by_source.get((kind, item["source_id"]), "canon"),
+                truncated=(kind, item["source_id"]) in partial_sources,
                 # 排序信息不落库，用下标兜住：sections 按 section_idx 取出，
                 # 已经是正确顺序，给递增的 group_priority 就能通过顺序校验。
                 group_priority=item["section_idx"],
@@ -1889,6 +1943,36 @@ class ContextBuilder:
             raise ContextBuildError(
                 f"ContextPacket {packet_id} 不存在，或不属于项目 {project_id}。"
             )
+        # 工作流恢复可能跳过 build 而直接拿旧 packet；报告用 load 仍可查看原快照。
+        if packet.builder_version.split("/", 1)[0] != BUILDER_CONTRACT_VERSION:
+            raise ContextBuildError("这份上下文使用旧版摘要信任规则，请重新组装上下文后再生成。")
+        for section in packet.sections:
+            if section.source_type not in {ContextSourceType.ROLLING_SUMMARY, ContextSourceType.SEMANTIC_SEARCH}:
+                continue
+            if MEMORY_NOTICE not in section.content:
+                continue
+            if section.source_type is ContextSourceType.ROLLING_SUMMARY and "（正文" in section.content.splitlines()[0]:
+                continue
+            source_id = section.source_id or ""
+            expected = ""
+            if section.source_type is ContextSourceType.SEMANTIC_SEARCH:
+                expected = self._summary_evidence.get(source_id, project_id=project_id).text
+            elif section.source_type is ContextSourceType.ROLLING_SUMMARY:
+                if source_id.startswith("chapter:"):
+                    row = self._chapters.get_meta_by_number(project_id, int(source_id.split(":", 1)[1]))
+                    if row:
+                        expected = self._summary_evidence.get(row["chapter_id"], project_id=project_id).text
+                elif source_id.startswith("volume:"):
+                    expected = compose_volume_memory([
+                        (int(row["chapter_number"]), row["memory"].text)
+                        for row in self._summary_evidence.list_volume(source_id.split(":", 1)[1])
+                        if row["memory"].text
+                    ])
+            actual = section.content.partition(
+                "：" if section.source_type is ContextSourceType.SEMANTIC_SEARCH else "\n"
+            )[2]
+            if not expected or expected != actual:
+                raise ContextBuildError("这份上下文的摘要原文证据已变化，请重新组装上下文后再生成。")
         return packet
 
     def build(

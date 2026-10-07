@@ -87,7 +87,8 @@ class TestReferenceResolution:
             assert [(r["subject_id"], r["object_id"]) for r in stored] == [(hero, None), (hero, None)]
             assert db.query_scalar("SELECT COUNT(*) FROM truth_event_causes") == 0
             skips = service.get_last_skips()
-            assert [s["conflict_type"] for s in skips] == ["unresolved_subject"]
-            assert "交货人" in skips[0]["reason"]
+            assert [s["conflict_type"] for s in skips] == ["unresolved_object", "unresolved_subject", "unresolved_cause"]
+            assert "交货人" in skips[1]["reason"]
+            assert "未作为解释依据" in skips[2]["reason"]
         finally:
             db.close()

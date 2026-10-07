@@ -1,5 +1,5 @@
 ﻿/**
- * 模型配置：从上游真实列表里选 wire model ID，然后配参数。
+ * 模型配置：从上游真实列表里选 模型 ID，然后配参数。
  *
  * ## 为什么 wire ID 与显示名必须分开
  *
@@ -283,7 +283,7 @@ export function ModelSection({
                   title="还没有添加模型"
                   description={<>
                     模型信息全部由你填写：Provider 的 Base URL、API Key，以及要用的
-                    wire model ID。系统不预置任何模型，也不内置默认。
+                    模型 ID。系统不预置任何模型，也不内置默认。
                   </>}
                   /*
                     Key 的存放方式写在这一档里（稿 2195）。
@@ -340,7 +340,7 @@ export function ModelSection({
                   </span>
                 </div>
 
-                {/* wire model ID 单独一行等宽显示：它是发给上游的那一串。 */}
+                {/* 模型 ID 单独一行等宽显示：它是发给上游的那一串。 */}
                 <div className="wire">{model.wire_model_id}</div>
 
                 {/*
@@ -538,8 +538,8 @@ export function ModelSection({
       </h3>
       <p className="sec-desc">
         {editing
-          ? '改的是下面这条已保存的配置。wire model ID 不能在这里改（见下面那一行的说明）。'
-          : '选项来自该 Provider 上游真实返回的模型 ID。手打这一串是本轮 503 故障的根因，所以优先从列表里选。'}
+          ? '改的是下面这条已保存的配置。模型 ID 不能在这里改（见下面那一行的说明）。'
+          : '选项来自该 Provider 上游真实返回的模型 ID。优先从列表选择；手填时须与服务商接口中的名称完全一致。'}
       </p>
 
       <div className="section-body">
@@ -594,7 +594,7 @@ export function ModelSection({
         */}
         {editing
           ? <div className="manual-lane">
-            <div className="lbl">wire model ID（不可改）</div>
+            <div className="lbl">模型 ID（不可改）</div>
             <div className="wire mono">{form.manualWireModelId || form.wireModelId}</div>
             <p className="hint">
               要换成另一个模型 ID，请新建一条配置，再把槽位绑定改过去。
@@ -617,10 +617,10 @@ export function ModelSection({
 
             {/* 手动通道。拉不到列表时不能等于「这个 Provider 用不了」。 */}
             <div className="manual-lane">
-              <label>手动填写 wire model ID（拉不到列表时用）
+              <label>手动填写模型 ID（拉不到列表时用）
                 <input
                   value={form.manualWireModelId}
-                  aria-label="手动填写 wire model ID"
+                  aria-label="手动填写模型 ID"
                   placeholder="例如 provider 文档里给出的精确 ID"
                   disabled={!hasProvider || disabled}
                   onChange={event => onFormChange({
@@ -629,15 +629,14 @@ export function ModelSection({
                 />
               </label>
               <p className="hint">
-                这里填的是发给上游的 ID，不是给人看的名字。填成显示名（例如带空格和大写的产品名）
-                会让上游找不到渠道并返回 503。
+                这里填写模型 ID（服务商接口中的名称），须与服务提供的值完全一致。显示名称仅用于界面展示。
               </p>
             </div>
           </>}
 
         {/*
           分界。这一段此前从模型列表直接接到输入框，中间没有任何断点，
-          读下来是一长条控件——而它其实是两件事：先定死 wire model ID
+          读下来是一长条控件——而它其实是两件事：先定死 模型 ID
           （上面那半，选错了后面全白填），再填这条配置的参数。
         */}
         <div className="form-section-label">填写参数</div>
@@ -799,7 +798,7 @@ export function ModelSection({
               type="button"
               className="btn"
               disabled={disabled || testing || !hasProvider || effectiveWireId === ''}
-              title={effectiveWireId === '' ? '请先从列表选择或手动填写 wire model ID' : undefined}
+              title={effectiveWireId === '' ? '请先从列表选择或手动填写模型 ID' : undefined}
               onClick={() => onVerifyBeforeSave(effectiveWireId)}
             >
               {testing ? '正在验证…' : '先验证这个模型'}
@@ -808,7 +807,7 @@ export function ModelSection({
               type="submit"
               className="btn primary"
               disabled={disabled || !hasProvider || effectiveWireId === ''}
-              title={effectiveWireId === '' ? '请先从列表选择或手动填写 wire model ID' : undefined}
+              title={effectiveWireId === '' ? '请先从列表选择或手动填写模型 ID' : undefined}
             >
               {editing ? '保存修改' : '添加模型配置'}
             </button>
@@ -818,7 +817,7 @@ export function ModelSection({
               disabled={disabled}
               onClick={onCancelEdit}
             >取消编辑</button>}
-            {effectiveWireId === '' && <span className="hint">还没有确定 wire model ID，按钮暂不可用。</span>}
+            {effectiveWireId === '' && <span className="hint">还没有确定 模型 ID，按钮暂不可用。</span>}
           </div>
 
           {!editing && verifyError && <p className="error-note" role="alert" style={{ gridColumn: '1 / -1' }}>{verifyError}</p>}

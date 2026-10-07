@@ -55,12 +55,34 @@ _PAYLOAD_PLACEHOLDERS = frozenset({
 })
 
 
+def _is_delimited_summary_input(relative_path: str, lines: list[str], index: int) -> bool:
+    """仅认可摘要v2的成对原文边界；它仍必须位于INPUT且全文只出现一次。
+
+    保留原始换行和空格才能核对证据偏移，所以该输入不再夹在Markdown声明的反引号中。
+    不豁免其他模板、字段或RULES里的重复内联。
+    """
+    if relative_path != "summarizer/v2.md" or not 0 < index < len(lines) - 1:
+        return False
+    if [line.strip() for line in lines[index - 1:index + 2]] != [
+        "<summary_source_text>", "{{source_text}}", "</summary_source_text>",
+    ]:
+        return False
+    headers = [line.strip() for line in lines[:index] if line.startswith("## ")]
+    if not headers or headers[-1] != "## INPUT":
+        return False
+    return _PLACEHOLDER.findall("\n".join(lines)).count("source_text") == 1
+
+
 def _offenders() -> list[str]:
     """返回所有「在非声明行内联载荷型占位符」的位点。"""
     found: list[str] = []
     for path in sorted(PROMPTS_DIR.rglob("*.md")):
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        rel = path.relative_to(PROMPTS_DIR)
+        for lineno, line in enumerate(lines, 1):
             if _DECLARATION.match(line):
+                continue
+            if _is_delimited_summary_input(rel.as_posix(), lines, lineno - 1):
                 continue
             for match in _PLACEHOLDER.finditer(line):
                 if match.group(1) in _PAYLOAD_PLACEHOLDERS:
@@ -107,3 +129,14 @@ def test_guard_can_actually_see_violations(tmp_path: Path) -> None:
         if match.group(1) in _PAYLOAD_PLACEHOLDERS
     ]
     assert hits == [7], f"检测逻辑应只命中第 7 行，实际命中 {hits}"
+
+
+def test_summary_delimited_input_exception_is_narrow_and_unique() -> None:
+    valid = ["## INPUT", "<summary_source_text>", "{{source_text}}", "</summary_source_text>"]
+    assert _is_delimited_summary_input("summarizer/v2.md", valid, 2)
+    assert not _is_delimited_summary_input("summarizer/v1.md", valid, 2)
+    assert not _is_delimited_summary_input("prose_writer/v2.md", valid, 2)
+    assert not _is_delimited_summary_input("summarizer/v2.md", ["## RULES", *valid[1:]], 2)
+    assert not _is_delimited_summary_input("summarizer/v2.md", [*valid, "{{source_text}}"], 2)
+    assert not _is_delimited_summary_input("summarizer/v2.md", valid[:-1], 2)
+    assert not _is_delimited_summary_input("summarizer/v2.md", [*valid[:2], "引用{{source_text}}", valid[3]], 2)

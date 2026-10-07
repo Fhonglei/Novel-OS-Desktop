@@ -121,8 +121,12 @@ class ResolvedEmbedding:
 
     # ---------- 内部 ----------
 
-    async def _embed_async(self, texts: list[str]) -> list[list[float]]:
-        resolution = self.resolution()
+    def embed_with_resolution(self, texts: list[str], resolution: Any) -> list[list[float]]:
+        """索引传入本次核对过的身份，避免改绑发生在检查与实际请求之间。"""
+        return self._run(self._embed_async(texts, resolution=resolution))
+
+    async def _embed_async(self, texts: list[str], *, resolution: Any = None) -> list[list[float]]:
+        resolution = resolution if resolution is not None else self.resolution()
         if resolution is None:
             # 走到这里说明调用方没先查 bound。给明确中文错误而不是返回空列表——
             # 空列表会让 Chroma 存进零向量，看起来成功实际全错。

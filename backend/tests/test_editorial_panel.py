@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import re
+import ast
 from pathlib import Path
 
 import pytest
@@ -103,14 +104,18 @@ def test_fresh_install_lists_every_registered_agent(client: TestClient) -> None:
 
     registered = client.app.state.db.query_scalar("SELECT COUNT(*) FROM agents")
     assert body["total_agents"] == registered - len(UNIMPLEMENTED_AGENT_IDS)
-    assert len(body["groups"]) == 4
+    assert len(body["groups"]) == 8
     assert [group["group"] for group in body["groups"]] == [
-        "planning", "writing", "review", "memory",
+        "plot", "prose", "review", "revision", "memory", "conversation", "specialist", "legacy",
     ]
     # 种子分组人数是 8 / 8 / 7 / 8（前三组来自规格 27.1-27.3；memory 组是 27.4
     # 的 7 个加上迁移 019 的 conversation_responder）。扣掉未实现的
     # 1 / 7 / 1 / 2 个之后是 7 / 1 / 6 / 6。
-    assert [len(group["agents"]) for group in body["groups"]] == [7, 1, 6, 6]
+    assert [len(group["agents"]) for group in body["groups"]] == [1, 1, 1, 1, 3, 2, 3, 8]
+    memory_group = next(group for group in body["groups"] if group["group"] == "memory")
+    assert {card["agent_id"] for card in memory_group["agents"]} == {
+        "memory_extractor", "summarizer", "setting_structurer",
+    }
 
     # 分组 + 规划中 = 全部，一个不漏、一个不重。
     grouped = {card["agent_id"] for card in _all_cards(body)}
@@ -219,8 +224,15 @@ def test_node_agent_map_covers_every_graph_node() -> None:
     没有 Agent 的确定性节点也必须显式列成空元组（规格 7.5），
     这样「忘了配」与「本来就没有」能区分开。
     """
-    graph_source = (_BACKEND / "workflows" / "graph.py").read_text(encoding="utf-8")
-    graph_nodes = set(re.findall(r'graph\.add_node\(\s*"([^"]+)"', graph_source))
+    graph_source = "\n".join((_BACKEND / "workflows" / name).read_text(encoding="utf-8")
+                             for name in ("graph.py", "compact_graph.py"))
+    # 旧流程经局部 add_node 包装器记账，新流程直接注册；两种注册都必须覆盖。
+    graph_nodes = set(re.findall(r'\b(?:graph\.)?add_node\(\s*"([^"]+)"', graph_source))
+    compact_tree = ast.parse((_BACKEND / "workflows" / "compact_graph.py").read_text(encoding="utf-8"))
+    for node in ast.walk(compact_tree):
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "nodes" for target in node.targets):
+            if isinstance(node.value, ast.Dict):
+                graph_nodes.update(key.value for key in node.value.keys if isinstance(key, ast.Constant))
 
     assert graph_nodes, "没有从 graph.py 里解析出任何节点，测试本身失效了"
 
@@ -236,13 +248,14 @@ def test_node_agent_map_covers_every_graph_node() -> None:
     )
 
 
-def test_groups_match_database_groups(client: TestClient) -> None:
-    """分组常量必须与 agents 表里的 agent_group 取值一致。"""
+def test_groups_cover_database_agents_without_changing_historical_groups(client: TestClient) -> None:
+    """新职责分类覆盖全部 Agent，原库分组继续保留。"""
     from database.connection import Database
 
     database: Database = client.app.state.db
     rows = database.query_all("SELECT DISTINCT agent_group FROM agents")
-    assert {row["agent_group"] for row in rows} == {key for key, _ in _GROUPS}
+    assert {row["agent_group"] for row in rows} == {"planning", "writing", "review", "memory"}
+    assert [key for key, _ in _GROUPS][:5] == ["plot", "prose", "review", "revision", "memory"]
 
 
 # ============================================================================
@@ -395,6 +408,24 @@ def test_multi_agent_node_marks_all_of_them(client: TestClient) -> None:
     }
     assert running == {"reviewer_reader", "reviewer_professional", "reviewer_editor"}
     assert body["running_count"] == 3
+
+
+@pytest.mark.parametrize(("node", "checks", "expected"), [
+    ("review_editorial", [], {"reviewer_editor"}),
+    ("review_specialists", [], set()),
+    ("review_specialists", ["redline"], {"redline_checker"}),
+])
+def test_compact_running_roles_follow_selected_checks(client, monkeypatch, node, checks, expected):
+    from types import SimpleNamespace
+    from workflows.checkpointer import NovelOSCheckpointer
+
+    _bind_all_slots(client)
+    _seed_running_job(client, node=node)
+    monkeypatch.setattr(NovelOSCheckpointer, "get_tuple", lambda *args: SimpleNamespace(checkpoint={
+        "channel_values": {"workflow_profile": "compact", "intent_request": {"payload": {"specialist_checks": checks}}},
+    }))
+    body = client.get("/api/editorial/status").json()
+    assert {card["agent_id"] for card in _all_cards(body) if card["activity"] == "running"} == expected
 
 
 def test_deterministic_node_marks_nobody_and_says_why(client: TestClient) -> None:

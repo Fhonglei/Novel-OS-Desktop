@@ -43,6 +43,8 @@ from services.commit_service import (
     CommitService,
 )
 from services.postcommit_service import PostcommitService
+from services.summary_repair_service import SummaryRepairService
+from schemas.summary_repair import SummaryHealthResponse, SummaryRebuildResponse
 
 logger = logging.getLogger("novel_os.api.commit")
 
@@ -146,6 +148,25 @@ def build_commit_router() -> APIRouter:
     def prepare_commit(chapter_id: str, request: Request) -> PrepareCommitResponse:
         try:
             return service(request).prepare_commit(chapter_id)
+        except Exception as exc:
+            raise map_error(exc) from exc
+
+    @router.get("/projects/{project_id}/summary-health", response_model=SummaryHealthResponse)
+    def summary_health(project_id: str, request: Request,
+                       before_chapter_id: str | None = Query(default=None),
+                       offset: int = Query(default=0, ge=0),
+                       limit: int = Query(default=50, ge=1, le=50)) -> SummaryHealthResponse:
+        try:
+            return SummaryRepairService(database(request)).list_health(
+                project_id, before_chapter_id=before_chapter_id, offset=offset, limit=limit,
+            )
+        except Exception as exc:
+            raise map_error(exc) from exc
+
+    @router.post("/chapters/{chapter_id}/summary/rebuild", response_model=SummaryRebuildResponse)
+    def rebuild_summary(chapter_id: str, request: Request) -> SummaryRebuildResponse:
+        try:
+            return SummaryRepairService(database(request)).rebuild(chapter_id, postcommit_service(request))
         except Exception as exc:
             raise map_error(exc) from exc
 

@@ -29,6 +29,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ensureOperationReady } from '@/services/modelsClient';
 
 import {
   fetchChapterSummary, startContinueProse, startSelectionOperation, startSummarize,
@@ -55,6 +56,7 @@ const IDLE: AiCommandState = { job: null, error: null, notice: null, running: fa
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 
 export interface UseAiCommandOptions {
+  consented?: boolean;
   /**
    * 任务成功完成。调用方在这里重载补丁，让手稿重画标红。
    *
@@ -72,6 +74,7 @@ export interface UseAiCommandOptions {
 }
 
 export interface UseAiCommandResult extends AiCommandState {
+  /** 以下选区与光标坐标均为 API 的 Python Unicode 码点，不能传入 UTF-16。 */
   /** 发起一次选区操作。已有任务在跑时直接拒绝，不排队。 */
   run: (
     operation: SelectionOperation,
@@ -118,7 +121,7 @@ export interface UseAiCommandResult extends AiCommandState {
   dismiss: () => void;
 }
 
-export function useAiCommand({ onCompleted, scopeKey }: UseAiCommandOptions): UseAiCommandResult {
+export function useAiCommand({ onCompleted, scopeKey, consented }: UseAiCommandOptions): UseAiCommandResult {
   const [state, setState] = useState<AiCommandState>(IDLE);
   const [summary, setSummary] = useState<ChapterSummaryResult | null>(null);
   /**
@@ -286,7 +289,7 @@ export function useAiCommand({ onCompleted, scopeKey }: UseAiCommandOptions): Us
         running: false,
         error: null,
         // 说清结果在哪、要做什么：补丁不会自动进正文（规格 25.1）。
-        notice: '改动已生成，在正文里标出来了。逐条确认后才会写进草稿。',
+        notice: '改动已生成。请查看修改对比，逐条接受或拒绝；接受后才会写进草稿。',
       });
       // setState 可能同步触发父组件切章；回调前再验一次，避免迟到的旧章
       // 结果调用新章节的补丁重载。
@@ -372,34 +375,49 @@ export function useAiCommand({ onCompleted, scopeKey }: UseAiCommandOptions): Us
       selectionEnd: number;
       instruction?: string;
     },
-  ) => launch(() => startSelectionOperation(operation, {
+  ) => launch(async () => {
+    const generation = generationRef.current;
+    if (consented !== undefined) await ensureOperationReady('selection_polish', consented);
+    if (!isCurrent(generation)) throw new Error('章节已切换，已取消发起选区操作。');
+    return startSelectionOperation(operation, {
     project_id: payload.projectId,
     chapter_id: payload.chapterId,
     selection_start: payload.selectionStart,
     selection_end: payload.selectionEnd,
     ...(payload.instruction ? { instruction: payload.instruction } : {}),
-  }), { summarize: false }), [launch]);
+    ...(consented !== undefined ? { cloud_consented: consented } : {}),
+  }); }, { summarize: false }), [launch, consented, isCurrent]);
 
   const runContinue = useCallback((payload: {
     projectId: string;
     chapterId: string;
     cursorOffset: number;
     instruction?: string;
-  }) => launch(() => startContinueProse({
+  }) => launch(async () => {
+    const generation = generationRef.current;
+    if (consented !== undefined) await ensureOperationReady('chapter_continue', consented);
+    if (!isCurrent(generation)) throw new Error('章节已切换，已取消发起续写。');
+    return startContinueProse({
     project_id: payload.projectId,
     chapter_id: payload.chapterId,
     cursor_offset: payload.cursorOffset,
     ...(payload.instruction ? { instruction: payload.instruction } : {}),
-  }), { summarize: false }), [launch]);
+    ...(consented !== undefined ? { cloud_consented: consented } : {}),
+  }); }, { summarize: false }), [launch, consented, isCurrent]);
 
   const runSummarize = useCallback((payload: {
     projectId: string;
     chapterId: string;
     selectionStart?: number;
     selectionEnd?: number;
-  }) => launch(() => startSummarize({
+  }) => launch(async () => {
+    const generation = generationRef.current;
+    if (consented !== undefined) await ensureOperationReady('summary', consented);
+    if (!isCurrent(generation)) throw new Error('章节已切换，已取消发起总结。');
+    return startSummarize({
     project_id: payload.projectId,
     chapter_id: payload.chapterId,
+    ...(consented !== undefined ? { cloud_consented: consented } : {}),
     /*
      * 两个 offset 要么都给要么都不给。只给一个后端会回 422——那是刻意的，
      * 「想总结选区但漏了一半」静默按整章处理会让用户拿到一份他没要的摘要。
@@ -408,7 +426,7 @@ export function useAiCommand({ onCompleted, scopeKey }: UseAiCommandOptions): Us
     ...(payload.selectionStart !== undefined && payload.selectionEnd !== undefined
       ? { selection_start: payload.selectionStart, selection_end: payload.selectionEnd }
       : {}),
-  }), { summarize: true }), [launch]);
+  }); }, { summarize: true }), [launch, consented, isCurrent]);
 
   const cancel = useCallback(async () => {
     const jobId = jobIdRef.current;

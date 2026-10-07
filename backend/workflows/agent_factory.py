@@ -9,6 +9,8 @@ from __future__ import annotations
 from typing import Any
 
 from agents.checkers import ContinuityCheckerAgent, RedlineCheckerAgent
+from agents.compact_planning import CompactPlanningAgent
+from agents.comprehensive_reviewer import ComprehensiveReviewerAgent
 from agents.outline_director import OutlineDirectorAgent
 from agents.draft_revisor import DraftRevisorAgent
 from agents.prose_writer import ProseWriterAgent
@@ -35,6 +37,42 @@ from services.secret_store import SecretStore
 
 #: 可选槽位未绑定、只跑本地检测时记进 agent_runs.model_name 的值。
 UNBOUND_LOCAL_ONLY_MODEL_ID = "未绑定（仅本地检测）"
+
+
+class _BudgetProvider(ModelProvider):
+    """在每次实际请求前检查预算，也覆盖同一 Agent 内的格式重试。"""
+
+    def __init__(self, delegate, *, budget: int, used):
+        self._delegate = delegate
+        self._budget = budget
+        self._used = used
+        self._pending_tokens = 0
+        self.provider_type = delegate.provider_type
+
+    def _check(self):
+        if self._used() + self._pending_tokens >= self._budget:
+            raise ProviderError(ProviderErrorType.INVALID_REQUEST,
+                                "本章 token 预算已用尽，已停止本次调用或重试，请核对预算后继续。")
+
+    async def complete(self, request):
+        self._check()
+        response = await self._delegate.complete(request)
+        self._pending_tokens += response.usage.input_tokens + response.usage.output_tokens
+        return response
+
+    async def stream_complete(self, request, usage_sink=None):
+        self._check()
+
+        def charge(usage):
+            self._pending_tokens += usage.input_tokens + usage.output_tokens
+            if usage_sink:
+                usage_sink(usage)
+
+        async for chunk in self._delegate.stream_complete(request, charge):
+            yield chunk
+
+    async def test_connection(self):
+        return await self._delegate.test_connection()
 
 
 class _NoModelProvider(ModelProvider):
@@ -71,12 +109,19 @@ class WorkflowAgentFactory:
     """每次实际节点调用才解析模型并构造 Agent。"""
 
     def __init__(self, db: Database, secret_store: SecretStore) -> None:
+        self._db = db
         self._resolver = ModelResolver(db)
         self._secret_store = secret_store
         self.audit_store = AgentRunAuditStore(db)
 
     def outline_director(self, job_id: str | None) -> OutlineDirectorAgent:
         return self._create("outline_director", OutlineDirectorAgent, job_id)
+
+    def compact_planner(self, job_id: str | None) -> CompactPlanningAgent:
+        return self._create("plot_planner", CompactPlanningAgent, job_id)
+
+    def comprehensive_reviewer(self, job_id: str | None) -> ComprehensiveReviewerAgent:
+        return self._create("reviewer_editor", ComprehensiveReviewerAgent, job_id)
 
     def pacing_controller(self, job_id: str | None) -> PacingControllerAgent:
         return self._create("pacing_controller", PacingControllerAgent, job_id)
@@ -168,6 +213,22 @@ class WorkflowAgentFactory:
     def _create(self, agent_id: str, agent_type: Any, job_id: str | None) -> Any:
         resolution = self._resolver.resolve(agent_id, job_id=job_id)
         model = resolution.resolved_model
+        provider = build_provider(model, self._secret_store)
+        if job_id:
+            from workflows.checkpointer import NovelOSCheckpointer
+            row = self._db.query_one("SELECT thread_id FROM jobs WHERE job_id = ?", (job_id,))
+            checkpoint = (NovelOSCheckpointer(self._db, job_id=job_id).get_tuple(
+                {"configurable": {"thread_id": row["thread_id"]}}
+            ) if row else None)
+            values = checkpoint.checkpoint.get("channel_values", {}) if checkpoint else {}
+            intent = values.get("intent_request") or {}
+            params = {**intent, **(intent.get("payload") or {})}
+            budget = params.get("chapter_token_budget")
+            if budget is not None:
+                def used():
+                    usage = self.audit_store.usage_for_job(job_id)
+                    return usage["tokens_in"] + usage["tokens_out"]
+                provider = _BudgetProvider(provider, budget=int(budget), used=used)
         return agent_type(
             # provider 必须按**关键字**传。
             #
@@ -184,7 +245,7 @@ class WorkflowAgentFactory:
             # 关键字传对全部 15 个 Agent 都成立（其余 10 个是位置或关键字皆可），
             # 所以这是唯一一种两边都对的写法。
             # `test_architecture_guards` 里有一条守卫钉住这件事。
-            provider=build_provider(model, self._secret_store),
+            provider=provider,
             model_id=f"{model.provider_type.value}/{model.model_name}",
             model_config_id=model.model_config_id,
             price_input_per_1m=model.price_input_per_1m,

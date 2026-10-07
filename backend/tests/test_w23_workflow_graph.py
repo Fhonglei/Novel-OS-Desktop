@@ -418,6 +418,16 @@ class TestHappyPath:
 
 
 class TestGates:
+    def test_blueprint_gate_accepts_optional_null_hook_assessment(self):
+        class OptionalHookPacing(FakePacingController):
+            def plan_pacing(self, **kwargs):
+                return {**super().plan_pacing(**kwargs), "hook_assessment": None}
+
+        graph = build_chapter_workflow_graph(make_deps(pacing_controller=OptionalHookPacing()))
+        result = graph.invoke(initial_state())
+        assert result["blueprint_gate"].passed is True
+        assert result["__interrupt__"]
+
     def test_confirm_intent_rejects_empty_request_with_chinese_reason(self):
         graph = build_chapter_workflow_graph(make_deps())
 

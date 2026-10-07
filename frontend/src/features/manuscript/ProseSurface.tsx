@@ -8,8 +8,8 @@
  *
  * `RevisionPatch` 的 `start_offset` / `end_offset` 是**纯字符串字符偏移量**
  * （`backend/schemas/writing.py`，服务端用 `current[start:end]` 直接切片校验）。
- * CM6 的文档模型就是一段纯文本，`from`/`to` 与字符偏移量一一对应，
- * 后端给的 offset 可以原样喂进 `Decoration.mark`。
+ * CM6 的文档模型是一段纯文本，但 `from`/`to` 使用 UTF-16 码元，后端使用
+ * Unicode 码点。含表情或扩展汉字时必须经 textOffsets 转换，不能直接套用。
  *
  * Tiptap 建在 ProseMirror 上，位置是「节点树里的 position」：每个段落节点
  * 的开闭标签各占 1，所以第 n 段的第 k 个字，其 PM position 与字符偏移量
@@ -40,8 +40,9 @@ import {
   type DecorationSet,
 } from '@codemirror/view';
 import { useCallback, useEffect, useImperativeHandle, useRef, type RefObject } from 'react';
+import { utf16ToCodePointOffset } from '@/utils/textOffsets';
 
-/** 一处要标出来的区间。offset 是字符偏移量，与后端 RevisionPatch 同口径。 */
+/** 一处要标出来的区间。使用编辑器 UTF-16 坐标，调用方须先转换后端码点。 */
 export interface ProseMark {
   /** 用于 React key 与点击回传，通常是 patch_id。 */
   id: string;
@@ -64,7 +65,7 @@ export interface ProseMark {
 }
 
 export interface ProseSurfaceHandle {
-  /** 当前选区与滚动位置，供切章时记住。 */
+  /** 当前选区与滚动位置，供切章时记住；坐标为编辑器 UTF-16。 */
   snapshot: () => { selectionStart: number; selectionEnd: number; scrollTop: number };
   /** 恢复到某个位置。越界值会被钳到文档长度内。 */
   restore: (position: { selectionStart: number; selectionEnd: number; scrollTop: number }) => void;
@@ -102,6 +103,7 @@ interface Props {
   onChange: (next: string) => void;
   onBlur?: () => void;
   /** 选区变化。start === end 时给 null，与 textarea 时代的语义一致。 */
+  /** 输出给业务层的选区使用 Python 码点，供局部改写与对话请求直接使用。 */
   onSelectionChange?: (selection: { start: number; end: number; text: string } | null) => void;
   readOnly?: boolean;
   ariaLabel: string;
@@ -258,9 +260,13 @@ export function ProseSurface({
     if (report === undefined) return;
     const range = view.state.selection.main;
     if (range.empty) { report(null); return; }
+    const content = view.state.doc.toString();
+    const start = utf16ToCodePointOffset(content, range.from);
+    const end = utf16ToCodePointOffset(content, range.to);
+    if (start === null || end === null) { report(null); return; }
     report({
-      start: range.from,
-      end: range.to,
+      start,
+      end,
       text: view.state.sliceDoc(range.from, range.to),
     });
   }, []);

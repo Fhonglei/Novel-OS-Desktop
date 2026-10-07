@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ensureOperationReady, getOperationReadiness } from '@/services/modelsClient';
 import { ChapterWizard } from '@/features/wizard/ChapterWizard';
 import { fetchAssets } from '@/services/inspectorClient';
 import { fetchChapterTargetWords } from '@/services/chapterTargetWordsClient';
@@ -14,6 +15,7 @@ import type { OperationController } from '@/hooks/useOperation';
 import type { ReadinessReport } from '@/types/models';
 import type { AssetView } from '@/types/inspector';
 
+vi.mock('@/services/modelsClient', () => ({ ensureOperationReady: vi.fn(), getOperationReadiness: vi.fn() }));
 vi.mock('@/services/wizardClient', () => ({
   cancelJob: vi.fn(), generateBlueprint: vi.fn(), generateChapter: vi.fn(), getCandidates: vi.fn(),
   getFindings: vi.fn(), getJob: vi.fn(), getWorkflowState: vi.fn(), listUnfinishedJobs: vi.fn(),
@@ -46,6 +48,7 @@ function snapshot(overrides: Partial<WorkflowSnapshot> = {}): WorkflowSnapshot {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(getOperationReadiness).mockResolvedValue({ ready: true, requires_cloud_consent: false, issues: [], consumers: [] });
   currentJob = { job_id: 'job-1', project_id: 'project-1', chapter_id: 'chapter-1', job_type: 'chapter_generate', status: 'completed', current_node: 'quality_gate_blueprint', progress_note: null };
   currentState = snapshot();
   vi.mocked(fetchGenerationParams).mockResolvedValue(params);
@@ -75,6 +78,7 @@ beforeEach(() => {
 function renderWizard(readiness = ready, consented = true, extra: {
   initialJobId?: string; onBeforeGenerate?: () => Promise<boolean>;
   onCommitted?: () => void; onEditDraft?: () => void;
+  onReviewChanged?: () => void;
 } = {}) {
   const onOpenSettings = vi.fn();
   return { ...render(<ChapterWizard chapterId="chapter-1" projectId="project-1" operation={operation}
@@ -189,7 +193,7 @@ describe('步骤必须绑定真实产物', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认参数，下一步' }));
     fireEvent.click(screen.getByRole('button', { name: '开始生成' }));
     await waitFor(() => expect(generateChapter).toHaveBeenCalledWith('chapter-1', {
-      project_id: 'project-1', instruction: '主角进城', blueprint_job_id: 'job-1', blueprint_hash: 'a'.repeat(64),
+      project_id: 'project-1', instruction: '主角进城', blueprint_job_id: 'job-1', blueprint_hash: 'a'.repeat(64), specialist_checks: [],
       generation_params: { ...params, chapter_target_words: 4200, candidate_count: 2 },
     }));
     expect(saveGenerationDefaults).not.toHaveBeenCalled();
@@ -269,13 +273,23 @@ describe('步骤必须绑定真实产物', () => {
 });
 
 describe('模型门禁与失败恢复', () => {
-  it('未绑定时生成蓝图禁用，设置落点是模型路由', () => {
-    const { onOpenSettings } = renderWizard({ ...ready, ready: false, unbound_required_slots: ['planning_reasoning'] });
+  it('只把作者开启的额外复核传给本轮生成', async () => {
+    renderWizard(); await reachParams();
+    expect((screen.getByRole('checkbox', { name: '连续性复核' }) as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole('checkbox', { name: '创作红线复核' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认参数，下一步' }));
+    fireEvent.click(screen.getByRole('button', { name: '开始生成' }));
+    await waitFor(() => expect(generateChapter).toHaveBeenCalledWith('chapter-1', expect.objectContaining({
+      specialist_checks: ['redline'],
+    })));
+  });
+
+  it('全局槽位未齐时仍可提交蓝图，由后端检查实际规划模型', async () => {
+    renderWizard({ ...ready, ready: false, unbound_required_slots: ['planning_reasoning'] });
     enterBlueprint();
-    expect((screen.getByRole('button', { name: '生成蓝图' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: '去设置' }));
-    expect(onOpenSettings).toHaveBeenCalledWith('assignment');
-    expect(generateBlueprint).not.toHaveBeenCalled();
+    expect((screen.getByRole('button', { name: '生成蓝图' }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '生成蓝图' }));
+    await waitFor(() => expect(generateBlueprint).toHaveBeenCalled());
   });
 
   it('未同意时设置直达云端传输告知', () => {
@@ -441,7 +455,9 @@ describe('执行提示随真实状态更新', () => {
     await emit();
     const prose = await screen.findByLabelText('已形成的正文');
     expect(prose.textContent).toBe('城门缓缓开启，少年握紧旧钥匙。');
-    expect(screen.getByText('读者、专业与编辑视角审校组')).toBeTruthy();
+    const progress = document.querySelector('.job-line') as HTMLElement;
+    expect(progress.textContent).toContain('当前环节 综合审稿');
+    expect(progress.textContent).toContain('执行角色 综合审稿');
     expect(screen.getByText(/字 · 第 1 轮修订/)).toBeTruthy();
     expect(screen.queryByText('服务端尚未返回正文，产出后会显示在这里。')).toBeNull();
   });
@@ -524,11 +540,14 @@ describe('版本绑定的人审闭环', () => {
       vi.mocked(getFindings).mockResolvedValue({ items: [] });
       return { items: [{ ...candidate, selected: true }], message: '正在重审' };
     });
-    renderWizard(); await screen.findByText('旧稿问题');
+    const onReviewChanged = vi.fn();
+    renderWizard(ready, true, { onReviewChanged }); await screen.findByText('旧稿问题');
+    const before = onReviewChanged.mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: '选用这一稿' }));
     fireEvent.click(screen.getByRole('button', { name: '确认换稿' }));
     await screen.findByText(/已切换候选并启动重新审校/);
     expect(selectCandidate).toHaveBeenCalledWith('job-1', 'candidate-2');
+    expect(onReviewChanged.mock.calls.length).toBeGreaterThan(before);
     expect(screen.queryByText('旧稿问题')).toBeNull();
     expect(screen.queryByRole('button', { name: '接受当前稿，进入本章确认' })).toBeNull();
   });
@@ -546,4 +565,27 @@ describe('已有大纲填入目标', () => {
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toContain('作者自己的目标。');
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toContain('主角进城，遇到守卫盘查。');
   });
+});
+
+
+it('全本机实际用途可用时不要求云端授权，即使历史槽位不完整', async () => {
+  const operationState = { ready: true, requires_cloud_consent: false, issues: [], consumers: [] };
+  renderWizard({ ...ready, ready: false, unbound_required_slots: ['continuity_check'], operations: { blueprint_generate: operationState, chapter_generate: operationState } }, false);
+  enterBlueprint();
+  await waitFor(() => expect((screen.getByRole('button', { name: '生成蓝图' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: '生成蓝图' }));
+  await waitFor(() => expect(generateBlueprint).toHaveBeenCalledTimes(1));
+  expect(ensureOperationReady).toHaveBeenCalledWith('blueprint_generate', false);
+  expect(screen.queryByText(/未同意云端/)).toBeNull();
+});
+
+it('专项动作检查失败时不创建生成任务', async () => {
+  const operationState = { ready: true, requires_cloud_consent: false, issues: [], consumers: [] };
+  vi.mocked(ensureOperationReady).mockRejectedValue(new Error('当前专项模型不可用'));
+  renderWizard({ ...ready, operations: { blueprint_generate: operationState } }, false);
+  enterBlueprint();
+  await waitFor(() => expect((screen.getByRole('button', { name: '生成蓝图' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: '生成蓝图' }));
+  expect(await screen.findByText('当前专项模型不可用')).toBeTruthy();
+  expect(generateBlueprint).not.toHaveBeenCalled();
 });

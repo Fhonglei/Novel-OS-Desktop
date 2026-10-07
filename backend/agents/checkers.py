@@ -34,12 +34,17 @@ def _bridge_executor() -> Any:
     `check_continuity` 与 `check_redline` 两个节点一调用就 `TypeError`。
     单测没抓到：它们在适配器层就替掉了 Agent。实测才暴露。
     """
+    return ensure_single_thread_executor(
+        lambda: _BRIDGE_EXECUTOR,
+        _set_bridge_executor,
+        _BRIDGE_LOCK,
+        thread_name_prefix="checkers-bridge",
+    )
+
+
+def _set_bridge_executor(executor: Any) -> None:
     global _BRIDGE_EXECUTOR
-    if _BRIDGE_EXECUTOR is None:
-        with _BRIDGE_LOCK:
-            if _BRIDGE_EXECUTOR is None:
-                _BRIDGE_EXECUTOR = ensure_single_thread_executor("checkers-bridge")
-    return _BRIDGE_EXECUTOR
+    _BRIDGE_EXECUTOR = executor
 
 
 class CheckerAgent(BaseAgent[ReviewReport]):

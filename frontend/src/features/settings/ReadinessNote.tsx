@@ -43,6 +43,8 @@ export function ReadinessNote({
   readiness, loading, error, modelCount, onGoto,
 }: ReadinessNoteProps) {
   const state = resolveReadiness(readiness, loading, error);
+  // 操作就绪结果已在主清单展示，完整槽位诊断只在高级配置保留。
+  if (readiness?.operations && !error) return null;
 
   /*
    * 加载中不画。
@@ -79,7 +81,7 @@ export function ReadinessNote({
   if (modelCount === 0) {
     return <p className="note red" style={{ marginBottom: 16 }}>
       <b>就绪自检：{unbound.length} 个必需槽位全部未绑定。</b>
-      新装后所有槽位的 model_config_id 都是 NULL——系统不会替你选模型，
+      系统不会替你选模型，
       也不回退到内置模型。先添加一个 Provider 与模型，再把模型指给各槽位；
       也可以用下方推荐模板一次配好。
       <button
@@ -109,7 +111,7 @@ export function ReadinessNote({
       一个槽位可能挡住多个功能、一个功能也可能依赖多个槽位，这个映射
       在后端（readiness 报告），前端自己算会算出一份和后端不一样的清单。
     */}
-    {blocked.length > 0 && <>「{blocked.join('」「')}」已停用。</>}
+    {blocked.length > 0 && <>「{blocked.join('」「')}」的默认槽位尚不完整；独立角色绑定及实际操作可用性需分别检查。</>}
     <button
       type="button"
       className="btn small"

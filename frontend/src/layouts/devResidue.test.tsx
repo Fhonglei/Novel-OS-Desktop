@@ -324,7 +324,7 @@ describe('生产 UI 无开发残留文案', () => {
     expect(within(dock).getByRole('button', { name: /本章审校意见/ })
       .getAttribute('aria-expanded')).toBe('true');
     for (const label of [
-      '三视角审校', 'AI 味整改', '伏笔提醒', '叙事线状态', '上下文来源', '故事健康', '状态矩阵',
+      '审稿来源与历史视角', '文风规则与统计', '伏笔提醒', '叙事线状态', '上下文来源', '故事健康', '状态矩阵',
     ]) {
       const toggle = within(dock).getByRole('button', { name: new RegExp(label) });
       expect(toggle.getAttribute('aria-expanded')).toBe('false');

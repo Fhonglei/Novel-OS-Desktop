@@ -61,7 +61,7 @@ export const MODEL_CENTER_PAGES: ModelCenterPageMeta[] = [
      */
     id: 'assignment',
     label: '模型路由',
-    hint: '九个能力槽位与三十个 Agent 各用哪个模型',
+    hint: '完整能力槽位、核心职责与历史角色的模型覆盖（高级配置）',
   },
   {
     id: 'verify',
@@ -89,7 +89,7 @@ export const MODEL_CENTER_PAGES: ModelCenterPageMeta[] = [
   {
     id: 'memory',
     label: '记忆系统',
-    hint: '向量化用哪个模型，语义检索是否可用',
+    hint: '设定与记忆整理模型、向量检索与知识库',
   },
   {
     id: 'consent',

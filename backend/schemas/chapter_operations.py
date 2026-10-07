@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -11,6 +11,7 @@ from schemas.writing import ChapterBlueprint
 
 
 _DTO = ConfigDict(extra="forbid", protected_namespaces=())
+SpecialistCheck = Literal["continuity", "redline"]
 
 
 class ReviewScope(str, Enum):
@@ -45,6 +46,7 @@ class GenerateChapterRequest(BaseModel):
     blueprint_job_id: str | None = Field(default=None, min_length=1)
     blueprint_hash: str | None = Field(default=None, min_length=64, max_length=64)
     generation_params: GenerationOptions | None = None
+    specialist_checks: list[SpecialistCheck] = Field(default_factory=list)
 
 
 class GenerateBlueprintRequest(BaseModel):
@@ -79,6 +81,7 @@ class ReviewChapterRequest(BaseModel):
 
     project_id: str = Field(min_length=1)
     scope: ReviewScope = ReviewScope.FULL
+    specialist_checks: list[SpecialistCheck] = Field(default_factory=list)
 
 
 class ReviseChapterRequest(BaseModel):
@@ -87,10 +90,12 @@ class ReviseChapterRequest(BaseModel):
     project_id: str = Field(min_length=1)
     finding_ids: list[str] = Field(min_length=1)
     instruction: str | None = Field(default=None, max_length=5000)
+    specialist_checks: list[SpecialistCheck] = Field(default_factory=list)
 
 
 class SelectionOperationRequest(BaseModel):
     model_config = _DTO
+    cloud_consented: bool | None = None
 
     project_id: str = Field(min_length=1)
     chapter_id: str = Field(min_length=1)
@@ -119,6 +124,7 @@ class ContinueProseRequest(BaseModel):
     """
 
     model_config = _DTO
+    cloud_consented: bool | None = None
 
     project_id: str = Field(min_length=1)
     chapter_id: str = Field(min_length=1)
@@ -135,6 +141,7 @@ class SummarizeChapterRequest(BaseModel):
     """
 
     model_config = _DTO
+    cloud_consented: bool | None = None
 
     project_id: str = Field(min_length=1)
     chapter_id: str = Field(min_length=1)

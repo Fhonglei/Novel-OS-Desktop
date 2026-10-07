@@ -28,6 +28,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { StateBlock } from '@/components/StateBlock';
+import { OrganizationPanel } from './OrganizationPanel';
 import { usePanelData } from '@/hooks/usePanelData';
 import { fetchDashboard } from '@/services/dashboardClient';
 import { dismissJob } from '@/services/inspectorClient';
@@ -38,6 +39,8 @@ import type { SidecarStatus } from '@/stores/sidecarStore';
 import type { OverlayView } from '@/types/ui';
 
 interface HomeDashboardProps {
+  /** 整理目录后刷新外层作品选择器与卷章树。 */
+  onOrganizationChanged?: (hiddenProjectId?: string) => void;
   /** 进工作区。带上项目与章节，让用户落地即在正确的位置。 */
   onEnterWorkspace: (projectId: string, chapterId: string, jobId?: string) => void;
   /** App 已核对仍存在的作品与章节；章节仅属于 currentProjectId。 */
@@ -164,7 +167,7 @@ const SLOT_INFO: Record<CapabilitySlot, { label: string; impact: string }> = {
   setting_structuring: { label: '设定结构化', impact: '自然语言录入设定不可用' },
   creative_longform: { label: '创作长文', impact: '正文生成、续写、改写全部不可用' },
   planning_reasoning: { label: '规划推理', impact: '剧情规划、大纲、节奏不可用' },
-  review_reasoning: { label: '审校推理', impact: '三视角审校不可用' },
+  review_reasoning: { label: '审校推理', impact: '综合审稿默认槽位尚未配置' },
   extraction_structured: { label: '结构化抽取', impact: '记忆提取与结构化抽取不可用' },
   continuity_check: { label: '连续性检查', impact: '前后矛盾检查不可用' },
   ai_style_detection: { label: 'AI 味检测', impact: '降级运行，不产出整改项' },
@@ -319,12 +322,12 @@ export function HomeDashboard(props: HomeDashboardProps) {
   if (data === null) return null;
 
   if (data.projects.length === 0) {
-    return <FirstLaunch
+    return <><FirstLaunch
       readiness={props.readiness}
       onOpenSettings={props.onOpenSettings}
       onCreateProject={props.onCreateProject}
       onOpenOverlay={props.onOpenOverlay}
-    />;
+    /><div className="home-page"><div className="home-in"><OrganizationPanel onChanged={hiddenId => { void reload(); props.onOrganizationChanged?.(hiddenId); }} /></div></div></>;
   }
 
   const card = data.projects.find(item => item.project_id === props.currentProjectId)
@@ -350,6 +353,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
   const runningCount = data.tasks.length - needsCount;
 
   return <div className="home-page"><div className="home-in">
+    <OrganizationPanel onChanged={hiddenId => { void reload(); props.onOrganizationChanged?.(hiddenId); }} />
     <header className="home-head">
       <div>
         <p className="home-eyebrow">项目驾驶舱 / {todayLabel()}</p>
@@ -421,9 +425,9 @@ export function HomeDashboard(props: HomeDashboardProps) {
             : `${runningCount} 在跑`}
         </p>
         {data.readiness.ready
-          ? <p className="metric-note">九个能力槽位已配置</p>
+          ? <p className="metric-note">常用模型配置已检查，具体功能按实际用途确认</p>
           : <p className="metric-note is-warn">
-              {data.readiness.unbound_required_count} 个必需槽位未绑定
+              {data.readiness.unbound_required_count} 个高级默认槽位尚未绑定
             </p>}
       </div>
     </section>
@@ -777,14 +781,14 @@ function FirstLaunch(props: {
   onOpenOverlay: (view: OverlayView) => void;
 }) {
   const { readiness } = props;
-  const modelReady = readiness?.ready === true;
+  const modelReady = readiness?.operations?.chapter_generate?.ready ?? readiness?.ready === true;
 
   return <div className="home-page"><div className="home-in">
     <header className="home-head">
       <div>
         <p className="home-eyebrow">开始之前</p>
         <h1 className="home-title">欢迎使用 AI 小说创作工作台</h1>
-        <p className="home-sub">还没有项目。在开始写之前，有两件事要先做完。</p>
+        <p className="home-sub">还没有项目。可以先创建作品手写正文，再为需要的 AI 用途配置模型。</p>
       </div>
     </header>
 
@@ -793,18 +797,25 @@ function FirstLaunch(props: {
         <h2>第 1 步 · 配置模型</h2>
         {modelReady
           ? <span className="tag tag-up home-panel-aside">已就绪</span>
-          : <span className="tag tag-down home-panel-aside">必须先做</span>}
+          : <span className="tag tag-down home-panel-aside">按需配置</span>}
       </header>
       <div className="home-panel-body">
         {readiness === null
           ? <p className="hint">正在读取模型配置……</p>
           : modelReady
-            ? <p className="home-copy">能力槽位已全部绑定，AI 功能可用。下一步建项目。</p>
+            ? <p className="home-copy">章节生成的模型配置可用。具体操作仍会核对本轮的专项与修订模型。</p>
             : <>
+                {readiness.operations && <ul className="home-copy">
+                  {([['conversation', '对话'], ['chapter_generate', '章节生成'], ['setting_structuring', '设定整理']] as const).map(([id, label]) => {
+                    const item = readiness.operations?.[id];
+                    return <li key={id}>{label}：{!item ? '待检查' : item.ready ? item.requires_cloud_consent ? '可用 · 含云端模型' : '可用 · 本机模型' : item.issues.join(' ') || '待配置'}</li>;
+                  })}
+                </ul>}
+                <details><summary>高级默认槽位配置</summary>
                 <p className="home-copy">
                   {readiness.unbound_required_slots.length} 个必需槽位现在
                   <b className="is-down">未绑定</b>。系统不会替你选模型，也不会回退到任何
-                  内置模型——没绑定就是不能跑。所有 AI 功能在配置完成前都是灰的。
+                  内置模型。可以先配置本次要用的能力，也可单独给 Agent 绑定模型；每次操作只检查实际会调用的角色。
                 </p>
                 <div className="home-slot-table">
                   {readiness.unbound_required_slots.map(slot => <div className="home-slot-row" key={slot}>
@@ -826,6 +837,7 @@ function FirstLaunch(props: {
                     </span>
                   </div>}
                 </div>
+                </details>
                 <div className="home-quick" style={{ marginTop: 0 }}>
                   {/* 稿 1874 的「前往模型中心配置」是 `btn small` 满宽，这里主动作故取 primary。 */}
                   <button type="button" className="btn primary small" onClick={props.onOpenSettings}>
@@ -833,7 +845,7 @@ function FirstLaunch(props: {
                   </button>
                 </div>
                 <p className="hint" style={{ marginTop: 10 }}>
-                  配置需要你自己的 API Key 与 Base URL。Key 经 DPAPI 加密存本地，
+                  可以连接本机或 API Key 服务；本机无鉴权接口可留空 Key。Key 经 DPAPI 加密存本地，
                   不入库、不进日志、不回传前端。
                 </p>
               </>}

@@ -303,11 +303,18 @@ def build_project_archive_router() -> APIRouter:
 
                 def rollback(path: Path) -> None:
                     nonlocal replacement
+                    failed_replacement = replacement
                     from database.migrations.runner import init_database
                     replacement = init_database(path)
                     from main import _rebind_runtime_services
-                    _rebind_runtime_services(app, old_db, replacement, _paths(request))
+                    _rebind_runtime_services(app, failed_replacement or old_db, replacement, _paths(request))
                     replacement.set_maintenance(False)
+
+                def before_rollback() -> None:
+                    before_close()
+                    if replacement is not None:
+                        replacement.close()
+                    old_db.close()
 
                 result = backup.restore_active_database(
                     backup_id,
@@ -315,6 +322,7 @@ def build_project_archive_router() -> APIRouter:
                     before_close=before_close,
                     after_replace=rebind,
                     after_rollback=rollback,
+                    before_rollback=before_rollback,
                 )
                 if replacement is not None:
                     app.state.db = replacement

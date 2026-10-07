@@ -8,6 +8,9 @@ import { BlueprintView } from '@/features/wizard/BlueprintView';
 import { CandidateCards } from '@/features/wizard/CandidateCards';
 import { FallbackGate } from '@/features/wizard/FallbackGate';
 import { PlanPicker } from '@/features/wizard/PlanPicker';
+import { recommendSpecialists } from '@/features/wizard/specialistRecommendations';
+import { useOperationReadiness } from '@/hooks/useOperationReadiness';
+import { ensureOperationReady } from '@/services/modelsClient';
 import { countWords } from '@/features/manuscript/wordCount';
 import { fetchChapterTargetWords } from '@/services/chapterTargetWordsClient';
 import { fetchGenerationParams } from '@/services/novelClient';
@@ -17,7 +20,7 @@ import {
   getWorkflowState, listUnfinishedJobs, pauseJob, rerunNode, resumeJob,
   resolveHumanReview, saveBlueprint, saveGenerationDefaults, selectCandidate, streamJob,
 } from '@/services/wizardClient';
-import type { JobView, WorkflowSnapshot } from '@/services/wizardClient';
+import type { JobView, SpecialistCheck, WorkflowSnapshot } from '@/services/wizardClient';
 import type { ChapterBlueprint } from '@/types/blueprint';
 import type { Candidate } from '@/types/candidate';
 import type { GenerationParams } from '@/types/novel';
@@ -40,7 +43,8 @@ const NODE: Record<string, string> = {
   confirm_intent: '确认目标', build_context: '准备上下文', update_outline: '核对近纲',
   plan_chapter: '生成章节蓝图', plan_pacing: '规划节奏', plan_foreshadow: '规划伏笔',
   collect_constraints: '收集人物与世界约束', quality_gate_blueprint: '检查蓝图', write_prose: '撰写正文',
-  review_editorial: '多视角审校', check_continuity: '检查连续性', check_redline: '检查红线',
+  review_editorial: '综合审稿', check_continuity: '检查连续性', check_redline: '检查红线',
+  validate_facts: '核验事实', review_specialists: '按需专项复核', review_selection: '综合检查选区',
   detect_ai_style: '检查文风', aggregate_findings: '汇总意见', quality_gate_revision: '评估修订结果',
   revise_draft: '生成修订补丁', apply_revision: '应用草稿修订', reset_review_cycle: '准备重新审校',
   human_review_gate: '等待作者审阅', prepare_canon_proposals: '准备本章确认清单',
@@ -48,14 +52,14 @@ const NODE: Record<string, string> = {
 const SEVERITY: Record<string, string> = { blocker: '阻断问题', major: '重要问题', minor: '一般建议' };
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 const NODE_ROLE: Record<string, string> = {
-  update_outline: '大纲导演', plan_chapter: '章节规划组', plan_pacing: '节奏控制员',
+  update_outline: '大纲导演', plan_chapter: '剧情规划', plan_pacing: '节奏控制员',
   plan_foreshadow: '伏笔追踪员', collect_constraints: '人物与世界观守护者', write_prose: '正文写手',
-  review_editorial: '读者、专业与编辑视角审校组', check_continuity: '连续性检查员',
+  review_editorial: '综合审稿', check_continuity: '连续性检查员',
   check_redline: '红线检查员', detect_ai_style: '文风检查员', revise_draft: '修订写手',
 };
 const SYSTEM_NODES = new Set([
   'confirm_intent', 'build_context', 'quality_gate_blueprint', 'aggregate_findings',
-  'quality_gate_revision', 'apply_revision', 'reset_review_cycle', 'prepare_canon_proposals',
+  'quality_gate_revision', 'apply_revision', 'reset_review_cycle', 'prepare_canon_proposals', 'validate_facts',
 ]);
 type ProgressKind = 'blueprint' | 'plans' | 'generate' | 'pause' | 'resume' | 'stop' | 'retry' | 'revise';
 interface WizardNotice {
@@ -126,7 +130,7 @@ function paramsError(params: GenerationParams | null): string | null {
 }
 
 export function ChapterWizard({ chapterId, projectId, operation, readiness, consented, onOpenSettings,
-  initialJobId, onOpenReview, onEditDraft, onBeforeGenerate, onCommitted,
+  initialJobId, onOpenReview, onEditDraft, onBeforeGenerate, onCommitted, onReviewChanged,
 }: {
   chapterId: string; projectId: string; operation: OperationController; readiness: ReadinessReport | null; consented: boolean;
   onOpenSettings: (focus: SettingsFocus) => void;
@@ -135,6 +139,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
   onEditDraft?: (() => void) | undefined;
   onBeforeGenerate?: (() => Promise<boolean>) | undefined;
   onCommitted?: (() => void) | undefined;
+  onReviewChanged?: (() => void) | undefined;
 }) {
   const [step, setStep] = useState(1);
   const [jobId, setJobId] = useState('');
@@ -146,6 +151,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
   const [plansConfirmed, setPlansConfirmed] = useState(false);
   const [paramsConfirmed, setParamsConfirmed] = useState(false);
   const [params, setParams] = useState<GenerationParams | null>(null);
+  const [specialistChecks, setSpecialistChecks] = useState<SpecialistCheck[]>([]);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [notice, setNotice] = useState<WizardNotice | null>(null);
@@ -159,11 +165,20 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
   const [feedback, setFeedback] = useState('');
   const [committedVersion, setCommittedVersion] = useState<string | null>(null);
   const activeJob = useRef('');
+  const lastReviewSignature = useRef('');
+  const reviewChangedRef = useRef(onReviewChanged);
+  reviewChangedRef.current = onReviewChanged;
 
   const report = (message: string, failed = false, progress?: WizardNotice['progress']) => {
     setNotice({ message, failed, ...(progress ? { progress } : {}) });
   };
-  const intercept = gateIntercept({ readiness, needsConsent: true, consented, slotPrefix: '生成前需绑定必需槽位：' });
+  const actionModels = useOperationReadiness(readiness, step <= 3 ? 'blueprint_generate' : 'chapter_generate', step <= 3 ? [] : specialistChecks, params?.revision_max_rounds ?? 3);
+  const actionReadiness = actionModels.value;
+  const intercept = actionModels.loading || actionModels.error
+    ? { reason: actionModels.error || '正在检查本次操作的模型配置…', focus: 'assignment' as const }
+    : actionReadiness && !actionReadiness.ready
+    ? { reason: actionReadiness.issues.join(' ') || '本次操作的模型尚未配置。', focus: 'assignment' as const }
+    : gateIntercept({ readiness, needsConsent: actionReadiness?.requires_cloud_consent ?? true, consented, checkModelReadiness: false, slotPrefix: '生成前需绑定必需槽位：' });
   const blocked = intercept?.reason ?? '';
   const busy = actionBusy || operation.busy;
   const running = job?.status === 'pending' || job?.status === 'running';
@@ -218,6 +233,16 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
     if (candidateResult.status === 'fulfilled') setCandidates(candidateResult.value.items);
     if (stateResult.status === 'fulfilled') {
       setSnapshot(stateResult.value);
+      if (stateResult.value.draft_hash && jobResult.status === 'fulfilled') {
+        const signature = JSON.stringify([id, stateResult.value.draft_hash, stateResult.value.selected_candidate_id,
+          stateResult.value.revision_round, stateResult.value.completed_nodes, jobResult.value.status,
+          findingResult.status === 'fulfilled' ? findingResult.value : null]);
+        if (signature !== lastReviewSignature.current) {
+          lastReviewSignature.current = signature;
+          // 只通知审阅数据刷新；不借此重载编辑器，以免覆盖作者未保存的缓冲。
+          reviewChangedRef.current?.();
+        }
+      }
       if (jobResult.status === 'fulfilled' && jobResult.value.status === 'awaiting_user' && stateResult.value.prose_draft) {
         setStep(current => current === 5 ? 6 : current);
       }
@@ -250,6 +275,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         const restored = await refresh(existing.job_id);
         if (!active || !restored) { if (active) setStep(5); return; }
         setChapterGoal(restored.instruction ?? restored.blueprint?.chapter_goal ?? '');
+        setSpecialistChecks(restored.specialist_checks ?? []);
         if (restored.operation !== 'blueprint_generate') {
           setConfirmedBlueprintHash(restored.blueprint_hash); setPlansConfirmed(true); setParamsConfirmed(true);
           if (Object.keys(restored.generation_params).length > 0) {
@@ -290,6 +316,7 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         report('当前草稿未保存成功，请返回正文处理保存失败后再生成。', true);
         return;
       }
+      if (readiness?.operations) await ensureOperationReady('blueprint_generate', consented);
       const accepted = await generateBlueprint(chapterId, {
         project_id: projectId, instruction: chapterGoal.trim() || null,
         ...(reuse && jobId ? { blueprint_job_id: jobId, blueprint_hash: snapshot?.blueprint_hash } : {}),
@@ -327,9 +354,11 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
         report('当前草稿未保存成功，请返回正文处理保存失败后再生成。', true);
         return;
       }
+      if (readiness?.operations) await ensureOperationReady('chapter_generate', consented, specialistChecks, params.revision_max_rounds);
       const accepted = await generateChapter(chapterId, {
         project_id: projectId, instruction: chapterGoal.trim() || null,
         blueprint_job_id: jobId, blueprint_hash: confirmedBlueprintHash, generation_params: params,
+        specialist_checks: specialistChecks,
       });
       activeJob.current = accepted.job.job_id;
       setJobId(accepted.job.job_id); setJob(accepted.job); setSnapshot(null); setStep(5);
@@ -482,7 +511,22 @@ export function ChapterWizard({ chapterId, projectId, operation, readiness, cons
           onChange={event => changeParam('chapter_token_budget', event.target.value === '' ? null : Number(event.target.value))} /></label>
       </fieldset> : <p className="empty">正在读取作品默认参数…</p>}
       {validation && <p className="hint" role="status">{validation}</p>}
-      <p className="hint">通常生成 1 至 3 份候选稿，最多 5 份。稿数越多，调用次数越多；规划与审校由多位 Agent 协作。</p>
+      <fieldset disabled={busy || generating}>
+        <legend>额外专项复核（可选）</legend>
+        <p className="hint">综合审稿已覆盖设定与创作红线。复杂章节可增加独立复核，仅使用时需要配置对应模型。</p>
+        {recommendSpecialists(chapterGoal, blueprint).map(item => <div key={item.check} className="hint">
+          <strong>建议考虑{item.check === 'continuity' ? '连续性复核' : '创作红线复核'}</strong>
+          <ul>{item.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>
+        </div>)}
+        <p className="hint">以上仅按目标与蓝图线索推荐，不代表已有问题。是否增加模型调用由你勾选决定。</p>
+        {([['continuity', '连续性复核'], ['redline', '创作红线复核']] as const).map(([check, label]) => <label key={check}>
+          <input type="checkbox" checked={specialistChecks.includes(check)} onChange={event => {
+            setSpecialistChecks(current => event.target.checked ? [...current, check] : current.filter(value => value !== check));
+            setParamsConfirmed(false);
+          }} />{label}
+        </label>)}
+      </fieldset>
+      <p className="hint">通常生成 1 至 3 份候选稿，最多 5 份。稿数越多，调用次数越多；采用剧情规划、完整执笔、综合审稿和必要时定向修订。</p>
       <div className="actions">
         <button type="button" className="btn" disabled={busy || generating} onClick={() => {
           void fetchGenerationParams(projectId).then(next => { setParams(pickParams(next)); setParamsConfirmed(false); })

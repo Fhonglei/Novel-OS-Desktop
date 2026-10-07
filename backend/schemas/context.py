@@ -41,7 +41,7 @@ from utils.tokens import normalize_for_hash
 #: 取数范围、source_id 格式与渲染文本三者都变了，因此必须升版本。
 #: 缓存键里含 builder_version（`context_builder._request_key`），
 #: 所以升版本天然让 ctx-1 的旧 packet 不再被复用，不需要清 context_cache 表。
-BUILDER_CONTRACT_VERSION = "ctx-2"
+BUILDER_CONTRACT_VERSION = "ctx-3"
 
 
 class ContextSourceType(str, Enum):
@@ -114,10 +114,10 @@ UNTRIMMABLE: frozenset[ContextSourceType] = frozenset(
 #: 规格 11.2 第 9 项写的是「滚动摘要 + 最近 N 章原文**尾部**」——
 #: 尾部截断本来就是这一项的语义，越靠近当前章的内容越相关。
 #:
-#: 离散记录（Lorebook 条目、角色 Canon、世界规则）不在此列：
+#: 离散记录（Lorebook 条目、角色 Canon、世界规则、语义补充）不在此列：
 #: 截半张角色卡比不给更糟，模型会拿着不完整的设定当完整的用。
 PARTIALLY_TRUNCATABLE: frozenset[ContextSourceType] = frozenset(
-    {ContextSourceType.ROLLING_SUMMARY, ContextSourceType.SEMANTIC_SEARCH}
+    {ContextSourceType.ROLLING_SUMMARY}
 )
 
 #: plan 层内容的注入标注（规格 10.1：plan「是，但可被推翻」）。
@@ -132,6 +132,8 @@ PLAN_ANNOTATION = "【计划中，可被推翻】"
 UnavailableReason = Literal[
     "not_configured",     # 未配置（如 embedding 槽位未绑定）
     "no_data",            # 项目里没有这类数据
+    "unverified_summary", # 历史摘要没有可核对的正文证据
+    "stale_summary",      # 正文、摘要或证据已变化，原验证失效
     "deferred_phase",     # 功能属后续阶段
     "disabled_by_user",   # 用户显式关闭
 ]

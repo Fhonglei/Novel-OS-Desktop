@@ -52,6 +52,9 @@ NODE_LABELS: dict[str, str] = {
     "check_selection_redline": "检查改写红线",
     "check_selection_continuity": "检查改写连续性",
     "persist_selection_patch": "保存待确认补丁",
+    "validate_facts": "核对事实与创作规则",
+    "review_specialists": "按需专项复核",
+    "review_selection": "综合检查改写结果",
 }
 
 # 选区分支复用了节点函数，完成标记沿用被复用函数的名称。

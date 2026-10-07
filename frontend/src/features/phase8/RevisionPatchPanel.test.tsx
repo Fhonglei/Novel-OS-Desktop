@@ -116,7 +116,7 @@ describe('四种状态各自可辨', () => {
       patchStub({ patch_id: 'other', target_finding_id: 'other', replacement_text: '另一条修订' }),
       patchStub({ patch_id: 'target', target_finding_id: 'target', replacement_text: '对应这条意见的修改' }),
     ] });
-    expect(screen.getByRole('button', { current: true }).textContent).toContain('意见 target');
+    expect(screen.getByRole('button', { current: true }).textContent).toContain('来源意见暂未读到');
     expect(screen.getByText('对应这条意见的修改')).toBeTruthy();
     expect(screen.queryByText('另一条修订')).toBeNull();
   });
@@ -156,10 +156,11 @@ describe('四种状态各自可辨', () => {
 });
 
 describe('修订说得出自己的来路（最高原则 17）', () => {
-  it('联不上意见时 finding_id 两处都显示', () => {
+  it('联不上意见时说明来源缺失，并在详情保留编号', () => {
     renderPanel({ patches: [patchStub({ patch_id: 'p1', target_finding_id: 'fnd_abc' })] });
     // 左栏清单里一处，详情里一处——两处都要有，因为它是这条修订存在的理由。
-    expect(screen.getAllByText(/fnd_abc/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('来源意见暂未读到')).toBeTruthy();
+    expect(screen.getByText('fnd_abc').closest('details')?.open).toBe(false);
   });
 
   it('写明助手里的对话不产生修订也不产生版本', () => {
@@ -180,7 +181,7 @@ describe('修订说得出自己的来路（最高原则 17）', () => {
 });
 
 describe('应用到草稿 ≠ 写入 Canon', () => {
-  it('详情与右栏汇总都标明「无 Canon 变更」', () => {
+  it('详情与右栏汇总都标明「未改正式正文与设定」', () => {
     renderPanel();
     /*
      * 这句话在两处各出现一次：中栏当前修订的徽标，与右栏「Canon 状态」组。
@@ -188,26 +189,26 @@ describe('应用到草稿 ≠ 写入 Canon', () => {
      * 右栏那一处刻意不给计数：补丁从不写 Canon，给个数字反而会让人以为
      * 修订会带出 Canon 提案。
      */
-    expect(screen.getAllByText('无 Canon 变更').length).toBe(2);
+    expect(screen.getAllByText('未改正式正文与设定').length).toBe(2);
     const side = screen.getByLabelText('修订汇总');
-    expect(side.textContent).toContain('无 Canon 变更');
+    expect(side.textContent).toContain('未改正式正文与设定');
   });
 
   it('说明两件事的区别，并点明冲突项默认不勾选', () => {
     renderPanel();
     expect(screen.getByText(/两件事要分开看/)).toBeTruthy();
-    expect(screen.getByText(/必须单独走 Canon 确认，且冲突项默认不勾选/)).toBeTruthy();
+    expect(screen.getByText(/必须单独走正文与设定确认，且冲突项默认不勾选/)).toBeTruthy();
   });
 
-  it('应用按钮旁写明「只改草稿，不写 Canon」', () => {
+  it('应用按钮旁写明「只改草稿，不写正式正文与设定」', () => {
     renderPanel();
-    expect(screen.getByText(/应用后只改草稿，不写 Canon/)).toBeTruthy();
+    expect(screen.getByText(/应用后只改草稿，不写正式正文与设定/)).toBeTruthy();
   });
 
   it('已应用的那条说明设定没有跟着变', () => {
     renderPanel({ patches: [patchStub({ patch_id: 'p1', status: 'applied' })] });
     expect(screen.getByText(/修订只改草稿正文/)).toBeTruthy();
-    expect(screen.getByText(/必须单独走 Canon 确认，且冲突项默认不勾选/)).toBeTruthy();
+    expect(screen.getByText(/必须单独走正文与设定确认，且冲突项默认不勾选/)).toBeTruthy();
   });
 });
 
@@ -324,7 +325,7 @@ describe('补丁与审校意见联表', () => {
       patches: [patchStub({ patch_id: 'p1', target_finding_id: 'fnd_未知' })],
       findings: [findingStub({ finding_id: 'fnd_别的' })],
     });
-    expect(screen.getByText('意见 fnd_未知')).toBeTruthy();
+    expect(screen.getByText('fnd_未知')).toBeTruthy();
     /*
      * 只看中栏详情。右栏那一组是**本章全部意见**的分布，与这条补丁能不能
      * 联上无关——它照样该显示「较重 1」，那是真的。守的是「这条补丁的严重度
@@ -513,21 +514,24 @@ describe('正文里发起的修订（合成 finding_id）', () => {
   it('说出是哪种操作，不显示裸 id', () => {
     const { container } = renderPanel({ patches: [inEditor] });
     // 左栏那一行
-    expect(screen.getByText(/选区润色 · 你在正文里发起/)).toBeTruthy();
+    expect(screen.getByText(/重点打磨 · 你在正文里发起/)).toBeTruthy();
     // 中栏说明
-    expect(within(container.querySelector('.rv-mid') as HTMLElement).getByText(/^选区润色，由你在正文里发起/)).toBeTruthy();
+    expect(within(container.querySelector('.rv-mid') as HTMLElement).getByText(/^重点打磨，由你在正文里发起/)).toBeTruthy();
     expect(screen.queryByText('意见 selection_selection_polish')).toBeNull();
   });
 
-  it('那一串仍照原样显示，但不叫 finding_id', () => {
+  it('原始来源与修订编号保留在默认折叠的技术详情', () => {
     /*
      * 排查时要能拿它去数据库里搜，所以不能藏。但管它叫 finding_id 会让人
      * 去 findings 表里找一个不存在的行——我自己就是这样被误导过一次。
      */
     renderPanel({ patches: [inEditor] });
-    expect(screen.getByText('selection_selection_polish')).toBeTruthy();
-    expect(screen.getByText('来源标记（合成）')).toBeTruthy();
-    expect(screen.queryByText('finding_id')).toBeNull();
+    const details = screen.getByText('selection_selection_polish').closest('details');
+    expect(details?.open).toBe(false);
+    expect(details?.textContent).toContain('p1');
+    expect(screen.getByText('技术详情')).toBeTruthy();
+    expect(screen.getByText('原始来源标记')).toBeTruthy();
+    expect(screen.queryByText('意见编号')).toBeNull();
   });
 
   it('后端加一种新操作时仍然认得出来路，只是说得笼统一点', () => {
@@ -559,8 +563,8 @@ describe('正文里发起的修订（合成 finding_id）', () => {
       patches: [patchStub({ patch_id: 'p1', target_finding_id: 'fnd_3c91' })],
       findings: [findingStub({ finding_id: 'fnd_3c91' })],
     });
-    expect(screen.getByText('finding_id')).toBeTruthy();
-    expect(screen.queryByText('来源标记（合成）')).toBeNull();
+    expect(screen.getByText('意见编号')).toBeTruthy();
+    expect(screen.queryByText('原始来源标记')).toBeNull();
     /*
      * 只看时间线那一条。左栏底部那句常驻提示本来就提到「你在正文里发起」——
      * 它说的是两种来路都存在，与这条补丁走哪条无关。

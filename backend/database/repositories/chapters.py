@@ -233,7 +233,7 @@ class ChapterRepository:
         """
         rows = self._db.query_all(
             """
-            SELECT chapter_number, title, summary
+            SELECT chapter_id, chapter_number, title, summary
             FROM active_chapters
             WHERE volume_id = ? AND chapter_number < ? AND status = 'committed'
             ORDER BY chapter_number DESC

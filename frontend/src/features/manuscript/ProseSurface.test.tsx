@@ -17,7 +17,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ProseSurface, type ProseMark, type ProseSurfaceHandle,
 } from '@/features/manuscript/ProseSurface';
-import { proseBox, proseSelection, proseValue, setProse } from '@/test/proseSurface';
+import { proseBox, proseSelection, proseValue, selectProse, setProse } from '@/test/proseSurface';
 
 /** 受控测试台：外部 state 持有正文，与 ManuscriptPane 的接线方式一致。 */
 function Bench({
@@ -258,6 +258,18 @@ describe('AI 改动标记', () => {
 });
 
 describe('选区上报', () => {
+  it('业务选区输出码点，编辑器的位置记忆仍保留 UTF-16', async () => {
+    const onSelectionSpy = vi.fn();
+    render(<Bench initial="甲😀𠮷乙丙丁" onSelectionSpy={onSelectionSpy} />);
+    selectProse(3, 6);
+    expect(onSelectionSpy).toHaveBeenLastCalledWith({ start: 2, end: 4, text: '𠮷乙' });
+    fireEvent.click(screen.getByText('记住位置'));
+    expect(snapshotBox).toEqual({ selectionStart: 3, selectionEnd: 6, scrollTop: 0 });
+    selectProse(0, 0);
+    fireEvent.click(screen.getByText('恢复位置'));
+    expect(proseSelection()).toEqual({ from: 3, to: 6 });
+  });
+
   it('有选区时上报起止与文本，空选区上报 null', async () => {
     const onSelectionSpy = vi.fn();
     render(<Bench initial="月亮是白的" onSelectionSpy={onSelectionSpy} />);

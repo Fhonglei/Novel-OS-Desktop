@@ -41,6 +41,8 @@ from fastapi import APIRouter, HTTPException, Request
 from database.connection import Database
 from database.search import search_chapters
 from schemas.project import (
+    ChapterMoveRequest,
+    ProjectVisibilityRequest,
     ChapterCreateRequest,
     ChapterDiffRequest,
     ChapterDiffView,
@@ -119,9 +121,25 @@ def build_projects_router() -> APIRouter:
     # ========================================================================
 
     @router.get("/projects", response_model=list[ProjectView])
-    def list_projects(request: Request) -> list[ProjectView]:
+    def list_projects(request: Request, include_hidden: bool = False) -> list[ProjectView]:
         """项目列表，含卷数、章节数与已提交字数概览。"""
-        return _service(request).list_projects()
+        return _service(request).list_projects(include_hidden=include_hidden)
+
+    @router.put("/projects/{project_id}/visibility", response_model=ProjectView)
+    def set_project_visibility(request: Request, project_id: str, payload: ProjectVisibilityRequest) -> ProjectView:
+        try:
+            return _service(request).set_project_visibility(project_id, payload.is_hidden)
+        except ProjectNotFoundError as exc:
+            raise _not_found(str(exc)) from exc
+        except ProjectServiceError as exc:
+            raise _conflict(str(exc)) from exc
+
+    @router.post("/chapters/{chapter_id}/move", response_model=ChapterView)
+    def move_chapter(request: Request, chapter_id: str, payload: ChapterMoveRequest) -> ChapterView:
+        try:
+            return _service(request).move_chapter(chapter_id, payload.volume_id, payload.expected_volume_id)
+        except ProjectServiceError as exc:
+            raise _conflict(str(exc)) from exc
 
     @router.post("/projects", response_model=ProjectView, status_code=201)
     def create_project(request: Request, payload: ProjectCreateRequest) -> ProjectView:

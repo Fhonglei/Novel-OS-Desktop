@@ -81,16 +81,16 @@ describe('槽位状态必须说清机制生不生效', () => {
     vi.mocked(fetchAssets).mockResolvedValue([asset()]);
   });
 
-  it('continuity_check 未绑定时明说「只跑规则层」', async () => {
+  it('专项槽位未绑定不能抹去综合审稿的红线覆盖', async () => {
     renderPage({ readiness: UNBOUND });
-    expect(await screen.findByText(/只跑规则层/)).toBeTruthy();
-    // 必须指出去哪里修，不能只说坏了（规格 23.1）。
-    expect(screen.getByText(/模型路由/)).toBeTruthy();
+    expect(await screen.findByText(/综合审稿覆盖质量、连续性与红线/)).toBeTruthy();
+    // 专项默认不运行，配置状态不能冒充本轮已审。
+    expect(screen.getByText(/主动勾选/)).toBeTruthy();
   });
 
-  it('已绑定时说明两层都生效', async () => {
+  it('专项槽位已绑定仍需明确实际运行状态', async () => {
     renderPage({ readiness: BOUND });
-    expect(await screen.findByText(/规则层与模型层都生效/)).toBeTruthy();
+    expect(await screen.findByText(/配置可用不代表本轮已经运行/)).toBeTruthy();
   });
 
   it('readiness 读不到时不得假装正常', async () => {
@@ -100,7 +100,7 @@ describe('槽位状态必须说清机制生不生效', () => {
      * 这种错误的安心比一个明确的「不确定」危险得多。
      */
     renderPage({ readiness: null });
-    expect(await screen.findByText(/无法确认/)).toBeTruthy();
+    expect(await screen.findByText(/模型是否可用按实际审稿操作检查/)).toBeTruthy();
     expect(screen.queryByText(/规则层与模型层都生效/)).toBeNull();
   });
 });

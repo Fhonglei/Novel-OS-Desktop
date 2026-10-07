@@ -99,7 +99,7 @@ export interface ChatMessageFocus {
 
 export interface AgenticMessageOptions extends ChatMessageFocus {
   tags?: string[];
-  requested_action?: 'answer' | 'prose';
+  requested_action?: 'answer' | 'prose' | 'execute';
   turn_id?: string;
   signal?: AbortSignal;
 }

@@ -135,7 +135,7 @@ describe('槽位是主体', () => {
       两个都放等于同一件事说两遍。行底色负责在九行里被一眼扫到。
     */
     expect(container.querySelector('.rrow.slot.is-unbound')).not.toBeNull();
-    expect(screen.getAllByText('功能已停用').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('使用时需配置').length).toBeGreaterThan(0);
   });
 
   it('未绑定时下拉是虚线框的「未绑定」，不长得像选了一个模型', () => {
@@ -147,14 +147,16 @@ describe('槽位是主体', () => {
     expect(unset.querySelector('option')!.textContent).toBe('未绑定');
   });
 
-  it('可选槽位与必需槽位的状态分色，不都标红', () => {
+  it('未配置槽位按使用时配置与可降级能力区分，不声称全局停用', () => {
     const { container } = renderMatrix();
     /*
-      九个槽位全未绑定时：七个必需的是 err，两个可选的（ai_style_detection、
-      embedding）是 wait。都标红的话，用户会去修一个本来就允许留空的槽位。
+      没有正在发起的操作时，不把槽位清单误当全局门禁。
+      七项说明使用时需配置，两项说明已有规则或检索能力可降级运行。
     */
-    expect(container.querySelectorAll('.route-st.err').length).toBe(7);
-    expect(container.querySelectorAll('.route-st.wait').length).toBe(2);
+    expect(container.querySelectorAll('.route-st.err').length).toBe(0);
+    expect(container.querySelectorAll('.route-st.wait').length).toBe(9);
+    expect(screen.getAllByText('使用时需配置')).toHaveLength(7);
+    expect(screen.getAllByText('降级运行')).toHaveLength(2);
   });
 
   it('走设计稿的 rtbl 栅格表，表头与槽位行共用同一套列模板', () => {

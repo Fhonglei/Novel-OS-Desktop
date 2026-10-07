@@ -46,6 +46,7 @@ TABLE_ORDER: tuple[str, ...] = (
     # ——因为「没有 lifecycle 行」就等于「没删过」。
     # 排在 chapters 之后：它的外键指向 chapters。
     "chapter_lifecycle",
+    "chapter_summary_evidence",
     "chapter_versions",
     # 章节目标清单（迁移 014）。是用户写下的计划，属于可移植事实。
     "chapter_goal_items",
@@ -69,6 +70,7 @@ TABLE_ORDER: tuple[str, ...] = (
     "fact_assertions",
     "fact_assertion_sources",
     "fact_conflicts",
+    "fact_review_rounds", "fact_review_events", "fact_review_conflicts",
     "chapter_metrics",
     "jobs",
     # 「用户已经把这条从待办里划掉了」（迁移 023）。必须紧跟 jobs 之后：
@@ -105,10 +107,17 @@ TABLE_ORDER: tuple[str, ...] = (
 
 # 旧归档没有失效元数据；按空旁表读取，仍逐字验证原 manifest 和摘要。
 OPTIONAL_ARCHIVE_TABLES = {
+    "chapter_summary_evidence",
+    "fact_review_rounds", "fact_review_events", "fact_review_conflicts",
     "finding_supersessions", "finding_review_rounds", "finding_review_provenance", "finding_review_members",
 }
 
 EXCLUDED_ENTITIES: dict[str, str] = {
+    "workspace_agent_steps": "本机助手执行审计，含工作台级操作和旧对象 ID；作品导入不得重放这些操作，全库备份仍保留。",
+    "workspace_agent_attachments": "本机会话上传暂存文件的引用，不属于作品内容；正式导入的知识库资料由 knowledge_documents 导出。",
+    "project_visibility": "作品隐藏状态是工作台偏好；导入的新作品默认显示，全库还原点保留该偏好。",
+    "knowledge_index_routes": "索引身份属于本机派生状态，导入后重建",
+    "knowledge_vector_cleanup": "旧向量清理队列属于本机索引，不随项目迁移",
     "api_keys": "密钥只保存在本机 secrets/，不得进入项目归档",
     "model_providers": "全局模型配置和凭据引用不属于项目数据",
     "model_configs": "全局模型配置不属于项目数据",
@@ -311,7 +320,12 @@ class ProjectArchiveService:
         bundle = self.inspect_archive(archive_path)
         if expected_digest is not None and bundle.manifest.content_digest != expected_digest:
             raise ArchivePreviewChangedError("归档内容已变化，请重新校验并确认预览后再导入。")
-        result = StateManager(self._db).import_project_archive(bundle.tables, title=title)
+        with self._db.transaction():
+            result = StateManager(self._db).import_project_archive(bundle.tables, title=title)
+            from services.knowledge_service import KnowledgeService
+            knowledge = KnowledgeService(self._db, knowledge_dir=self._db.path.parent / "knowledge")
+            for row in self._db.query_all("SELECT document_id FROM knowledge_documents WHERE project_id = ?", (result["project_id"],)):
+                knowledge.rebuild_document_chunks(str(row["document_id"]))
         return ProjectImportResult(**result)
 
     def _read_project_tables(self, project_id: str) -> dict[str, list[dict[str, Any]]]:
@@ -347,6 +361,7 @@ class ProjectArchiveService:
             table_rows["volumes"] = self._rows(query("SELECT * FROM volumes WHERE project_id = ? ORDER BY volume_number", (project_id,)))
             table_rows["chapters"] = self._rows(query("SELECT * FROM chapters WHERE project_id = ? ORDER BY chapter_number", (project_id,)))
             table_rows["chapter_lifecycle"] = self._rows(query(f"SELECT * FROM chapter_lifecycle WHERE chapter_id IN ({chapter_ids})", (project_id,)))
+            table_rows["chapter_summary_evidence"] = self._rows(query(f"SELECT * FROM chapter_summary_evidence WHERE chapter_id IN ({chapter_ids})", (project_id,)))
             table_rows["chapter_versions"] = self._rows(query(f"SELECT * FROM chapter_versions WHERE chapter_id IN ({chapter_ids})", (project_id,)))
             table_rows["chapter_goal_items"] = self._rows(query(f"SELECT * FROM chapter_goal_items WHERE chapter_id IN ({chapter_ids}) ORDER BY chapter_id, position", (project_id,)))
             table_rows["chapter_word_targets"] = self._rows(query(f"SELECT * FROM chapter_word_targets WHERE chapter_id IN ({chapter_ids})", (project_id,)))
@@ -367,6 +382,9 @@ class ProjectArchiveService:
             table_rows["fact_assertions"] = self._rows(query("SELECT * FROM fact_assertions WHERE project_id = ?", (project_id,)))
             table_rows["fact_assertion_sources"] = self._rows(query(f"SELECT * FROM fact_assertion_sources WHERE assertion_id IN (SELECT assertion_id FROM fact_assertions WHERE project_id = ?)", (project_id,)))
             table_rows["fact_conflicts"] = self._rows(query("SELECT * FROM fact_conflicts WHERE project_id = ?", (project_id,)))
+            table_rows["fact_review_rounds"] = self._rows(query("SELECT * FROM fact_review_rounds WHERE project_id = ?", (project_id,)))
+            for table in ("fact_review_events", "fact_review_conflicts"):
+                table_rows[table] = self._rows(query(f"SELECT * FROM {table} WHERE round_id IN (SELECT round_id FROM fact_review_rounds WHERE project_id = ?)", (project_id,)))
             table_rows["chapter_metrics"] = self._rows(query(f"SELECT * FROM chapter_metrics WHERE chapter_id IN ({chapter_ids})", (project_id,)))
             table_rows["jobs"] = self._rows(query(f"SELECT * FROM jobs WHERE job_id IN ({job_ids})", (project_id,)))
             # 用同一个 job_ids：只导出那批终态 job 的划掉标记。范围放宽会带出

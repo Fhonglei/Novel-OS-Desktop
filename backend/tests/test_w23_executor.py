@@ -411,10 +411,9 @@ class TestResumeFromCheckpoint:
 
 
 class TestRerunNode:
-    def test_重跑指定节点后该节点重新执行(self, db, job_store):
-        """request_rerun_node 把节点从 completed_nodes 摘掉后续跑，
-        该节点应重新被调用。
-        """
+    def test_已完成规划节点不能通过失败重试重新生成(self, db, job_store):
+        """保护下游稿件和审稿版本；重新规划须创建新任务。"""
+        from workflows.ports import WorkflowDomainError
         counting = CountingConstraintKeeper([{"kind": "character"}])
         deps = make_deps(character_keeper=counting)
 
@@ -428,9 +427,11 @@ class TestRerunNode:
         )
         assert counting.call_count == 1
 
-        executor.request_rerun_node(job_id, "collect_constraints")
-
-        assert counting.call_count == 2, "重跑指定节点应重新调用该节点"
+        before = executor._load_state(job_id)
+        with pytest.raises(WorkflowDomainError, match="已经完成"):
+            executor.request_rerun_node(job_id, "collect_constraints")
+        assert counting.call_count == 1, "拒绝重跑时不得再次调用模型"
+        assert executor._load_state(job_id) == before
 
     def test_重跑节点不影响之前已完成的节点(self, db, job_store):
         outline_calls: list[str] = []

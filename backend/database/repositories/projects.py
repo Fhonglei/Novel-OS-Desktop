@@ -18,7 +18,9 @@ class ProjectRepository:
 
     def get(self, project_id: str) -> dict[str, Any] | None:
         row = self._db.query_one(
-            "SELECT * FROM projects WHERE project_id = ?", (project_id,)
+            """SELECT p.*, COALESCE(pv.is_hidden, 0) AS is_hidden
+               FROM projects p LEFT JOIN project_visibility pv ON pv.project_id = p.project_id
+               WHERE p.project_id = ?""", (project_id,)
         )
         return dict(row) if row else None
 
@@ -28,7 +30,7 @@ class ProjectRepository:
             is not None
         )
 
-    def list_all(self) -> list[dict[str, Any]]:
+    def list_all(self, *, include_hidden: bool = False) -> list[dict[str, Any]]:
         """项目列表（规格 26.2 `GET /api/projects`）。
 
         带上卷数、章节数与已提交字数——项目列表页需要这些概览数字，
@@ -36,7 +38,7 @@ class ProjectRepository:
         """
         rows = self._db.query_all(
             """
-            SELECT p.*,
+            SELECT p.*, COALESCE(pv.is_hidden, 0) AS is_hidden,
                    (SELECT COUNT(*) FROM volumes WHERE project_id = p.project_id)
                        AS volume_count,
                    (SELECT COUNT(*) FROM active_chapters WHERE project_id = p.project_id)
@@ -48,8 +50,10 @@ class ProjectRepository:
                         WHERE project_id = p.project_id AND status = 'committed')
                        AS committed_word_count
             FROM projects AS p
+            LEFT JOIN project_visibility pv ON pv.project_id = p.project_id
+            WHERE (? OR COALESCE(pv.is_hidden, 0) = 0)
             ORDER BY p.updated_at DESC
-            """
+            """, (int(include_hidden),)
         )
         return [dict(row) for row in rows]
 
@@ -131,7 +135,10 @@ class ProjectRepository:
                        AS last_chapter
             FROM volumes AS v
             WHERE v.project_id = ?
-              AND v.summary IS NOT NULL AND TRIM(v.summary) != ''
+              AND (TRIM(COALESCE(v.summary, '')) != '' OR EXISTS (
+                    SELECT 1 FROM active_chapters c
+                    WHERE c.volume_id = v.volume_id AND c.status = 'committed'
+              ))
               AND v.volume_number < (
                     SELECT volume_number FROM volumes WHERE volume_id = ?
               )

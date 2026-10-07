@@ -39,7 +39,10 @@ def _outline_updater(chapter):
 
 def _fake_summarizer(chapter):
     """摘要器替身。第 1 项走模型，未注入时按规格失败（见 test_chapter_summary.py）。"""
-    return {"summary": f"第 {chapter['chapter_number']} 章摘要：冲突推进到黑风谷。"}
+    return {
+        "summary": f"第 {chapter['chapter_number']} 章摘要：冲突推进到黑风谷。",
+        "evidence": [{"quote": chapter["content"]}],
+    }
 
 
 @pytest.fixture
@@ -704,7 +707,11 @@ class TestVectorOutbox:
         于是变成一个让索引时新时旧的操作。与 Lorebook 当初那条同一个形状。
         """
         db, project_id, chapter_id = committed
-        StateManager(db).save_chapter_summary(chapter_id, "林烬在黑风谷第一次拔剑。")
+        from utils.summary_evidence import text_hash, verify_evidence, render_memory
+        StateManager(db).save_chapter_summary(
+            chapter_id, "林烬在黑风谷第一次拔剑。",
+            evidence=[{"quote": DRAFT}], source_content_hash=text_hash(DRAFT),
+        )
         index = InMemoryVectorIndex()
         service = PostcommitService(db, vector_index=index)
         service.delete_project_index(project_id)
@@ -713,7 +720,7 @@ class TestVectorOutbox:
         for op in PostcommitStore(db).list_vector_ops(project_id=project_id, status="pending"):
             service.consume_vector_op(op["outbox_id"])
 
-        assert index.records[(project_id, "summary", chapter_id)] == "林烬在黑风谷第一次拔剑。"
+        assert index.records[(project_id, "summary", chapter_id)] == render_memory(verify_evidence(DRAFT, [{"quote": DRAFT}]))
         # 正文那条仍在：两者 source_type 不同，各自独立。
         assert index.records[(project_id, "chapter", chapter_id)] == DRAFT
 

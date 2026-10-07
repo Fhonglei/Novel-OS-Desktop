@@ -1,18 +1,20 @@
 /**
- * 上下文契约的前端类型（ctx-2）。
+ * 上下文契约的前端类型（ctx-3）。
  *
  * 与后端 `schemas/context.py` 一一对应。字段名不能改：后端 `_DTO` 设了
  * `extra="forbid"`，写错一个名字不会静默忽略，但反过来前端漏掉一个字段
  * 会让「为什么这条没进上下文」永远显示不出来。
  */
 
-/** 未注入或被截断的六种原因。每一种都要有对应中文文案。 */
+/** 未注入或被截断的原因。每一种都要有对应中文文案。 */
 export type ExcludedReason =
   | 'budget_exceeded'
   | 'max_tokens_per_entry'
   | 'disabled'
   | 'not_configured'
   | 'no_data'
+  | 'unverified_summary'
+  | 'stale_summary'
   | 'deferred_phase'
   | 'disabled_by_user';
 
@@ -28,6 +30,8 @@ export const EXCLUDED_REASON_TEXT: Record<ExcludedReason, string> = {
   disabled: '这条被禁用了，所以没注入。',
   not_configured: '相关槽位还没绑定模型，这类内容当前不参与组装。',
   no_data: '项目里没有这类数据。如果你确认写过，可能是摘要任务没跑或失败了。',
+  unverified_summary: '这份摘要还没有原文证据，本次未使用。请检查前情摘要并重新生成。',
+  stale_summary: '正文或摘要已变化，旧证据不再适用。请重新生成摘要后再写下一章。',
   deferred_phase: '这块功能还没做，本次不参与组装。',
   disabled_by_user: '你关掉了这一类，所以没注入。',
 };
@@ -108,13 +112,4 @@ export interface ContextPacketDetail {
 }
 
 /** 按来源类型的用量分解。十类全给，含数量为 0 的。 */
-export interface SourceTypeBreakdownEntry {
-  source_type: string;
-  label: string;
-  order: number;
-  entry_count: number;
-  token_count: number;
-  truncated_count: number;
-  /** 这一类不允许被预算裁剪（规格 11.2）。 */
-  untrimmable: boolean;
-}
+export type SourceTypeBreakdownEntry = import('@/types/inspector').SourceTypeBreakdown;

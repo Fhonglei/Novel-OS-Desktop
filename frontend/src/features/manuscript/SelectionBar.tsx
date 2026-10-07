@@ -32,9 +32,10 @@ interface Props {
   running: boolean;
   /** 必需槽位未绑定的原因。null 表示已就绪。 */
   notReady: string | null;
+  commandNotReady?: ((command: AiCommand) => string | null) | undefined;
 }
 
-export function SelectionBar({ onRunCommand, onAsk, running, notReady }: Props) {
+export function SelectionBar({ onRunCommand, onAsk, running, notReady, commandNotReady }: Props) {
   // 这个条只在有选区且可编辑时才渲染（调用方保证），所以这两项恒为真。
   const state = {
     hasChapter: true, hasSelection: true, readOnly: false, running, notReady,
@@ -47,7 +48,7 @@ export function SelectionBar({ onRunCommand, onAsk, running, notReady }: Props) 
     style={{ bottom: 'var(--s4)', left: '50%', transform: 'translateX(-50%)' }}
   >
     {SELECTION_COMMANDS.map(command => {
-      const blocker = commandBlocker(command, state);
+      const blocker = commandBlocker(command, { ...state, notReady: commandNotReady?.(command) ?? notReady });
       return <button
         key={command.id}
         type="button"

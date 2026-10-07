@@ -224,6 +224,11 @@ class ChatToolLoop:
                 project_id=project_id, calls=calls, thread=thread,
                 tools_used=tools_used,
             )
+            for skipped in result.tool_calls[MAX_CALLS_PER_ROUND:]:
+                thread.append(_tool_message(skipped.call_id, ToolResult(
+                    call_id=skipped.call_id, tool_name=skipped.tool_name,
+                    outcome=ToolOutcome.FAILED, message="本轮工具数量超限，此操作没有执行。请在后续轮次按需调用。",
+                )))
             if self._is_cancelled():
                 return self._cancelled(round_index + 1, total, tools_used)
             if pause is not None:
@@ -284,6 +289,14 @@ class ChatToolLoop:
         for call in calls:
             if self._is_cancelled():
                 return self._Pause(stop=ToolLoopStop.CANCELLED)
+            if pause is not None and call.tool_name in {
+                n.value for n in ToolName if tool_kind(n) is ToolKind.WRITE
+            }:
+                thread.append(_tool_message(call.call_id, ToolResult(
+                    call_id=call.call_id, tool_name=call.tool_name,
+                    outcome=ToolOutcome.FAILED, message="已暂停等待作者，此操作尚未执行。",
+                )))
+                continue
             try:
                 writes = tool_kind(ToolName(call.tool_name)) is ToolKind.WRITE
             except ValueError:

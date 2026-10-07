@@ -103,9 +103,7 @@ export function RedlinePage({ projectId, readiness, onOpenBibleRedlines }: Redli
    * 红线检测 Agent 用 continuity_check 槽位（迁移 003 的种子数据）。
    * 槽位没绑时红线只跑规则层，模型层的判断不发生——这件事必须写在界面上。
    */
-  const slotBound = readiness === null
-    ? null
-    : !readiness.unbound_required_slots.includes('continuity_check');
+  const reviewReady = readiness?.operations?.chapter_review?.ready;
 
   const activeCount = useMemo(
     () => assets.filter(a => a.status === 'canon').length,
@@ -137,18 +135,11 @@ export function RedlinePage({ projectId, readiness, onOpenBibleRedlines }: Redli
       槽位状态。放在表格**之前**：用户读完规则列表再看到「其实模型层没接」
       的顺序是错的——那会让他先建立一个错误的安心感。
     */}
-    {slotBound === false && <p className="note warn" role="status">
-      红线检测 Agent（redline_checker）用「连续性检查」槽位，当前<b>未绑定</b>，
-      所以只跑规则层：红线文本会被原样注入上下文，但没有模型去判断正文是否违反。
-      到「模型路由」把这个槽位绑上，模型层判断才会生效。
-    </p>}
-    {slotBound === true && <p className="note" role="status">
-      红线检测 Agent（redline_checker）已绑定「连续性检查」槽位，规则层与模型层都生效。
-    </p>}
-    {slotBound === null && <p className="note" role="status">
-      读不到槽位绑定状态，因此无法确认红线的模型层判断是否生效。
-      在确认之前，不要假设红线已经在被 AI 检查。
-    </p>}
+    <p className="note" role="status">
+      综合审稿覆盖质量、连续性与红线。{reviewReady === false ? '当前综合审稿配置尚不可用，请到模型设置检查。' : '模型是否可用按实际审稿操作检查。'}
+      红线专项需作者在生成向导或「确认本章」中主动勾选；配置可用不代表本轮已经运行。
+      当前稿实际完成的检查请查看审阅列表和状态矩阵。
+    </p>
 
     {error !== null && <StateBlock
       type="error"

@@ -212,7 +212,21 @@ describe('Findings 面板', () => {
 });
 
 describe('三视角审校面板', () => {
-  it('跑过但没意见显示「通过」，没跑过显示「未运行」', async () => {
+  it('综合审稿记录展示综合结果，不显示未执行的旧视角', async () => {
+    mocks.review.mockResolvedValue({
+      chapter_id: 'c1',
+      perspectives: [{ agent_id: 'comprehensive_review', label: '综合审稿', has_run: true,
+        items: [finding({ source_agent: 'reviewer_editor' })] }],
+      message: '综合审稿已完成，共 1 条待处理意见。',
+    });
+    render(<ReviewPanel chapterId="c1" />);
+    expect(await screen.findByRole('heading', { name: '综合审稿' })).toBeTruthy();
+    expect(screen.queryByText('编辑视角')).toBeNull();
+    expect(screen.queryByText('读者视角')).toBeNull();
+    expect(screen.getByRole('listitem').textContent).toContain('综合审稿');
+  });
+
+  it('已有来源无意见与未运行明确区分，不把来源记录称为通过', async () => {
     mocks.review.mockResolvedValue({
       chapter_id: 'c1',
       perspectives: [
@@ -224,22 +238,23 @@ describe('三视角审校面板', () => {
     });
     render(<ReviewPanel chapterId="c1" />);
 
-    await waitFor(() => expect(screen.getByText('通过')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('该来源无待处理意见')).toBeTruthy());
     // 两件相反的事必须显示成不同的话。
     expect(screen.getAllByText('未运行')).toHaveLength(2);
   });
 });
 
 describe('AI 味整改面板', () => {
-  it('槽位未绑定时显示降级，而不是「没有问题」', async () => {
+  it('规则不依赖模型绑定，并与手动模型报告区分', async () => {
     mocks.aiStyle.mockResolvedValue({
       chapter_id: 'c1', items: [], auto_fixable_count: 0, slot_bound: false,
-      message: 'AI 味检测槽位还没有绑定模型，当前按降级运行，不产出整改项。',
+      message: '文风规则与统计检查无需绑定模型。当前没有可展示的整改记录，不代表当前稿已检查或没有问题。',
     });
     render(<AiStylePanel chapterId="c1" />);
 
-    await waitFor(() => expect(screen.getByText('降级运行')).toBeTruthy());
-    expect(screen.getByText(/还没有绑定模型/)).toBeTruthy();
+    await waitFor(() => expect(screen.getByText('本地规则')).toBeTruthy());
+    expect(screen.getByText(/无需绑定模型/)).toBeTruthy();
+    expect(screen.getByText(/模型建议在手稿区/)).toBeTruthy();
     expect(screen.queryByText(/没有发现 AI 味问题/)).toBeNull();
   });
 

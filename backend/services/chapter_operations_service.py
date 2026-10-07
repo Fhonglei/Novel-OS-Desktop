@@ -7,6 +7,7 @@ import logging
 from typing import Any, Protocol
 
 from database.job_store import JobStore
+from database.finding_store import FindingStore
 from database.repositories import ChapterRepository, JobRepository, ProjectRepository
 from models.resolver import ModelResolutionError
 from schemas.chapter_operations import (
@@ -23,6 +24,9 @@ from schemas.chapter_operations import (
     UpdateBlueprintRequest,
 )
 from schemas.jobs import JobAcceptedResponse, JobStatus, JobType, JobView
+from schemas.workflow_policy import (
+    REQUIRED_GENERATION_AGENT_IDS, required_agents_for_operation,
+)
 # 近纲跨度的唯一定义处。冷启动与滚动更新都用它，这里再抄一个 5 会让
 # 「近纲覆盖几章」变成两处各说一遍、迟早分叉的数字。
 from services.coldstart_service import NEAR_TERM_CHAPTER_COUNT
@@ -52,36 +56,6 @@ class ChapterOperationUnavailableError(ChapterOperationError):
 class ChapterReadinessGate(Protocol):
     def assert_ready_for(self, agent_ids: list[str]) -> None:
         """验证章节正文生成所需 Agent 均已解析到模型。"""
-
-
-REQUIRED_GENERATION_AGENT_IDS: tuple[str, ...] = (
-    "outline_director",
-    "plot_planner",
-    "character_keeper",
-    "worldbuilding_keeper",
-    "pacing_controller",
-    "foreshadow_tracker",
-    "narrative_line_keeper",
-    "prose_writer",
-    "reviewer_reader",
-    "reviewer_professional",
-    "reviewer_editor",
-    "continuity_checker",
-    "redline_checker",
-    "reviser",
-)
-
-#: 审校已有正文要用到的 Agent。不含规划与写手：那几个节点在这条路上被跳过，
-#: 要求它们也绑好模型，会让「只想让 AI 看看我写的」被一个用不上的配置挡住。
-#: 修订者在内：人审选「修订」时会用到，跑到一半才发现没绑会白花前面的调用。
-REVIEW_AGENT_IDS: tuple[str, ...] = (
-    "reviewer_reader",
-    "reviewer_professional",
-    "reviewer_editor",
-    "continuity_checker",
-    "redline_checker",
-    "reviser",
-)
 
 
 class ChapterOperationExecutor(Protocol):
@@ -129,7 +103,6 @@ class ChapterOperationsService:
         self, chapter_id: str, request: GenerateChapterRequest
     ) -> JobAcceptedResponse:
         chapter = self._chapter(chapter_id, request.project_id)
-        self._assert_generation_ready()
         payload = request.model_dump(mode="json")
         payload.update(self._generation_constraints(chapter, request))
         if request.generation_params is not None:
@@ -137,6 +110,7 @@ class ChapterOperationsService:
             payload.update(request.generation_params.model_dump(mode="json"))
         if request.blueprint_job_id:
             payload.update(self._confirmed_blueprint(chapter_id, request))
+        self._assert_ready_for(required_agents_for_operation("chapter_generate", payload))
         return self._start(
             chapter_id=chapter_id,
             project_id=request.project_id,
@@ -170,6 +144,8 @@ class ChapterOperationsService:
             "confirmed_blueprint": blueprint, "blueprint_hash": fingerprint,
             "confirmed_pacing_plan": values.get("pacing_plan"),
             "confirmed_foreshadow_plan": values.get("foreshadow_plan"),
+            "confirmed_character_constraints": values.get("character_constraints"),
+            "confirmed_worldbuilding_constraints": values.get("worldbuilding_constraints"),
         }
 
     def _generation_constraints(
@@ -263,7 +239,7 @@ class ChapterOperationsService:
         self, chapter_id: str, request: GenerateBlueprintRequest
     ) -> JobAcceptedResponse:
         chapter = self._chapter(chapter_id, request.project_id)
-        self._assert_generation_ready()
+        self._assert_ready_for(("plot_planner",))
         payload = request.model_dump(mode="json")
         payload.update(self._generation_constraints(
             chapter, GenerateChapterRequest(project_id=request.project_id, instruction=request.instruction)
@@ -346,8 +322,8 @@ class ChapterOperationsService:
             raise ChapterOperationConflictError(
                 "这一章还没有正文，没有可审校的内容。先写正文，或用「生成本章」。"
             )
-        self._assert_ready_for(REVIEW_AGENT_IDS)
         payload = request.model_dump(mode="json")
+        self._assert_ready_for(required_agents_for_operation("chapter_review", payload))
         # 字数、题材、视角等约束也要带上：审校会按目标字数判篇幅、按视角判写法。
         payload.update(self._generation_constraints(
             chapter, GenerateChapterRequest(project_id=request.project_id)
@@ -366,12 +342,32 @@ class ChapterOperationsService:
     def revise_chapter(
         self, chapter_id: str, request: ReviseChapterRequest
     ) -> JobAcceptedResponse:
+        chapter = self._chapter(chapter_id, request.project_id)
+        existing = chapter.get("draft_content") or ""
+        if not existing and chapter.get("status") != "committed":
+            existing = chapter.get("content") or ""
+        if not existing.strip():
+            raise ChapterOperationConflictError("当前章节没有待修订草稿，请先写正文并完成审稿。")
+        findings = FindingStore(self.job_store._db).active_for_draft(
+            project_id=request.project_id, chapter_id=chapter_id,
+            draft_hash=hashlib.sha256(existing.encode("utf-8")).hexdigest(),
+            finding_ids=request.finding_ids,
+        )
+        if {item["finding_id"] for item in findings} != set(request.finding_ids):
+            raise ChapterOperationConflictError(
+                "所选意见不属于当前版本的未处理审稿结果，请重新审稿或刷新后再修订。"
+            )
+        payload = request.model_dump(mode="json")
+        payload.update(self._generation_constraints(chapter, GenerateChapterRequest(project_id=request.project_id)))
+        payload.update({"existing_draft": existing, "revision_findings": findings,
+                        "revision_max_rounds": 1, "candidate_count": 1})
+        self._assert_ready_for(required_agents_for_operation("chapter_revise", payload))
         return self._start(
             chapter_id=chapter_id,
             project_id=request.project_id,
             job_type=JobType.CHAPTER_REVISE,
             operation="chapter_revise",
-            payload=request.model_dump(mode="json"),
+            payload=payload,
         )
 
     def operate_selection(
@@ -388,10 +384,13 @@ class ChapterOperationsService:
             raise ChapterOperationConflictError(
                 f"选区结束位置超出正文长度（{len(source)}）"
             )
+        self._assert_ready_for(("reviser", "reviewer_editor"))
+        self._assert_cloud_consent("selection_polish", request.cloud_consented)
         payload = request.model_dump(mode="json")
         payload.update(
             {
                 "source_kind": source_kind,
+                "full_text": source,
                 "source_hash": hashlib.sha256(source.encode("utf-8")).hexdigest(),
                 "selected_text": source[
                     request.selection_start : request.selection_end
@@ -417,7 +416,8 @@ class ChapterOperationsService:
         与选区操作同一条理由：后端读的是**库里那份**正文，本地未保存的改动它
         看不见。前端在发起前会 flush 草稿。
         """
-        self._assert_generation_ready()
+        self._assert_ready_for(("prose_writer", "reviewer_editor"))
+        self._assert_cloud_consent("chapter_continue", request.cloud_consented)
         chapter = self._chapter(request.chapter_id, request.project_id)
         source = chapter.get("draft_content") or chapter.get("content") or ""
         if not source:
@@ -458,7 +458,8 @@ class ChapterOperationsService:
         派生物（`StateManager.save_chapter_summary` 的注释），而这里跑的是草稿。
         草稿摘要写进去会被下游当成 Canon 派生事实读（最高原则 13）。
         """
-        self._assert_generation_ready()
+        self._assert_ready_for(("summarizer",))
+        self._assert_cloud_consent("summary", request.cloud_consented)
         chapter = self._chapter(request.chapter_id, request.project_id)
         source = chapter.get("draft_content") or chapter.get("content") or ""
         if not source:
@@ -499,6 +500,17 @@ class ChapterOperationsService:
             self.generation_readiness_gate.assert_ready_for(list(agent_ids))
         except ModelResolutionError as exc:
             raise ChapterOperationUnavailableError(exc.message) from exc
+
+    def _assert_cloud_consent(self, operation: str, consented: bool | None) -> None:
+        # 旧客户端未声明此字段时保留原契约；新界面始终显式发送本次告知状态。
+        gate = self.generation_readiness_gate
+        if consented is not False or gate is None or not hasattr(gate, "operation_readiness"):
+            return
+        ready = gate.operation_readiness(operation)
+        if not ready.ready:
+            raise ChapterOperationUnavailableError("；".join(ready.issues))
+        if ready.requires_cloud_consent:
+            raise ChapterOperationConflictError("本次操作使用云端模型，请先确认云端传输告知。")
 
     def _start(
         self,

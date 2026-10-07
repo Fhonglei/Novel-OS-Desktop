@@ -83,7 +83,7 @@ export function StatusLine({
         role={saveState === 'failed' ? 'alert' : 'status'}
         aria-live="polite"
         title={saveError ?? undefined}
-      >{saveStatusText(saveState, savedAt)}</span>
+      >{saveStatusText(saveState, savedAt, saveError)}</span>
     </>}
 
     {!hasChapter && <span>没有打开的章节</span>}

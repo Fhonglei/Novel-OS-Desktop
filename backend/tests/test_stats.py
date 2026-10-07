@@ -29,7 +29,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from database.connection import Database
-from database.state_manager import new_id, utcnow_iso
+from database.state_manager import StateManager, new_id, utcnow_iso
 from main import create_app, generate_launch_token
 from services.stats_service import UNAVAILABLE_METRICS, WINDOW_DAYS
 from tests.conftest_db import make_chapter, make_job, make_project, make_volume
@@ -422,7 +422,7 @@ def test_unresolved_blocker_surfaces_in_message(
     job_id, _ = make_job(db, project_id, chapter_id=chapter_id)
     add_finding(db, job_id=job_id, chapter_id=chapter_id, severity="blocker")
 
-    assert "阻断级审校意见等你处理" in fetch(client, project_id)["message"]
+    assert "阻断级审校意见，请到审阅面板核对当前稿" in fetch(client, project_id)["message"]
 
 
 def test_other_project_findings_do_not_leak(
@@ -613,3 +613,23 @@ def test_production_never_writes_agent_source() -> None:
         "若确实要改这个决定，先更新 schemas/stats.py 里 StatsUnavailable 的说明"
         "与本测试，别让承诺和实现分叉。"
     )
+
+
+def test_zero_finding_review_has_run_and_coverage(client, db, project_id):
+    """零意见是完成过审稿，不能与从未审稿混淆。"""
+    volume_id = make_volume(db, project_id)
+    chapter_id = make_chapter(db, project_id, volume_id)
+    job_id, _ = make_job(db, project_id, chapter_id=chapter_id, status="completed")
+    db.execute(
+        "INSERT INTO finding_review_rounds (review_id, job_id, chapter_id, completed_at) VALUES (?, ?, ?, ?)",
+        (new_id(), job_id, chapter_id, utcnow_iso()),
+    )
+    result = fetch(client, project_id)["review"]
+    assert result["finding_total"] == 0
+    assert result["review_run_count"] == 1
+    assert result["reviewed_chapter_count"] == 1
+    # 改稿仍保留历史覆盖，返回说明必须明确它不能证明新稿已经审过。
+    StateManager(db).save_chapter_draft(chapter_id, "审稿之后的新内容")
+    edited = fetch(client, project_id)["review"]
+    assert edited["review_run_count"] == 1
+    assert "不代表当前稿已经审过" in edited["note"]

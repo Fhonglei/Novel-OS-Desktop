@@ -78,7 +78,7 @@ from schemas.inspector import (
     UsageSummaryResponse,
     as_bool,
 )
-from services.finding_review_scope import completed_sources_by_version, select_review_rounds
+from services.finding_review_scope import completed_sources_by_version, select_review_rounds, current_draft_reviewed
 from services.naming_consistency_service import NamingConsistencyService
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,9 @@ REVIEW_PERSPECTIVES: tuple[tuple[str, str], ...] = (
     ("reviewer_professional", "专业视角"),
     ("reviewer_editor", "编辑视角"),
 )
+
+# 同一个模型绑定兼容旧编辑视角；只有完成轮的标记才能证明它执行了综合审稿。
+COMPREHENSIVE_REVIEW_SOURCE = "comprehensive_review"
 
 #: findings 的严重度档位。响应里恒定返回这三档（含 0），
 #: 否则前端得判断「键在不在」而不是读数值。
@@ -119,15 +122,21 @@ def _score_of(items: list[FindingView]) -> float:
 #: 设定库内部的命名冲突另有确定性检查（`GET /projects/{id}/naming-consistency`），
 #: 但它查的是登记而不是本章正文、也不写 findings，不能拿来把这一列标成「查过」。
 CATEGORY_SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("logic", ("reviewer_professional",)),
-    ("character", ("reviewer_professional", "character_keeper")),
-    ("pacing", ("reviewer_editor", "pacing_controller")),
-    ("style", ("reviewer_editor", "reviewer_reader")),
-    ("fact", ("continuity_checker",)),
-    ("redline", ("redline_checker",)),
+    ("logic", ("reviewer_professional", COMPREHENSIVE_REVIEW_SOURCE)),
+    ("character", ("reviewer_professional", "character_keeper", COMPREHENSIVE_REVIEW_SOURCE)),
+    ("pacing", ("reviewer_editor", "pacing_controller", COMPREHENSIVE_REVIEW_SOURCE)),
+    ("style", ("reviewer_editor", "reviewer_reader", COMPREHENSIVE_REVIEW_SOURCE)),
+    ("fact", ("continuity_checker", "fact_validation", COMPREHENSIVE_REVIEW_SOURCE)),
+    ("redline", ("redline_checker", COMPREHENSIVE_REVIEW_SOURCE)),
     ("ai_style", ("ai_style_detector",)),
     ("naming", ()),
 )
+
+
+def _source_markers(source_agent: str) -> set[str]:
+    """筛选真实意见归属时，也读取同一执行者明确记录的职责标记。"""
+    aliases = {"reviewer_editor": COMPREHENSIVE_REVIEW_SOURCE, "continuity_checker": "fact_validation"}
+    return {source_agent, aliases[source_agent]} if source_agent in aliases else {source_agent}
 
 #: 类别的中文列名。矩阵表头用它。
 CATEGORY_LABELS: dict[str, str] = {
@@ -316,7 +325,7 @@ def build_inspector_router() -> APIRouter:
             source_draft_hash=source_draft_hash, unrecorded_version=unrecorded_version,
         )
         has_any_run = bool(rows or any(
-            source_agent is None or source_agent in row["checked_sources"] for row in selected_rounds
+            source_agent is None or _source_markers(source_agent) & set(row["checked_sources"]) for row in selected_rounds
         ))
         if source_agent is None and revision_round is None and source_candidate_id is None and source_draft_hash is None and not unrecorded_version:
             has_any_run = InspectorRepository(db).chapter_has_review(chapter_id)
@@ -332,6 +341,7 @@ def build_inspector_router() -> APIRouter:
             message = "这一章暂无完整审校记录，因此没有意见可显示。"
 
         return FindingsByChapterResponse(
+            current_draft_reviewed=current_draft_reviewed(db, chapter_id),
             chapter_id=chapter_id,
             items=items,
             by_severity=by_severity,
@@ -356,8 +366,10 @@ def build_inspector_router() -> APIRouter:
         """
         _require_chapter(request, chapter_id)
         db = _db(request)
-        items = [_to_finding(row) for row in
-                 JobRepository(db).list_findings_by_chapter(chapter_id)]
+        repo = JobRepository(db)
+        rows = repo.list_findings_by_chapter(chapter_id)
+        items = [_to_finding(row) for row in rows]
+        version_sources = completed_sources_by_version(repo.list_finding_review_rounds(chapter_id), rows)
         has_any_run = InspectorRepository(db).chapter_has_review(chapter_id)
 
         by_severity: dict[str, list[FindingView]] = {level: [] for level in SEVERITIES}
@@ -368,7 +380,7 @@ def build_inspector_router() -> APIRouter:
         for category, agent_ids in CATEGORY_SOURCES:
             same = [item for item in items if item.category == category]
             blockers = sum(1 for item in same if item.severity == "blocker")
-            checked = any(InspectorRepository(db).agent_ran_for_chapter(chapter_id, a) for a in agent_ids)
+            checked = bool(version_sources) and all(sources & set(agent_ids) for sources in version_sources)
             dimensions.append(ReviewDimension(
                 category=category,
                 label=CATEGORY_LABELS.get(category, category),
@@ -481,12 +493,22 @@ def build_inspector_router() -> APIRouter:
                     ),
                 ))
                 continue
-            requested_agents = {source_agent} & set(agent_ids) if source_agent else set(agent_ids)
+            requested_agents = _source_markers(source_agent) & set(agent_ids) if source_agent else set(agent_ids)
             checked = bool(version_sources) and all(sources & requested_agents for sources in version_sources)
             if checked:
+                scope_note = "仅完成规则与统计层，未执行模型层检测。" if category == "ai_style" else None
+                if category == "fact":
+                    completed = set.intersection(*version_sources) & requested_agents
+                    if "fact_validation" in completed:
+                        scope_note = (
+                            "综合审稿与确定性事实规则校验均已完成。"
+                            if COMPREHENSIVE_REVIEW_SOURCE in completed else "已完成确定性事实规则校验。"
+                        )
+                    elif COMPREHENSIVE_REVIEW_SOURCE in completed:
+                        scope_note = "综合审稿已检查事实连续性。"
                 status.append(FindingCategoryStatus(
                     category=category, checked=True,
-                    scope_note="仅完成规则与统计层，未执行模型层检测。" if category == "ai_style" else None,
+                    scope_note=scope_note,
                 ))
                 continue
             # 没查过：可选槽位未绑定与「这一步没跑」是两种原因，要分开说。
@@ -504,7 +526,7 @@ def build_inspector_router() -> APIRouter:
             ))
 
         has_any_run = bool(rows or any(
-            source_agent is None or source_agent in row["checked_sources"] for row in rounds
+            source_agent is None or _source_markers(source_agent) & set(row["checked_sources"]) for row in rounds
         ))
         if source_agent is None and revision_round is None and source_candidate_id is None and source_draft_hash is None and not unrecorded_version:
             has_any_run = InspectorRepository(db).chapter_has_review(chapter_id)
@@ -529,6 +551,7 @@ def build_inspector_router() -> APIRouter:
             message = f"历史回看：所选范围共 {len(items)} 条记录，已确认 {checked_count} 类检查覆盖；仅供回看。"
 
         return ChapterFindingMatrixResponse(
+            current_draft_reviewed=current_draft_reviewed(db, chapter_id),
             chapter_id=chapter_id,
             cells=list(buckets.values()),
             severities=list(SEVERITIES),
@@ -544,25 +567,53 @@ def build_inspector_router() -> APIRouter:
     def get_three_perspective_review(
         request: Request, chapter_id: str
     ) -> ThreePerspectiveReviewResponse:
-        """三视角审校（规格 8.1 第 10-12 步）。
-
-        三个视角固定返回。某个视角没跑过时用 `has_run=False` 标注，
-        而不是从数组里去掉——少一项会让用户以为界面出错了。
-        """
+        """按当前稿件真实完成的流程展示综合审稿或历史三视角。"""
         _require_chapter(request, chapter_id)
         db = _db(request)
         repo = JobRepository(db)
         current_rows = repo.list_findings_by_chapter(chapter_id)
         rounds = repo.list_finding_review_rounds(chapter_id)
         version_sources = completed_sources_by_version(rounds, current_rows)
+        comprehensive_round_ids = {
+            row["review_id"] for row in rounds
+            if COMPREHENSIVE_REVIEW_SOURCE in row["checked_sources"]
+        }
+        has_comprehensive = bool(comprehensive_round_ids)
+        # 综合审稿的 reviewer_editor 不是额外跑了一次旧编辑视角。
+        legacy_rounds = [
+            {**row, "checked_sources": [
+                source for source in row["checked_sources"]
+                if source != COMPREHENSIVE_REVIEW_SOURCE
+                and not (source == "reviewer_editor" and row["review_id"] in comprehensive_round_ids)
+            ]} for row in rounds
+        ]
+        legacy_sources = completed_sources_by_version(legacy_rounds, current_rows)
+        legacy_rows = [
+            row for row in current_rows
+            if row["source_agent"] != "reviewer_editor" or row.get("review_id") not in comprehensive_round_ids
+        ]
+        legacy_agent_ids = {agent_id for agent_id, _ in REVIEW_PERSPECTIVES}
+        show_legacy = not has_comprehensive or any(
+            sources & legacy_agent_ids for sources in legacy_sources
+        ) or any(row["source_agent"] in legacy_agent_ids for row in legacy_rows)
 
         perspectives: list[ReviewPerspective] = []
         ran_count = 0
         total_items = 0
-        for agent_id, label in REVIEW_PERSPECTIVES:
-            rows = [row for row in current_rows if row["source_agent"] == agent_id]
+        if has_comprehensive:
+            rows = [row for row in current_rows if row["source_agent"] == "reviewer_editor"
+                    and row.get("review_id") in comprehensive_round_ids]
+            has_run = bool(version_sources) and all(COMPREHENSIVE_REVIEW_SOURCE in sources for sources in version_sources)
+            items = [_to_finding(row) for row in rows]
+            total_items += len(items)
+            ran_count += int(has_run)
+            perspectives.append(ReviewPerspective(
+                agent_id=COMPREHENSIVE_REVIEW_SOURCE, label="综合审稿", has_run=has_run, items=items,
+            ))
+        for agent_id, label in (REVIEW_PERSPECTIVES if show_legacy else ()):
+            rows = [row for row in legacy_rows if row["source_agent"] == agent_id]
             # Crew 的空意见也有成功来源；旧调用和其他候选都不能替当前稿盖章。
-            has_run = bool(version_sources) and all(agent_id in sources for sources in version_sources)
+            has_run = bool(legacy_sources) and all(agent_id in sources for sources in legacy_sources)
             if has_run:
                 ran_count += 1
             items = [_to_finding(row) for row in rows]
@@ -575,6 +626,12 @@ def build_inspector_router() -> APIRouter:
 
         if any(not row.get("source_draft_hash") for row in [*rounds, *current_rows]):
             message = "现有审校记录的版本来源未记录，暂不能确认各视角完成状态；已有意见仍可回看。"
+        elif has_comprehensive:
+            message = (
+                "综合审稿已完成，当前没有待处理意见。" if perspectives[0].has_run and total_items == 0
+                else f"综合审稿已完成，共 {total_items} 条待处理意见。" if perspectives[0].has_run
+                else "已有综合审稿记录，部分稿件尚未完成；请按候选版本核对检查范围。"
+            )
         elif ran_count == 0:
             message = "三个审校视角都还没完成。可以在章节生成向导里发起审校。"
         elif total_items == 0:
@@ -583,6 +640,7 @@ def build_inspector_router() -> APIRouter:
             message = f"已跑过 {ran_count} 个视角，共 {total_items} 条待处理意见。"
 
         return ThreePerspectiveReviewResponse(
+            current_draft_reviewed=current_draft_reviewed(db, chapter_id),
             chapter_id=chapter_id, perspectives=perspectives, message=message
         )
 
@@ -606,20 +664,16 @@ def build_inspector_router() -> APIRouter:
         auto_fixable = sum(1 for item in items if item.auto_fixable)
         slot_bound = InspectorRepository(db).slot_is_bound("ai_style_detection")
 
-        if not slot_bound:
-            message = (
-                "AI 味检测槽位还没有绑定模型，当前按降级运行，不产出整改项。"
-                "需要这项检测请先在设置里绑定模型。"
-            )
-        elif items:
-            message = (
-                f"共 {len(items)} 条 AI 味整改项"
-                + (f"，其中 {auto_fixable} 条可自动修复。" if auto_fixable else "。")
-            )
-        elif InspectorRepository(db).agent_ran_for_chapter(chapter_id, "ai_style_detector"):
-            message = "这一章检测过，没有发现 AI 味问题。"
-        else:
-            message = "这一章尚无已完成的 AI 味检测记录。"
+        # 自动规则与独立手动诊断共用历史 Agent 标识；不能用任意一次 Agent 成功
+        # 或当前槽位绑定，推断当前稿已检查或没有问题。
+        message = (
+            "文风规则与统计检查无需绑定模型。"
+            + (f"当前有 {len(items)} 条既有整改记录"
+               + (f"，其中 {auto_fixable} 条可自动修复。" if auto_fixable else "。")
+               if items else "当前没有可展示的整改记录，不代表当前稿已检查或没有问题。")
+            + "记录可能来自较早稿件；当前稿检查范围请查看状态矩阵。"
+            "手动模型诊断请在手稿区打开「可选文风诊断」，结果不进入本列表或自动修订。"
+        )
 
         return AiStyleFindingsResponse(
             chapter_id=chapter_id,

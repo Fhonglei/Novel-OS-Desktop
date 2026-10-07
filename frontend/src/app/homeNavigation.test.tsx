@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -55,8 +55,13 @@ vi.mock('@/services/chapterContextClient', () => ({
 vi.mock('@/features/manuscript/ManuscriptPane', () => ({
   ManuscriptPane: ({ onOpenWizard }: { onOpenWizard: () => void }) => {
     const chapter = useChapterContext();
-    useEffect(() => chapter.registerFlush(saveBeforeLeave), [chapter.registerFlush]);
-    return <div><p>编辑中的章节：{chapter.activeChapterId || '未选择'}</p>
+    const [saveGateReady, setSaveGateReady] = useState(false);
+    useEffect(() => {
+      const unregister = chapter.registerFlush(saveBeforeLeave);
+      setSaveGateReady(true);
+      return unregister;
+    }, [chapter.registerFlush]);
+    return <div data-testid="manuscript-save-gate" data-ready={saveGateReady}><p>编辑中的章节：{chapter.activeChapterId || '未选择'}</p>
       <button onClick={onOpenWizard}>普通打开向导</button></div>;
   },
 }));
@@ -228,6 +233,8 @@ describe('首页到工作区的真实导航接线', () => {
     saveBeforeLeave.mockResolvedValue(false);
     render(<App />);
     await screen.findByText('编辑中的章节：c5');
+    // 章节文字先渲染，保存回调随后才由 effect 注册；先等门禁就绪再验证导航。
+    await waitFor(() => expect(screen.getByTestId('manuscript-save-gate').getAttribute('data-ready')).toBe('true'));
     fireEvent.click(screen.getByRole('button', { name: '回首页' }));
     await waitFor(() => expect(saveBeforeLeave).toHaveBeenCalled());
     expect(screen.queryByText(/项目驾驶舱/)).toBeNull();

@@ -92,9 +92,11 @@ export function gateIntercept(options: {
   slotPrefix: string;
   /** 未授权那一句。默认是右坞与向导共用的那一句。 */
   consentReason?: string;
+  /** 由服务端按实际 Agent 预检的入口，不用全局槽位清单阻断。 */
+  checkModelReadiness?: boolean;
 }): { reason: string; focus: SettingsFocus } | null {
   const { readiness, needsConsent, consented, slotPrefix } = options;
-  if (readiness === null || !readiness.ready) {
+  if (options.checkModelReadiness !== false && (readiness === null || !readiness.ready)) {
     const slots = readiness?.unbound_required_slots.join('、') ?? '未读取';
     return { reason: `${slotPrefix}${slots}`, focus: 'assignment' };
   }

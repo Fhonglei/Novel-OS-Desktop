@@ -130,8 +130,23 @@ class ProjectService:
     # 项目
     # ========================================================================
 
-    def list_projects(self) -> list[ProjectView]:
-        return [self._project_view(row) for row in self._projects.list_all()]
+    def list_projects(self, *, include_hidden: bool = False) -> list[ProjectView]:
+        return [self._project_view(row) for row in self._projects.list_all(include_hidden=include_hidden)]
+
+    def set_project_visibility(self, project_id: str, is_hidden: bool) -> ProjectView:
+        self._require_project(project_id)
+        try:
+            self._state.set_project_visibility(project_id, is_hidden)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+        return self.get_project(project_id)
+
+    def move_chapter(self, chapter_id: str, volume_id: str, expected_volume_id: str) -> ChapterView:
+        try:
+            self._state.move_uncommitted_chapter(chapter_id, volume_id, expected_volume_id)
+        except CanonWriteError as exc:
+            raise ProjectServiceError(str(exc)) from exc
+        return self.get_chapter(chapter_id)
 
     def get_project(self, project_id: str) -> ProjectView:
         row = self._projects.get(project_id)
@@ -652,74 +667,76 @@ class ProjectService:
         变更确认流程（最高原则 11、12）。回滚后的内容在草稿里，用户继续改，
         定稿仍走正常的正文保存与提交。
         """
-        chapter = self._chapters.get(chapter_id)
-        if chapter is None:
-            raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
-        target = self.get_chapter_version(chapter_id, version_id)
+        # 读取、保护快照与写回共用事务，避免自动保存插进两步之间而丢稿。
+        with self._db.transaction():
+            chapter = self._chapters.get(chapter_id)
+            if chapter is None:
+                raise ProjectNotFoundError(f"章节 {chapter_id} 不存在。")
+            target = self.get_chapter_version(chapter_id, version_id)
 
-        # 编辑器显示的是草稿优先，回滚要覆盖的也是它。
-        #
-        # 必须用 `is None` 而不是 `or`：草稿是**空串**与草稿**不存在**是两件事。
-        # 前端读章节用的是 `draft_content ?? content`（空串保留），这里若用 `or`
-        # 就会在用户清空全章后回退到正文，于是判成「与目标版本完全相同」，
-        # 而编辑器里明明是空的——两边口径必须一致。
-        current = (
-            chapter["draft_content"]
-            if chapter["draft_content"] is not None
-            else (chapter["content"] or "")
-        )
+            # 编辑器显示的是草稿优先，回滚要覆盖的也是它。
+            #
+            # 必须用 `is None` 而不是 `or`：草稿是**空串**与草稿**不存在**是两件事。
+            # 前端读章节用的是 `draft_content ?? content`（空串保留），这里若用 `or`
+            # 就会在用户清空全章后回退到正文，于是判成「与目标版本完全相同」，
+            # 而编辑器里明明是空的——两边口径必须一致。
+            current = (
+                chapter["draft_content"]
+                if chapter["draft_content"] is not None
+                else (chapter["content"] or "")
+            )
 
-        if current == target.content:
+            if current == target.content:
+                return ChapterRestoreView(
+                    chapter_id=chapter_id,
+                    restored_from_version_number=target.version_number,
+                    snapshot_version_number=None,
+                    snapshot_skipped_reason="当前内容与该版本完全相同，没有可回滚的差异。",
+                    content=target.content,
+                    word_count=count_chinese_words(target.content),
+                    message=f"当前内容与第 {target.version_number} 版完全相同，未做改动。",
+                )
+
+            snapshot_number: int | None = None
+            skipped_reason: str | None = None
+            if current == "":
+                skipped_reason = "回滚前没有内容，无需留存快照。"
+            else:
+                existing = self._chapters.find_version_number_by_content(chapter_id, current)
+                if existing is not None:
+                    # 连续回滚两次时，「当前内容」正是上一次取回的那一版，
+                    # 再留一条就是纯重复记录。
+                    skipped_reason = f"回滚前的内容已存为第 {existing} 版，未重复留存。"
+                else:
+                    snapshot_number = self._state.snapshot_chapter_text_as_version(
+                        chapter_id, current,
+                        source_detail=f"回滚到第 {target.version_number} 版之前的内容",
+                    )
+
+            try:
+                self._state.save_chapter_draft(chapter_id, target.content)
+            except CanonWriteError as exc:
+                raise ProjectServiceError(str(exc)) from exc
+
+            kept = (
+                f"回滚前的内容已存为第 {snapshot_number} 版，可以再回滚回去。"
+                if snapshot_number is not None
+                else skipped_reason or ""
+            )
             return ChapterRestoreView(
                 chapter_id=chapter_id,
                 restored_from_version_number=target.version_number,
-                snapshot_version_number=None,
-                snapshot_skipped_reason="当前内容与该版本完全相同，没有可回滚的差异。",
+                snapshot_version_number=snapshot_number,
+                snapshot_skipped_reason=skipped_reason,
                 content=target.content,
                 word_count=count_chinese_words(target.content),
-                message=f"当前内容与第 {target.version_number} 版完全相同，未做改动。",
+                # 说清「取回了什么」与「原来的东西去哪了」。只说前一半，
+                # 用户会以为自己刚写的几千字没了。
+                message=(
+                    f"已把第 {target.version_number} 版的内容放进草稿。{kept}"
+                    "正式正文未改动，定稿仍需保存正文或走提交流程。"
+                ),
             )
-
-        snapshot_number: int | None = None
-        skipped_reason: str | None = None
-        if current == "":
-            skipped_reason = "回滚前没有内容，无需留存快照。"
-        else:
-            existing = self._chapters.find_version_number_by_content(chapter_id, current)
-            if existing is not None:
-                # 连续回滚两次时，「当前内容」正是上一次取回的那一版，
-                # 再留一条就是纯重复记录。
-                skipped_reason = f"回滚前的内容已存为第 {existing} 版，未重复留存。"
-            else:
-                snapshot_number = self._state.snapshot_chapter_text_as_version(
-                    chapter_id, current,
-                    source_detail=f"回滚到第 {target.version_number} 版之前的内容",
-                )
-
-        try:
-            self._state.save_chapter_draft(chapter_id, target.content)
-        except CanonWriteError as exc:
-            raise ProjectServiceError(str(exc)) from exc
-
-        kept = (
-            f"回滚前的内容已存为第 {snapshot_number} 版，可以再回滚回去。"
-            if snapshot_number is not None
-            else skipped_reason or ""
-        )
-        return ChapterRestoreView(
-            chapter_id=chapter_id,
-            restored_from_version_number=target.version_number,
-            snapshot_version_number=snapshot_number,
-            snapshot_skipped_reason=skipped_reason,
-            content=target.content,
-            word_count=count_chinese_words(target.content),
-            # 说清「取回了什么」与「原来的东西去哪了」。只说前一半，
-            # 用户会以为自己刚写的几千字没了。
-            message=(
-                f"已把第 {target.version_number} 版的内容放进草稿。{kept}"
-                "正式正文未改动，定稿仍需保存正文或走提交流程。"
-            ),
-        )
 
     def diff_chapter_versions(
         self, chapter_id: str, request: Any
@@ -806,6 +823,7 @@ class ProjectService:
     def _project_view(row: dict[str, Any]) -> ProjectView:
         return ProjectView(
             project_id=row["project_id"],
+            is_hidden=bool(row.get("is_hidden", False)),
             title=row["title"],
             genre=row["genre"],
             target_total_words=row["target_total_words"],

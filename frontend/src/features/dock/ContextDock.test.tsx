@@ -46,11 +46,11 @@ function breakdownStub() {
   return [
     {
       source_type: 'redline', label: '红线与禁止项', order: 1,
-      entry_count: 6, token_count: 420, untrimmable: true, truncated_count: 0,
+      section_count: 6, token_count: 420, untrimmable: true, truncated_count: 0,
     },
     {
       source_type: 'semantic_search', label: '语义检索', order: 10,
-      entry_count: 0, token_count: 0, untrimmable: false, truncated_count: 0,
+      section_count: 0, token_count: 0, untrimmable: false, truncated_count: 0,
     },
   ];
 }
@@ -179,13 +179,13 @@ describe('上下文坞', () => {
       packet: packetStub(),
       breakdown: [{
         source_type: 'redline', label: '红线与禁止项', order: 1,
-        entry_count: 0, token_count: 0, untrimmable: true, truncated_count: 0,
+        section_count: 0, token_count: 0, untrimmable: true, truncated_count: 0,
       }],
     } as never);
     render(<ContextDock chapterId="c35" />);
 
     // 空列表会被当成「还在加载」，必须说清后果。
-    expect(await screen.findByText(/生成时 AI 只有 Prompt/)).toBeTruthy();
+    expect(await screen.findByText(/上下文没有设定与前情/)).toBeTruthy();
   });
 
   it('给了回调才渲染「打开完整报告」，避免点了没反应', async () => {

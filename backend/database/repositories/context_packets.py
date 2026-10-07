@@ -191,5 +191,15 @@ class ContextPacketRepository:
         row = self._db.query_one(sql, (project_id,) * sql.count("?"))
 
         parts = [str(value) for value in (dict(row).values() if row else ())]
+        # 摘要证据是信任边界，不能只靠最大更新时间：导入或同时间戳修改也要失效。
+        summary_rows = self._db.query_all(
+            """SELECT c.chapter_id, c.content, c.summary, c.status, e.source_content_hash,
+                      e.summary_hash, e.memory_text, e.evidence_json, e.verification_version
+               FROM active_chapters c LEFT JOIN chapter_summary_evidence e
+                 ON e.chapter_id = c.chapter_id
+               WHERE c.project_id = ? ORDER BY c.chapter_id""",
+            (project_id,),
+        )
+        parts.append(json.dumps([dict(item) for item in summary_rows], ensure_ascii=False, sort_keys=True))
         digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
         return f"fp:{digest[:32]}"

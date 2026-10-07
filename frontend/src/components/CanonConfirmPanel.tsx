@@ -184,13 +184,14 @@ interface CanonConfirmPanelProps {
    * 手写或导入的章节从没跑过生成任务，提交闸门永远是关的——这是它们唯一能
    * 走到提交的路。不传就不渲染那个按钮（ChapterWizard 里本来就在流程中）。
    */
-  onReviewChapter?: (() => Promise<void>) | undefined;
+  onReviewChapter?: ((checks: import('@/services/wizardClient').SpecialistCheck[]) => Promise<void>) | undefined;
 }
 
 export function CanonConfirmPanel({
   chapterId, disabled, onBusyChange, onNotice, onError, onEditDraft,
   projectId, onOpenChapter, onCommitted, onReviewChapter,
 }: CanonConfirmPanelProps) {
+  const [specialistChecks, setSpecialistChecks] = useState<import('@/services/wizardClient').SpecialistCheck[]>([]);
   const [prepared, setPrepared] = useState<PrepareCommitResponse | null>(null);
   const [tasks, setTasks] = useState<PostcommitTaskView[]>([]);
   // 未完成计数由后端给出，不从 tasks 推断：列表可能被过滤，
@@ -303,7 +304,7 @@ export function CanonConfirmPanel({
     setReviewing(true);
     onError(null);
     try {
-      await onReviewChapter();
+      await onReviewChapter(specialistChecks);
     } catch (error) {
       onError(messageOf(error));
     } finally {
@@ -499,6 +500,14 @@ export function CanonConfirmPanel({
             })()}
 
             {/* 写入路径与提交按钮。路径写在按钮旁边，点之前就能看到会发生什么。 */}
+            {onReviewChapter && !committed && <fieldset disabled={disabled || reviewing}>
+              <legend>已有正文专项复核（按需选择）</legend>
+              <p className="hint">综合审稿已覆盖质量、连续性与红线；人物关系密集、跨章事实多或涉及敏感边界时可追加专项。</p>
+              {(['continuity', 'redline'] as const).map(check => <label key={check}>
+                <input type="checkbox" checked={specialistChecks.includes(check)} onChange={event => setSpecialistChecks(current => event.target.checked ? [...current, check] : current.filter(item => item !== check))} />
+                {check === 'continuity' ? '连续性专项' : '红线专项'}
+              </label>)}
+            </fieldset>}
             <div className="canon-foot">
               <span className="canon-foot-path">
                 设定变化：Agent 提案 → 你确认 → 已确认设定

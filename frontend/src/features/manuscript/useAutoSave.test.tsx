@@ -9,7 +9,7 @@ import { act, render } from '@testing-library/react';
 import { useRef, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AUTOSAVE_IDLE_MS, useAutoSave } from '@/features/manuscript/useAutoSave';
+import { AUTOSAVE_IDLE_MS, EMPTY_DRAFT_SAVE_ERROR, useAutoSave } from '@/features/manuscript/useAutoSave';
 
 /**
  * 测试台。内容放 ref 而不是 state：真实调用方也是这么接的
@@ -55,6 +55,7 @@ function Bench({
 
   return <>
     <span data-testid="state">{autoSave.state}</span>
+    <span data-testid="error">{autoSave.error}</span>
     <button
       type="button"
       onClick={() => { contentRef.current = nextContent; autoSave.markDirty(); }}
@@ -125,17 +126,53 @@ describe('自动保存的清空保护', () => {
     expect(save).not.toHaveBeenCalled();
   });
 
-  it('拦下之后状态回到 clean，不停在「即将保存」上', async () => {
+  it('清空被拦下后明确报告未保存，flush 不放行切章', async () => {
     const save = vi.fn().mockResolvedValue(undefined);
+    const onFlushResult = vi.fn();
     const { container, getByTestId } = render(
-      <Bench initial="原有正文" save={save} hadContentOnLoad={() => true} />,
+      <Bench initial="原有正文" save={save} hadContentOnLoad={() => true} onFlushResult={onFlushResult} />,
     );
 
     clickOn(container, '清空');
     await runIdle();
 
-    // 留在 dirty 会让状态线一直说「有改动，即将自动保存」而那件事永不发生。
+    expect(getByTestId('state').textContent).toBe('failed');
+    expect(getByTestId('error').textContent).toBe(EMPTY_DRAFT_SAVE_ERROR);
+    clickOn(container, '切章');
+    await act(async () => {});
+    expect(onFlushResult).toHaveBeenCalledWith(false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('清空被拦下后继续输入，正常保存新内容并清除提示', async () => {
+    const save = vi.fn().mockResolvedValue(undefined);
+    const { container, getByTestId } = render(
+      <Bench initial="原有正文" save={save} hadContentOnLoad={() => true} />,
+    );
+    clickOn(container, '清空');
+    await runIdle();
+    expect(getByTestId('state').textContent).toBe('failed');
+
+    clickOn(container, '改内容');
+    await runIdle();
+    expect(save).toHaveBeenCalledExactlyOnceWith('ch-1', '改过的内容');
+    expect(getByTestId('state').textContent).toBe('saved');
+    expect(getByTestId('error').textContent).toBe('');
+  });
+
+  it('清空后撤销到已保存正文也退出未保存状态，不重复写入', async () => {
+    const save = vi.fn().mockResolvedValue(undefined);
+    const { container, getByTestId } = render(
+      <Bench initial="原有正文" nextContent="原有正文" save={save} hadContentOnLoad={() => true} />,
+    );
+    clickOn(container, '清空');
+    await runIdle();
+    clickOn(container, '改内容');
+    await runIdle();
+
+    expect(save).not.toHaveBeenCalled();
     expect(getByTestId('state').textContent).toBe('clean');
+    expect(getByTestId('error').textContent).toBe('');
   });
 
   it('Ctrl+S / 失焦这条立即保存的路径同样拦得住', async () => {
@@ -286,6 +323,27 @@ describe('flush 必须等到真的落盘', () => {
     });
 
     expect(results).toEqual([false]);
+  });
+
+  it('保存进行中清空正文，即使前一次落盘成功也不能放行切章', async () => {
+    const { save, calls, gates } = deferredSave();
+    const results: boolean[] = [];
+    const { container, getByTestId } = render(
+      <Bench initial="原稿" save={save} hadContentOnLoad={() => true} onFlushResult={ok => results.push(ok)} />,
+    );
+
+    clickOn(container, '改内容');
+    clickOn(container, '立即保存');
+    expect(calls).toEqual(['改过的内容']);
+    clickOn(container, '清空');
+    clickOn(container, '切章');
+    expect(results).toEqual([]);
+
+    await act(async () => { gates[0]?.resolve(); await vi.advanceTimersByTimeAsync(10); });
+    expect(calls).toEqual(['改过的内容']);
+    expect(results).toEqual([false]);
+    expect(getByTestId('state').textContent).toBe('failed');
+    expect(getByTestId('error').textContent).toBe(EMPTY_DRAFT_SAVE_ERROR);
   });
 
   it('两次 flush 同时等同一次保存，不会各自再发一遍请求', async () => {

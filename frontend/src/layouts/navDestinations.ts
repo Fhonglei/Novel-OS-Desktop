@@ -110,7 +110,7 @@ export const NAV_DESTINATIONS: NavDestinationMeta[] = [
      * 那里看他们正在干活。
      */
     label: 'Agent 中心',
-    hint: '三十个 Agent 的职责、槽位与当前模型（只读）',
+    hint: '五类核心职责、当前模型与高级角色配置',
     /*
      * 这两行曾经漏掉：阶段 8 摘掉 pending 时只删没补。后果不是报错——
      * navigate() 的兜底分支把 id 当 OverlayView 打开，恰好 'agents' 也是

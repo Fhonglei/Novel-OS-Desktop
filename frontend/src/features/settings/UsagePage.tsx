@@ -200,7 +200,7 @@ export function UsagePage({ usage, loading, error, onReload, onConfigurePrices, 
                 槽位名与 wire ID 用 `.mono` 而不是 `.slug`：`.rrow .slug` 是
                 10px + `--faint`（mockup.css:445），那是给「主标下面的副行」
                 准备的；这两列自己就是主内容，用副行的样式会读不清。
-                wire model ID 原样显示（原则 15、16）。
+                模型 ID 原样显示（原则 15、16）。
               */}
               <span role="cell" className="mono">{row.capability_slot}</span>
               <span role="cell" className="mono">{row.model_name ?? '—'}</span>

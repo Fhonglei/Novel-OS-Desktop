@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 
 import {
-  DEFAULT_REVIEW_SCOPE, reviewSourceLabel, reviewVersionKey, reviewVersionLabel, type ReviewScope,
+  DEFAULT_REVIEW_SCOPE, findingMatchesScope, findingSourceLabel, reviewSourceLabel, reviewVersionKey, reviewVersionLabel, type ReviewScope,
 } from '@/features/inspector/reviewScope';
 import type { FindingsByChapter } from '@/types/inspector';
 
@@ -15,13 +15,34 @@ export function ReviewScopeFilters({ scope, onChange, data }: {
     const items = data?.items ?? [];
     const versions = new Map<string, string>();
     for (const item of [...rounds, ...items]) versions.set(reviewVersionKey(item), reviewVersionLabel(item));
+    const relevantRounds = rounds.filter(item => (scope.round === '' || item.revision_round === Number(scope.round))
+      && (!scope.version || reviewVersionKey(item) === scope.version));
+    const labels = new Map<string, Set<string>>();
+    const addLabel = (source: string, label: string) => {
+      if (!labels.has(source)) labels.set(source, new Set());
+      labels.get(source)!.add(label);
+    };
+    for (const item of relevantRounds) {
+      for (const source of item.checked_sources) {
+        const owner = source === 'comprehensive_review' ? 'reviewer_editor'
+          : source === 'fact_validation' ? 'continuity_checker' : source;
+        addLabel(owner, reviewSourceLabel(owner, item.checked_sources));
+      }
+    }
+    for (const item of items.filter(value => findingMatchesScope(value, { ...scope, source: '' }))) {
+      addLabel(item.source_agent, findingSourceLabel(item, rounds));
+    }
+    const sources = [...new Set([...rounds.flatMap(item => item.checked_sources), ...items.map(item => item.source_agent)]
+      .map(source => source === 'comprehensive_review' ? 'reviewer_editor'
+        : source === 'fact_validation' ? 'continuity_checker' : source))];
     return {
-      sources: [...new Set([...rounds.flatMap(item => item.checked_sources), ...items.map(item => item.source_agent)])],
+      sources,
+      labels,
       rounds: [...new Set([...rounds.map(item => item.revision_round), ...items.map(item => item.revision_round)])]
         .filter((value): value is number => value !== null).sort((a, b) => b - a),
       versions,
     };
-  }, [data]);
+  }, [data, scope]);
   const narrowed = Boolean(scope.source || scope.round || scope.version);
 
   return <div className="review-scope">
@@ -36,7 +57,9 @@ export function ReviewScopeFilters({ scope, onChange, data }: {
       <label>来源<select aria-label="筛选审阅来源" value={scope.source}
         onChange={event => onChange({ ...scope, source: event.target.value })}>
         <option value="">全部角色</option>
-        {options.sources.map(value => <option key={value} value={value}>{reviewSourceLabel(value)}</option>)}
+        {options.sources.map(value => <option key={value} value={value}>
+          {options.labels.has(value) ? [...options.labels.get(value)!].join(' / ') : reviewSourceLabel(value)}
+        </option>)}
       </select></label>
       <label>轮次<select aria-label="筛选审阅轮次" value={scope.round}
         onChange={event => onChange({ ...scope, round: event.target.value })}>

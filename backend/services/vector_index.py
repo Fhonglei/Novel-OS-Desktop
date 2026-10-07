@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import json
 import logging
 import shutil
 from collections.abc import Sequence
@@ -61,6 +62,39 @@ CHROMA_SUBDIR = "chroma"
 #: metadata 过滤即可，按项目建 collection 会让「删除整个索引目录」之外
 #: 多出一条容易漏掉的清理路径。
 DEFAULT_COLLECTION = "novel_os_derived"
+
+
+def model_index_identity(model: Any) -> str:
+    """同维度也可能是不同向量空间；身份必须包含服务、配置与精确模型 ID。"""
+    payload = {key: getattr(model, key, None) for key in (
+        "model_config_id", "provider_id", "base_url", "wire_model_id", "embedding_dimensions",
+    )}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def embedding_index_identity(embedding: Any) -> str | None:
+    resolver = getattr(embedding, "resolution", None)
+    resolution = resolver() if callable(resolver) else None
+    return model_index_identity(resolution.resolved_model) if resolution is not None else None
+
+
+class _IdentityBoundEmbedding:
+    """每次调用核对 collection 的固定身份，再使用同一解析快照发出请求。"""
+    def __init__(self, delegate: Any, identity: str) -> None:
+        self._delegate, self._identity = delegate, identity
+
+    def __call__(self, input: list[str]) -> list[list[float]]:
+        resolution = self._delegate.resolution()
+        if resolution is None or model_index_identity(resolution.resolved_model) != self._identity:
+            raise RuntimeError("索引期间 embedding 模型配置发生变化，请按当前模型重试索引。")
+        frozen = getattr(self._delegate, "embed_with_resolution", None)
+        return frozen(input, resolution) if callable(frozen) else self._delegate(input)
+
+    def name(self) -> str:
+        return f"novel-os-embedding:{self._identity}"
+
+    def get_config(self) -> dict[str, Any]:
+        return {}
 
 #: 确定性桩 embedding 的维度。取 64 维：够区分条目，又不让索引体积失控。
 STUB_EMBEDDING_DIM = 64
@@ -182,6 +216,7 @@ class ChromaVectorIndex:
         *,
         embedding: TextEmbedding,
         collection_name: str = DEFAULT_COLLECTION,
+        expected_identity: str | None = None,
     ) -> None:
         # 局部导入：chromadb 导入代价高（拉起 numpy/onnxruntime 传递依赖），
         # 而 backend 的大部分请求路径根本不需要派生索引。
@@ -192,6 +227,8 @@ class ChromaVectorIndex:
         self._dir = Path(chroma_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._collection_name = collection_name
+        if expected_identity is not None:
+            embedding = _IdentityBoundEmbedding(embedding, expected_identity)
         self._embedding = embedding
 
         # 注入对象若自报名字就用它，否则给个中性名。先算好再进类体：
@@ -373,6 +410,18 @@ class ChromaVectorIndex:
     def directory(self) -> Path:
         return self._dir
 
+    @property
+    def collection_name(self) -> str:
+        return self._collection_name
+
+    def delete_from_collection(self, collection_name: str, *, project_id: str, source_type: str, source_id: str) -> None:
+        # 删除不需要生成向量，也不能因原模型已被删除而失去清理能力。
+        names = {item.name if hasattr(item, "name") else str(item) for item in self._client.list_collections()}
+        if collection_name in names:
+            self._client.get_collection(collection_name, embedding_function=None).delete(
+                ids=[self._doc_id(project_id, source_type, source_id)]
+            )
+
     def close(self) -> None:
         """释放 Chroma 句柄，使索引目录可被删除。可重复调用。
 
@@ -442,6 +491,7 @@ class LazyVectorIndex:
         self._indexes_dir = Path(indexes_dir)
         self._embedding = embedding
         self._index: ChromaVectorIndex | None = None
+        self._indexes: dict[str, ChromaVectorIndex] = {}
 
     @property
     def chroma_dir(self) -> Path:
@@ -463,9 +513,22 @@ class LazyVectorIndex:
                 "请在「模型与设置 → 记忆系统」里选一个 embedding 模型。"
                 "标签命中与全文检索不受影响。"
             )
-        if self._index is None:
-            self._index = ChromaVectorIndex(self.chroma_dir, embedding=self._embedding)
+        identity = embedding_index_identity(self._embedding)
+        name = f"novel_os_global_{identity}" if identity else DEFAULT_COLLECTION
+        if name not in self._indexes:
+            self._indexes[name] = ChromaVectorIndex(
+                self.chroma_dir, embedding=self._embedding, collection_name=name, expected_identity=identity,
+            )
+        self._index = self._indexes[name]
         return self._index
+
+    @property
+    def collection_name(self) -> str:
+        identity = embedding_index_identity(self._embedding)
+        return f"novel_os_global_{identity}" if identity else DEFAULT_COLLECTION
+
+    def delete_from_collection(self, collection_name: str, **kwargs: Any) -> None:
+        self._ensure().delete_from_collection(collection_name, **kwargs)
 
     # ---------- VectorIndexAdapter 端口 ----------
 
@@ -517,9 +580,10 @@ class LazyVectorIndex:
 
     def close(self) -> None:
         """释放句柄。没建过就是空操作。"""
-        if self._index is not None:
-            self._index.close()
-            self._index = None
+        for index in self._indexes.values():
+            index.close()
+        self._indexes.clear()
+        self._index = None
 
 
 __all__ = [

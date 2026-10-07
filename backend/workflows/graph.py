@@ -53,7 +53,7 @@ LangGraph 的检查点机制：
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -90,6 +90,7 @@ from workflows.nodes import (
 )
 from workflows.ports import (
     CheckerPort,
+    ComprehensiveReviewerPort,
     ConstraintKeeperPort,
     ContextBuilderPort,
     ContextPacketBridgePort,
@@ -161,6 +162,12 @@ class WorkflowDependencies:
     #: （按用户要求改一段）。共用一个字段会让其中一条链拿到错误形状的 context，
     #: 而那不会报错，只会让模型收到一份缺字段的 prompt。
     selection_revisor: DraftRevisorPort | None = None
+    #: 新任务使用精简职责；旧端口保留以恢复已经开始的任务。
+    compact_planner: PlanningCrewPort | None = None
+    comprehensive_reviewer: ComprehensiveReviewerPort | None = None
+    #: 每个执行图独享校验结果，避免并发章节混用 get_last_conflicts/get_last_skips。
+    fact_validation_factory: Callable[[], FactValidationPort] | None = None
+    usage_reader: Callable[[str], dict[str, float]] | None = None
 
 
 def _missing(name: str) -> Any:
@@ -243,6 +250,8 @@ def _selection_route(state: ChapterWorkflowState) -> str:
 def build_chapter_workflow_graph(
     deps: WorkflowDependencies,
     checkpointer: NovelOSCheckpointer | None = None,
+    *,
+    workflow_profile: str = "legacy",
 ) -> CompiledStateGraph:
     """构造章节生成工作流的 LangGraph 图。
 
@@ -257,92 +266,101 @@ def build_chapter_workflow_graph(
     Returns:
         编译好的 LangGraph 图，ready to invoke。
     """
+    if workflow_profile == "compact":
+        from workflows.compact_graph import build_compact_workflow_graph
+        return build_compact_workflow_graph(deps, checkpointer)
+    if workflow_profile != "legacy":
+        raise ValueError(f"无法识别工作流版本：{workflow_profile}")
     graph = StateGraph(ChapterWorkflowState)
+    from workflows.usage import track_usage
+
+    def add_node(name, node):
+        graph.add_node(name, track_usage(name, node, deps.usage_reader))
 
     # 添加节点（节点名必须与 ChapterWorkflowState.current_node 写入值一致）
-    graph.add_node("confirm_intent", confirm_intent)
-    graph.add_node("build_context", make_build_context(
+    add_node("confirm_intent", confirm_intent)
+    add_node("build_context", make_build_context(
         deps.context_builder, deps.cancellation
     ))
-    graph.add_node("update_outline", make_update_outline(
+    add_node("update_outline", make_update_outline(
         deps.outline_director, deps.context_packet_bridge, deps.cancellation
     ))
-    graph.add_node("plan_chapter", make_plan_chapter(
+    add_node("plan_chapter", make_plan_chapter(
         deps.planning_crew, deps.cancellation
     ))
-    graph.add_node("plan_pacing", make_plan_pacing(
+    add_node("plan_pacing", make_plan_pacing(
         deps.pacing_controller, deps.cancellation
     ))
-    graph.add_node("plan_foreshadow", make_plan_foreshadow(
+    add_node("plan_foreshadow", make_plan_foreshadow(
         deps.foreshadow_tracker, deps.cancellation
     ))
-    graph.add_node("collect_constraints", make_collect_constraints(
+    add_node("collect_constraints", make_collect_constraints(
         deps.character_keeper, deps.worldbuilding_keeper, deps.cancellation
     ))
-    graph.add_node("quality_gate_blueprint", quality_gate_blueprint)
-    graph.add_node("write_prose", make_write_prose(
-        deps.prose_writer or _missing("prose_writer"), deps.cancellation
+    add_node("quality_gate_blueprint", quality_gate_blueprint)
+    add_node("write_prose", make_write_prose(
+        deps.prose_writer or _missing("prose_writer"), deps.cancellation, deps.usage_reader
     ))
-    graph.add_node("review_editorial", make_review_editorial(
+    add_node("review_editorial", make_review_editorial(
         deps.editorial_reviewer or deps.reviewer_reader or _missing("editorial_reviewer"),
         deps.reviewer_professional,
         deps.reviewer_editor,
         deps.cancellation,
     ))
-    graph.add_node("check_continuity", make_check_continuity(
+    add_node("check_continuity", make_check_continuity(
         deps.continuity_checker or _missing("continuity_checker"), deps.cancellation,
         deps.fact_validation,
     ))
-    graph.add_node("check_redline", make_check_redline(
+    add_node("check_redline", make_check_redline(
         deps.redline_checker or _missing("redline_checker"), deps.cancellation
     ))
-    graph.add_node("detect_ai_style", make_detect_ai_style(
+    add_node("detect_ai_style", make_detect_ai_style(
         deps.ai_style_detector or _missing("ai_style_detector"), deps.cancellation
     ))
-    graph.add_node("aggregate_findings", make_aggregate_findings(deps.finding_writer))
-    graph.add_node("quality_gate_revision", quality_gate_revision)
-    graph.add_node("revise_draft", make_revise_draft(
+    add_node("aggregate_findings", make_aggregate_findings(deps.finding_writer))
+    add_node("quality_gate_revision", quality_gate_revision)
+    add_node("revise_draft", make_revise_draft(
         deps.draft_revisor or _missing("draft_revisor"), deps.cancellation
     ))
-    graph.add_node("apply_revision", apply_revision)
-    graph.add_node("reset_review_cycle", reset_review_cycle)
-    graph.add_node("human_review_gate", human_review_gate)
+    add_node("apply_revision", apply_revision)
+    add_node("reset_review_cycle", reset_review_cycle)
+    add_node("human_review_gate", human_review_gate)
     # draft_writer 不给 `_missing` 兜底：没接线时 `make_prepare_canon_proposals`
     # 只跳过落库，图照样跑完——而那恰好是要修的缺陷。用 None 让「没接线」在
     # 装配处就看得见，而不是等到运行时才炸一句依赖未接线。
-    graph.add_node("prepare_canon_proposals", make_prepare_canon_proposals(
+    add_node("prepare_canon_proposals", make_prepare_canon_proposals(
         deps.draft_writer
     ))
 
     # ------------------------------------------------------------------
     # 选区 / 光标分支的节点。见 nodes.py 里那一段分节注释。
     # ------------------------------------------------------------------
-    graph.add_node("confirm_selection_intent", confirm_selection_intent)
-    graph.add_node("build_selection_context", make_build_context(
+    add_node("confirm_selection_intent", confirm_selection_intent)
+    add_node("build_selection_context", make_build_context(
         deps.context_builder, deps.cancellation
     ))
-    graph.add_node("rewrite_selection", make_rewrite_selection(
+    add_node("rewrite_selection", make_rewrite_selection(
         deps.selection_revisor or _missing("selection_revisor（选区改写）"),
         deps.context_packet_bridge,
         deps.cancellation,
     ))
-    graph.add_node("continue_prose", make_continue_prose(
+    add_node("continue_prose", make_continue_prose(
         deps.prose_continuer or _missing("prose_continuer（续写）"),
         deps.context_packet_bridge,
         deps.cancellation,
     ))
-    graph.add_node("summarize_selection", make_summarize_selection(
+    add_node("summarize_selection", make_summarize_selection(
         deps.summarizer or _missing("summarizer（摘要）"),
         deps.cancellation,
     ))
-    graph.add_node("check_selection_redline", make_check_redline(
+    add_node("check_selection_redline", make_check_redline(
         deps.redline_checker or _missing("redline_checker"), deps.cancellation
     ))
-    graph.add_node("check_selection_continuity", make_check_continuity(
+    add_node("check_selection_continuity", make_check_continuity(
         deps.continuity_checker or _missing("continuity_checker"), deps.cancellation,
         deps.fact_validation,
     ))
-    graph.add_node("persist_selection_patch", make_persist_selection_patch(
+    add_node("persist_selection_patch", make_persist_selection_patch(
         deps.selection_patch_writer or _missing("selection_patch_writer（补丁落库）"),
         deps.cancellation,
     ))

@@ -199,7 +199,9 @@ class TestPostcommitSummary:
                WHERE c.chapter_id = ?""",
             (chapter_id,),
         )
-        assert volume_summary == f"【第 1 章】{GOOD_SUMMARY}"
+        from database.repositories.summary_evidence import SummaryEvidenceRepository
+        assert volume_summary == f"【第 1 章】{SummaryEvidenceRepository(db).get(chapter_id).text}"
+        assert GOOD_SUMMARY not in volume_summary
 
 
 class TestVolumeSummaryBudget:
@@ -300,6 +302,7 @@ def _factory(captured: dict[str, Any]) -> Any:
                 summary=GOOD_SUMMARY,
                 key_points=["林烬南行至驿站", "玉牌易主"],
                 covered_chars=len(CHAPTER_TEXT),
+                evidence=[{"quote": CHAPTER_TEXT.splitlines()[0]}, {"quote": CHAPTER_TEXT.splitlines()[-1]}],
             )
 
     def factory(job_id: Any) -> Any:

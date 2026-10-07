@@ -313,7 +313,9 @@ export function ProviderSection({
             disabled={disabled || editingId !== null}
             onChange={event => onFormChange({ ...form, providerType: event.target.value as ProviderType })}
           >
-            {ALL_PROVIDER_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
+            {ALL_PROVIDER_TYPES.map(type => <option key={type} value={type}>
+              {type === 'openai_compatible' ? 'OpenAI 兼容（含本机模型）' : type === 'local' ? 'local（预留）' : type}
+            </option>)}
           </select>
         </label>
         <label>Base URL
@@ -331,6 +333,11 @@ export function ProviderSection({
             若服务商使用特殊路径，末尾加 / 可保留 API 根路径，末尾加 # 可原样使用完整地址。
             下方会显示实际请求位置。</p>
         </details>
+        <p className="hint" style={{ gridColumn: '1 / -1', margin: 0 }}>
+          本机模型请选择「OpenAI 兼容（含本机模型）」。Ollama 常用地址为 http://127.0.0.1:11434，
+          LM Studio 常用地址为 http://127.0.0.1:1234，请以本机服务显示的地址为准。
+          本机无鉴权服务可留空 API Key；远程服务仍需填写。添加模型后，可在「记忆系统」中单独分配给设定与记忆整理。
+        </p>
         {/*
           实时告诉用户这串地址最终会打到哪里。
           这一行是必需的：后端会按规格 25.1.1 规范化 Base URL，

@@ -41,6 +41,8 @@ from __future__ import annotations
 from typing import Any
 
 from schemas.bible import AssetType
+from database.repositories.summary_evidence import SummaryEvidenceRepository
+from utils.summary_evidence import compose_volume_memory
 
 from database.repositories import (
     BibleRepository,
@@ -70,6 +72,7 @@ class ChatQueryService:
         self._chapter_repo = chapter_repo
         self._fact_repo = fact_repo
         self._lorebook_repo = lorebook_repo or LorebookRepository(fact_repo._db)
+        self._summary_evidence = SummaryEvidenceRepository(chapter_repo._db)
 
     # ========================================================================
     # 基础查询（8 类，有数据）
@@ -244,11 +247,21 @@ class ChatQueryService:
 
         for volume in volumes:
             chapters = self._chapter_repo.list_by_volume(volume["volume_id"])
+            memories = {
+                ch["chapter_id"]: self._summary_evidence.get(ch["chapter_id"], project_id=project_id)
+                for ch in chapters
+            }
+            volume_memory = compose_volume_memory([
+                (int(ch["chapter_number"]), memories[ch["chapter_id"]].text)
+                for ch in chapters if memories[ch["chapter_id"]].text
+            ])
             outline["volumes"].append({
                 "volume_id": volume["volume_id"],
                 "volume_number": volume["volume_number"],
                 "title": volume["title"],
-                "summary": volume.get("summary"),
+                "summary": volume_memory or None,
+                "summary_status": "source_excerpt" if volume_memory else "unverified_summary",
+                "summary_note": "仅使用已核对的正文摘录；可能只保留靠后章节，不代表完整卷综述。",
                 "chapters": [
                     {
                         "chapter_id": ch["chapter_id"],
@@ -256,7 +269,8 @@ class ChatQueryService:
                         "title": ch["title"],
                         "word_count": ch["word_count"],
                         "status": ch["status"],
-                        "summary": ch.get("summary"),
+                        "summary": memories[ch["chapter_id"]].text or None,
+                        "summary_status": memories[ch["chapter_id"]].reason or "source_excerpt",
                     }
                     for ch in chapters
                 ],
@@ -283,11 +297,13 @@ class ChatQueryService:
                 return {"error": f"第 {chapter_number} 章尚未提交，暂无正文"}
             return {"error": f"第 {chapter_number} 章无正文内容"}
 
+        memory = self._summary_evidence.get(chapter_info["chapter_id"], project_id=project_id)
         return {
             "chapter_number": chapter_number,
             "title": chapter_info.get("title"),
             "word_count": chapter_info.get("word_count"),
-            "summary": chapter_info.get("summary"),
+            "summary": memory.text or None,
+            "summary_status": memory.reason or "source_excerpt",
             "content": content,
             "committed_at": chapter_info.get("committed_at"),
         }

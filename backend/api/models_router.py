@@ -21,7 +21,7 @@ import logging
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from database.connection import Database
 from database.model_config_store import ModelConfigError, ModelConfigStore
@@ -57,6 +57,7 @@ from schemas.model_config import (
     ModelConfigUpdateRequest,
     ModelDiscoveryResult,
     ModelResolution,
+    OperationReadiness,
     ProviderCreateRequest,
     ProviderUpdateRequest,
     ProviderView,
@@ -931,6 +932,22 @@ def build_models_router() -> APIRouter:
             ) from exc
 
     # ---------- 就绪状态 ----------
+
+    @router.get("/readiness/operations/{operation}", response_model=OperationReadiness)
+    def operation_readiness(
+        request: Request, operation: str, specialist_checks: str = "",
+        revision_max_rounds: int = Query(default=3, ge=0, le=10),
+        job_id: str | None = None,
+    ) -> OperationReadiness:
+        try:
+            return _resolver(request).operation_readiness(
+                operation, specialist_checks=[x for x in specialist_checks.split(",") if x],
+                revision_max_rounds=revision_max_rounds, job_id=job_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={
+                "error": "invalid_operation", "message": str(exc),
+            }) from exc
 
     @router.get("/readiness", response_model=ReadinessReport)
     def readiness(request: Request) -> ReadinessReport:

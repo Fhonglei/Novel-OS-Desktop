@@ -468,10 +468,10 @@ export function TopBar({
       </button>
 
       {/* 未绑定必需槽位：设计稿用琥珀色，且文案要说清「点它去哪」。 */}
-      {unboundRequired > 0 && <button
+      {unboundRequired > 0 && !readiness?.operations && <button
         type="button"
         className="status-pill is-warn"
-        title={`${unboundRequired} 个必需能力槽位还没绑定模型，相关功能会被阻断`}
+        title={`${unboundRequired} 个高级默认槽位尚未绑定，实际操作还会检查角色独立绑定`}
         onClick={onOpenSettings}
       >
         <b>{unboundRequired} 槽位未绑定</b>
@@ -485,7 +485,7 @@ export function TopBar({
         title={`${stats.pendingCanon} 条设定变更等你确认`}
         onClick={onOpenCanon}
       >
-        Canon <span className="pill-count">{stats.pendingCanon}</span>
+        待确认 <span className="pill-count">{stats.pendingCanon}</span>
       </button>}
 
       <button type="button" onClick={onOpenUsage ?? onOpenSettings}

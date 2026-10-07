@@ -236,9 +236,9 @@ def test_main_passes_bridge_to_crew_adapters(adapter_name: str, why: str) -> Non
     """生产必须真的把 bridge 传进去。
 
     单测里适配器会取包，不足以说明生产在取——上一个版本的适配器根本不收这个
-    参数，而所有单测都是绿的。所以静态查一次 `main.py` 的构造点。
+    参数，而所有单测都是绿的。所以静态查一次 `runtime/services.py` 的构造点。
     """
-    source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+    source = (Path(__file__).resolve().parents[1] / "runtime/services.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
 
     for node in ast.walk(tree):
@@ -249,8 +249,8 @@ def test_main_passes_bridge_to_crew_adapters(adapter_name: str, why: str) -> Non
         if name != adapter_name:
             continue
         assert any(kw.arg == "bridge" for kw in node.keywords), (
-            f"main.py 构造 {adapter_name} 时没传 bridge，{why}。"
+            f"runtime/services.py 构造 {adapter_name} 时没传 bridge，{why}。"
         )
         return
 
-    pytest.fail(f"在 main.py 里找不到 {adapter_name} 的构造点。")
+    pytest.fail(f"在 runtime/services.py 里找不到 {adapter_name} 的构造点。")

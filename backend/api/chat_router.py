@@ -48,13 +48,16 @@ router 只做参数校验、调用 service、拼响应。
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, UploadFile, File
+from pathlib import Path
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, model_validator
 
 from database.connection import Database
@@ -77,6 +80,7 @@ from services.chat_service import (
     ChatRequestError,
 )
 from services.chat_turn_control import ChatTurnControl
+from services.workspace_agent import WorkspaceAgentGateway, WorkspaceAgentStore
 from services.coldstart_service import (
     ColdstartProjectNotFoundError,
     ColdstartService,
@@ -184,6 +188,11 @@ class AgenticMessageRequest(MessageSendRequest):
     turn_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=128)
     # 前端可以引用尚未保存的文字；这段文字只是本轮资料，绝不作为正式事实。
     selection_text: str | None = Field(default=None, max_length=100000)
+    requested_action: Literal["answer", "prose", "execute"] | None = None
+
+
+class WorkspaceDecisionRequest(BaseModel):
+    approved: bool
 
 
 class AgenticMessageResponse(BaseModel):
@@ -488,7 +497,7 @@ def build_chat_router() -> APIRouter:
         "/sessions/{session_id}/agentic",
         response_model=AgenticMessageResponse,
     )
-    def send_message_agentic(
+    async def send_message_agentic(
         session_id: str, body: AgenticMessageRequest, request: Request
     ) -> AgenticMessageResponse:
         """发送消息，让模型自己用工具查、问、提交（规格 4.2、4.3）。
@@ -522,7 +531,13 @@ def build_chat_router() -> APIRouter:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         try:
-            result = service.handle_user_message_with_tools(
+            gateway = WorkspaceAgentGateway(
+                app=request.app, token=request.headers.get("X-Novel-OS-Token", ""),
+                loop=asyncio.get_running_loop(), store=WorkspaceAgentStore(_db(request)),
+                session_id=session_id, turn_id=body.turn_id, project_id=session["project_id"],
+                cancelled=turn.cancel.is_set, allow_execute=body.requested_action == "execute",
+            )
+            result = await run_in_threadpool(service.handle_user_message_with_tools,
                 session_id=session_id,
                 project_id=session["project_id"],
                 user_input=body.content,
@@ -533,6 +548,7 @@ def build_chat_router() -> APIRouter:
                 if body.span_start is not None and body.span_end is not None else None,
                 selection_text=body.selection_text,
                 is_cancelled=turn.cancel.is_set,
+                workspace_gateway=gateway,
             )
         except (ModelResolutionError, AgentNotConfiguredError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -551,6 +567,57 @@ def build_chat_router() -> APIRouter:
             _CHAT_TURNS.finish(body.turn_id)
 
         return AgenticMessageResponse(**result)
+
+    @router.get("/sessions/{session_id}/steps")
+    def workspace_steps(session_id: str, request: Request) -> list[dict[str, Any]]:
+        if not _chat_repo(request).get_session(session_id):
+            raise HTTPException(status_code=404, detail="会话不存在")
+        store = WorkspaceAgentStore(_db(request))
+        rows = store.list(session_id)
+        for row in rows:
+            if row["status"] in {"pending", "approved", "running"} and not _CHAT_TURNS.is_running(row["turn_id"]):
+                status = "interrupted" if row["status"] == "running" else "cancelled"
+                store.update(row["step_id"], status, {"message": "原执行进程已结束，请核对结果后重新发送任务。"})
+                row["status"] = status
+        return rows
+
+    @router.post("/sessions/{session_id}/attachments")
+    async def workspace_attachment(session_id: str, request: Request, file: UploadFile = File(...)) -> dict:
+        if not _chat_repo(request).get_session(session_id):
+            raise HTTPException(status_code=404, detail="会话不存在")
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in {".txt", ".md", ".pdf", ".docx", ".json", ".csv", ".zip"}:
+            raise HTTPException(status_code=400, detail="支持 TXT、Markdown、PDF、Word、JSON、CSV 和 ZIP 文件。")
+        attachment_id = uuid4().hex
+        directory = _db(request).path.parent / "assistant-attachments"
+        directory.mkdir(exist_ok=True)
+        target = directory / (attachment_id + suffix)
+        size = 0
+        try:
+            with target.open("xb") as output:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > 32 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="助手附件不能超过 32 MB。")
+                    output.write(chunk)
+            _db(request).execute(
+                "INSERT INTO workspace_agent_attachments VALUES(?,?,?,?,?,?)",
+                (attachment_id, session_id, file.filename or "附件", str(target), file.content_type or "application/octet-stream", size),
+            )
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+        finally:
+            await file.close()
+        return {"attachment_id": attachment_id, "filename": file.filename, "bytes": size}
+
+    @router.post("/sessions/{session_id}/steps/{step_id}/decision")
+    def workspace_decision(session_id: str, step_id: str, body: WorkspaceDecisionRequest, request: Request) -> dict:
+        try:
+            WorkspaceAgentStore(_db(request)).decide(session_id, step_id, body.approved)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": "approved" if body.approved else "rejected"}
 
     @router.post("/sessions/{session_id}/agentic/{turn_id}/cancel")
     def cancel_agentic(session_id: str, turn_id: str, request: Request) -> dict[str, Any]:

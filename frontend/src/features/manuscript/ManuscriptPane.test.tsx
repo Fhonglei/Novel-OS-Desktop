@@ -31,6 +31,8 @@
  */
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { ensureOperationReady } from '@/services/modelsClient';
+vi.mock('@/services/modelsClient', () => ({ ensureOperationReady: vi.fn(async () => {}) }));
 import userEvent from '@testing-library/user-event';
 import { StrictMode, useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -287,7 +289,9 @@ function Bench({
   onCreateVolume = vi.fn(),
   onCreateChapter = vi.fn(),
   onAskAboutSelection = vi.fn(),
+  onSelectionChange = vi.fn(),
   onOpenReview = vi.fn(),
+  onOpenPatches = vi.fn(),
   onOpenWorkflow = vi.fn(),
   notReady = null,
   chapterSummary,
@@ -305,7 +309,9 @@ function Bench({
   onCreateChapter?: () => void;
   /** 「问一句」走的对话通路。与 AI 命令通路刻意分开，见 SelectionBar。 */
   onAskAboutSelection?: (intent: string, selection: unknown) => void;
+  onSelectionChange?: (selection: unknown) => void;
   onOpenReview?: () => void;
+  onOpenPatches?: () => void;
   onOpenWorkflow?: (jobId: string) => void;
   /** 必需槽位未绑定的原因。默认 null（已就绪）。 */
   notReady?: string | null;
@@ -339,7 +345,8 @@ function Bench({
       onCreateProject={onCreateProject}
       onCreateVolume={onCreateVolume}
       onCreateChapter={onCreateChapter}
-      onSelectionChange={vi.fn()}
+      onSelectionChange={onSelectionChange}
+      onOpenPatches={onOpenPatches}
       onAskAboutSelection={onAskAboutSelection}
       onWordsChange={setWords}
       onSaveStateChange={setSaveInfo}
@@ -380,6 +387,68 @@ function Bench({
 async function ready(): Promise<void> {
   await waitFor(() => expect(proseReadOnly()).toBe(false));
 }
+
+describe('整章清空的保存保护', () => {
+  it('清空明确显示未保存并阻止切章，继续输入保存后才允许离开', async () => {
+    render(<Bench />);
+    await ready();
+
+    setProse('');
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    await waitFor(() => expect(screen.getAllByText('清空未保存，请恢复或继续输入')).toHaveLength(2));
+    expect(screen.getByText(/为保护原稿，整章清空不会自动落盘/)).toBeTruthy();
+    expect(screen.queryByText('与已保存内容一致')).toBeNull();
+    expect(saveChapterDraft).not.toHaveBeenCalled();
+
+    await act(async () => { screen.getByRole('button', { name: '打开另一章' }).click(); });
+    expect(screen.getByTestId('active-chapter').textContent).toBe('c1');
+    expect(proseValue()).toBe('');
+    expect(screen.getByText(/草稿没保存成功，已停在这一章/)).toBeTruthy();
+    const beforeUnload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(true);
+
+    setProse('重新写下的一段');
+    blurProse();
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledExactlyOnceWith('c1', '重新写下的一段', BASE_UPDATED_AT));
+    await waitFor(() => expect(screen.queryByText(/为保护原稿，整章清空不会自动落盘/)).toBeNull());
+    await act(async () => { screen.getByRole('button', { name: '打开另一章' }).click(); });
+    expect(screen.getByTestId('active-chapter').textContent).toBe('c2');
+  });
+
+  it('保存进行中清空后可恢复刚成功落盘的正文，并继续正常编辑保存', async () => {
+    let finishSave!: (value: unknown) => void;
+    saveChapterDraft.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
+    render(<Bench />);
+    await ready();
+
+    setProse('最近一次保存的正文');
+    blurProse();
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenCalledTimes(1));
+    setProse('');
+    await act(async () => { screen.getByRole('button', { name: '打开另一章' }).click(); });
+    expect(screen.getByTestId('active-chapter').textContent).toBe('c1');
+
+    await act(async () => { finishSave(chapterResponse()); });
+    await waitFor(() => expect(screen.getAllByText('清空未保存，请恢复或继续输入')).toHaveLength(2));
+    expect(screen.getByTestId('active-chapter').textContent).toBe('c1');
+    expect(saveChapterDraft).toHaveBeenCalledTimes(1);
+    const readsBeforeRecovery = getChapter.mock.calls.length;
+
+    await act(async () => { screen.getByRole('button', { name: '恢复上次已保存正文' }).click(); });
+    expect(proseValue()).toBe('最近一次保存的正文');
+    expect(screen.getAllByText('与已保存内容一致')).toHaveLength(2);
+    expect(screen.queryByText(/草稿没保存成功，已停在这一章/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '恢复上次已保存正文' })).toBeNull();
+    expect(getChapter).toHaveBeenCalledTimes(readsBeforeRecovery);
+    expect(saveChapterDraft).toHaveBeenCalledTimes(1);
+
+    setProse('最近一次保存的正文加上新句子');
+    blurProse();
+    await waitFor(() => expect(saveChapterDraft).toHaveBeenLastCalledWith('c1', '最近一次保存的正文加上新句子', BASE_UPDATED_AT));
+    await waitFor(() => expect(screen.queryByText('清空未保存，请恢复或继续输入')).toBeNull());
+  });
+});
 
 describe('保存失败不能丢字（自 ProseEditor.test.tsx:88 迁入）', () => {
   it('保存失败时保留用户正在编辑的内容，并说明内容仍在', async () => {
@@ -1416,6 +1485,28 @@ describe('行号', () => {
 });
 
 describe('AI 改动标红', () => {
+  it('含表情与扩展汉字时按服务端码点标记正确原文', async () => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '甲😀𠮷乙丙丁' }));
+    fetchRevisionPatches.mockResolvedValue({
+      items: [patch({ original_text: '𠮷乙', start_offset: 2, end_offset: 4 })], message: null,
+    });
+    const { container } = render(<Bench />);
+    await ready();
+    await waitFor(() => expect(container.querySelector('.cm-ai-pending')?.textContent).toBe('𠮷乙'));
+    expect(screen.queryByText(/处位置已失效/)).toBeNull();
+    expect(proseValue()).toBe('甲😀𠮷乙丙丁');
+  });
+
+  it('越界零宽插入补丁仍算失效，不能因空字符串相等误认有效', async () => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '甲😀𠮷乙丙丁' }));
+    fetchRevisionPatches.mockResolvedValue({
+      items: [patch({ original_text: '', start_offset: 99, end_offset: 99 })], message: null,
+    });
+    render(<Bench />);
+    await ready();
+    await screen.findByText('1 处位置已失效');
+  });
+
   it('pending 补丁的区间被标出来，并给出可跳转的计数', async () => {
     getChapter.mockResolvedValue(chapterResponse({ draft_content: '白月光照下来' }));
     fetchRevisionPatches.mockResolvedValue({
@@ -2099,6 +2190,57 @@ function selectionBarButton(container: HTMLElement, name: string): HTMLElement {
 }
 
 describe('两个入口，一条通路', () => {
+  it.each([['改写', 'rewrite'], ['扩写', 'expand']] as const)('%s 使用码点选区，选区原文保持不变', async (label, operation) => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '甲😀𠮷乙丙丁' }));
+    const onSelectionChange = vi.fn();
+    const { container } = render(<Bench onSelectionChange={onSelectionChange} />);
+    await ready();
+    selectProse(3, 6);
+    expect(onSelectionChange).toHaveBeenLastCalledWith({ start: 2, end: 4, text: '𠮷乙', chapterId: 'c1' });
+    await act(async () => { toolbarButton(container, label).click(); });
+    expect(startSelectionOperation).toHaveBeenCalledWith(operation,
+      expect.objectContaining({ selection_start: 2, selection_end: 4 }));
+    expect(proseValue()).toBe('甲😀𠮷乙丙丁');
+  });
+
+  it('重点打磨与对话引用共享码点选区', async () => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '甲😀𠮷乙丙丁' }));
+    const onAskAboutSelection = vi.fn();
+    const { container } = render(<Bench onAskAboutSelection={onAskAboutSelection} />);
+    await ready();
+    selectProse(3, 6);
+    fireEvent.click(selectionBarButton(container, '问一句'));
+    expect(onAskAboutSelection).toHaveBeenCalledWith('ask', { start: 2, end: 4, text: '𠮷乙', chapterId: 'c1' });
+    fireEvent.click(screen.getByText('重点打磨选区'));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '生成打磨建议' })));
+    expect(startSelectionOperation).toHaveBeenCalledWith('polish',
+      expect.objectContaining({ selection_start: 2, selection_end: 4 }));
+  });
+
+  it('未确认云端告知时就绪复查拒绝，不会发出选区操作', async () => {
+    const { container } = render(<Bench />);
+    await ready();
+    selectProse(1, 3);
+    vi.mocked(ensureOperationReady).mockRejectedValueOnce(new Error('请先确认云端传输告知'));
+    await act(async () => { toolbarButton(container, '改写').click(); });
+    await screen.findByText('请先确认云端传输告知');
+    expect(ensureOperationReady).toHaveBeenCalledWith('selection_polish', false);
+    expect(startSelectionOperation).not.toHaveBeenCalled();
+  });
+  it('重点打磨保留选区偏移，并把作者目标交给现有补丁通路', async () => {
+    render(<Bench />);
+    await ready();
+    selectProse(1, 3);
+    fireEvent.click(screen.getByText('重点打磨选区'));
+    fireEvent.change(screen.getByLabelText('打磨目标'), { target: { value: '叙事节奏' } });
+    fireEvent.change(screen.getByLabelText('打磨补充要求'), { target: { value: '保留悬念' } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: '生成打磨建议' })));
+    await waitFor(() => expect(startSelectionOperation).toHaveBeenCalledWith('polish', {
+      cloud_consented: false,
+      project_id: 'p1', chapter_id: 'c1', selection_start: 1, selection_end: 3,
+      instruction: '重点打磨：叙事节奏。保留悬念 保留事实、设定、情节结果与人物立场，只调整选区表达。',
+    }));
+  });
   it('工具栏「改写」真的往 /api/selection/rewrite 发请求，带上选区偏移', async () => {
     const { container } = render(<Bench />);
     await ready();
@@ -2108,6 +2250,7 @@ describe('两个入口，一条通路', () => {
 
     // 端点名与操作名一一对应，偏移量按纯字符串字符数（与 RevisionPatch 同口径）。
     await waitFor(() => expect(startSelectionOperation).toHaveBeenCalledWith('rewrite', {
+      cloud_consented: false,
       project_id: 'p1', chapter_id: 'c1', selection_start: 1, selection_end: 3,
     }));
   });
@@ -2267,7 +2410,8 @@ describe('任务进度、取消与结果落地（规格 18.6）', () => {
       // POLL_MS = 1200。
       await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
 
-      await vi.waitFor(() => expect(screen.getByText(/逐条确认/)).toBeTruthy());
+      await vi.waitFor(() => expect(screen.getByText(/逐条接受或拒绝/)).toBeTruthy());
+      expect(screen.getByRole('button', { name: '查看修改对比' })).toBeTruthy();
       expect(container.querySelectorAll('.cm-ai-pending').length).toBeGreaterThan(0);
       // 正文没被这条通路改动。
       expect(proseValue()).toBe(before);
@@ -2302,6 +2446,15 @@ describe('任务进度、取消与结果落地（规格 18.6）', () => {
 });
 
 describe('续写', () => {
+  it.each([[5, 5, 3], [3, 6, 4], [8, 8, 6]])('补充平面文字后的光标 %s-%s 正确转为码点 %s', async (from, to, expected) => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '甲😀𠮷乙丙丁' }));
+    const { container } = render(<Bench />);
+    await ready();
+    selectProse(from, to);
+    await act(async () => { toolbarButton(container, '续写').click(); });
+    expect(startContinueProse).toHaveBeenCalledWith(expect.objectContaining({ cursor_offset: expected }));
+  });
+
   it('没有选区时用光标位置，发到 /api/selection/continue', async () => {
     /*
      * 续写最常用的场景是没有选区。`selection` 这个 prop 在折叠选区时是 null
@@ -2316,6 +2469,7 @@ describe('续写', () => {
     await act(async () => { toolbarButton(container, '续写').click(); });
 
     await waitFor(() => expect(startContinueProse).toHaveBeenCalledWith({
+      cloud_consented: false,
       project_id: 'p1', chapter_id: 'c1', cursor_offset: 2,
     }));
     // 走的是自己的端点，不是那三个选区操作。
@@ -2357,12 +2511,22 @@ describe('续写', () => {
 });
 
 describe('总结', () => {
+  it('只总结补充平面文字对应的码点选区', async () => {
+    getChapter.mockResolvedValue(chapterResponse({ draft_content: '甲😀𠮷乙丙丁' }));
+    const { container } = render(<Bench />);
+    await ready();
+    selectProse(3, 6);
+    await act(async () => { toolbarButton(container, '总结').click(); });
+    expect(startSummarize).toHaveBeenCalledWith(expect.objectContaining({ selection_start: 2, selection_end: 4 }));
+  });
+
   it('没有选区时总结整章，不带 offset', async () => {
     const { container } = render(<Bench />);
     await ready();
     await act(async () => { toolbarButton(container, '总结').click(); });
 
     await waitFor(() => expect(startSummarize).toHaveBeenCalledWith({
+      cloud_consented: false,
       project_id: 'p1', chapter_id: 'c1',
     }));
   });
@@ -2374,6 +2538,7 @@ describe('总结', () => {
     await act(async () => { toolbarButton(container, '总结').click(); });
 
     await waitFor(() => expect(startSummarize).toHaveBeenCalledWith({
+      cloud_consented: false,
       project_id: 'p1', chapter_id: 'c1', selection_start: 1, selection_end: 3,
     }));
   });
