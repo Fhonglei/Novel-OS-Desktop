@@ -22,8 +22,9 @@ const FIELD_LABELS: Record<string, string> = {
   status: '状态', instruction: '要求', name: '名称', target_words: '目标字数',
 };
 
-export function WorkspaceSteps({ sessionId, running, onChanged }: {
+export function WorkspaceSteps({ sessionId, running, onChanged, onResume }: {
   sessionId: string; running: boolean; onChanged: (result: Record<string, unknown>) => void;
+  onResume?: () => void;
 }) {
   const [steps, setSteps] = useState<WorkspaceStep[]>([]);
   const [error, setError] = useState('');
@@ -41,12 +42,17 @@ export function WorkspaceSteps({ sessionId, running, onChanged }: {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let initialized = false;
+    let followPending = false;
     setSteps([]);
+    setShowEarlier(false);
+    setError('');
     async function poll() {
       try {
         const next = await callSidecar<WorkspaceStep[]>(prefix);
         if (disposed) return;
         setSteps(next);
+        // 页面重载后本地 running 已丢失，服务器仍可能在等待审批。
+        followPending = next.some(step => ['pending', 'approved', 'running'].includes(step.status));
         setError('');
         for (const step of next) {
           if (step.status !== 'succeeded' || seen.current.has(step.step_id)) continue;
@@ -60,7 +66,7 @@ export function WorkspaceSteps({ sessionId, running, onChanged }: {
       } catch (e) {
         if (!disposed) setError(e instanceof Error ? e.message : '执行记录读取失败。');
       } finally {
-        if (!disposed && running) timer = setTimeout(() => void poll(), 1000);
+        if (!disposed && (running || followPending)) timer = setTimeout(() => void poll(), 1000);
       }
     }
     void poll();
@@ -84,6 +90,11 @@ export function WorkspaceSteps({ sessionId, running, onChanged }: {
   const currentSteps = steps.filter(step => step.turn_id === activeTurn);
   return <section className="workspace-steps" aria-label="助手执行记录">
     <div className="workspace-steps-heading">执行记录 <span>{currentSteps.length} 步</span></div>
+    {!running && onResume && currentSteps.some(step => ['interrupted', 'cancelled', 'failed'].includes(step.status)) && <div>
+      <p className="hint">上次执行有未完成或待核对的步骤。继续前会先核实结果。</p>
+      <button type="button" className="btn small" onClick={onResume}>准备继续任务</button>
+      <p className="hint">继续指令将填入输入框，请使用“执行任务”发送。</p>
+    </div>}
     {error && <p role="alert">{error}</p>}
     {steps.length > currentSteps.length && <button type="button" className="btn-quiet" onClick={() => setShowEarlier(value => !value)}>
       {showEarlier ? '收起更早记录' : `查看更早记录（${steps.length - currentSteps.length} 步）`}</button>}

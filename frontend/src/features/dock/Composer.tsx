@@ -56,7 +56,7 @@ interface Props {
   onSend: (content: string, tags: string[], intent: SendIntent) => Promise<boolean>;
   onStop: () => void;
   /** 外部塞进来的内容（选中即问）。 */
-  seed: { content: string; tags: string[] } | null;
+  seed: { content: string; tags: string[]; intent?: SendIntent } | null;
   onSeedConsumed: () => void;
   /**
    * 打开设置。给拦截提示配一个能点的去处。
@@ -98,6 +98,7 @@ export function Composer({
    */
   useEffect(() => {
     if (seed === null) return;
+    if (seed.intent) setIntent(seed.intent);
     setContent(current => current.trim() ? `${current}\n\n${seed.content}` : seed.content);
     setTags(current => [...new Set([...current, ...seed.tags])]);
     editVersion.current += 1;

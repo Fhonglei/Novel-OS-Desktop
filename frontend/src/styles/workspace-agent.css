@@ -1,4 +1,6 @@
 .workspace-agent > .dock-body { display: block; overflow-y: auto; overscroll-behavior: contain; }
+.workspace-agent-model { display: flex; align-items: center; gap: var(--s2); padding: var(--s2); font-size: var(--fs-1); }
+.workspace-agent-model > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .workspace-agent > .dock-body .run-stream { overflow: visible; flex: none; }
 .workspace-steps { border: 1px solid var(--line, #303342); border-radius: var(--r); margin: var(--s2) 0; padding: var(--s2); }
 .workspace-steps-heading { display: flex; justify-content: space-between; color: var(--ink-2); font-size: var(--fs-1); margin-bottom: var(--s2); }

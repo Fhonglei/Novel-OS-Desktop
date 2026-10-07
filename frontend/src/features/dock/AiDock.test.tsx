@@ -130,6 +130,13 @@ const WITH_CARD: ChatMessage[] = [
  * `selection` 默认 null，与 `hasSelection={false}` 保持一致：两者不一致
  * （说有选区却给不出偏移）在真实调用里造不出来，测试里也不该造得出来。
  */
+it('助手模型入口直接打开模型路由页', async () => {
+  const openSettings = vi.fn();
+  renderDock({ onOpenSettings: openSettings });
+  await userEvent.setup().click(screen.getByRole('button', { name: '配置助手模型' }));
+  expect(openSettings).toHaveBeenCalledWith('assignment');
+});
+
 function renderDock(overrides: {
   readiness?: ReadinessReport | null;
   consented?: boolean;

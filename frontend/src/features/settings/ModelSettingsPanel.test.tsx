@@ -151,6 +151,21 @@ async function findAlertContaining(text: string): Promise<HTMLElement> {
   });
 }
 
+it('助手独立模型选择保存到对话角色并刷新生效状态，也可取消独立绑定', async () => {
+  baseline({ providers: [providerStub()], models: [modelStub()], agents: [agentStub({
+    agent_id: 'conversation_responder', capability_slot: 'conversation_reasoning',
+  })] });
+  renderPanel(false, { focus: 'assignment' });
+  const select = await screen.findByRole('combobox', { name: '助手使用的模型' });
+  await waitFor(() => expect((select as HTMLSelectElement).disabled).toBe(false));
+  fireEvent.change(select, { target: { value: 'm1' } });
+  await waitFor(() => expect(client.bindAgent).toHaveBeenCalledWith('conversation_responder', { model_config_id: 'm1' }));
+  await waitFor(() => expect(refreshStudioProvider).toHaveBeenCalled());
+  await waitFor(() => expect((select as HTMLSelectElement).disabled).toBe(false));
+  fireEvent.change(select, { target: { value: '' } });
+  await waitFor(() => expect(client.bindAgent).toHaveBeenCalledWith('conversation_responder', { model_config_id: null }));
+});
+
 function baseline(options: {
   providers?: ProviderView[];
   models?: ModelConfig[];

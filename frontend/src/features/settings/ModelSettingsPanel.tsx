@@ -44,6 +44,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/IconSprite';
 import { MkScope } from '@/components/MkScope';
 import { BindingMatrix } from '@/features/settings/BindingMatrix';
+import { AssistantModelBinding } from '@/features/settings/AssistantModelBinding';
 import { ConfigCheck } from '@/features/settings/ConfigCheck';
 import { MemorySection } from '@/features/settings/MemorySection';
 import { MemoryModelBindings } from '@/features/settings/MemoryModelBindings';
@@ -936,6 +937,11 @@ export function ModelSettingsPanel({
           （未绑定数减少 / 整条消失），用户不用切页就知道生效了。
         */}
 
+        {page === 'assignment' && <AssistantModelBinding agents={agents} models={models} disabled={busy}
+          onBind={modelId => void mutate('更新助手模型', async () => {
+            await bindAgent('conversation_responder', { model_config_id: modelId });
+            return null;
+          })} />}
         {page === 'assignment' && <section className="sec" aria-labelledby="binding-heading">
           <h3 className="sec-h" id="binding-heading">能力槽位与 Agent 绑定</h3>
           <p className="sec-desc">

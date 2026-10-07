@@ -108,6 +108,7 @@ interface Props {
   readiness: ReadinessReport | null;
   consented: boolean;
   providerType: ProviderType | null;
+  activeModelName?: string | null;
   /** 当前选区。@提及的「选区」项与选中即问都要它。 */
   hasSelection: boolean;
   /**
@@ -158,7 +159,7 @@ interface Props {
 }
 
 export function AiDock({
-  projectId, readiness, consented, providerType, hasSelection, selection,
+  projectId, readiness, consented, providerType, activeModelName, hasSelection, selection,
   seed, onSeedConsumed, onPendingCountChange, onOpenSettings, onOpenContext,
   onOpenWizard, onOpenCharacters, onActionResult,
 }: Props) {
@@ -171,7 +172,7 @@ export function AiDock({
   const [isError, setIsError] = useState(false);
   const [runState, setRunState] = useState<RunState | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [composerSeed, setComposerSeed] = useState<{ content: string; tags: string[] } | null>(null);
+  const [composerSeed, setComposerSeed] = useState<{ content: string; tags: string[]; intent?: SendIntent } | null>(null);
   /**
    * 每条消息发出时所在的章节。会话是项目级的，章节是消息级的。
    *
@@ -721,6 +722,10 @@ export function AiDock({
   const running = isRunActive(runState);
 
   return <div className="dock workspace-agent">
+    <div className="workspace-agent-model">
+      <span>助手模型：{conversationReadiness?.consumers.find(item => item.agent_id === 'conversation_responder')?.wire_model_id ?? activeModelName ?? '尚未解析'}</span>
+      <button type="button" className="btn small" onClick={() => onOpenSettings('assignment')}>配置助手模型</button>
+    </div>
     {/*
       不用 `.dock-head`：外壳已经用它承载五态标签。这里是助手自己的工具行
       （会话 + 更多），做成次级栏头，避免两个 45px 高的栏头把对话区挤没。
@@ -815,6 +820,7 @@ export function AiDock({
 
     <div className="dock-body">
       {session && <WorkspaceSteps sessionId={session.session_id} running={running}
+        onResume={() => setComposerSeed({ content: '请继续上次未完成的任务。先读取执行记录并核对当前对象和后台任务状态，跳过已经完成的步骤；对结果未知的操作先核实，不要重复提交。', tags: [], intent: 'execute' })}
         onChanged={result => { onActionResult?.({ ...result, workspace_changed: true }); }} />}
       {/* 流式气泡也算「有内容」：第一句话就流式时，`messages` 还是空的，
           光看它会把起手示例留在屏幕上，正在生成的字反而没有地方显示。 */}

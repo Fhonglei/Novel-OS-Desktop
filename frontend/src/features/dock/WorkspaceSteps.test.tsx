@@ -11,6 +11,23 @@ const pending: WorkspaceStep = {
 
 describe('助手执行记录', () => {
   beforeEach(() => vi.resetAllMocks());
+  it('刷新页面后继续跟进服务器待确认步骤并应用结果', async () => {
+    const changed = vi.fn();
+    vi.mocked(callSidecar).mockResolvedValueOnce([pending]).mockResolvedValue([
+      { ...pending, status: 'succeeded', result: { data: { chapter_id: 'chapter-10' } } },
+    ]);
+    render(<WorkspaceSteps sessionId="session-reload" running={false} onChanged={changed} />);
+    await screen.findByText('等待确认');
+    await waitFor(() => expect(changed).toHaveBeenCalledWith({ chapter_id: 'chapter-10' }), { timeout: 2500 });
+  });
+  it('中断后可准备继续指令，不自动提交业务操作', async () => {
+    const resume = vi.fn();
+    vi.mocked(callSidecar).mockResolvedValue([{ ...pending, status: 'interrupted' }]);
+    render(<WorkspaceSteps sessionId="session-resume" running={false} onChanged={vi.fn()} onResume={resume} />);
+    fireEvent.click(await screen.findByRole('button', { name: '准备继续任务' }));
+    expect(resume).toHaveBeenCalledOnce();
+    expect(callSidecar).toHaveBeenCalledTimes(1);
+  });
   it('展示具体操作并提交绑定当前会话的批准', async () => {
     vi.mocked(callSidecar).mockResolvedValueOnce([pending]).mockResolvedValueOnce({ status: 'approved' });
     render(<WorkspaceSteps sessionId="session-1" running onChanged={vi.fn()} />);

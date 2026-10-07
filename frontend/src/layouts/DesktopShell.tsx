@@ -533,6 +533,7 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
       readiness={props.readiness.readiness}
       consented={props.cloudTransmission.consented}
       providerType={props.studioProviderType}
+      activeModelName={props.activeModelName}
       hasSelection={selection !== null}
       selection={selection}
       seed={dockSeed}
