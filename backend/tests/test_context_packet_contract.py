@@ -100,12 +100,14 @@ class TestInjectionOrder:
             "narrative_line",
             "rolling_summary",
             "semantic_search",
+            "external_reference",
         ]
 
     def test_order_numbers_are_one_based_and_dense(self) -> None:
         assert SOURCE_ORDER[ContextSourceType.REDLINE] == 1
         assert SOURCE_ORDER[ContextSourceType.SEMANTIC_SEARCH] == 10
-        assert sorted(SOURCE_ORDER.values()) == list(range(1, 11))
+        assert SOURCE_ORDER[ContextSourceType.EXTERNAL_REFERENCE] == 11
+        assert sorted(SOURCE_ORDER.values()) == list(range(1, 12))
 
     def test_tagged_lorebook_outranks_semantic_search(self) -> None:
         """规格 11.2 末句：「标签命中优先于语义检索。」
@@ -459,15 +461,15 @@ class TestQueriesAndBreakdown:
         assert len(result.sections_of(ContextSourceType.REDLINE)) == 1
         assert result.sections_of(ContextSourceType.SEMANTIC_SEARCH) == []
 
-    def test_breakdown_covers_all_ten_types(self) -> None:
-        """返回全部 10 类，含数量为 0 的。
+    def test_breakdown_covers_all_eleven_types(self) -> None:
+        """返回全部 11 类，含数量为 0 的。
 
         UI 要显示完整的注入顺序，否则用户看不出
         「语义检索这次没启用」。
         """
         rows = breakdown_by_source(packet(ORDERED))
-        assert len(rows) == 10
-        assert [r.order for r in rows] == list(range(1, 11))
+        assert len(rows) == 11
+        assert [r.order for r in rows] == list(range(1, 12))
 
     def test_breakdown_reports_tokens_and_trimming(self) -> None:
         rows = breakdown_by_source(packet(ORDERED, truncated_sources=[

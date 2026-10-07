@@ -70,7 +70,8 @@ def load_prompt(
             f"请检查 context 是否包含这些键，或 shared/ 目录是否缺少对应文件。"
         )
 
-    return template
+    from agent_customizations import render_customization
+    return template + render_customization(agent_id, context)
 
 
 def load_prompt_metadata(agent_id: str) -> dict[str, Any]:

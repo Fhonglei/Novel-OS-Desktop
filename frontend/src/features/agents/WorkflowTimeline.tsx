@@ -101,6 +101,7 @@ export function WorkflowTimeline({ workflow, onRetry }: {
                 entry.output_tokens.toLocaleString('zh-CN')} token`
             : `${entry.status_label}${entry.error_type !== null ? `：${entry.error_type}` : ''}`}
           {entry.retry_count > 0 && ` · 重试 ${entry.retry_count} 次`}
+          {entry.prompt_version && ` · 指令版本 ${entry.prompt_version}`}
         </span>
       </span>
       <span className="dur">{formatLatency(entry.latency_ms)}</span>

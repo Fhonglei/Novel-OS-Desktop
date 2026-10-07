@@ -243,7 +243,7 @@ export function ContextReport({ chapterId, onOpenModels, onOpenConsole }: Props)
           return <details className="context-fragment" key={`${section.source_type}-${index}`}>
             <summary>
               <strong>{sourceLabel}</strong>
-              <span>{section.status === 'canon' ? '已确认' : '剧情计划'} · {n(section.token_count)} token{section.truncated ? ' · 部分内容' : ''}</span>
+              <span>{{ canon: '已确认', plan: '剧情计划', reference: '外部参考', instruction: '作者提醒' }[section.status]} · {n(section.token_count)} token{section.truncated ? ' · 部分内容' : ''}</span>
             </summary>
             <pre>{section.content}</pre>
           </details>;

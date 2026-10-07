@@ -64,6 +64,7 @@ const OVERLAY_LOADING = <StateBlock size="mini" type="loading" title="正在打�
 const AssetProposalsPanel = lazy(() => import('@/features/browser/AssetProposalsPanel').then(m => ({ default: m.AssetProposalsPanel })));
 
 interface Props {
+  onAskAboutAsset?: ((asset: import('@/types/inspector').AssetView) => void) | undefined;
   onLocatePassage?: (chapterId: string, excerpt: string) => void;
   initialFindingId?: string | null;
   initialWizardJobId?: string | null;
@@ -377,6 +378,7 @@ export function OverlayRouter(props: Props) {
     {keepBible && <div key={`bible:${projectId}`} hidden={view !== 'bible'} style={{ display: view === 'bible' ? 'contents' : 'none' }}><BibleOverlay
       projectId={projectId}
       initialSectionId={props.bibleSection}
+      onAskAssistant={props.onAskAboutAsset ? asset => { props.onAskAboutAsset?.(asset); props.onClose(); } : undefined}
       initialAssetId={props.bibleAssetId ?? undefined}
       refreshSignal={bibleRefreshSignal}
       onOpenKnowledge={() => openRelated('knowledge')}
@@ -548,6 +550,7 @@ export function OverlayRouter(props: Props) {
 
     {view === 'knowledge' && <KnowledgePanel key={projectId}
       projectId={projectId}
+      onOpenProposals={sessionId => { setAssetProposalTarget({ importSessionId: sessionId }); openRelated('asset-proposals'); }}
       currentChapterId={chapter.displayChapterId}
       onReference={async (reference, target) => {
         if (!props.onKnowledgeReference) return;

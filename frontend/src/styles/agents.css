@@ -66,3 +66,11 @@
 
 
 .mk .collaboration-artifacts { margin-top: 12px; }
+.agent-customization { padding: 20px; border-top: 1px solid var(--border); }
+.agent-customization .field { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.agent-customization textarea { width: 100%; resize: vertical; min-height: 96px; }
+.agent-customization .acts { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.agent-skill-row { display: flex; align-items: start; justify-content: space-between; gap: 12px; margin: 12px 0; }
+.agent-skill-row details { min-width: 0; flex: 1; }
+.agent-skill-row pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
+.agent-skill-import > summary { cursor: pointer; margin-bottom: 12px; }

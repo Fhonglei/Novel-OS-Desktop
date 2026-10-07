@@ -18,6 +18,13 @@ export type ExcludedReason =
   | 'deferred_phase'
   | 'disabled_by_user';
 
+export const SOURCE_TYPE_LABELS: Record<string, string> = {
+  redline: '红线与禁止项', chapter_goal: '章节目标', lorebook_tagged: '标签提醒',
+  lorebook_always_on: '常驻提醒', character_canon: '人物设定', world_rule: '世界规则',
+  foreshadow_due: '伏笔', narrative_line: '叙事线', rolling_summary: '前情证据与正文',
+  semantic_search: '语义检索补充', external_reference: '本章外部参考（非正式事实）',
+};
+
 /**
  * 原因的中文文案。
  *
@@ -69,7 +76,7 @@ export interface SourceManifestEntry {
   source_type: string;
   source_id: string | null;
   label: string | null;
-  status: 'canon' | 'plan' | null;
+  status: 'canon' | 'plan' | 'reference' | 'instruction' | null;
   original_tokens: number;
   injected: boolean;
   section_index: number | null;
@@ -89,7 +96,7 @@ export interface ContextSection {
   source_id: string | null;
   content: string;
   token_count: number;
-  status: 'canon' | 'plan';
+  status: 'canon' | 'plan' | 'reference' | 'instruction';
   group_priority: number;
   /** 被尾部截断过。UI 要能告诉用户「这段不完整」。 */
   truncated: boolean;

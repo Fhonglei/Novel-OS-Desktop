@@ -22,6 +22,7 @@ interface Props {
   onOutlineChanged?: (() => void) | undefined;
   projectId: string;
   initialSectionId: string;
+  onAskAssistant?: ((asset: AssetView) => void) | undefined;
   initialAssetId?: string | undefined;
   onOpenKnowledge?: (() => void) | undefined;
   /** 项目级候选确认，携带具体设定或导入批次。 */
@@ -38,7 +39,7 @@ const MODE_LABEL: Record<MainMode, string> = {
 };
 
 export function BibleOverlay({
-  projectId, initialSectionId, initialAssetId, onOpenKnowledge, onOpenCanon,
+  projectId, initialSectionId, initialAssetId, onOpenKnowledge, onOpenCanon, onAskAssistant,
   onOpenChapter, chapterNavigationDisabled, refreshSignal = 0, onOutlineChanged,
 }: Props) {
   const [sectionId, setSectionId] = useState(
@@ -48,6 +49,7 @@ export function BibleOverlay({
   const [selected, setSelected] = useState<AssetView | null>(null);
   const [query, setQuery] = useState('');
   const [searchScope, setSearchScope] = useState<'category' | 'all'>('category');
+  const [statusFilter, setStatusFilter] = useState<AssetView['status'] | 'all'>('all');
   const [summary, setSummary] = useState<AssetTypeSummary[] | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [selectionError, setSelectionError] = useState<string | null>(null);
@@ -113,7 +115,8 @@ export function BibleOverlay({
   if (!projectId) return <StateBlock type="empty" title="还没有选择项目"
     description="设定属于某一部小说，所以要先选项目。" nextStep="在顶栏选一个项目，这里会显示它的设定。" />;
 
-  return <MkScope><div className={`ov-split three bible-workspace${editingMain ? ' is-editing' : ''}${section.assetType === null && searchScope === 'category' ? ' is-outline' : ''}`}>
+  const emptyLibrary = summary !== null && totalCanon + totalPending === 0 && !selected;
+  return <MkScope><div className={`ov-split three bible-workspace${editingMain ? ' is-editing' : ''}${emptyLibrary ? ' is-empty-library' : ''}${section.assetType === null && searchScope === 'category' ? ' is-outline' : ''}`}>
     <nav className="ov-nav" aria-label="设定分类">
       <p className="bible-nav-total">
         {summaryError !== null ? <span className="error-note">计数读取失败</span>
@@ -158,6 +161,11 @@ export function BibleOverlay({
             <select aria-label="搜索范围" value={searchScope} onChange={event => setSearchScope(event.target.value as 'category' | 'all')}>
               <option value="category">当前分类</option><option value="all">全部设定</option>
             </select>
+            {(section.assetType !== null || searchScope === 'all') && <select aria-label="设定状态" value={statusFilter}
+              onChange={event => { setStatusFilter(event.target.value as typeof statusFilter); setSelected(null); }}>
+              <option value="all">全部状态</option><option value="canon">正式设定</option>
+              <option value="plan">剧情计划</option><option value="candidate">待确认</option>
+            </select>}
             <div className="bb-search">
               <Icon name="search" small />
               <input value={query} maxLength={200} onChange={event => setQuery(event.target.value)}
@@ -176,11 +184,13 @@ export function BibleOverlay({
         {selectionError && <p className="error-note" role="alert">{selectionError}</p>}
         <div className="bible-list-scroll">
           {searchScope === 'all' ? <BibleSearchResults projectId={projectId} query={query} reloadToken={refreshed}
+            statusFilter={statusFilter}
             selectedId={selected?.asset_id ?? null} onSelect={chooseAsset} />
             : section.assetType === null ? <OutlineList projectId={projectId} query={query} reloadToken={refreshed}
                 onChanged={() => { refreshAfterExtraction(); onOutlineChanged?.(); }}
                 onOpenChapter={onOpenChapter} navigationDisabled={chapterNavigationDisabled} />
             : <AssetList projectId={projectId} assetType={section.assetType} label={section.label}
+                statusFilter={statusFilter}
                 emptyHint={section.emptyHint} selectedId={selected?.asset_id ?? null}
                 onSelect={chooseAsset} query={query} reloadToken={refreshed} />}
         </div>
@@ -189,6 +199,7 @@ export function BibleOverlay({
 
     {!editingMain && !(section.assetType === null && searchScope === 'category') && <aside className="ov-side" aria-label="设定详情">
       <AssetDetailPane asset={selected} sectionLabel={section.label} onOpenKnowledge={onOpenKnowledge}
+        onAskAssistant={onAskAssistant}
         onEditRelation={asset => { setEditing(asset); setSidePane('form'); }}
         onOpenChapter={onOpenChapter}
         onOpenCanon={onOpenCanon === undefined || selected === null ? undefined : () => onOpenCanon({ assetId: selected.asset_id })}
@@ -202,7 +213,7 @@ function BibleVsKnowledgeCard({ onOpenKnowledge }: { onOpenKnowledge?: (() => vo
   const [open, setOpen] = useState(false);
   return <div className="xp">
     <button type="button" className="xp-h" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-      <Icon name="globe" small />设定 ≠ 知识库<span className="sp" />
+      <Icon name="globe" small />设定与参考资料<span className="sp" />
       <span className="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
     </button>
     <p className="bible-help-summary">正式设定经确认后参与写作；知识库提供参考资料。</p>

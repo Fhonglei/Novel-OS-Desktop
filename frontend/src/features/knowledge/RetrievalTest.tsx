@@ -66,11 +66,12 @@ interface Props {
   onOpenDocument?: ((hit: KnowledgeSearchHit) => void) | undefined;
   onReference?: ((reference: KnowledgeReference, target: KnowledgeReferenceTarget) => void) | undefined;
   canReferenceChapter?: boolean | undefined;
+  activeLibraryId?: string | null | undefined;
 }
 
 export function RetrievalTest({
   projectId, semanticEnabled, degradedReason, libraries, onOpenModelSettings,
-  onOpenDocument, onReference, canReferenceChapter = false,
+  onOpenDocument, onReference, canReferenceChapter = false, activeLibraryId = null,
 }: Props) {
   const [query, setQuery] = useState('');
   const [result, setResult] = useState<KnowledgeSearchResult | null>(null);
@@ -87,9 +88,9 @@ export function RetrievalTest({
 
   useEffect(() => {
     requestVersion.current += 1;
-    setResult(null); setFailed(null); setRunning(false); setScope(null);
+    setResult(null); setFailed(null); setRunning(false); setScope(activeLibraryId);
     return () => { requestVersion.current += 1; };
-  }, [projectId]);
+  }, [projectId, activeLibraryId]);
 
   async function run() {
     if (query.trim() === '' || running || !semanticEnabled) return;
@@ -145,7 +146,7 @@ export function RetrievalTest({
           disabled={!semanticEnabled || running}
           onChange={event => { setScope(event.target.value === '' ? null : event.target.value); setResult(null); }}
         >
-          <option value="">按各库的检索开关</option>
+          <option value="">全部启用库</option>
           {options.map(item => (
             <option key={item.library_id} value={item.library_id}>
               只搜「{item.name}」

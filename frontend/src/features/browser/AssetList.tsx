@@ -176,11 +176,12 @@ interface AssetListProps {
    * 而用户刚看到「保存成功」。
    */
   reloadToken?: number;
+  statusFilter?: AssetStatus | 'all';
 }
 
 export function AssetList({
   projectId, assetType, label, emptyHint, selectedId, onSelect, query = '',
-  reloadToken = 0,
+  reloadToken = 0, statusFilter = 'all',
 }: AssetListProps) {
   const [items, setItems] = useState<AssetView[]>([]);
   const [loading, setLoading] = useState(false);
@@ -298,9 +299,7 @@ export function AssetList({
        * 两个入口都在受控模式（设定页三栏）的工具条上，非受控模式（窄栏）没有。
        * 在窄栏里指路「上面那一排」，用户会去找一个不存在的按钮。
        */
-      nextStep={onSelect !== undefined
-        ? `上面那一排有两个入口：「新建${label}」自己填，「从正文提取」让 AI 读一章已确认的正文抽出来。两条路都不会自动改设定——AI 只输出提案，写入 Canon 前一定要你确认。`
-        : `到设定页可以新建${label}，也可以从已确认的正文里提取。AI 只输出提案，写入 Canon 前一定要你确认。`}
+      nextStep={`${onSelect ? '可以' : '到设定页'}新建${label}，或从已定稿章节提取为待确认提案。`}
     />;
   }
 
@@ -315,7 +314,7 @@ export function AssetList({
         item.name.toLowerCase().includes(needle)
         || (item.summary ?? '').toLowerCase().includes(needle));
 
-  const sorted = [...matched].sort((a, b) => {
+  const sorted = matched.filter(item => statusFilter === 'all' || item.status === statusFilter).sort((a, b) => {
     const byStatus = STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
     return byStatus !== 0 ? byStatus : a.name.localeCompare(b.name, 'zh-Hans-CN');
   });

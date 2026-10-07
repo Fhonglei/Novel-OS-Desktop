@@ -783,7 +783,7 @@ class TestPacketInvariants:
         不会被当成新格式复用；排查时也能一眼看出是哪一版装的。
         """
         packet = build(builder, novel)
-        assert packet.builder_version.startswith("ctx-3/")
+        assert packet.builder_version.startswith("ctx-4/")
 
     def test_cache_key_isolates_contract_versions(
         self, builder: ContextBuilder, novel: dict
@@ -796,7 +796,7 @@ class TestPacketInvariants:
             tags=[], recent_chapter_count=2, foreshadow_lookahead=10,
         )
         builder_version = builder.builder_version
-        assert "ctx-3" in builder_version
+        assert "ctx-4" in builder_version
         # 换掉版本号必须换出不同的键。
         original = ContextBuilder.builder_version
         try:

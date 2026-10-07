@@ -69,6 +69,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 interface Props {
+  onAskAssistant?: ((asset: AssetView) => void) | undefined;
   onOpenChapter?: OutlineChapterNavigation | undefined;
   onEditRelation?: ((asset: AssetView) => void) | undefined;
   /** 选中的资产。null 表示还没选——右栏给出「选一条」的空态。 */
@@ -89,7 +90,7 @@ interface Props {
 }
 
 export function AssetDetailPane({
-  asset, sectionLabel, onOpenKnowledge, onOpenCanon, onEdit, onEditRelation, onOpenChapter,
+  asset, sectionLabel, onOpenKnowledge, onOpenCanon, onEdit, onEditRelation, onOpenChapter, onAskAssistant,
 }: Props) {
   if (asset === null) {
     return <StateBlock
@@ -97,13 +98,14 @@ export function AssetDetailPane({
       type="empty"
       title="还没有选中设定"
       description={`在中间的${sectionLabel}列表里点一条，这里显示它的完整内容。`}
-      nextStep="列表与详情是两次请求，选中后才会去取这一条的关系与出处。"
+      nextStep="可查看设定来源、关联章节与历史变更。"
     />;
   }
 
   const { state, profile } = fieldsFor(asset.asset_type);
 
   return <div className="bb-detail">
+    {onAskAssistant && <button className="btn small" onClick={() => onAskAssistant(asset)}>让助手检查</button>}
     <div className="bb-hero">
       <div className="bb-hero-top">
         {/* 无图片管线，用名字首字承载视觉。CJK 首字比英文缩写更好认。 */}

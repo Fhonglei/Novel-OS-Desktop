@@ -67,7 +67,7 @@ export interface KnowledgeReference {
   source_url?: string | null | undefined;
 }
 
-export type KnowledgeReferenceTarget = 'chat' | 'chapter';
+export type KnowledgeReferenceTarget = 'chat' | 'chapter' | 'chapter_reference' | 'proposal';
 
 /**
  * 一个命名知识库（后端迁移 021）。

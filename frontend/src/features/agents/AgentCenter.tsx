@@ -7,6 +7,7 @@ import { StateBlock } from '@/components/StateBlock';
 import { isOptionalSlot, SLOT_LABELS } from '@/features/settings/slots';
 import { updateAgentLimits } from '@/services/modelsClient';
 import { listPrompts } from '@/services/promptsClient';
+import { AgentCustomization } from '@/features/agents/AgentCustomization';
 import type { AgentModelStatus } from '@/types/models';
 
 const GROUP_ICONS: Record<string, IconName> = {
@@ -58,7 +59,7 @@ export function AgentCenter({ agents, loading, error, onRetry, onOpenPrompts, on
   return <MkScope><div className="agent-directory">
     <main className="agent-directory-main">
       <div className="tree-search"><Icon name="search" small /><input aria-label="搜索 Agent" placeholder="搜索职责、名称或 Agent ID" value={query} onChange={e => setQuery(e.target.value)} /></div>
-      <section className="agent-coordinator"><h2>主助手</h2><p>理解你的要求，按需委派专业职责，跟进结果。已有蓝图可复用，独立章节可分别推进。</p>{onOpenSettings && <button className="btn small" onClick={onOpenSettings}>配置助手模型</button>}</section>
+      <section className="agent-coordinator"><h2>主助手</h2><p>理解你的要求，按需委派专业职责，跟进结果。已有蓝图可复用，独立章节可分别推进。</p>{onOpenSettings && <button className="btn small" onClick={onOpenSettings}>配置助手模型</button>}<button className="btn small" onClick={event => { returnFocus.current = event.currentTarget; setSelectedId('conversation_responder'); }}>助手指令与技能</button></section>
       {groups.map(({ group, items }) => {
         const extra = ['conversation', 'specialist', 'legacy', 'planned'].includes(group);
         const renderCards = (list: AgentModelStatus[]) => <div className="agent-role-grid">{list.map(a => {
@@ -80,6 +81,7 @@ export function AgentCenter({ agents, loading, error, onRetry, onOpenPrompts, on
     {selected && <aside ref={detailRef} tabIndex={-1} className="agent-directory-detail" aria-label="Agent 详情" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeDetail(); } }}>
       <button className="btn small" onClick={closeDetail}>关闭详情</button>
       <AgentDetail key={selected.agent_id} agent={selected} promptVersion={promptVersions[selected.agent_id] ?? null} aiStyleSlotBound={aiStyleSlotBound} showPermissions={showPermissions} onTogglePermissions={() => setShowPermissions(v => !v)} onOpenPrompts={onOpenPrompts} onOpenSettings={onOpenSettings} onLimitsSaved={onRetry} />
+      {selected.implemented && promptVersions[selected.agent_id] && <AgentCustomization key={`config:${selected.agent_id}`} agentId={selected.agent_id} />}
     </aside>}
   </div></MkScope>;
 }

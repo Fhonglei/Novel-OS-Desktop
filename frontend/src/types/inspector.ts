@@ -388,6 +388,7 @@ export type RunStatus = 'ok' | 'schema_error' | 'model_error' | 'blocked';
  * 而列表接口不返回它（规格 19.3）。
  */
 export interface ActivityLogEntry {
+  prompt_version?: string | null;
   run_id: string;
   job_id: string;
   job_type: string | null;

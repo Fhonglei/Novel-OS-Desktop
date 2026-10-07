@@ -18,6 +18,12 @@ export function KnowledgeReferenceActions({ reference, canReferenceChapter, onRe
       title={canReferenceChapter ? '附到本章对话，发送前可编辑' : '先打开一个章节，再引用到本章对话'}
       onClick={() => onReference(reference, 'chapter')}
     >引用到本章对话</button>
+    {reference.document_id && <>
+      <button type="button" className="btn small" disabled={!canReferenceChapter}
+        title={canReferenceChapter ? '保存为本章后续任务的参考资料' : '请先打开一个章节'}
+        onClick={() => onReference(reference, 'chapter_reference')}>加入本章参考</button>
+      <button type="button" className="btn small" onClick={() => onReference(reference, 'proposal')}>整理为设定提案</button>
+    </>}
   </div>;
 }
 

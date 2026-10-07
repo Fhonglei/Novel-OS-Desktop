@@ -41,7 +41,7 @@ from utils.tokens import normalize_for_hash
 #: 取数范围、source_id 格式与渲染文本三者都变了，因此必须升版本。
 #: 缓存键里含 builder_version（`context_builder._request_key`），
 #: 所以升版本天然让 ctx-1 的旧 packet 不再被复用，不需要清 context_cache 表。
-BUILDER_CONTRACT_VERSION = "ctx-3"
+BUILDER_CONTRACT_VERSION = "ctx-4"
 
 
 class ContextSourceType(str, Enum):
@@ -80,6 +80,7 @@ class ContextSourceType(str, Enum):
     NARRATIVE_LINE = "narrative_line"
     ROLLING_SUMMARY = "rolling_summary"
     SEMANTIC_SEARCH = "semantic_search"
+    EXTERNAL_REFERENCE = "external_reference"
 
 
 #: 注入顺序号，1 起算。由枚举定义顺序推导，不手写。
@@ -99,6 +100,7 @@ SOURCE_LABELS: dict[ContextSourceType, str] = {
     ContextSourceType.NARRATIVE_LINE: "叙事线状态",
     ContextSourceType.ROLLING_SUMMARY: "前情摘要与最近正文",
     ContextSourceType.SEMANTIC_SEARCH: "语义检索补充",
+    ContextSourceType.EXTERNAL_REFERENCE: "本章外部参考（非正式事实）",
 }
 
 #: 不可裁剪的来源（规格 11.4：第 1 和第 2 项不可裁剪）。
@@ -167,7 +169,7 @@ class ContextSection(BaseModel):
     token_count: int = Field(ge=0)
     #: 分层。canon 或 plan——candidate 不该出现在任何 section 里
     #: （规格最高原则 17），`ContextPacket` 的校验器会拦住。
-    status: Literal["canon", "plan"] = "canon"
+    status: Literal["canon", "plan", "reference", "instruction"] = "canon"
     #: 组内优先级，越小越先注入。Lorebook 用负权重（weight 1000 → -1000），
     #: 最近章节用负章节号，这样「组内高优先级在前」与
     #: 「裁剪从末尾弹出低优先级」是同一个机制。
@@ -233,7 +235,7 @@ class SourceManifestEntry(BaseModel):
     source_type: ContextSourceType
     source_id: str | None = None
     label: str | None = None
-    status: Literal["canon", "plan"] | None = None
+    status: Literal["canon", "plan", "reference", "instruction"] | None = None
     #: 裁剪前的原始 token 数。
     original_tokens: int = Field(ge=0)
     injected: bool
@@ -439,7 +441,7 @@ class ContextPacket(BaseModel):
         leaked = [
             entry
             for entry in self.source_manifest
-            if entry.injected and entry.status not in ("canon", "plan", None)
+            if entry.injected and entry.status not in ("canon", "plan", "reference", "instruction", None)
         ]
         if leaked:
             ids = "、".join(str(e.source_id) for e in leaked)

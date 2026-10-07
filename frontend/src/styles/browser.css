@@ -1002,9 +1002,11 @@ li:hover > .chapter-recycle,
 }
 
 .mk .bible-workspace.ov-split.three.is-editing,
+.mk .bible-workspace.ov-split.three.is-empty-library,
 .mk .bible-workspace.ov-split.three.is-outline {
   grid-template-columns: 172px minmax(0, 1fr);
 }
+.bible-workspace.is-empty-library > .ov-side { display: none; }
 
 .bible-nav-total { margin: 0 6px 12px; color: var(--ink-2); font-size: var(--fs-2); line-height: 1.7; }
 .mk .bible-pending-entry { margin-top: 16px; width: 100%; height: auto; min-height: 34px; white-space: normal; }

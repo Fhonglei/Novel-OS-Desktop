@@ -302,13 +302,14 @@ class StateManager:
             "chat_action_cards", "chat_action_requests",
             # 知识库文档（迁移 016）。切块刻意不在这里：它是派生数据，
             # 导入后按文档重新切分（见 project_archive_service 的排除说明）。
-            "knowledge_documents",
+            "knowledge_documents", "chapter_references",
             # 命名知识库（迁移 021）。必须导入：不导的话导入端只能懒补出五个
             # 内置库，用户自建库下的资料会变成「名字就是一串随机 id」的孤儿分组。
             "knowledge_libraries",
         }
         # 兼容新增旁表之前的归档；不要修改调用方用于核验 manifest 的原始数据。
         tables = {
+            "chapter_references": [],
             "chapter_summary_evidence": [],
             "fact_review_rounds": [], "fact_review_events": [], "fact_review_conflicts": [],
             "finding_supersessions": [], "finding_review_rounds": [],
@@ -331,6 +332,7 @@ class StateManager:
             "chat_sessions": "session_id", "chat_messages": "message_id",
             "chat_action_cards": "card_id", "chat_action_requests": "request_id",
             "knowledge_documents": "document_id",
+            "chapter_references": "reference_id",
         }
         table_primary_keys = {table: key for table, key in primary_keys.items()}
         id_map: dict[str, str] = {}
@@ -396,7 +398,7 @@ class StateManager:
             "chat_sessions", "chat_messages", "chat_action_cards", "chat_action_requests",
             "outline_patch_proposals", "outline_asset_projections",
             # 知识库文档只外键到 projects，所以插在哪都行，放最后。
-            "knowledge_documents",
+            "knowledge_documents", "chapter_references",
             # 命名知识库（迁移 021）。**不进 primary_keys**：主键是
             # (project_id, library_id) 复合，而 library_id 不能重写——
             # 文档上的 `category` 列存的就是它，重写一边不重写另一边会让
@@ -474,6 +476,9 @@ class StateManager:
                     elif table == "knowledge_documents":
                         # ZIP 只携带提取文本，原文件仍属于源项目。
                         row["stored_path"] = ""
+                    elif table == "chapter_references":
+                        # 已删除资料仍保留失效摘录，但绝不能沿用原 ID 误连本机资料。
+                        row["document_id"] = id_map.get(f"knowledge_documents:{original['document_id']}", new_id())
                     elif table == "bible_asset_lifecycle":
                         row["changed_by"] = "import"
 

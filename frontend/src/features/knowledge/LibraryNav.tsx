@@ -206,7 +206,7 @@ export function LibraryNav({
         </button>
 
         <details className="kb-lib-settings">
-          <summary aria-label={`「${library.name}」库设置`}>库设置</summary>
+          <summary aria-label={`「${library.name}」库设置`} title={`设置「${library.name}」`}>···</summary>
         <div className="kb-lib-ops">
           {/*
             开关用 checkbox 而不是按钮：读屏会读出「已选中 / 未选中」，

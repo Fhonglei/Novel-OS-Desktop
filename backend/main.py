@@ -345,6 +345,8 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
     from api.prompts_router import build_prompts_router
 
     app.include_router(build_prompts_router())
+    from api.agent_customizations_router import build_agent_customizations_router
+    app.include_router(build_agent_customizations_router())
 
     # 三级大纲与冷启动第 5、6 步（规格 26.3、13 章、29.1）。Phase 6 起注册。
     from api.outline_router import build_outline_router
@@ -409,6 +411,8 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
     from api.knowledge_router import build_knowledge_router
 
     app.include_router(build_knowledge_router())
+    from api.chapter_references_router import build_chapter_references_router
+    app.include_router(build_chapter_references_router())
 
     # 批量导入设定文档：一份 markdown → 切块 → 逐块抽取 → 待确认提案。
     #

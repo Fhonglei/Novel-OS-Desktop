@@ -374,6 +374,7 @@ class TestPostcommitTaskContract:
             "062_project_visibility.sql",
             "063_chapter_summary_evidence.sql",
             "064_workspace_agent.sql",
+            "065_chapter_references.sql",
         ]
 
     @pytest.mark.parametrize(
@@ -398,6 +399,7 @@ class TestPostcommitTaskContract:
             # 摘要证据独立旁表，不重写历史摘要，也不自动补造原文证明。
             "063_chapter_summary_evidence.sql",
             "064_workspace_agent.sql",
+            "065_chapter_references.sql",
         ],
     )
     def test_new_migration_is_idempotent(self, filename: str) -> None:

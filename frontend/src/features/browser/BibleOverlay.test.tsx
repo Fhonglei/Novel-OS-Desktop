@@ -239,7 +239,7 @@ describe('三栏联动', () => {
 describe('设定 ≠ 知识库', () => {
   it('对照帮助默认收起，保留一句说明，展开后可查看完整职责', async () => {
     renderOverlay();
-    const help = screen.getByRole('button', { name: /设定 ≠ 知识库/ });
+    const help = screen.getByRole('button', { name: /设定与参考资料/ });
     expect(help.getAttribute('aria-expanded')).toBe('false');
     expect(screen.getByText(/知识库提供参考资料/)).toBeTruthy();
     await userEvent.click(help);

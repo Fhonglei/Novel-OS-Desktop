@@ -105,7 +105,7 @@ function renderNav(options: {
   />);
   // 既有用例验证设置里的动作；先按真实入口展开，再操作对应控件。
   if (options.openSettings !== false) {
-    for (const summary of screen.getAllByText('库设置')) fireEvent.click(summary);
+    for (const summary of screen.getAllByLabelText(/库设置$/)) fireEvent.click(summary);
   }
   return handlers;
 }

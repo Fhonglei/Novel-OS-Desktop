@@ -50,6 +50,7 @@ const ACCEPT = '.md,.markdown,.txt,.text';
 const MAX_SOURCE_CHARS = 400_000;
 
 interface Props {
+  initialSource?: { text: string; title: string } | undefined;
   projectId: string;
   /** 限定只抽这一类；`undefined` = 不限定。 */
   targetAssetType?: string | undefined;
@@ -62,12 +63,12 @@ interface Props {
 }
 
 export function SettingImportPanel({
-  projectId, targetAssetType, label, onExtracted, onClose, onOpenProposals,
+  projectId, targetAssetType, label, onExtracted, onClose, onOpenProposals, initialSource,
 }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const [sourceText, setSourceText] = useState('');
-  const [title, setTitle] = useState('');
+  const [sourceText, setSourceText] = useState(initialSource?.text ?? '');
+  const [title, setTitle] = useState(initialSource?.title ?? '');
   const [sourceFormat, setSourceFormat] = useState('md');
   /** 只抽当前分类，还是抽全部类型。默认不限定——一份文档里通常各类都有。 */
   const [onlyThisType, setOnlyThisType] = useState(false);

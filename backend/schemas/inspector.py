@@ -523,6 +523,7 @@ class ActivityLogEntry(BaseModel):
     model_config = _DTO
 
     run_id: str
+    prompt_version: str | None = None
     job_id: str
     #: 任务类型，例如 chapter_generate。日志按任务分段时用它。
     job_type: str | None = None

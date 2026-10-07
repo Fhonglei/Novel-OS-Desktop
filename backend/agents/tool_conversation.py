@@ -267,7 +267,7 @@ class ToolConversationAgent:
             node_name=node_name,
             capability_slot=self.capability_slot,
             agent_id=self.agent_id,
-            prompt_version=self.prompt_version,
+            prompt_version=getattr(self, "_effective_prompt_version", self.prompt_version),
             model_id=self.model_id,
             model_config_id=self.model_config_id,
             input_packet_hash=input_packet_hash,

@@ -872,10 +872,15 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
         onLocatePassage={(chapterId, excerpt) => setPassageLocation(previous => ({ chapterId, excerpt, sequence: (previous?.sequence ?? 0) + 1 }))}
         initialWizardJobId={workflowTarget?.projectId === props.projectId
           && workflowTarget.chapterId === props.chapterId ? workflowTarget.jobId : null}
-        onOpenWizardJob={openWizard}
+          onOpenWizardJob={openWizard}
+          onAskAboutAsset={asset => {
+            setDockSeed({ content: `请检查设定「${asset.name}」与当前作品是否一致，先读取它的来源和相关设定，给出依据与修改建议。\n设定 ID：${asset.asset_id}\n作品 ID：${asset.project_id}`, tags: [] });
+            revealDock('assistant');
+          }}
         onKnowledgeReference={(reference, target, chapterId) => {
           const citation = [
             `参考资料：${reference.title}`,
+            `资料引用：${reference.source_type}:${reference.source_id}${reference.document_id ? `（文档 ${reference.document_id}）` : ''}`,
             reference.source_url ? `出处：${reference.source_url}` : '',
             target === 'chapter' ? '用于当前章的讨论参考。' : '作为这次讨论的参考。',
             reference.text,

@@ -201,5 +201,9 @@ class ContextPacketRepository:
             (project_id,),
         )
         parts.append(json.dumps([dict(item) for item in summary_rows], ensure_ascii=False, sort_keys=True))
+        references = self._db.query_all("""SELECT r.*, d.extracted_text FROM chapter_references r
+            LEFT JOIN knowledge_documents d ON d.document_id=r.document_id AND d.project_id=r.project_id
+            WHERE r.project_id=? ORDER BY r.reference_id""", (project_id,))
+        parts.append(json.dumps([dict(item) for item in references], ensure_ascii=False, sort_keys=True))
         digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
         return f"fp:{digest[:32]}"

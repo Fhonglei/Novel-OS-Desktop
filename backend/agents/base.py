@@ -156,6 +156,8 @@ class BaseAgent(ABC, Generic[OutputT]):
         """运行 Agent，按 `max_attempts` 重试并返回唯一的统一信封。"""
         input_packet_hash = self._compute_input_hash(context)
         base_prompt = load_prompt(self.agent_id, context, self.prompt_version)
+        from agent_customizations import audit_prompt_version
+        self._effective_prompt_version = audit_prompt_version(self.prompt_version, base_prompt)
         errors: list[str] = []
         last_failure: tuple[AgentRunStatus, str] | None = None
         # 本次 run 的累计花费从零起算：上限是「单次任务」的上限（规格 3.3），
@@ -313,7 +315,7 @@ class BaseAgent(ABC, Generic[OutputT]):
             node_name=node_name,
             capability_slot=self.capability_slot,
             agent_id=self.agent_id,
-            prompt_version=self.prompt_version,
+            prompt_version=getattr(self, "_effective_prompt_version", self.prompt_version),
             model_id=self.model_id,
             model_config_id=self.model_config_id,
             input_packet_hash=input_packet_hash,

@@ -10,6 +10,7 @@ import { cancelJob, pauseJob, resumeJob, fetchJobNodeEvents } from '@/services/i
 import { getWorkflowState, type WorkflowSnapshot } from '@/services/wizardClient';
 import { callSidecar } from '@/services/sidecarClient';
 import { BlueprintView } from '@/features/wizard/BlueprintView';
+import { TaskInputs } from './TaskInputs';
 import type { JobNodeEvents } from '@/types/inspector';
 
 const ACTIVE = ['pending', 'running', 'paused', 'awaiting_user', 'approved'];
@@ -160,6 +161,7 @@ function TaskDetail({ item, onChanged, onOpenJob, onOpenMemory }: {
     {item.status === 'awaiting_user' && <p>等待作者处理，请进入本任务的原有确认流程。</p>}
     {item.job && ['chapter_generate', 'chapter_review', 'chapter_revise'].includes(item.job.job_type) && item.chapter_id && onOpenJob && <button className="btn small" onClick={() => onOpenJob(item.id, item.chapter_id!)}>打开本任务工作流</button>}
     <h3>任务成果</h3>
+    {item.kind === 'job' && <TaskInputs key={item.id} jobId={item.id} />}
     {item.kind === 'delegation' ? <p>尚未关联后台任务 ID。操作返回不代表专业任务已完成，请回到助手核对执行响应。</p> : <button className="btn small" disabled={busy} onClick={() => void readArtifacts()}>{loaded ? '刷新本任务成果' : '读取本任务成果'}</button>}
     {artifactError && <p role="alert">{artifactError}</p>}
     {loaded && <div className="collaboration-artifacts">

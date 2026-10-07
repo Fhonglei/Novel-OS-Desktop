@@ -94,6 +94,7 @@ TABLE_ORDER: tuple[str, ...] = (
     # 知识库文档（迁移 016）。自带 extracted_text，所以是自洽的可移植数据：
     # 换台机器之后原始文件不在了，检索仍然能用。
     "knowledge_documents",
+    "chapter_references",
     # 命名知识库（迁移 021）。必须导出：用户自建库的名字与说明只存在这里，
     # 而 `knowledge_documents.category` 指向的是它的 library_id。不导的话
     # 导入端只能懒补出五个内置库，用户那些自建库下的资料会全部变成
@@ -107,6 +108,7 @@ TABLE_ORDER: tuple[str, ...] = (
 
 # 旧归档没有失效元数据；按空旁表读取，仍逐字验证原 manifest 和摘要。
 OPTIONAL_ARCHIVE_TABLES = {
+    "chapter_references",
     "chapter_summary_evidence",
     "fact_review_rounds", "fact_review_events", "fact_review_conflicts",
     "finding_supersessions", "finding_review_rounds", "finding_review_provenance", "finding_review_members",
@@ -405,6 +407,7 @@ class ProjectArchiveService:
             # 知识库文档（迁移 016）。按 seq 无关，按创建时间排以让归档内容稳定
             # ——同一个项目导出两次应该得到逐字节相同的成员文件。
             table_rows["knowledge_documents"] = self._rows(query("SELECT * FROM knowledge_documents WHERE project_id = ? ORDER BY created_at, document_id", (project_id,)))
+            table_rows["chapter_references"] = self._rows(query("SELECT * FROM chapter_references WHERE project_id = ? ORDER BY reference_id", (project_id,)))
             # 命名知识库（迁移 021）。按 library_id 排：sort_order 会重复
             # （用户自建库都是 100），只按它排两次导出的顺序可能不同，
             # 那就破坏了「同一项目导出两次逐字节相同」。

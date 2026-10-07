@@ -175,7 +175,7 @@ class UsageRepository:
         rows = self._db.query_all(
             f"""
             SELECT
-                r.run_id, r.job_id, r.agent_id, r.node_name, r.capability_slot,
+                r.run_id, r.job_id, r.agent_id, r.node_name, r.capability_slot, r.prompt_version,
                 r.provider, r.model_name, r.input_tokens, r.output_tokens,
                 r.cached_tokens, r.cost, r.latency_ms, r.status,
                 r.error_type, r.error_detail, r.retry_count, r.created_at,
@@ -209,7 +209,7 @@ class UsageRepository:
         rows = self._db.query_all(
             """
             SELECT
-                r.run_id, r.job_id, r.agent_id, r.node_name, r.capability_slot,
+                r.run_id, r.job_id, r.agent_id, r.node_name, r.capability_slot, r.prompt_version,
                 r.provider, r.model_name, r.input_tokens, r.output_tokens,
                 r.cached_tokens, r.cost, r.latency_ms, r.status,
                 r.error_type, r.error_detail, r.retry_count, r.created_at,
@@ -265,7 +265,7 @@ class UsageRepository:
         rows = self._db.query_all(
             f"""
             SELECT
-                r.run_id, r.job_id, r.agent_id, r.node_name, r.capability_slot,
+                r.run_id, r.job_id, r.agent_id, r.node_name, r.capability_slot, r.prompt_version,
                 r.provider, r.model_name, r.input_tokens, r.output_tokens,
                 r.cached_tokens, r.cost, r.latency_ms, r.status,
                 r.error_type, r.error_detail, r.retry_count, r.created_at,

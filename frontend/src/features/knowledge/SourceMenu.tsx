@@ -110,6 +110,8 @@ export function SourceMenu({
   }
 
   return <div className="kb-src">
+    <details className="kb-add-menu">
+      <summary className="btn primary">添加资料</summary>
     <div className="kb-src-row">
       {/*
         文件与目录都是 label 包着隐藏 input：文件选择只能由 input 触发，
@@ -181,6 +183,7 @@ export function SourceMenu({
         添加链接
       </button>
     </div>
+    </details>
 
     {selectionNote && <p className="hint" role="status">{selectionNote}</p>}
     {submitError && <p className="error-note" role="alert">{submitError}</p>}

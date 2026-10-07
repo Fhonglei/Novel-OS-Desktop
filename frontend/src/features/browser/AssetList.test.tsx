@@ -148,7 +148,7 @@ describe('设定列表的四种空态', () => {
     mockedFetchAssets.mockResolvedValue([]);
     renderList();
 
-    const text = await screen.findByText(/AI 只输出提案/);
+    const text = await screen.findByText(/从已定稿章节提取为待确认提案/);
     expect(text.textContent).toContain('到设定页');
     expect(text.textContent).not.toContain('上面那一排');
   });
