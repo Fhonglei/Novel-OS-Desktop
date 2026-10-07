@@ -35,6 +35,8 @@
 
 ## 实现边界
 
+专业 Agent 的按需委派、任务计划、蓝图与审稿成果交接见 [助手委派说明](assistant-delegation.md)。主助手选择必要角色，执行复用已有 LangGraph 任务；不要求每次依序调用全部角色。
+
 - `discover_operations`：先搜索目录，再读取具体接口的输入 Schema；不向每轮模型请求塞入整个 API 文档。
 - `read_workspace`：只允许 GET。
 - `execute_operation`：按已发现的操作调用原业务接口，不提供任意 URL、SQL 或系统命令。

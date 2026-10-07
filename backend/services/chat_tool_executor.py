@@ -135,11 +135,20 @@ class ChatToolExecutor:
             # 解析或校验失败，已经组好 FAILED 结果。
             return parsed.model_copy(update={"call_id": call_id})
 
-        if name in {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW}:
+        if name in {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW,
+                    ToolName.LIST_DELEGATIONS, ToolName.DELEGATE_AGENT, ToolName.INSPECT_DELEGATION, ToolName.UPDATE_PLAN}:
             try:
                 if self._workspace is None:
                     raise ValueError("工作台执行入口尚未就绪，请重新打开助手。")
-                if name is ToolName.DISCOVER_OPERATIONS:
+                if name is ToolName.LIST_DELEGATIONS:
+                    data = {**self._workspace.delegation.catalog(), "tasks": json.loads(self._workspace.context())["delegations"]}
+                elif name is ToolName.DELEGATE_AGENT:
+                    data = self._workspace.delegation.delegate(**parsed.model_dump())
+                elif name is ToolName.INSPECT_DELEGATION:
+                    data = self._workspace.delegation.inspect(**parsed.model_dump())
+                elif name is ToolName.UPDATE_PLAN:
+                    data = self._workspace.delegation.plan(**parsed.model_dump())
+                elif name is ToolName.DISCOVER_OPERATIONS:
                     data = self._workspace.discover(**parsed.model_dump())
                 elif name is ToolName.OPEN_WORKSPACE_VIEW:
                     data = self._workspace.navigate(**parsed.model_dump())
@@ -490,7 +499,8 @@ class ChatToolExecutor:
         在构造后调用一次，把「加了工具忘接线」从运行期 KeyError 提前到
         启动期 —— 那种 KeyError 会在用户正好触发那个工具时才出现。
         """
-        workspace_tools = {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW}
+        workspace_tools = {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW,
+                           ToolName.LIST_DELEGATIONS, ToolName.DELEGATE_AGENT, ToolName.INSPECT_DELEGATION, ToolName.UPDATE_PLAN}
         missing = sorted(n.value for n in ToolName if n not in self._handlers() and n not in workspace_tools)
         if missing:
             raise ChatToolExecutorError(

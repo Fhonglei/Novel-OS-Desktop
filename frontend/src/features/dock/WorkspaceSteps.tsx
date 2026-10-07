@@ -8,7 +8,11 @@ export interface WorkspaceStep {
   operation: string;
   title: string;
   status: string;
-  arguments: { path?: Record<string, unknown>; query?: Record<string, unknown>; body?: Record<string, unknown>; before?: Record<string, unknown> };
+  arguments: { path?: Record<string, unknown>; query?: Record<string, unknown>; body?: Record<string, unknown>; before?: Record<string, unknown>;
+    delegation?: { agent_id: string; task_key: string; instruction: string; chapter_id: string };
+    steps?: { title: string; status: string }[]; explanation?: string };
+  job?: { job_id: string; status: string; current_node: string | null; progress_note: string | null;
+    tokens_used: number; cost_used: number; error_detail: string | null } | null;
   result: { status_code?: number; data?: Record<string, unknown>; message?: string; restore_path?: string } | null;
 }
 
@@ -17,6 +21,8 @@ const LABELS: Record<string, string> = {
   failed: '执行失败', rejected: '已拒绝', cancelled: '已取消', interrupted: '结果待核对',
   deferred: '等待恢复确认',
 };
+const JOB_LABELS: Record<string, string> = { pending: '已委派', running: '子任务执行中', paused: '子任务已暂停',
+  awaiting_user: '等待作者处理', completed: '子任务已完成', failed: '子任务失败', cancelled: '子任务已取消' };
 const FIELD_LABELS: Record<string, string> = {
   title: '标题', content: '正文', draft_content: '草稿', summary: '摘要', chapter_goal: '章节目标',
   status: '状态', instruction: '要求', name: '名称', target_words: '目标字数',
@@ -33,6 +39,7 @@ export function WorkspaceSteps({ sessionId, running, onChanged, onResume }: {
   const changedRef = useRef(onChanged);
   changedRef.current = onChanged;
   const seen = useRef(new Set<string>());
+  const jobStates = useRef(new Map<string, string>());
   // 快速任务可能在第一次轮询返回前结束；终态补拉仍须应用本轮的新结果。
   const ranSinceLastPoll = useRef(running);
   if (running) ranSinceLastPoll.current = true;
@@ -52,9 +59,15 @@ export function WorkspaceSteps({ sessionId, running, onChanged, onResume }: {
         if (disposed) return;
         setSteps(next);
         // 页面重载后本地 running 已丢失，服务器仍可能在等待审批。
-        followPending = next.some(step => ['pending', 'approved', 'running'].includes(step.status));
+        followPending = next.some(step => ['pending', 'approved', 'running'].includes(step.status)
+          || (step.job && ['pending', 'running'].includes(step.job.status)));
         setError('');
         for (const step of next) {
+          if (step.job) {
+            const previous = jobStates.current.get(step.job.job_id);
+            jobStates.current.set(step.job.job_id, step.job.status);
+            if (previous && previous !== step.job.status) changedRef.current({ workspace_changed: true });
+          }
           if (step.status !== 'succeeded' || seen.current.has(step.step_id)) continue;
           seen.current.add(step.step_id);
           if ((initialized || running || ranSinceLastPoll.current) && !step.operation.startsWith('GET ')) {
@@ -88,7 +101,16 @@ export function WorkspaceSteps({ sessionId, running, onChanged, onResume }: {
   if (!steps.length && !error) return null;
   const activeTurn = steps.at(-1)?.turn_id;
   const currentSteps = steps.filter(step => step.turn_id === activeTurn);
+  const plan = steps.filter(step => step.operation === 'PLAN workspace').at(-1);
+  const visibleSteps = showEarlier ? steps : steps.filter(step => step.turn_id === activeTurn
+    || (step.job && ['pending', 'running', 'paused', 'awaiting_user'].includes(step.job.status)));
   return <section className="workspace-steps" aria-label="助手执行记录">
+    {plan && <div aria-label="任务计划"><strong>任务计划</strong>
+      <ol>{plan.arguments.steps?.map((item, index) => <li key={index}>
+        {({ pending: '待处理', in_progress: '进行中', completed: '已完成', blocked: '待解决' } as Record<string, string>)[item.status]} · {item.title}
+      </li>)}</ol>
+      {plan.arguments.explanation && <p className="hint">{plan.arguments.explanation}</p>}
+    </div>}
     <div className="workspace-steps-heading">执行记录 <span>{currentSteps.length} 步</span></div>
     {!running && onResume && currentSteps.some(step => ['interrupted', 'cancelled', 'failed'].includes(step.status)) && <div>
       <p className="hint">上次执行有未完成或待核对的步骤。继续前会先核实结果。</p>
@@ -98,9 +120,25 @@ export function WorkspaceSteps({ sessionId, running, onChanged, onResume }: {
     {error && <p role="alert">{error}</p>}
     {steps.length > currentSteps.length && <button type="button" className="btn-quiet" onClick={() => setShowEarlier(value => !value)}>
       {showEarlier ? '收起更早记录' : `查看更早记录（${steps.length - currentSteps.length} 步）`}</button>}
-    {(showEarlier ? steps : currentSteps).map(step => <details key={step.step_id} open={step.status === 'pending' || step.status === 'deferred'} className={`workspace-step is-${step.status}`}>
-      <summary><span>{LABELS[step.status] ?? step.status}</span> {step.title}</summary>
+    {visibleSteps.filter(step => step.operation !== 'PLAN workspace').map(step => <details key={step.step_id} open={step.status === 'pending' || step.status === 'deferred' || !!step.job} className={`workspace-step is-${step.status}`}>
+      <summary><span>{step.job ? JOB_LABELS[step.job.status] ?? step.job.status : step.arguments.delegation && step.status === 'succeeded' ? '委派响应已返回' : LABELS[step.status] ?? step.status}</span> {step.title}</summary>
       <div className="workspace-step-detail">
+        {step.job && <div>
+          <p>{step.job.progress_note ?? '可在任务面板查看完整过程与产物。'}</p>
+          <p className="hint">用量 {step.job.tokens_used} token · 费用 {step.job.cost_used}</p>
+          {step.job.error_detail && <p role="alert">{step.job.error_detail}</p>}
+          {['pending', 'running', 'paused', 'awaiting_user'].includes(step.job.status) && <button type="button" className="btn small" disabled={deciding !== null}
+            onClick={() => {
+              setDeciding(step.step_id);
+              void callSidecar(`/api/jobs/${encodeURIComponent(step.job!.job_id)}/cancel`, {
+                method: 'POST', body: JSON.stringify({ reason: '作者在助手面板停止此子任务' }),
+              }).then(() => {
+                setSteps(items => items.map(item => item.step_id === step.step_id && item.job
+                  ? { ...item, job: { ...item.job, status: 'cancelled' } } : item));
+                changedRef.current({ workspace_changed: true });
+              }).catch(e => setError(String(e))).finally(() => setDeciding(null));
+            }}>停止此子任务</button>}
+        </div>}
         {step.status === 'pending' && Object.entries(step.arguments.body ?? {}).filter(([key]) => key !== 'expected_updated_at').map(([key, value]) =>
           <div key={key}><strong>{FIELD_LABELS[key] ?? key}</strong>
             {step.arguments.before?.[key] != null && <pre aria-label="修改前">{String(step.arguments.before[key])}</pre>}

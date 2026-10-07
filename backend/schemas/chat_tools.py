@@ -99,6 +99,10 @@ class ToolName(str, Enum):
 
     # ---- 读取（规格 4.2）----
     DISCOVER_OPERATIONS = "discover_operations"
+    LIST_DELEGATIONS = "list_delegations"
+    DELEGATE_AGENT = "delegate_agent"
+    INSPECT_DELEGATION = "inspect_delegation"
+    UPDATE_PLAN = "update_plan"
     READ_WORKSPACE = "read_workspace"
     EXECUTE_OPERATION = "execute_operation"
     OPEN_WORKSPACE_VIEW = "open_workspace_view"
@@ -124,6 +128,10 @@ class ToolName(str, Enum):
 #: 一个写操作绕过了确认闸门 —— 按 CLAUDE.md 的说法，这类违规会在几十章之后
 #: 表现为「设定莫名其妙变了」，届时极难追查。
 TOOL_KINDS: dict[ToolName, ToolKind] = {
+    ToolName.LIST_DELEGATIONS: ToolKind.READ,
+    ToolName.DELEGATE_AGENT: ToolKind.WRITE,
+    ToolName.INSPECT_DELEGATION: ToolKind.READ,
+    ToolName.UPDATE_PLAN: ToolKind.WRITE,
     ToolName.DISCOVER_OPERATIONS: ToolKind.READ,
     ToolName.READ_WORKSPACE: ToolKind.READ,
     ToolName.EXECUTE_OPERATION: ToolKind.WRITE,
@@ -366,6 +374,37 @@ class ProposeSettingsArgs(BaseModel):
 #: schema 说某字段可选、模型说必填，于是模型按 schema 省略了它，
 #: 然后在校验那一步失败 —— 而错误信息指向模型「参数不对」，
 #: 真正的原因是我们给它的说明书是错的。
+class ListDelegationsArgs(BaseModel):
+    model_config = _DTO
+
+
+class DelegateAgentArgs(BaseModel):
+    model_config = _DTO
+    agent_id: Literal["plot_planner", "prose_writer", "reviewer_editor", "reviser", "memory_extractor"]
+    chapter_id: str = Field(min_length=1)
+    instruction: str = Field(min_length=1, max_length=5000, description="清晰描述子任务目标、必要上下文和验收要求，不要转交整段聊天记录。")
+    task_key: str = Field(min_length=1, max_length=100, description="会话内稳定任务标识，重试原委派保持不变；新任务使用新标识。")
+    parameters: dict[str, Any] = Field(default_factory=dict, description="按该角色业务接口 Schema 补充参数；写手可传 blueprint_job_id/blueprint_hash，修订必须提供 finding_ids。不得覆盖 project_id 或 instruction。")
+
+
+class InspectDelegationArgs(BaseModel):
+    model_config = _DTO
+    task_key: str = Field(min_length=1, max_length=100)
+    wait_seconds: int = Field(default=0, ge=0, le=30)
+
+
+class PlanStep(BaseModel):
+    model_config = _DTO
+    title: str = Field(min_length=1, max_length=200)
+    status: Literal["pending", "in_progress", "completed", "blocked"]
+
+
+class UpdatePlanArgs(BaseModel):
+    model_config = _DTO
+    steps: list[PlanStep] = Field(min_length=1, max_length=12)
+    explanation: str = Field(default="", max_length=1000)
+
+
 class DiscoverOperationsArgs(BaseModel):
     model_config = _DTO
     query: str = Field(default="", max_length=200, description="功能关键词，可用中文或路径词如 chapters、models、export；空串列出全部，使用 offset 翻页。")
@@ -392,6 +431,10 @@ class OpenWorkspaceViewArgs(BaseModel):
 
 
 TOOL_ARGS: dict[ToolName, type[BaseModel]] = {
+    ToolName.LIST_DELEGATIONS: ListDelegationsArgs,
+    ToolName.DELEGATE_AGENT: DelegateAgentArgs,
+    ToolName.INSPECT_DELEGATION: InspectDelegationArgs,
+    ToolName.UPDATE_PLAN: UpdatePlanArgs,
     ToolName.DISCOVER_OPERATIONS: DiscoverOperationsArgs,
     ToolName.READ_WORKSPACE: WorkspaceOperationArgs,
     ToolName.EXECUTE_OPERATION: WorkspaceOperationArgs,
@@ -414,6 +457,10 @@ TOOL_ARGS: dict[ToolName, type[BaseModel]] = {
 #: 写得含糊的后果不是它不调，是它**在错误的时机调** —— 例如把
 #: `propose_settings` 当成保存草稿的地方，一轮提二十条没依据的设定。
 TOOL_DESCRIPTIONS: dict[ToolName, str] = {
+    ToolName.LIST_DELEGATIONS: "列出可用的五类专业 Agent、按需调用说明与当前会话已有委派；继续任务时先查它。",
+    ToolName.DELEGATE_AGENT: "按需委派一个专业 Agent，复用真实 LangGraph 创作任务。先发现对应业务接口获取参数 Schema。只调用当前需要的角色；独立章节可先分别启动再等待。返回 202 只表示已启动，不表示完成。",
+    ToolName.INSPECT_DELEGATION: "查询本会话子任务状态，必要时等待最多30秒，并在结束或暂停后读取蓝图、正文和审稿结果。看到实际结果后才能安排依赖它的下一步。",
+    ToolName.UPDATE_PLAN: "维护复杂任务的简短步骤与进度，让作者看到当前安排。计划仅为进度记录，不会自动执行；完成状态必须有实际结果支持。简单任务无需计划。",
     ToolName.DISCOVER_OPERATIONS: "查找工作台全部业务功能：作品、卷章、正文、大纲、设定、知识库、创作审稿、任务、导入导出、备份、模型与提示词配置。先搜索清单，再用 operation 获取参数要求。",
     ToolName.READ_WORKSPACE: "调用已发现的 GET 功能读取工作台数据，包括章节目录、任务进度、统计、配置。不允许修改数据。",
     ToolName.EXECUTE_OPERATION: "执行已发现的工作台功能，复用界面按钮的真实接口。普通草稿任务直接执行；需要确认时界面展示操作，作者批准后自动继续。202 仅代表任务启动，须查询 job 状态，不得宣称已完成。",

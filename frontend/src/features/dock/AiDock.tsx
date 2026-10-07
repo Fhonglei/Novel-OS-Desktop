@@ -46,6 +46,10 @@ import type { SettingsFocus } from '@/types/ui';
  * 显示「未知操作」更好排查。
  */
 const TOOL_LABELS: Record<string, string> = {
+  list_delegations: '查看专业 Agent 与子任务',
+  delegate_agent: '委派专业 Agent',
+  inspect_delegation: '核对子任务成果',
+  update_plan: '更新任务计划',
   discover_operations: '查找功能',
   read_workspace: '读取工作台',
   execute_operation: '执行操作',

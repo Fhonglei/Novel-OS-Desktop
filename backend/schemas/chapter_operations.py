@@ -81,6 +81,7 @@ class ReviewChapterRequest(BaseModel):
 
     project_id: str = Field(min_length=1)
     scope: ReviewScope = ReviewScope.FULL
+    instruction: str | None = Field(default=None, max_length=5000)
     specialist_checks: list[SpecialistCheck] = Field(default_factory=list)
 
 

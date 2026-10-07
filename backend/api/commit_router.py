@@ -144,6 +144,19 @@ def build_commit_router() -> APIRouter:
             updated_at=str(row["updated_at"]),
         )
 
+    @router.post("/chapters/{chapter_id}/extract-memory")
+    def extract_chapter_memory(chapter_id: str, request: Request) -> dict:
+        chapter = database(request).query_one("SELECT status FROM chapters WHERE chapter_id=?", (chapter_id,))
+        if chapter is None:
+            raise HTTPException(status_code=404, detail="章节不存在。")
+        if chapter["status"] != "committed":
+            raise HTTPException(status_code=409, detail="请先由作者确认定稿，再提取记忆提案。")
+        result = postcommit_service(request).run_task_of_type(chapter_id=chapter_id, task_type="memory_patch")
+        if result is None:
+            return {"status": "not_run", "message": "没有待执行的记忆整理任务；请查看已有提案或提交后任务记录。"}
+        return {"task_id": result.task_id, "status": result.status, "error": result.error,
+                "message": "请核对执行状态，成功提取的记忆仍需作者确认后应用。"}
+
     @router.post("/chapters/{chapter_id}/prepare-commit", response_model=PrepareCommitResponse)
     def prepare_commit(chapter_id: str, request: Request) -> PrepareCommitResponse:
         try:

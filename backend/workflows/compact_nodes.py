@@ -111,6 +111,9 @@ def make_comprehensive_review(reviewer, cancellation, *, selection: bool = False
                 "selection_operation": state.selection_operation,
                 "selection_start": state.selection_start, "selection_end": state.selection_end,
             })
+        instruction = intent_params(state).get("instruction")
+        if instruction:
+            context["scope_note"] = (context.get("scope_note") or "") + "\n作者本次审阅要求：" + str(instruction)
         report = reviewer.review_structured(context=context, job_id=state.job_id, node_name=name)
         findings = report["findings"]
         if not selection:

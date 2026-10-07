@@ -138,10 +138,11 @@ def test_review_author_draft_preserves_text_until_explicit_commit(workflow):
     db, project_id, chapter_id, store, executor, operations, jobs, writer, *_ = workflow
     author_text = "作者写好的正文，主角在城门口等人。"
     db.execute("UPDATE chapters SET content = '', draft_content = ? WHERE chapter_id = ?", (author_text, chapter_id))
-    job_id = wait(executor, operations.review_chapter(chapter_id, ReviewChapterRequest(project_id=project_id)))
+    job_id = wait(executor, operations.review_chapter(chapter_id, ReviewChapterRequest(project_id=project_id, instruction="重点检查主角动机")))
     assert store.get_required(job_id)["status"] == "awaiting_user"
     assert not planner.calls and not writer.calls
     assert reviewer.calls[0]["prose_draft"] == author_text
+    assert "重点检查主角动机" in reviewer.calls[0]["scope_note"]
     executor.resolve_interrupt(job_id, "approved", {})
     commits = CommitService(db)
     prepared = commits.prepare_commit(chapter_id)

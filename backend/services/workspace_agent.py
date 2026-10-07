@@ -15,11 +15,13 @@ from uuid import uuid4
 import httpx
 
 from database.connection import Database
+from services.workspace_delegation import delegated_job_id
 
 
 # 新增接口默认需要确认，只有明确可重复检查或新建草稿的动作自动执行。
 _AUTOMATIC = frozenset({
     "create_volume", "create_chapter", "generate_chapter", "generate_blueprint",
+    "extract_chapter_memory",
     "review_chapter", "revise_chapter", "polish", "rewrite", "expand", "continue_prose",
     "summarize", "diagnosis", "search", "search_by_tags", "build_context",
     "explain_lorebook_match", "diff_versions", "prepare_commit", "export_project",
@@ -78,12 +80,30 @@ class WorkspaceAgentStore:
 
     def list(self, session_id: str) -> list[dict]:
         rows = self.db.query_all(
-            "SELECT * FROM (SELECT rowid AS seq,* FROM workspace_agent_steps WHERE session_id=? ORDER BY rowid DESC LIMIT 100) ORDER BY seq",
-            (session_id,),
+            """SELECT * FROM workspace_agent_steps WHERE session_id=? AND (
+               rowid IN (SELECT rowid FROM workspace_agent_steps WHERE session_id=? ORDER BY rowid DESC LIMIT 100)
+               OR rowid = (SELECT rowid FROM workspace_agent_steps WHERE session_id=? AND operation='PLAN workspace' ORDER BY rowid DESC LIMIT 1)
+               OR rowid IN (SELECT rowid FROM workspace_agent_steps WHERE session_id=? AND json_extract(arguments_json,'$.delegation.task_key') IS NOT NULL ORDER BY rowid DESC LIMIT 50)
+               ) ORDER BY rowid""",
+            (session_id, session_id, session_id, session_id),
         )
-        return [{**dict(row), "arguments": json.loads(row["arguments_json"]),
+        items = [{**dict(row), "arguments": json.loads(row["arguments_json"]),
                  "result": json.loads(row["result_json"]) if row["result_json"] else None}
                 for row in rows]
+        for item in items:
+            if item["arguments"].get("delegation"):
+                job_id = delegated_job_id(item["result"])
+                if job_id:
+                    job = self.db.query_one("SELECT job_id,status,current_node,progress_note,tokens_used,cost_used,error_detail FROM jobs WHERE job_id=?", (job_id,))
+                    item["job"] = dict(job) if job else None
+        return items
+
+    def delegations(self, session_id: str) -> list[dict]:
+        rows = self.db.query_all(
+            "SELECT * FROM workspace_agent_steps WHERE session_id=? AND json_extract(arguments_json,'$.delegation.task_key') IS NOT NULL ORDER BY rowid DESC LIMIT 50", (session_id,))
+        return [{"step_id": row["step_id"], "status": row["status"], "title": row["title"],
+                 "arguments": json.loads(row["arguments_json"]),
+                 "result": json.loads(row["result_json"] or "null")} for row in rows]
 
 
 class WorkspaceAgentGateway:
@@ -111,6 +131,8 @@ class WorkspaceAgentGateway:
                     route = OperationInfo(path, name, detail.get("summary", ""), detail.get("description", ""), detail.get("tags", []))
                     self.routes[f"{method} {route.path}"] = (route, method)
         self.inspected: set[str] = set()
+        from services.workspace_delegation import WorkspaceDelegation
+        self.delegation = WorkspaceDelegation(self)
 
     def navigate(self, *, view: str, chapter_id: str | None, reason: str) -> dict:
         if not self.allow_execute or self.cancelled():
@@ -130,7 +152,14 @@ class WorkspaceAgentGateway:
         steps = self.store.list(self.session_id)[-15:]
         history = [{"operation": s["operation"], "status": s["status"], "title": s["title"],
                     "result": str(s["result"])[:2500]} for s in steps]
-        return json.dumps({"attachments": [dict(a) for a in attachments], "executed_steps": history}, ensure_ascii=False)
+        plan = self.store.db.query_one("SELECT result_json FROM workspace_agent_steps WHERE session_id=? AND operation='PLAN workspace' ORDER BY rowid DESC LIMIT 1", (self.session_id,))
+        tasks = [{"task_key": s["arguments"]["delegation"]["task_key"],
+                  "agent_id": s["arguments"]["delegation"]["agent_id"], "launch_status": s["status"],
+                  "job_id": delegated_job_id(s["result"]),
+                  "step_id": s["step_id"]} for s in self.store.delegations(self.session_id)]
+        return json.dumps({"attachments": [dict(a) for a in attachments], "executed_steps": history,
+                           "plan": json.loads(plan["result_json"]) if plan else None,
+                           "delegations": tasks}, ensure_ascii=False)
 
     def discover(self, query: str = "", operation: str | None = None, offset: int = 0) -> dict:
         if operation:
@@ -175,7 +204,8 @@ class WorkspaceAgentGateway:
         return method != "GET" and route.name not in _AUTOMATIC
 
     def call(self, *, operation: str, path: dict, query: dict, body: dict | None,
-             reason: str, read_only: bool = False, wait_seconds: int = 0, attachment_id: str | None = None) -> dict:
+             reason: str, read_only: bool = False, wait_seconds: int = 0, attachment_id: str | None = None,
+             delegation: dict | None = None, delegation_parameters: dict | None = None) -> dict:
         if operation not in self.routes:
             raise ValueError("未知功能，请调用 discover_operations 查找真实功能。")
         route, method = self.routes[operation]
@@ -203,6 +233,8 @@ class WorkspaceAgentGateway:
                 body.setdefault("expected_updated_at", row["updated_at"])
                 before = {key: row[key] for key in body if key in row.keys()}
         raw = {"path": path, "query": query, "body": body, "attachment_id": attachment_id, "before": before}
+        if delegation:
+            raw.update(delegation=delegation, delegation_parameters=delegation_parameters)
         def contains_secret(value: Any) -> bool:
             if isinstance(value, dict):
                 return any(k.lower() in _SECRET_FIELDS or contains_secret(v) for k, v in value.items())
