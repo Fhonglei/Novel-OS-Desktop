@@ -70,6 +70,10 @@ Novel-OS-Desktop-vendor/
 # 浏览器自动化（playwright-mcp）落盘的页面快照 page-*.yml，一次调试能攒几十个。
 # 与 .tmp/ .cache/ 同性质：是工作过程的残渣，不是交付内容。
 .playwright-mcp/
+.playwright-cli/
+
+# 验收截图（output/playwright/）是证据而非交付内容，留在本机，不入库。
+output/
 
 # ---------- 测试与运行日志 ----------
 # 上面的 logs/ 只挡目录；散落在各目录的 *.log 由这条兜底。
