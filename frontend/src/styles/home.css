@@ -157,69 +157,6 @@
 
 .home-copy .is-down { color: var(--down); }
 
-/* ---------------- 当前项目卡 ---------------- */
-
-.home-cover-row {
-  display: flex;
-  gap: var(--s4);
-  align-items: flex-start;
-}
-
-/*
- * 封面是字符排版。配色写死而不用主题 token：它扮演的是一张书封插图，
- * 在深浅两套主题下都应该长一个样，跟着主题翻转反而怪。
- */
-.home-cover {
-  position: relative;
-  flex: none;
-  width: 70px;
-  height: 94px;
-  border-radius: 6px;
-  overflow: hidden;
-  background: linear-gradient(150deg, #202d4b, #33205b 58%, #7c4a56);
-  box-shadow: 0 7px 18px rgba(0, 0, 0, .22);
-}
-
-.home-cover::after {
-  content: '';
-  position: absolute;
-  inset: 10px;
-  border: 1px solid rgba(255, 255, 255, .36);
-  border-radius: 3px;
-}
-
-.home-cover-label {
-  position: absolute;
-  bottom: 10px;
-  left: 10px;
-  right: 10px;
-  color: #fff;
-  font: 700 var(--fs-1)/1.2 var(--prose-serif, serif);
-}
-
-.home-book {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-  min-width: 0;
-}
-
-.home-book-title {
-  margin: 0;
-  color: var(--ink-1);
-  font-size: var(--fs-4);
-  font-weight: 650;
-}
-
-.home-book-tags,
-.home-book-flags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s1);
-}
-
-.home-book-flags:empty { display: none; }
-
 .home-quick {
   display: flex;
   gap: var(--s2);
@@ -576,3 +513,10 @@
   font-size: var(--fs-1);
   font-variant-numeric: tabular-nums;
 }
+.home-main.home-main-focused { grid-template-columns: minmax(0, 1fr); }
+.home-page .metric-grid { grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); }
+.home-project-tools { display: flex; gap: 12px; flex-wrap: wrap; padding: 12px 18px 0; }
+.home-project-tools input { flex: 1 1 220px; min-width: 0; }
+.home-project-tools select { max-width: 100%; }
+.home-organization-compact { border-top: 1px solid var(--border); }
+.home-resume-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--ink-2); }

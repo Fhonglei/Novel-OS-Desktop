@@ -1,5 +1,6 @@
 /** 生成准备按真实配置推进，连接测试和任务执行不混作配置完成。 */
 import { useState } from 'react';
+import { groupReadinessIssues, OPERATION_LABELS } from './modelReadiness';
 
 import type { ModelCenterPage } from '@/features/settings/modelCenterPages';
 import type { ModelConfig, ProviderView, ReadinessReport } from '@/types/models';
@@ -13,9 +14,11 @@ interface Props {
   consented: boolean;
   onGoto: (page: ModelCenterPage) => void;
   onRecheck: () => void;
+  onEditModel: (model: ModelConfig) => void;
+  agentNames?: Record<string, string>;
 }
 
-export function ModelSetupChecklist({ providers, models, readiness, loading, error, consented, onGoto, onRecheck }: Props) {
+export function ModelSetupChecklist({ providers, models, readiness, loading, error, consented, onGoto, onRecheck, onEditModel, agentNames = {} }: Props) {
   const [expanded, setExpanded] = useState(false);
   const usableProviders = new Set(providers.filter(provider => provider.enabled
     && (!provider.requires_api_key || provider.has_api_key)).map(provider => provider.provider_id));
@@ -35,6 +38,7 @@ export function ModelSetupChecklist({ providers, models, readiness, loading, err
   ];
   const next = steps.find(step => !step.done);
   const ready = next === undefined;
+  const groups = groupReadinessIssues(readiness);
   return <section className="model-setup" aria-label="生成准备清单">
     <div className="model-setup-header">
       <div>
@@ -55,13 +59,30 @@ export function ModelSetupChecklist({ providers, models, readiness, loading, err
         </button>
       </li>)}
     </ol>}
-    {readiness?.operations && <ul className="hint" aria-label="按操作检查模型">
-      {([['conversation', '对话'], ['chapter_generate', '章节生成'], ['chapter_review', '综合审稿'], ['setting_structuring', '设定整理'], ['memory_extract', '记忆提取与摘要']] as const).map(([id, label]) => {
-        const item = readiness.operations?.[id];
-        return <li key={id}>{label}：{!item ? '待检查' : item.ready ? item.requires_cloud_consent ? '配置可用 · 含云端服务' : '配置可用 · 本机服务' : item.issues.join(' ') || '待配置'}</li>;
+    {!loading && !error && groups.length > 0 && <div className="model-setup-issues" aria-label="需要处理的模型配置">
+      {groups.map((group, index) => {
+        const model = models.find(item => item.model_config_id === group.modelId);
+        return <div className="model-setup-issue" key={group.modelId ?? index}>
+          <div><strong>{model?.display_name ?? model?.wire_model_id ?? '用途配置'} · 影响 {group.operations.length} 项用途</strong>
+            <ul>{group.messages.map(message => <li key={message}>{message}</li>)}</ul>
+            <details><summary>查看受影响的用途与职责</summary>
+              <p>{group.operations.map(id => OPERATION_LABELS[id] ?? id).join('、')}</p>
+              {group.agents.length > 0 && <p>{group.agents.map(id => agentNames[id] ?? id).join('、')}</p>}
+            </details>
+          </div>
+          <button type="button" className="btn small" onClick={() => model ? onEditModel(model) : onGoto('assignment')}>
+            {model ? '检查模型能力' : '配置用途'}
+          </button>
+        </div>;
       })}
-      <li>连接测试通过仅证明接口有响应；结构化输出支持与实际章节效果需分别验证。</li>
-    </ul>}
+    </div>}
+    {readiness?.operations && (!ready || expanded) && <details className="hint">
+      <summary>各用途状态与检查口径</summary>
+      <ul aria-label="按操作检查模型">{Object.entries(readiness.operations).map(([id, item]) => <li key={id}>
+        {OPERATION_LABELS[id] ?? id}：{item.ready ? '配置可用' : '待处理'}
+      </li>)}</ul>
+      <p>连接测试仅检查接口响应；能力勾选是配置声明，不代表结构化输出或实际章节效果已验证。</p>
+    </details>}
     {!loading && !error && next && <div className="model-setup-next">
       <span>下一步：{next.label}</span>
       <button type="button" className="btn small primary" onClick={() => next.page ? onGoto(next.page) : onRecheck()}>继续配置</button>

@@ -145,8 +145,9 @@ function retrievalRestriction(document: KnowledgeDocument, data: KnowledgeOvervi
   return null;
 }
 
-export function KnowledgePanel({ projectId, onOpenModelSettings, currentChapterId, onReference: onChatReference, onOpenProposals }: {
+export function KnowledgePanel({ projectId, initialDocumentId, onOpenModelSettings, currentChapterId, onReference: onChatReference, onOpenProposals }: {
   projectId: string;
+  initialDocumentId?: string | null | undefined;
   /** 去绑 embedding 模型。不传就不渲染那些按钮（不留点了没反应的按钮）。 */
   onOpenModelSettings?: (() => void) | undefined;
   currentChapterId?: string | null | undefined;
@@ -203,6 +204,7 @@ export function KnowledgePanel({ projectId, onOpenModelSettings, currentChapterI
   const mounted = useRef(false);
   const overviewRequest = useRef(0);
   const chunkRequest = useRef(0);
+  const openedInitialDocument = useRef('');
   activeProject.current = projectId;
   selectedDocument.current = selected;
 
@@ -228,6 +230,7 @@ export function KnowledgePanel({ projectId, onOpenModelSettings, currentChapterI
 
   useEffect(() => {
     mounted.current = true;
+    openedInitialDocument.current = '';
     setData(null); setSelected(null); selectedDocument.current = null;
     setChunks([]); setShowChunks(false); setConfirmingDelete(null);
     setError(null); setNotice(null); setNotes([]); setBusy('');
@@ -238,6 +241,17 @@ export function KnowledgePanel({ projectId, onOpenModelSettings, currentChapterI
       chunkRequest.current += 1;
     };
   }, [load]);
+
+  useEffect(() => {
+    if (!data || !initialDocumentId) return;
+    const target = `${projectId}/${initialDocumentId}`;
+    if (openedInitialDocument.current === target) return;
+    openedInitialDocument.current = target;
+    const document = data.documents.find(item => item.document_id === initialDocumentId);
+    if (!document) { setError('要打开的资料已不在当前作品中，请刷新后重新选择。'); return; }
+    setFilterCategory(null); setFilterFormat(null); setTitleQuery('');
+    pick(document);
+  }, [data, initialDocumentId, projectId]);
 
   useEffect(() => {
     let active = true;

@@ -28,7 +28,7 @@ describe('应用设置的真实功能与作用范围', () => {
     for (const page of GENERAL_SETTINGS_PAGES) expect(screen.getByRole('button', { name: page.label })).toBeTruthy();
     expect(screen.queryByRole('switch')).toBeNull();
     expect(screen.getByText('简体中文')).toBeTruthy();
-    expect(screen.getByText('记住上次位置')).toBeTruthy();
+    expect(screen.getByText('自动恢复最近打开的作品和章节')).toBeTruthy();
     expect(screen.queryByLabelText('启动页面')).toBeNull();
   });
 

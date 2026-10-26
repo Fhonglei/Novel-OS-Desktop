@@ -27,6 +27,8 @@ import type { DashboardProjectCard, DashboardResponse, DashboardTask } from '@/t
 import type { ReadinessReport } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 
+vi.mock('@/services/chapterClient', () => ({ getChapter: vi.fn(async (id: string) => ({ chapter_id: id, project_id: 'p1', draft_content: '草稿文字', content: '', updated_at: '2026-10-07T00:00:00Z' })) }));
+
 vi.mock('@/services/dashboardClient', () => ({ fetchDashboard: vi.fn() }));
 vi.mock('@/services/inspectorClient', () => ({ dismissJob: vi.fn() }));
 vi.mock('@/services/wizardClient', () => ({ getJob: vi.fn() }));
@@ -253,8 +255,8 @@ describe('驾驶舱（有项目）', () => {
       currentProjectId: 'p1', currentChapter: { chapterId: 'c5', label: '第 5 章 刚编辑的章节' },
     });
     fireEvent.click(await screen.findByRole('button', { name: '继续创作' }));
-    fireEvent.click(screen.getByRole('button', { name: '打开编辑器' }));
-    expect(onEnterWorkspace.mock.calls).toEqual([['p1', 'c5'], ['p1', 'c5']]);
+    expect(screen.queryByRole('button', { name: '打开编辑器' })).toBeNull();
+    expect(onEnterWorkspace.mock.calls).toEqual([['p1', 'c5']]);
     expect(screen.getByText(/继续编辑:.*第 5 章 刚编辑的章节/)).toBeTruthy();
     expect(screen.queryByText(/下一步:.*第 35 章/)).toBeNull();
   });
@@ -295,7 +297,7 @@ describe('驾驶舱（有项目）', () => {
   it('查看设定带着项目打开设定页', async () => {
     const { onOpenInProject } = renderHome(responseStub());
 
-    fireEvent.click(await screen.findByRole('button', { name: '查看设定' }));
+    fireEvent.click(await screen.findByRole('button', { name: '设定库' }));
     expect(onOpenInProject).toHaveBeenCalledWith('p1', 'bible');
   });
 
@@ -306,7 +308,7 @@ describe('驾驶舱（有项目）', () => {
     expect(screen.getByText(/低于实际花费/)).toBeTruthy();
   });
 
-  it('过期伏笔与待确认设定出现在项目卡上', async () => {
+  it('过期伏笔、设定与历史阻断意见集中在待办中', async () => {
     renderHome(responseStub({
       projects: [cardStub({
         overdue_foreshadow_count: 3,
@@ -317,8 +319,8 @@ describe('驾驶舱（有项目）', () => {
 
     await screen.findByText('《九天剑主》');
     expect(screen.getAllByText(/3 条伏笔已过期/).length).toBeGreaterThan(0);
-    expect(screen.getByText(/5 条设定等你确认/)).toBeTruthy();
-    expect(screen.getByText(/1 条必须解决的审校意见/)).toBeTruthy();
+    expect(screen.getByText(/5 条设定待确认/)).toBeTruthy();
+    expect(screen.getByText(/1 条历史阻断意见待核对/)).toBeTruthy();
   });
 
   it('待你处理：等用户的任务带强调标记，点了跳到对应章节', async () => {
@@ -386,7 +388,7 @@ describe('驾驶舱（有项目）', () => {
       projects: [cardStub(), cardStub({ project_id: 'p2', title: '魔女收容所' })],
     }));
 
-    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('作品切换与整理')).toBeTruthy());
     fireEvent.click(screen.getByText('魔女收容所'));
     expect(onEnterWorkspace).toHaveBeenCalledWith('p2', '');
   });
@@ -412,7 +414,7 @@ describe('驾驶舱（有项目）', () => {
       ],
     }));
 
-    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('作品切换与整理')).toBeTruthy());
     const rows = document.querySelectorAll<HTMLElement>('.home-project-row');
     expect(rows).toHaveLength(2);
     const texts = [...rows].map(row => row.textContent);
@@ -438,7 +440,7 @@ describe('驾驶舱（有项目）', () => {
       ],
     }));
 
-    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('作品切换与整理')).toBeTruthy());
     const title = document.querySelector('.home-project-row')?.getAttribute('title') ?? '';
     expect(title).toContain('最近活动 未记录');
     // 兜底用的那个时间要标明来源，不能让它看起来像「最近活动」的值。
@@ -459,7 +461,7 @@ describe('驾驶舱（有项目）', () => {
       ],
     }));
 
-    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('作品切换与整理')).toBeTruthy());
     expect(document.querySelectorAll('.home-project-mark')).toHaveLength(0);
   });
 
@@ -476,7 +478,7 @@ describe('驾驶舱（有项目）', () => {
       ],
     }));
 
-    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('作品切换与整理')).toBeTruthy());
     expect(document.querySelectorAll('.home-project-mark')).toHaveLength(0);
   });
 
@@ -501,7 +503,7 @@ describe('驾驶舱（有项目）', () => {
       ],
     }));
 
-    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('作品切换与整理')).toBeTruthy());
     const rows = document.querySelectorAll<HTMLElement>('.home-project-row');
     expect(rows).toHaveLength(2);
     const texts = [...rows].map(row => row.textContent);
@@ -532,7 +534,7 @@ describe('驾驶舱（有项目）', () => {
       ],
     }));
 
-    await waitFor(() => expect(screen.getByText('其它项目')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('作品切换与整理')).toBeTruthy());
     const rows = document.querySelectorAll<HTMLElement>('.home-project-row');
     expect(rows).toHaveLength(2);
     const texts = [...rows].map(row => row.textContent);

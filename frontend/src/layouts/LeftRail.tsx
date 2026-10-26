@@ -74,14 +74,7 @@ export function LeftRail({
   const [openBibleGroups, setOpenBibleGroups] = useState<Set<string>>(
     () => new Set(BIBLE_GROUPS.map(group => group.id)),
   );
-  /**
-   * 设定分类的过滤词（设计稿 `.tree-search`）。
-   *
-   * 只过滤**设定八类**，不过滤卷章树——卷章的搜索是命令面板（Ctrl+K）的事，
-   * 它能跨项目搜章节标题与正文。这个框放在这里的用处是「八类里我要的那个
-   * 叫什么来着」，所以 placeholder 写「过滤设定分类」而不是设计稿的
-   * 「搜索 (Ctrl+K)」——后者会让用户以为在这里能搜到正文。
-   */
+  /** 同时查卷章标题与设定分类；全文检索仍通过命令面板进入。 */
   const [treeQuery, setTreeQuery] = useState('');
 
   // 过期伏笔数。它必须刺眼：伏笔到期回收是本产品的差异点（规格 24.3），
@@ -136,12 +129,13 @@ export function LeftRail({
       <input
         value={treeQuery}
         onChange={event => setTreeQuery(event.target.value)}
-        placeholder="过滤设定分类"
-        aria-label="过滤设定分类"
+        placeholder="搜索卷章标题 / 设定分类"
+        aria-label="搜索卷章标题或设定分类"
       />
     </div>
 
     <VolumeTree
+      query={treeQuery}
       projectId={projectId}
       novelTree={novelTree}
       createVolumeRequested={createVolumeRequested}
@@ -160,6 +154,9 @@ export function LeftRail({
       树加下限不够」见 browser.css 的 `.tree-pane` 与 `.rail-aside`。
     */}
     <div className="rail-aside">
+      <button type="button" className="btn rail-bible-entry" disabled={!projectId} onClick={() => onOpenBible('characters')}>
+        <Icon name="book" small />设定库
+      </button>
       {/* 本章相关。跟着当前章变，是章节联动在左栏的落点。 */}
       {chapter.displayChapterId !== '' && <ChapterContextBlock />}
 
@@ -187,7 +184,7 @@ export function LeftRail({
           >
             <span className="chev" aria-hidden="true">{open ? '▾' : '▸'}</span>
             <span className="tree-group-name">{group.label}</span>
-            <span className="tree-count">{group.sections.length}</span>
+            <span className="tree-count">{group.sections.length} 类</span>
           </button>
           {open && <div className="tree-kids">
             {group.sections.map(section => {

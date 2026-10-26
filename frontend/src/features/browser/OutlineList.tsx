@@ -32,6 +32,7 @@ const LEVELS: { id: string; label: string }[] = [
 
 interface Props {
   projectId: string;
+  initialAssetId?: string | undefined;
   query?: string;
   reloadToken?: number;
   onOpenChapter?: OutlineChapterNavigation | undefined;
@@ -40,7 +41,7 @@ interface Props {
 }
 
 export function OutlineList({
-  projectId, query = '', reloadToken = 0, onOpenChapter, navigationDisabled = false, onChanged,
+  projectId, initialAssetId, query = '', reloadToken = 0, onOpenChapter, navigationDisabled = false, onChanged,
 }: Props) {
   const [data, setData] = useState<OutlineQueryResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -59,6 +60,8 @@ export function OutlineList({
   const canNavigate = onOpenChapter !== undefined;
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editNotice, setEditNotice] = useState<string | null>(null);
+  const targetItem = useRef<HTMLLIElement | null>(null);
+  const positionedTarget = useRef('');
 
   useEffect(() => {
     setData(null);
@@ -109,6 +112,15 @@ export function OutlineList({
     setOpening(null);
     return () => { navigationIntent.current += 1; };
   }, [projectId, reloadToken]);
+
+  useEffect(() => {
+    const identity = `${projectId}/${initialAssetId ?? ''}`;
+    if (!initialAssetId || data?.project_id !== projectId || !targetItem.current || positionedTarget.current === identity) return;
+    positionedTarget.current = identity;
+    const content = targetItem.current.querySelector<HTMLDetailsElement>('.outline-content');
+    if (content) content.open = true;
+    targetItem.current.scrollIntoView?.({ block: 'center' });
+  }, [data, initialAssetId, projectId]);
 
   async function navigate(key: string, targetChapterId: string, destination: OutlineChapterTarget['destination']) {
     if (!onOpenChapter || navigationPending.current || navigationDisabled) return;
@@ -180,7 +192,9 @@ export function OutlineList({
                 const targetChapterId = correspondence?.directChapterId || selectedChapters[key] || '';
                 const target = correspondence?.options.find(chapter => chapter.chapter_id === targetChapterId);
                 const disabled = !target || opening !== null || navigationDisabled;
-                return <li className="outline-item" key={key}>
+                return <li className="outline-item" key={key} data-asset-id={item.asset_id}
+                  aria-current={item.asset_id === initialAssetId && initialAssetId ? 'true' : undefined}
+                  ref={item.asset_id === initialAssetId && initialAssetId ? targetItem : undefined}>
                   <div className="outline-row">
                     <span className="asset-name">{details.title}</span>
                     <span className="chapter-meta">{item.status === 'plan' ? '计划' : item.status === 'canon' ? '正式' : item.status}</span>

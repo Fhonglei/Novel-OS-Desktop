@@ -13,9 +13,9 @@
  * 不在用户事先选了哪个模式。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 
-import { InterceptBar } from '@/components/InterceptBar';
+import { Icon } from '@/components/IconSprite';
 import { ReferencePreview } from '@/features/dock/ReferencePreview';
 import {
   buildMentionCandidates, filterMentions, findMentionQuery, type MentionCandidate,
@@ -27,6 +27,7 @@ import type { SettingsFocus } from '@/types/ui';
 export type SendIntent = 'answer' | 'prose' | 'workflow' | 'execute';
 
 interface Props {
+  attachmentButton?: ReactNode;
   draftKey?: string;
   context: ChapterContextResponse | null;
   hasSelection: boolean;
@@ -34,6 +35,8 @@ interface Props {
   /** 运行中：按钮变停止。 */
   running: boolean;
   stopping?: boolean;
+  loading?: boolean;
+  showScope?: boolean;
   /**
    * 被什么挡住了，以及去哪解决。`null` = 没被挡。
    *
@@ -71,9 +74,9 @@ interface Props {
 
 export function Composer({
   context, hasSelection, running, stopping = false, intercept, onSend, onStop, seed, onSeedConsumed,
-  onOpenSettings, draftKey, selectionText,
+  onOpenSettings, draftKey, selectionText, loading = false, showScope = true, attachmentButton,
 }: Props) {
-  const blockedReason = intercept?.reason ?? '';
+  const blockedReason = loading ? '正在读取会话，请稍候。' : intercept?.reason ?? '';
   const initialDraft = useRef(readDraft(draftKey));
   const [content, setContent] = useState(initialDraft.current.content);
   const [tags, setTags] = useState<string[]>(initialDraft.current.tags);
@@ -143,11 +146,11 @@ export function Composer({
   }
 
   return <div className="composer" style={{ position: 'relative' }}>
-    <p className="composer-hint" aria-live="polite" style={{ marginBottom: 8 }}>
-      {context ? `作用范围：第 ${context.identity.chapter_number} 章` : '作用范围：当前作品'}
+    {(showScope || hasSelection || tags.length > 0) && <p className="composer-hint" aria-live="polite" style={{ marginBottom: 8 }}>
+      {showScope && (context ? `作用范围：第 ${context.identity.chapter_number} 章` : '作用范围：当前作品')}
       {hasSelection ? ' · 已附选中段落' : ''}
       {tags.length > 0 ? ` · ${tags.length} 项引用` : ''}
-    </p>
+    </p>}
     {mentionQuery !== null && matched.length > 0 && <div className="mention-picker" role="listbox">
       {matched.map((item, index) => <button
         key={`${item.kind}-${item.tag}`}
@@ -183,11 +186,14 @@ export function Composer({
       tag={previewTag} label={candidates.find(item => item.tag === previewTag)?.label ?? previewTag}
       context={context} selectionText={selectionText} onClose={() => setPreviewTag(null)} />}
 
+    <div className="composer-input-shell">
     <textarea
+      rows={2}
+      title="Ctrl+Enter 发送，Enter 换行；输入 @ 引用资料"
       ref={areaRef}
       value={content}
       aria-label="输入消息"
-      placeholder="说你想让编辑部做什么。"
+      placeholder="输入消息，@ 引用资料"
       onChange={event => handleChange(event.target.value, event.target.selectionStart)}
       onKeyDown={event => {
         if (mentionQuery !== null && matched.length > 0) {
@@ -218,6 +224,7 @@ export function Composer({
     />
 
     <div className="composer-row">
+      {attachmentButton}
       {/*
         档位名要说清用户会拿到什么。
 
@@ -248,44 +255,34 @@ export function Composer({
       </select>
 
       {/* 空闲是发送，运行中变停止。同一个位置，同一个按钮。 */}
-      {/*
-        `.btn small` 档：同行的 `.intent-select` 现在是 30px（照稿改的，
-        见 controls.css 那条输入规则），29px 的按钮与它差 1px，正是稿的配对。
-        改之前输入框是 26px，那时换套会让按钮比 select 高 3px，所以卡着没动。
-
-        稿的发送键是 39×39 的图标钮 `.send`，这里刻意用文字「发送」——
-        纯图标对读屏不友好，且停止/发送两态用文字更不容易误触。
-      */}
+      {/* 图标节省横向空间，可访问名称保持发送与停止的完整语义。 */}
       {running
-        ? <button type="button" className="btn danger small send-button" disabled={stopping} onClick={onStop}>{stopping ? '正在停止…' : '停止'}</button>
+        ? <button type="button" className="btn danger small send-button" aria-label={stopping ? '正在停止…' : '停止'} title="停止" disabled={stopping} onClick={onStop}><span aria-hidden="true">■</span></button>
         : <button
             type="button"
             className="btn primary small send-button"
+            aria-label="发送"
             disabled={content.trim() === '' || blockedReason !== ''}
             title={blockedReason || undefined}
             onClick={() => void submit()}
-          >发送</button>}
-    </div>
-
-    {/*
-      「派活」时把后果说在眼前，而不是只挂在 title 上：用户选了这个档位、
-      期待的却是一段正文，这个误解要在他按发送之前就消掉。
-    */}
-    <p className="composer-hint">
+          ><Icon name="send" style={{ width: 18, height: 18, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8 }} /></button>}
+      <details className="composer-help"><summary aria-label="输入与模式说明" title="输入与模式说明">ⓘ</summary>    <p className="composer-hint">
       {intent === 'execute' ? '可连续操作工作台；重要变更确认后继续。Ctrl+Enter 发送。' : intent === 'workflow'
         ? '准备生成、审校或选区修改，确认后才执行。'
         : intent === 'prose' ? 'AI 可查询、追问并整理设定提案，批准后才创建候选。'
         : '仅回答与讨论。输入 @ 附加引用，Ctrl+Enter 发送。'}
-    </p>
+    </p></details>
+    </div>
+    </div>
+
     {/*
       整个右坞只有这一条拦截提示：它紧贴发送钮，也就是用户真正被挡住的
       那个动作。起始区曾经再复述一遍，同一句在一屏上出现两次（缺陷 B3）。
     */}
-    {intercept !== null && <InterceptBar
-      reason={intercept.reason}
-      focus={intercept.focus}
-      onOpenSettings={onOpenSettings}
-    />}
+    {intercept !== null && <div className="composer-config-notice">
+      <details><summary>暂不可发送 · 查看原因</summary><p role="note">{intercept.reason}</p></details>
+      <button type="button" className="btn-quiet" onClick={() => onOpenSettings(intercept.focus)}>去设置</button>
+    </div>}
   </div>;
 }
 

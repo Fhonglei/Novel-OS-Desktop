@@ -44,3 +44,19 @@ it('恢复默认后保存清空指令和绑定', async () => {
     method: 'PUT', body: JSON.stringify({ instructions: '', skills: [] }),
   });
 });
+
+it('修改共享技能保留绑定且不覆盖未保存的长期指令', async () => {
+  const user = userEvent.setup();
+  render(<AgentCustomization agentId="prose_writer" />);
+  await user.type(await screen.findByLabelText('职责长期指令'), '未保存的要求');
+  await user.click(screen.getByRole('button', { name: '编辑技能' }));
+  await user.clear(screen.getByLabelText('技能内容'));
+  await user.type(screen.getByLabelText('技能内容'), '核对新版原文。');
+  request.mockResolvedValueOnce({ skill_id: 'a'.repeat(32), name: '核对原文', content: '核对新版原文。', keywords: ['资料'] });
+  await user.click(screen.getByRole('button', { name: '保存共享技能' }));
+  expect(request).toHaveBeenLastCalledWith(`/api/agent-customizations/skills/${'a'.repeat(32)}`, {
+    method: 'PUT', body: JSON.stringify({ name: '核对原文', content: '核对新版原文。', keywords: ['资料'] }),
+  });
+  expect((screen.getByLabelText('职责长期指令') as HTMLTextAreaElement).value).toBe('未保存的要求');
+  expect((await screen.findByRole('status')).textContent).toContain('共享技能已更新');
+});

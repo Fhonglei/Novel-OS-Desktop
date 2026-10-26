@@ -64,6 +64,8 @@ export interface ModelConfig {
   context_window: number;
   max_output_tokens: number | null;
   supports_structured: boolean;
+  structured_output_mode?: 'json_schema' | 'json_object';
+  completion_transport?: 'default' | 'stream';
   supports_streaming: boolean;
   supports_embedding: boolean;
   embedding_dimensions: number | null;
@@ -156,6 +158,7 @@ export interface OperationReadiness {
   ready: boolean;
   requires_cloud_consent: boolean;
   issues: string[];
+  issue_details?: { agent_id: string; model_config_id: string | null; message: string }[];
   consumers: { agent_id: string; model_config_id: string; wire_model_id: string; is_local: boolean }[];
 }
 
@@ -208,6 +211,8 @@ export interface ProviderUpdateRequest {
 }
 
 export interface ModelConfigCreateRequest {
+  structured_output_mode?: 'json_schema' | 'json_object';
+  completion_transport?: 'default' | 'stream';
   provider_id: string;
   /**
    * 发给上游的精确 model ID，必填。
@@ -234,6 +239,8 @@ export interface ModelConfigCreateRequest {
 
 /** 改模型配置（PATCH /api/models/{id}）。全部字段可选，只传要改的。 */
 export interface ModelConfigUpdateRequest {
+  structured_output_mode?: 'json_schema' | 'json_object';
+  completion_transport?: 'default' | 'stream';
   wire_model_id?: string;
   display_name?: string | null;
   discovered_from?: DiscoveredFrom;

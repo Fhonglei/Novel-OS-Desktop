@@ -7,6 +7,13 @@ interface Binding { skill_id: string; mode: Mode }
 interface Configuration { instructions: string; skills: Binding[] }
 interface Response { configuration: Configuration; library: Record<string, Skill> }
 
+function errorMessage(reason: unknown): string {
+  if (reason && typeof reason === 'object' && 'status' in reason && reason.status === 404) {
+    return '当前后端未提供此职责的配置接口。请更新并重启 Novel OS 服务，再刷新页面重试。';
+  }
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
 export function AgentCustomization({ agentId }: { agentId: string }) {
   const [data, setData] = useState<Response | null>(null);
   const [error, setError] = useState('');
@@ -16,11 +23,13 @@ export function AgentCustomization({ agentId }: { agentId: string }) {
   const [name, setName] = useState('');
   const [content, setContent] = useState('');
   const [keywords, setKeywords] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
   const endpoint = `/api/agent-customizations/${encodeURIComponent(agentId)}`;
   useEffect(() => {
     let alive = true;
+    setData(null); setError(''); setNotice('');
     void callSidecar<Response>(endpoint).then(value => { if (alive) { setData(value); setError(''); } })
-      .catch(reason => { if (alive) setError(String(reason)); });
+      .catch(reason => { if (alive) setError(errorMessage(reason)); });
     return () => { alive = false; };
   }, [endpoint, retry]);
   async function save() {
@@ -37,6 +46,7 @@ export function AgentCustomization({ agentId }: { agentId: string }) {
     <p className="hint">此职责在所有作品中共用。作品设定与文风仍在设定库管理。</p>
     {error && <p role="alert">{error}<button className="btn small" onClick={() => setRetry(v => v + 1)}>重试读取</button></p>}
     {notice && <p role="status">{notice}</p>}
+    {!data && !error && <p role="status">正在读取指令与技能…</p>}
     {data && <>
       <label className="field">长期指令<textarea aria-label="职责长期指令" rows={6} maxLength={16000}
         value={data.configuration.instructions} disabled={busy}
@@ -47,6 +57,9 @@ export function AgentCustomization({ agentId }: { agentId: string }) {
       <p className="hint">“按关键词”仅在输入材料命中所填关键词时加载；“每次使用”固定加载。“不使用”保留技能但不加载。</p>
       {Object.entries(data.library).map(([id, skill]) => <div className="agent-skill-row" key={id}>
         <details><summary>{skill.name}</summary><pre>{skill.content}</pre></details>
+        <button className="btn small" disabled={busy} onClick={() => {
+          setEditingId(id); setName(skill.name); setContent(skill.content); setKeywords(skill.keywords.join('，'));
+        }}>编辑技能</button>
         <select aria-label={`${skill.name}使用方式`} disabled={busy} value={data.configuration.skills.find(item => item.skill_id === id)?.mode ?? 'disabled'}
           onChange={event => setData({ ...data, configuration: { ...data.configuration,
             skills: [...data.configuration.skills.filter(item => item.skill_id !== id), { skill_id: id, mode: event.target.value as Mode }] } })}>
@@ -55,7 +68,8 @@ export function AgentCustomization({ agentId }: { agentId: string }) {
       </div>)}
       <div className="acts"><button className="btn primary small" disabled={busy} onClick={() => void save()}>保存指令与技能</button>
         <button className="btn small" disabled={busy} onClick={() => setData({ ...data, configuration: { instructions: '', skills: [] } })}>恢复默认（保存后生效）</button></div>
-      <details className="agent-skill-import"><summary>添加技能 / 导入 SKILL.md</summary>
+      <details className="agent-skill-import" key={editingId ?? 'import'} open={editingId !== null || undefined}><summary>{editingId ? '编辑共享技能' : '添加技能 / 导入 SKILL.md'}</summary>
+        {editingId && <p className="hint">保存后，所有使用此共享技能的职责都会在后续调用中使用新内容。</p>}
         <label className="field">技能名称<input value={name} maxLength={80} onChange={event => setName(event.target.value)} /></label>
         <label className="field">触发关键词（逗号分隔）<input value={keywords} onChange={event => setKeywords(event.target.value)} /></label>
         <label className="field">技能内容<textarea value={content} rows={6} maxLength={24000} onChange={event => setContent(event.target.value)} /></label>
@@ -69,12 +83,16 @@ export function AgentCustomization({ agentId }: { agentId: string }) {
         }} />
         <button className="btn small" disabled={busy || !name.trim() || !content.trim()} onClick={() => {
           setBusy(true); setError('');
-          void callSidecar<Skill & { skill_id: string }>('/api/agent-customizations/skills/import', { method: 'POST',
+          void callSidecar<Skill & { skill_id: string }>(editingId ? `/api/agent-customizations/skills/${editingId}` : '/api/agent-customizations/skills/import', { method: editingId ? 'PUT' : 'POST',
             body: JSON.stringify({ name, content, keywords: keywords.split(/[,，]/).map(word => word.trim()).filter(Boolean) }) })
             .then(skill => { setData(current => current ? { ...current, library: { ...current.library, [skill.skill_id]: skill } } : current);
-              setName(''); setContent(''); setKeywords(''); setNotice('已加入共享技能库，选择使用方式并保存后生效。'); })
+              setName(''); setContent(''); setKeywords(''); setEditingId(null);
+              setNotice(editingId ? '共享技能已更新，后续调用生效。' : '已加入共享技能库，选择使用方式并保存后生效。'); })
             .catch(reason => setError(String(reason))).finally(() => setBusy(false));
-        }}>加入共享技能库</button>
+        }}>{editingId ? '保存共享技能' : '加入共享技能库'}</button>
+        {editingId && <button className="btn small" disabled={busy} onClick={() => {
+          setEditingId(null); setName(''); setContent(''); setKeywords('');
+        }}>取消编辑</button>}
         <p className="hint">支持文本指令；技能中的脚本与外部文件不会自动执行。</p>
       </details>
     </>}

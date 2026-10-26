@@ -12,6 +12,7 @@
  */
 
 import { useEffect, useState } from 'react';
+import { persistPreference } from './preferencePersistence';
 
 export const PROSE_STORAGE_KEY = 'novel-os.prose.v2';
 
@@ -91,9 +92,12 @@ export function useProsePreferences() {
     try { return parseProse(localStorage.getItem(PROSE_STORAGE_KEY)); } catch { return DEFAULT_PROSE; }
   });
   useEffect(() => {
-    try {
-      localStorage.setItem(PROSE_STORAGE_KEY, JSON.stringify(preferences));
-    } catch { /* 仅保留当前会话偏好。 */ }
+    const reload = () => { try { setPreferences(parseProse(localStorage.getItem(PROSE_STORAGE_KEY))); } catch { /* 保存失败由任务面板展示。 */ } };
+    window.addEventListener('novel-os:preferences-updated', reload);
+    return () => window.removeEventListener('novel-os:preferences-updated', reload);
+  }, []);
+  useEffect(() => {
+    persistPreference(PROSE_STORAGE_KEY, JSON.stringify(preferences), '正文排版');
   }, [preferences]);
   const update = (next: ProsePreferences) => setPreferences({
     ...next,

@@ -110,3 +110,20 @@
   .model-price-inputs { grid-template-columns: minmax(0, 1fr); }
   .provider-table .rrow:not(.head) { grid-template-columns: minmax(0, 1fr) 100px; }
 }
+/* 模型问题按归属合并，表单在独立侧栏内编辑。 */
+.model-setup-issues { display: grid; gap: var(--s2); margin-top: 12px; }
+.model-setup-issue { display: flex; align-items: start; justify-content: space-between; gap: 16px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.model-setup-issue ul { margin: 6px 0; padding-left: 18px; color: var(--muted); }
+.model-setup-issue details { color: var(--muted); }
+.model-setup-issue > button { flex-shrink: 0; }
+.model-card-details { margin-top: 8px; color: var(--muted); }
+.model-card-details summary, .model-setup summary { cursor: pointer; }
+.model-purpose { margin-top: 8px; font-size: var(--fs-2); color: var(--muted); line-height: 1.6; }
+.model-editor-backdrop { position: fixed; inset: 0; z-index: 100; display: flex; justify-content: flex-end; background: rgb(0 0 0 / 35%); }
+.model-editor-drawer { width: min(660px, 100%); height: 100%; overflow: auto; padding: 24px; background: var(--bg); color: var(--text); box-shadow: -8px 0 30px rgb(0 0 0 / 20%); }
+.model-editor-toolbar { position: sticky; top: -24px; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: var(--s4); padding: 12px 0; background: var(--bg); }
+.model-editor-drawer .form-grid-fixed3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 650px) {
+  .model-setup-issue { flex-direction: column; }
+  .model-editor-drawer .form-grid-fixed3 { grid-template-columns: minmax(0, 1fr); }
+}

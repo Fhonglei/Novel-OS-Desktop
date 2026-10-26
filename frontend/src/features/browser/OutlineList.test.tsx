@@ -62,6 +62,22 @@ function outlineResponse(item: Partial<OutlineProjection> = {}): OutlineQueryRes
 }
 
 describe('大纲搜索与失败重试', () => {
+  it('按实际资产 ID 定位同名大纲，并展开对应正文', async () => {
+    const first = { outline_id: 'outline-a', asset_id: 'asset-a', level: 'volume', status: 'plan',
+      title: '航海卷纲', summary: '卷级摘要', content: '第一卷的实际内容。' };
+    const second = { ...first, outline_id: 'outline-b', asset_id: 'asset-b', content: '第二卷的实际内容。' };
+    mockedFetchOutline.mockResolvedValue({ project_id: 'proj-1', outlines: [first, second], by_level: { volume: [first, second] }, message: '' });
+    const view = render(<OutlineList projectId="proj-1" initialAssetId="asset-b" />);
+    await screen.findByText('第二卷的实际内容。');
+    const target = view.container.querySelector('[data-asset-id="asset-b"]');
+    expect(target?.getAttribute('aria-current')).toBe('true');
+    expect(target?.querySelector<HTMLDetailsElement>('.outline-content')?.open).toBe(true);
+    expect(view.container.querySelector('[data-asset-id="asset-a"]')?.querySelector<HTMLDetailsElement>('.outline-content')?.open).toBe(false);
+    view.rerender(<OutlineList projectId="proj-1" initialAssetId="asset-a" />);
+    expect(view.container.querySelector('[data-asset-id="asset-a"]')?.getAttribute('aria-current')).toBe('true');
+    expect(view.container.querySelector('[data-asset-id="asset-a"]')?.querySelector<HTMLDetailsElement>('.outline-content')?.open).toBe(true);
+  });
+
   it('按摘要和章节范围匹配，保留原有层级', async () => {
     mockedFetchOutline.mockResolvedValue({ project_id: 'proj-1', outlines: [], message: '', by_level: {
       volume: [{ outline_id: 'v1', level: 'volume', status: 'plan', title: '卷一', summary: '寻找旧城', chapter_from: 1, chapter_to: 10 }],

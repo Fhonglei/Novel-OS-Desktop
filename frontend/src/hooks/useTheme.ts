@@ -22,6 +22,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import type { Theme, ThemeMode } from '@/types/ui';
+import { persistPreference } from './preferencePersistence';
 
 export const THEME_STORAGE_KEY = 'novel-os.theme.v1';
 
@@ -73,6 +74,11 @@ export interface ThemeController {
 export function useTheme(): ThemeController {
   const [mode, setMode] = useState<ThemeMode>(loadMode);
   const [theme, setThemeValue] = useState<Theme>(() => resolveTheme(loadMode()));
+  useEffect(() => {
+    const reload = () => setMode(loadMode());
+    window.addEventListener('novel-os:preferences-updated', reload);
+    return () => window.removeEventListener('novel-os:preferences-updated', reload);
+  }, []);
 
   // mode 变了：重算生效值、写 DOM、存盘。
   useEffect(() => {
@@ -81,11 +87,7 @@ export function useTheme(): ThemeController {
     document.documentElement.dataset.theme = resolved;
     // color-scheme 跟着切，否则浅色主题下滚动条、原生控件还是深色的。
     document.documentElement.style.colorScheme = resolved;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, mode);
-    } catch {
-      // 存不下只影响下次启动的初始档位，不阻断本次切换。
-    }
+    persistPreference(THEME_STORAGE_KEY, mode, '主题');
   }, [mode]);
 
   // 只在 system 档位下跟随操作系统。

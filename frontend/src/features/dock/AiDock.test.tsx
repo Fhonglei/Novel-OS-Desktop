@@ -39,6 +39,8 @@ import {
   structureMessage,
 } from '@/services/chatClient';
 import { chapterContextStub } from '@/test/chapterContextFixture';
+import { createAssistantTask, listAssistantTaskHistory } from '@/services/workspaceAssistantClient';
+import { WorkspaceSteps } from '@/features/dock/WorkspaceSteps';
 import type { AgenticMessageResponse, ChatMessage, MessageSendResponse } from '@/types/chat';
 import type { ProviderType, ReadinessReport } from '@/types/models';
 import type { SettingsFocus } from '@/types/ui';
@@ -67,8 +69,16 @@ vi.mock('@/services/chapterContextClient', () => ({
   fetchChapterContext: vi.fn(async () => chapterContextStub()),
 }));
 
+vi.mock('@/services/workspaceAssistantClient', () => ({
+  listAssistantTasks: vi.fn(async () => []),
+  listAssistantTaskHistory: vi.fn(async () => ({ items: [], next_cursor: null })),
+  getAssistantTask: vi.fn(),
+  createAssistantTask: vi.fn(async () => ({ task_id: 'task-one', session_id: 's1', status: 'running', revision: 1 })),
+  controlAssistantTask: vi.fn(), reviseAssistantTask: vi.fn(),
+}));
+
 // 执行记录的轮询与审批由 WorkspaceSteps.test 独立覆盖。
-vi.mock('@/features/dock/WorkspaceSteps', () => ({ WorkspaceSteps: () => null, WorkspaceAttachment: () => null }));
+vi.mock('@/features/dock/WorkspaceSteps', () => ({ WorkspaceSteps: vi.fn(() => null), WorkspaceAttachment: () => null }));
 
 const READY: ReadinessReport = {
   ready: true, unbound_required_slots: [], unbound_optional_slots: [],
@@ -133,6 +143,7 @@ const WITH_CARD: ChatMessage[] = [
 it('助手模型入口直接打开模型路由页', async () => {
   const openSettings = vi.fn();
   renderDock({ onOpenSettings: openSettings });
+  await userEvent.setup().click(screen.getByRole('button', { name: '更多操作' }));
   await userEvent.setup().click(screen.getByRole('button', { name: '配置助手模型' }));
   expect(openSettings).toHaveBeenCalledWith('assignment');
 });
@@ -182,7 +193,9 @@ function renderDock(overrides: {
  * 东西了（实测症状是 sessions 里混进一个 undefined 然后整棵树崩）。
  */
 async function openSession(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole('button', { name: '历史会话' }));
   await user.click(await screen.findByRole('button', { name: /08\/21 10:00/ }));
+  await waitFor(() => expect(screen.queryByText('正在读取会话…')).toBeNull());
 }
 
 async function send(user: ReturnType<typeof userEvent.setup>, content: string) {
@@ -210,10 +223,12 @@ function mockStream(
 
 beforeEach(() => {
   sessionStorage.clear();
+  localStorage.clear();
   // 保持既有讨论模式用例的范围；新的默认执行模式单独验收。
   sessionStorage.setItem('novel-os:chat-draft:p1', JSON.stringify({ content: '', tags: [], intent: 'answer' }));
   vi.clearAllMocks();
   vi.mocked(listMessages).mockResolvedValue([]);
+  vi.mocked(listAssistantTaskHistory).mockResolvedValue({ items: [], next_cursor: null });
   mockStream();
   /*
    * 助手模式是默认路径，所以它的桩必须在这里给。
@@ -251,7 +266,22 @@ it('新输入默认执行任务，并携带执行权限', async () => {
   renderDock();
   await openSession(user);
   await send(user, '创建下一章并打开');
-  expect(sendMessageAgentic).toHaveBeenCalledWith('s1', '创建下一章并打开', expect.objectContaining({ requested_action: 'execute' }));
+  expect(createAssistantTask).toHaveBeenCalledWith('s1', expect.any(String), '创建下一章并打开', expect.any(Array), expect.any(Object));
+  expect(sendMessageAgentic).not.toHaveBeenCalled();
+});
+
+it('等待候选审批时继续跟进后台步骤，输入框仍可使用', async () => {
+  vi.mocked(listAssistantTaskHistory).mockResolvedValue({ items: [{
+    task_id: 'waiting-candidates', session_id: 's1', status: 'awaiting_user', revision: 1,
+    original_request: '从附件整理候选，批准后打开设定库', message: '等待候选批准',
+    final_message_id: null, usage: { calls: 2 }, budget: { max_calls: 20 }, waiting_kind: 'proposal',
+  }], next_cursor: null });
+  renderDock();
+  await openSession(userEvent.setup());
+  await screen.findByText('等待候选批准');
+  const props = vi.mocked(WorkspaceSteps).mock.calls.at(-1)?.[0];
+  expect(props).toMatchObject({ taskId: 'waiting-candidates', running: false, followTask: true });
+  expect((screen.getByLabelText('输入消息') as HTMLTextAreaElement).disabled).toBe(false);
 });
 
 describe('带卡片的回复，正文不能被藏起来', () => {
@@ -666,6 +696,7 @@ describe('失败路径不吞信息', () => {
 
     expect(await screen.findByText('删除会话失败：后端不可用')).toBeTruthy();
     // 会话没被删掉，列表里那一条还在。
+    await user.click(screen.getByRole('button', { name: '历史会话' }));
     expect(screen.getByRole('button', { name: /08\/21 10:00/ })).toBeTruthy();
     confirmSpy.mockRestore();
   });
@@ -923,6 +954,27 @@ describe('未就绪不得发起 AI 工作（规格 18.5）', () => {
 });
 
 describe('会话列表可辨认', () => {
+  it.each(['resolve', 'reject'])('迟到的旧会话 %s 不覆盖当前会话', async outcome => {
+    const user = userEvent.setup();
+    vi.mocked(listSessions).mockResolvedValue([
+      { session_id: 's1', project_id: 'p1', mode: 'chat', title: '会话甲', created_at: '2026-08-21T10:00:00' },
+      { session_id: 's2', project_id: 'p1', mode: 'chat', title: '会话乙', created_at: '2026-08-20T09:00:00' },
+    ] as never);
+    let resolveOld!: (value: never[]) => void;
+    let rejectOld!: (reason: Error) => void;
+    vi.mocked(listMessages).mockImplementationOnce(() => new Promise((resolve, reject) => { resolveOld = resolve; rejectOld = reject; }));
+    renderDock();
+    await user.click(screen.getByRole('button', { name: '历史会话' }));
+    await user.click(await screen.findByRole('button', { name: /会话甲/ }));
+    expect(screen.getByText('正在读取会话…')).toBeTruthy();
+    vi.mocked(listMessages).mockResolvedValueOnce([{ message_id: 'b', role: 'assistant', content: '乙的正文', cards: [] }] as never);
+    await user.click(screen.getByRole('button', { name: '历史会话' }));
+    await user.click(screen.getByRole('button', { name: /会话乙/ }));
+    await screen.findByText('乙的正文');
+    await act(async () => { if (outcome === 'reject') rejectOld(new Error('甲读取失败')); else resolveOld([]); });
+    expect(screen.getByText('乙的正文')).toBeTruthy();
+    expect(screen.queryByText('甲读取失败')).toBeNull();
+  });
   it('显示会话标题而不是每行都写「会话」', async () => {
     /*
       原先这一行是字面量 `<span>会话</span>`，于是几段对话在列表里长得
@@ -941,6 +993,7 @@ describe('会话列表可辨认', () => {
     ] as never);
     renderDock();
 
+    await userEvent.click(screen.getByRole('button', { name: '历史会话' }));
     expect(await screen.findByText('第三章的冲突怎么写')).toBeTruthy();
     expect(screen.getByText('主角的动机')).toBeTruthy();
   });
@@ -958,6 +1011,7 @@ describe('会话列表可辨认', () => {
     ] as never);
     renderDock();
 
+    await userEvent.click(screen.getByRole('button', { name: '历史会话' }));
     expect(await screen.findByText('未命名会话')).toBeTruthy();
   });
 });
@@ -1330,10 +1384,10 @@ describe('助手审查修复：真实范围、停止与提案终态', () => {
     vi.mocked(listMessages).mockResolvedValue(WITH_CARD);
     renderDock();
     await openSession(user);
-    expect(await screen.findByText('待确认 1')).toBeTruthy();
+    expect(await screen.findByText('本会话待确认 1')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '拒绝' }));
-    expect(await screen.findByText('待确认 0')).toBeTruthy();
-    expect(screen.getByText('已拒绝')).toBeTruthy();
+    expect(await screen.findByText('已拒绝')).toBeTruthy();
+    expect(screen.queryByText('本会话待确认 1')).toBeNull();
     expect(screen.queryByRole('button', { name: '批准并继续' })).toBeNull();
   });
 
@@ -1346,7 +1400,7 @@ describe('助手审查修复：真实范围、停止与提案终态', () => {
     renderDock();
     await openSession(user);
     expect(await screen.findByText('已处理')).toBeTruthy();
-    expect(screen.getByText('待确认 0')).toBeTruthy();
+    expect(screen.queryByText('本会话待确认 1')).toBeNull();
     expect(screen.queryByRole('button', { name: '批准并继续' })).toBeNull();
     expect(screen.getByText('候选已创建，待正式确认。')).toBeTruthy();
   });

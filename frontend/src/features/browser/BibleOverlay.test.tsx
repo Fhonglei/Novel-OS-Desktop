@@ -107,6 +107,28 @@ function renderOverlay(section = 'characters') {
 }
 
 describe('八类导航', () => {
+  it('没有独立分类的成果从全部设定定位，仍按真实类型和 ID 读取', async () => {
+    mockedAsset.mockResolvedValue(assetStub({ name: '船舶吨位', asset_id: 'term-1', asset_type: 'term', payload: { definition: '核定载重能力。' } }));
+    render(<BibleOverlay projectId="proj-1" initialSectionId="all" initialAssetType="term" initialAssetId="term-1" />);
+    await screen.findByRole('heading', { name: '船舶吨位' });
+    expect(mockedAsset).toHaveBeenCalledWith('term', 'term-1');
+    expect((screen.getByLabelText('搜索范围') as HTMLSelectElement).value).toBe('all');
+  });
+
+  it('已打开设定时，新的大纲定位同时切换分类和选中目标', async () => {
+    mockedAsset.mockResolvedValue(assetStub({ name: '航海卷纲', asset_id: 'outline-asset', asset_type: 'outline', status: 'plan' }));
+    const outline = { outline_id: 'outline-1', asset_id: 'outline-asset', level: 'volume', status: 'plan',
+      title: '航海卷纲', summary: '卷级摘要', content: '林舟在北港追查航线。' };
+    mockedOutline.mockResolvedValue({ project_id: 'proj-1', outlines: [outline], by_level: { volume: [outline] }, message: '' });
+    const view = render(<BibleOverlay projectId="proj-1" initialSectionId="characters" />);
+    await waitFor(() => expect(mockedAssets).toHaveBeenCalledWith('proj-1', 'character'));
+    view.rerender(<BibleOverlay projectId="proj-1" initialSectionId="outline" initialAssetId="outline-asset" />);
+    await screen.findByText('林舟在北港追查航线。');
+    expect(view.container.querySelector('.outline-item')?.getAttribute('aria-current')).toBe('true');
+    expect(view.container.querySelector<HTMLDetailsElement>('.outline-content')?.open).toBe(true);
+    expect(screen.getByRole('button', { name: '大纲' }).getAttribute('aria-current')).toBe('true');
+  });
+
   it('大纲分类透传准确章节和生成落点，保留搜索入口', async () => {
     mockedOutline.mockResolvedValue({ project_id: 'proj-1', outlines: [], message: '', by_level: {
       chapter: [{ outline_id: 'o-3', level: 'chapter', status: 'plan', covers_from: 3, covers_to: 3,

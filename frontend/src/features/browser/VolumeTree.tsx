@@ -76,6 +76,7 @@ export function groupChaptersByRange<T extends { chapter_number: number }>(
 }
 
 interface Props {
+  query?: string;
   projectId: string;
   novelTree: NovelTreeController;
   /** 外部要求新建卷（纸内空态的按钮）。 */
@@ -114,7 +115,7 @@ export type ChapterTargetVolume = string;
 
 export function VolumeTree({
   projectId, novelTree, createVolumeRequested, onCreateVolumeHandled,
-  createChapterRequested = null, onCreateChapterHandled, onImportManuscript,
+  createChapterRequested = null, onCreateChapterHandled, onImportManuscript, query = '',
 }: Props) {
   const chapter = useChapterContext();
   const [composing, setComposing] = useState<Composing | null>(null);
@@ -281,8 +282,14 @@ export function VolumeTree({
 
       <ul>
         {novelTree.tree.map(entry => {
+          const needle = query.trim().toLocaleLowerCase();
+          const volumeMatches = `第 ${entry.volume.volume_number} 卷 ${entry.volume.title}`.toLocaleLowerCase().includes(needle);
+          const chapters = needle && !volumeMatches ? entry.chapters.filter(item =>
+            `第 ${item.chapter_number} 章 ${item.title}`.toLocaleLowerCase().includes(needle)) : entry.chapters;
+          if (needle && !volumeMatches && chapters.length === 0) return null;
+          entry = { ...entry, chapters };
           const volumeId = entry.volume.volume_id;
-          const collapsed = collapsedVolumes.has(volumeId) && volumeId !== activeVolumeId;
+          const collapsed = !needle && collapsedVolumes.has(volumeId) && volumeId !== activeVolumeId;
           return <li key={volumeId}>
             <div className="volume-row">
               <button
@@ -372,7 +379,7 @@ export function VolumeTree({
               return <ul className="chapter-ranges">
                 {ranges.map(range => {
                   const key = `${volumeId}:${range.start}`;
-                  const folded = collapsedRanges.has(key);
+                  const folded = !needle && collapsedRanges.has(key);
                   /*
                    * 当前章所在的区间不允许折起来。
                    *

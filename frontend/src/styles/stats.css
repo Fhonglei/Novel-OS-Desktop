@@ -25,7 +25,7 @@
 .metric-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px;
+  gap: var(--s2);
 }
 
 .metric {
@@ -43,7 +43,7 @@
 .metric-label {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--s2);
   color: var(--ink-2);
   font-size: var(--fs-1);
 }
@@ -164,3 +164,11 @@
   color: var(--ink-3);
   font-size: var(--fs-1);
 }
+.stats-context { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: var(--s4); color: var(--ink-2); }
+.stats-context strong { color: var(--ink-1); }
+.stats-empty-line { padding: 8px 0; color: var(--ink-2); }
+.stats-definitions { margin-top: 16px; color: var(--ink-2); line-height: 1.8; }
+.stats-definitions summary { cursor: pointer; }
+.mk.stats-panel .metric-grid { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
+.mk.stats-panel { gap: var(--s3); }
+.mk.stats-panel > .sec { margin: 0; padding: var(--s3) 0; }

@@ -68,6 +68,7 @@ interface Props {
   onLocatePassage?: (chapterId: string, excerpt: string) => void;
   initialFindingId?: string | null;
   initialWizardJobId?: string | null;
+  initialKnowledgeDocumentId?: string | null;
   /** 用向导打开某个任务（人审在向导里做）。审校已有正文后要跳到这里。 */
   onOpenWizardJob?: ((jobId: string, chapterId?: string) => void) | undefined;
   onKnowledgeReference?: (reference: import('@/types/knowledge').KnowledgeReference,
@@ -78,6 +79,7 @@ interface Props {
   bibleSection: string;
   /** 打开设定库时定位到哪一条设定。null 表示只定位到分类。 */
   bibleAssetId: string | null;
+  bibleAssetType?: string | null | undefined;
   operation: OperationController;
   readiness: ReadinessController;
   cloudTransmission: CloudTransmissionConsentController;
@@ -206,18 +208,9 @@ function headerWork(
  * 不同覆盖层里是两种颜色。
  */
 function headerStatus(view: OverlayView, readiness: ReadinessController): React.ReactNode {
-  /*
-    偏好设置屏（设计稿 `#scrSet` 的 `.set-save`）：一句「已自动保存」。
-    它是真话——主题走 useTheme、布局与排版走 usePersistentLayout，两者都在每次
-    改动时写 localStorage，没有「保存」按钮可按。没有这句话时，一屏全是开关却
-    找不到保存按钮，用户会怀疑改动没生效。
-
-    设计稿在这里还放了个「恢复默认」，这边不搬：本项目那个按钮只重置排版
-    （`onResetProse`），摆在标题行会读成「把所有偏好恢复默认」，范围说大了。
-    它留在面板里「恢复默认排版」那一行，名字自带范围。
-  */
+  // 标题只说明范围；保存失败和重试由偏好面板展示。
   if (view === 'prefs') {
-    return <span><i className="dot" aria-hidden="true" /> 已自动保存</span>;
+    return <span>应用设置 · 当前设备</span>;
   }
   if (view !== 'settings') return undefined;
   if (readiness.error !== null) {
@@ -380,6 +373,7 @@ export function OverlayRouter(props: Props) {
       initialSectionId={props.bibleSection}
       onAskAssistant={props.onAskAboutAsset ? asset => { props.onAskAboutAsset?.(asset); props.onClose(); } : undefined}
       initialAssetId={props.bibleAssetId ?? undefined}
+      initialAssetType={props.bibleAssetType ?? undefined}
       refreshSignal={bibleRefreshSignal}
       onOpenKnowledge={() => openRelated('knowledge')}
       onOpenCanon={target => { setAssetProposalTarget(target ?? null); openRelated('asset-proposals'); }}
@@ -543,6 +537,7 @@ export function OverlayRouter(props: Props) {
 
     {view === 'stats' && <StatsPanel
       projectId={projectId}
+      onOpenWorkspace={props.onClose}
       onOpenWizard={props.onOpenWizard}
       /* token 与费用在模型中心的调用统计页，不在这一屏（边界见 navDestinations 3）。 */
       onOpenUsage={() => openRelated('settings', 'usage')}
@@ -550,6 +545,7 @@ export function OverlayRouter(props: Props) {
 
     {view === 'knowledge' && <KnowledgePanel key={projectId}
       projectId={projectId}
+      initialDocumentId={props.initialKnowledgeDocumentId}
       onOpenProposals={sessionId => { setAssetProposalTarget({ importSessionId: sessionId }); openRelated('asset-proposals'); }}
       currentChapterId={chapter.displayChapterId}
       onReference={async (reference, target) => {

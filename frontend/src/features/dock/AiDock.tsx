@@ -20,6 +20,9 @@ import { gateIntercept } from '@/components/InterceptBar';
 import { useChapterContext } from '@/features/chapter/ChapterContextProvider';
 import { Composer, type SendIntent } from '@/features/dock/Composer';
 import { WorkspaceSteps, WorkspaceAttachment } from '@/features/dock/WorkspaceSteps';
+import { WorkspaceTasks } from '@/features/dock/WorkspaceTasks';
+import { createAssistantTask, controlAssistantTask, type AssistantTask } from '@/services/workspaceAssistantClient';
+import type { NavigateWorkspace } from '@/services/workspaceCommandClient';
 import { ContextBar } from '@/features/dock/ContextBar';
 import { ProposalCard, proposalFromCard } from '@/features/dock/ProposalCard';
 import { isRunActive, RUN_STATES, type RunState } from '@/features/dock/runStates';
@@ -160,12 +163,13 @@ interface Props {
    */
   onOpenCharacters: (assetId: string | null) => void;
   onActionResult?: (result: Record<string, unknown>) => void;
+  onNavigate?: NavigateWorkspace;
 }
 
 export function AiDock({
   projectId, readiness, consented, providerType, activeModelName, hasSelection, selection,
   seed, onSeedConsumed, onPendingCountChange, onOpenSettings, onOpenContext,
-  onOpenWizard, onOpenCharacters, onActionResult,
+  onOpenWizard, onOpenCharacters, onActionResult, onNavigate,
 }: Props) {
   const chapter = useChapterContext();
   const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -197,6 +201,9 @@ export function AiDock({
    */
   const [streamingText, setStreamingText] = useState('');
   const [stopping, setStopping] = useState(false);
+  const [assistantTask, setAssistantTask] = useState<AssistantTask | null>(null);
+  const [taskRefresh, setTaskRefresh] = useState(0);
+  const taskRequest = useRef<{ signature: string; id: string } | null>(null);
   const effectiveSelection = selection && (!selection.chapterId || selection.chapterId === chapter.contextChapterId)
     ? selection : null;
   /**
@@ -226,10 +233,16 @@ export function AiDock({
   const abortRef = useRef<AbortController | null>(null);
   const agenticTurnRef = useRef<{ sessionId: string; turnId: string; cancelled: boolean } | null>(null);
   const sendGateRef = useRef(false);
+  const sessionRequestRef = useRef(0);
+  const activeSessionRef = useRef<string | null>(null);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [uploading, setUploading] = useState(false);
   /** ⋯ 菜单的锚。菜单挂在它下面，不用魔数 top。 */
   const menuAnchorRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => () => {
+    ++sessionRequestRef.current;
     const turn = agenticTurnRef.current;
     if (turn && !turn.cancelled) {
       void cancelAgenticMessage(turn.sessionId, turn.turnId).catch(() => {});
@@ -277,9 +290,20 @@ export function AiDock({
 
   // 会话按项目取，不按模式——模式已经合并了。
   useEffect(() => {
-    if (!projectId) { setSessions([]); setSession(null); setMessages([]); return; }
-    void listSessions(projectId, 'chat').then(setSessions)
-      .catch(error => report(error instanceof Error ? error.message : '读取会话列表失败。', true));
+    let disposed = false;
+    ++sessionRequestRef.current;
+    activeSessionRef.current = null;
+    setSessions([]); setSession(null); setMessages([]); setAssistantTask(null); setRunState(null);
+    if (!projectId) return;
+    void listSessions(projectId, 'chat').then(items => {
+      if (disposed) return;
+      setSessions(items);
+      let selected: string | null = null;
+      try { selected = localStorage.getItem(`novel-os.chat-session.${projectId}`); } catch { /* 历史列表仍可手动打开。 */ }
+      const previous = items.find(item => item.session_id === selected);
+      if (previous && !activeSessionRef.current) void choose(previous);
+    }).catch(error => { if (!disposed) report(error instanceof Error ? error.message : '读取会话列表失败。', true); });
+    return () => { disposed = true; ++sessionRequestRef.current; };
   }, [projectId, report]);
 
   useEffect(() => {
@@ -297,12 +321,25 @@ export function AiDock({
     // 先落选中态：会话选择必须立即生效，否则输入框会在消息加载完成前
     // 一直处于「未选会话」的禁用状态。
     setSession(next);
+    activeSessionRef.current = next.session_id;
+    setAssistantTask(null); setRunState(null); setActionStates({});
+    try { localStorage.setItem(`novel-os.chat-session.${projectId}`, next.session_id); } catch { /* 不影响服务端任务持久化。 */ }
+    const request = ++sessionRequestRef.current;
+    setMessages([]);
+    setPendingAsk(null);
+    setMessagesLoading(true);
+    setHistoryOpen(false);
     report('');
     try {
-      setMessages(await listMessages(next.session_id));
+      const loaded = await listMessages(next.session_id);
+      if (request !== sessionRequestRef.current) return;
+      setMessages(loaded);
     } catch (error) {
+      if (request !== sessionRequestRef.current) return;
       setMessages([]);
       report(error instanceof Error ? error.message : '读取会话消息失败。', true);
+    } finally {
+      if (request === sessionRequestRef.current) setMessagesLoading(false);
     }
   }
 
@@ -340,6 +377,27 @@ export function AiDock({
       report('当前正文尚未保存成功，请先处理保存问题再执行任务。', true);
       return false;
     }
+    if (intent === 'execute') {
+      const signature = JSON.stringify([target.session_id, content, tags, focus]);
+      if (taskRequest.current?.signature !== signature) taskRequest.current = { signature, id: crypto.randomUUID() };
+      try {
+        const result = await createAssistantTask(target.session_id, taskRequest.current.id, content, tags, focus);
+        taskRequest.current = null;
+        if (activeSessionRef.current !== target.session_id) return true;
+        setAssistantTask(result);
+        setTaskRefresh(value => value + 1);
+        setRunState(result.status === 'running' || result.status === 'pending' ? 'thinking' : result.status === 'completed' ? 'succeeded' : 'awaiting-input');
+        // 提交已成功，消息读取失败不能让输入框继续保留并重新创建同一任务。
+        void listMessages(target.session_id).then(value => {
+          if (activeSessionRef.current === target.session_id) setMessages(value);
+        }).catch(() => {});
+        report('任务已保存到后台，刷新页面后可以继续查看进度。');
+        return true;
+      } catch (e) {
+        report(e instanceof Error ? e.message : '提交失败，重试会核对原请求。', true);
+        return false;
+      }
+    }
     const controller = new AbortController();
     const turn = { sessionId: target.session_id, turnId: crypto.randomUUID(), cancelled: false };
     abortRef.current = controller;
@@ -348,7 +406,7 @@ export function AiDock({
     setRunState('thinking');
     try {
       const result = await sendMessageAgentic(target.session_id, content, {
-        tags, requested_action: intent === 'execute' ? 'execute' : intent === 'answer' ? 'answer' : 'prose', ...focus, turn_id: turn.turnId, signal: controller.signal,
+        tags, requested_action: intent === 'answer' ? 'answer' : 'prose', ...focus, turn_id: turn.turnId, signal: controller.signal,
       });
 
       // 历史是唯一来源：后端已经把 assistant 消息与卡片落库了。
@@ -459,7 +517,7 @@ export function AiDock({
     content: string, tags: string[], intent: SendIntent,
     focusOverride?: ChatMessageFocus,
   ): Promise<boolean> {
-    if (sendGateRef.current || blocked) return false;
+    if (sendGateRef.current || blocked || messagesLoading) return false;
     sendGateRef.current = true;
     try { return await performSubmit(content, tags, intent, focusOverride); }
     finally { sendGateRef.current = false; }
@@ -611,6 +669,14 @@ export function AiDock({
    * 不假装停住了。
    */
   async function stop() {
+    if (assistantTask && assistantTask.session_id === session?.session_id && assistantTask.status === 'running') {
+      try {
+        const result = await controlAssistantTask(assistantTask.session_id, assistantTask.task_id, 'pause');
+        setAssistantTask(result);
+        report(result.message ?? '已请求暂停，等待当前步骤结束。');
+      } catch (e) { report(e instanceof Error ? e.message : '暂停失败，请重试。', true); }
+      return;
+    }
     const turn = agenticTurnRef.current;
     if (turn !== null) {
       if (turn.cancelled) return;
@@ -654,6 +720,12 @@ export function AiDock({
     同为 26px，这一组内部本来就是齐的。
   */
   const menuItems = <>
+    <button type="button" onClick={() => { setMenuOpen(false); onOpenSettings('assignment'); }}>配置助手模型</button>
+    <p className="hint">助手模型：{conversationReadiness?.consumers.find(item => item.agent_id === 'conversation_responder')?.wire_model_id ?? activeModelName ?? '尚未解析'}</p>
+    <button type="button" disabled={isRunActive(runState)} onClick={() => {
+      setMenuOpen(false);
+      setComposerSeed({ content: '请围绕当前章节进行圆桌讨论：结合已有设定，给出两到三个不同的后续方案，比较收益、代价和主要分歧，再说明推荐理由。只讨论建议，暂不提交设定或改写正文。', tags: [] });
+    }}>圆桌讨论</button>
     {/*
       助手模式开关。
 
@@ -683,7 +755,7 @@ export function AiDock({
     >{agenticMode ? '关闭助手模式（AI 自己查设定）' : '开启助手模式（AI 自己查设定）'}</button>
     <button
       type="button"
-      disabled={!session || isRunActive(runState)}
+      disabled={!session || messagesLoading || isRunActive(runState)}
       onClick={() => {
         if (!session) return;
         const blob = new Blob([JSON.stringify(messages, null, 2)], { type: 'application/json' });
@@ -697,7 +769,7 @@ export function AiDock({
     <button
       type="button"
       className="btn-danger"
-      disabled={!session || isRunActive(runState)}
+      disabled={!session || messagesLoading || isRunActive(runState)}
       onClick={() => {
         if (!session) return;
         // 破坏性动作要确认，且文案讲后果而不是「确定吗」。
@@ -726,24 +798,21 @@ export function AiDock({
   const running = isRunActive(runState);
 
   return <div className="dock workspace-agent">
-    <div className="workspace-agent-model">
-      <span>助手模型：{conversationReadiness?.consumers.find(item => item.agent_id === 'conversation_responder')?.wire_model_id ?? activeModelName ?? '尚未解析'}</span>
-      <button type="button" className="btn small" onClick={() => onOpenSettings('assignment')}>配置助手模型</button>
-    </div>
     {/*
       不用 `.dock-head`：外壳已经用它承载五态标签。这里是助手自己的工具行
       （会话 + 更多），做成次级栏头，避免两个 45px 高的栏头把对话区挤没。
     */}
     <div className="dock-subhead">
-      <span className="tree-head-title">AI 助手</span>
-      <WorkspaceAttachment disabled={!projectId || running}
-        getSession={async () => (session ?? await start())?.session_id ?? null}
-        onUploaded={filename => setComposerSeed({ content: `请处理附件《${filename}》：`, tags: [] })} />
+      <button type="button" className="btn-icon session-picker" aria-label="历史会话" aria-expanded={historyOpen}
+        onClick={() => setHistoryOpen(value => !value)} title="展开历史会话">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16M5.5 8h1M5.5 12h1" /></svg>
+      </button>
+      <span className="session-current-title" title={session?.title ?? '新会话'}>{session?.title?.trim() || '新会话'}</span>
       <button
         type="button"
         className="btn small"
         onClick={() => void start()}
-        disabled={!projectId || running}
+        disabled={!projectId || running || uploading}
       >新建会话</button>
       {/*
         ⋯ 与它的菜单包在同一个定位锚里。
@@ -781,7 +850,8 @@ export function AiDock({
       回落成「未命名会话」而不是「会话」：前者说明「它就是没名字」，
       后者看起来像所有会话都叫这个。
     */}
-    {sessions.length > 0 && <div className="session-rail">
+    {historyOpen && <div className="session-rail" aria-label="历史会话">
+      {sessions.length === 0 && <p className="hint">还没有历史会话。</p>}
       {sessions.map(item => {
         const name = (item.title ?? '').trim() || '未命名会话';
         return <button
@@ -791,7 +861,7 @@ export function AiDock({
           aria-current={session?.session_id === item.session_id ? 'true' : undefined}
           // 标题被截断时鼠标悬停能看全，同时给出时间——列表里只显示日期时分。
           title={`${name}\n${displayTime(item.created_at, true)}`}
-          disabled={running}
+          disabled={running || uploading}
           onClick={() => void choose(item)}
         >
           <span className="session-name">{name}</span>
@@ -823,12 +893,27 @@ export function AiDock({
     </div>}
 
     <div className="dock-body">
+      {session && <WorkspaceTasks sessionId={session.session_id} refreshKey={taskRefresh} onNavigate={onNavigate} onChange={task => {
+        if (task && task.session_id !== activeSessionRef.current) return;
+        setAssistantTask(task);
+        if (!task) return;
+        setRunState(task.status === 'running' || task.status === 'pending' ? 'thinking'
+          : task.status === 'completed' ? 'succeeded' : task.status === 'awaiting_user' ? 'awaiting-input' : 'partial');
+        const targetSession = session.session_id;
+        const generation = sessionRequestRef.current;
+        void listMessages(targetSession).then(value => {
+          if (generation === sessionRequestRef.current) setMessages(value);
+        }).catch(() => {});
+      }} />}
       {session && <WorkspaceSteps sessionId={session.session_id} running={running}
-        onResume={() => setComposerSeed({ content: '请继续上次未完成的任务。先读取执行记录并核对当前对象和后台任务状态，跳过已经完成的步骤；对结果未知的操作先核实，不要重复提交。', tags: [], intent: 'execute' })}
+        followTask={assistantTask?.session_id === session.session_id && ['pending', 'running', 'awaiting_user'].includes(assistantTask.status)}
+        onNavigate={onNavigate}
+        taskId={assistantTask?.session_id === session.session_id ? assistantTask.task_id : undefined}
+        onResume={assistantTask?.session_id === session.session_id ? undefined : () => setComposerSeed({ content: '请继续上次未完成的任务。先读取执行记录并核对当前对象和后台任务状态，跳过已经完成的步骤；对结果未知的操作先核实，不要重复提交。', tags: [], intent: 'execute' })}
         onChanged={result => { onActionResult?.({ ...result, workspace_changed: true }); }} />}
       {/* 流式气泡也算「有内容」：第一句话就流式时，`messages` 还是空的，
           光看它会把起手示例留在屏幕上，正在生成的字反而没有地方显示。 */}
-      {session === null || (messages.length === 0 && streamingText === '')
+      {messagesLoading ? <p role="status">正在读取会话…</p> : session === null || (messages.length === 0 && streamingText === '')
         ? <div className="dock-starter">
             <span className="empty-mark" aria-hidden="true">◇</span>
             <strong style={{ color: 'var(--ink-1)', fontSize: 13 }}>
@@ -858,29 +943,31 @@ export function AiDock({
               message={message}
               chapterLabel={stepChapterLabel(message, messageChapters, chapter.contextChapterId, currentChapterLabel)}
               actionStates={actionStates}
-              onConfirm={async requestId => {
+              onConfirm={async (requestId, selection) => {
                 try {
                   const card = messages.flatMap(item => item.cards).find(item => item.request_id === requestId);
                   const status = actionStates[requestId]?.request_status ?? card?.request_status ?? 'pending';
                   if (status === 'pending') {
-                    await confirmAction(requestId);
+                    if (selection) await confirmAction(requestId, selection);
+                    else await confirmAction(requestId);
                     setActionStates(current => ({ ...current, [requestId]: { request_status: 'confirmed' } }));
                   }
                   const result = await executeAction(requestId);
                   const succeeded = result.status === 'completed';
+                  const partial = result.status === 'partial';
                   const resultData = result.result && typeof result.result === 'object'
                     ? result.result as Record<string, unknown> : null;
                   setActionStates(current => ({ ...current, [requestId]: {
                     request_status: succeeded ? 'executed' : 'confirmed',
-                    ...(succeeded ? {
+                    ...(succeeded || partial ? {
                       ...(typeof resultData?.result_note === 'string' ? { result_note: resultData.result_note } : {}),
                       ...(typeof resultData?.result_ref === 'string' ? { result_ref: resultData.result_ref } : {}),
                     } : { result_note: result.error ?? '操作失败，请修复后重试。' }),
                   } }));
                   // 执行失败落在对应提案旁，保留重试入口，不在页尾重复报同一个错误。
-                  report(succeeded ? '操作已执行。' : '');
+                  report(succeeded ? '操作已执行。' : partial ? '成功项已保存，可在原提案中重试失败项。' : '');
                   if (session) setMessages(await listMessages(session.session_id));
-                  if (succeeded && resultData) {
+                  if ((succeeded || partial) && resultData) {
                     const targetChapterId = typeof resultData.chapter_id === 'string'
                       ? resultData.chapter_id : card?.chapter_id;
                     if (typeof targetChapterId === 'string' && !await chapter.open(targetChapterId)) return;
@@ -950,11 +1037,10 @@ export function AiDock({
     </div>
 
     {/* 回执一行等宽小字。后端不返回 token 与费用就如实说不可用。 */}
-    <p className="receipt">
+    {(runState !== null || pendingCount > 0) && <p className="receipt">
       {runState !== null && <span>{RUN_STATES[runState].glyph} {stopping ? '正在停止' : pendingAsk ? '等待回答' : RUN_STATES[runState].label}</span>}
-      <span>待确认 {pendingCount}</span>
-      <span>token 与费用暂不可用</span>
-    </p>
+      <span>本会话待确认 {pendingCount}</span>
+    </p>}
 
     {notice !== '' && <p
       className={isError ? 'op-error' : 'hint'}
@@ -1001,18 +1087,14 @@ export function AiDock({
 
     <ContextBar onOpenDetail={onOpenContext} />
 
-    <div className="actions" style={{ padding: '0 var(--s2)' }}>
-      <button type="button" className="btn small" disabled={running}
-        onClick={() => setComposerSeed({
-          content: '请围绕当前章节进行圆桌讨论：结合已有设定，给出两到三个不同的后续方案，比较收益、代价和主要分歧，再说明推荐理由。只讨论建议，暂不提交设定或改写正文。',
-          tags: [],
-        })}>
-        圆桌讨论
-      </button>
-      <span className="hint">填写讨论要求后发送</span>
-    </div>
-
     <Composer
+      attachmentButton={<WorkspaceAttachment disabled={!projectId || running || messagesLoading}
+        onBusyChange={setUploading}
+        getSession={async () => (session ?? await start())?.session_id ?? null}
+        onUploaded={filename => {
+          setAgenticMode(true);
+          setComposerSeed({ content: `请读取并分析附件《${filename}》的正文，把人物、地点、势力、世界观、大纲、叙事线和伏笔分类整理，注明来源与不确定项，先给我可审查的设定提案，等我同意后再加入当前作品的候选设定。`, tags: [], intent: 'prose' });
+        }} />}
       draftKey={`novel-os:chat-draft:${projectId}`}
       context={chapter.aiContext}
       hasSelection={hasSelection && effectiveSelection !== null}
@@ -1020,6 +1102,8 @@ export function AiDock({
       running={running}
       stopping={stopping}
       intercept={intercept}
+      loading={messagesLoading}
+      showScope={false}
       onOpenSettings={onOpenSettings}
       onSend={submit}
       onStop={stop}
@@ -1061,7 +1145,7 @@ function RunStep({
   message: ChatMessage;
   chapterLabel: string | null;
   actionStates: Record<string, Partial<ActionCard>>;
-  onConfirm: (requestId: string) => Promise<void>;
+  onConfirm: (requestId: string, selection?: import('@/types/chat').BatchApproval) => Promise<void>;
   onReject: (requestId: string) => Promise<void>;
   onEdit: (requestId: string, changes: Record<string, unknown>) => Promise<boolean>;
   onStructure: (messageId: string) => Promise<void>;
@@ -1143,7 +1227,7 @@ function RunStep({
     {proposals.map(proposal => <ProposalCard
       key={proposal.id}
       proposal={proposal}
-      onAccept={async () => { if (proposal.requestId !== null) await onConfirm(proposal.requestId); }}
+      onAccept={async selection => { if (proposal.requestId !== null) await onConfirm(proposal.requestId, selection); }}
       onReject={async () => { if (proposal.requestId !== null) await onReject(proposal.requestId); }}
       onEdit={changes => proposal.requestId !== null ? onEdit(proposal.requestId, changes) : Promise.resolve(false)}
     />)}

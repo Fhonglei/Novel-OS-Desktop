@@ -57,6 +57,7 @@ interface Props {
   onOpenWizard?: (() => void) | undefined;
   /** 去模型配置看 token 与费用。 */
   onOpenUsage?: (() => void) | undefined;
+  onOpenWorkspace?: (() => void) | undefined;
 }
 
 /** 千分位。统计屏的数字动辄六位，不分组读不出量级。 */
@@ -86,7 +87,7 @@ function MetricValue({ value, empty }: { value: string | null; empty: string }) 
  * 未知取值不给色、落回 `.mini-bar span` 的默认色，不猜），只是表挪走了。
  */
 
-export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
+export function StatsPanel({ projectId, onOpenWizard, onOpenUsage, onOpenWorkspace }: Props) {
   const { data, loading, error, reload } = usePanelData<StatsResponse>(
     () => fetchProjectStats(projectId),
     [projectId],
@@ -129,19 +130,27 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
   /* `mk` 让这一屏落进设计稿的作用域，下面的类名全部出自 mockup.css。 */
   return <div className="mk stats-panel">
     {/* 总结句放最前：一屏数字之前先给一句人话结论。 */}
-    <p className="note" role="status">{data.message}</p>
+    <div className="stats-context"><strong>《{data.project_title}》</strong><span>正文产出：{writing.window_start} 至 {writing.window_end}</span>
+      {onOpenUsage && <button type="button" className="btn small" onClick={onOpenUsage}>查看 AI 用量</button>}
+      {onOpenWorkspace && <button type="button" className="btn small" onClick={onOpenWorkspace}>返回写作区</button>}
+    </div>
 
     {/* ── 写作链路 ────────────────────────────────────────────── */}
     <section className="sec">
       <h3 className="sec-h">写作</h3>
-      <p className="sec-desc">{writing.note}</p>
+      <p className="sec-desc">草稿与正式正文分别统计，日均和连续天数按正文落库记录计算。</p>
       <div className="metric-grid">
         <div className="metric">
-          <div className="metric-label">总字数</div>
+          <div className="metric-label">正式正文</div>
           <MetricValue value={num(writing.committed_words)} empty="—" />
           <div className="metric-note neutral">已提交入库的正文</div>
         </div>
 
+        <div className="metric">
+          <div className="metric-label">草稿字数</div>
+          <MetricValue value={writing.draft_words === undefined ? null : num(writing.draft_words)} empty="待读取" />
+          <div className="metric-note neutral">当前已保存草稿，与正文不相加</div>
+        </div>
         <div className="metric">
           <div className="metric-label">章节完成率</div>
           <MetricValue
@@ -156,7 +165,7 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
         </div>
 
         <div className="metric">
-          <div className="metric-label">日均产出</div>
+          <div className="metric-label">正文日均净增</div>
           <MetricValue
             value={writing.avg_daily_words === null ? null : num(writing.avg_daily_words)}
             empty="还没有产出记录"
@@ -171,7 +180,7 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
         </div>
 
         <div className="metric">
-          <div className="metric-label">连续写作</div>
+          <div className="metric-label">连续正文落库</div>
           <MetricValue
             value={writing.streak_days > 0 ? `${writing.streak_days} 天` : null}
             empty="今天与昨天都没有产出"
@@ -210,13 +219,7 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
         缺一根柱子就是那天没有正文落库。向下的黄柱是净删字——那天在精简，不是没写。
       </p>
       {writing.daily_output.length === 0
-        ? <StateBlock
-          type="empty"
-          size="mini"
-          title="这个窗口内还没有正文落库"
-          description="草稿不进版本记录，所以在编辑器里写但还没提交的内容不出现在这里。"
-          nextStep="在写作区保存正文（不是草稿），或者走确认本章的流程，这根柱子就会出现。"
-        />
+        ? <p className="stats-empty-line">这个窗口内还没有正文落库，草稿工作量已单独列出。</p>
         : <DailyChart
           startDay={writing.window_start}
           endDay={writing.window_end}
@@ -227,15 +230,9 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
     {/* ── 审校链路 ────────────────────────────────────────────── */}
     <section className="sec">
       <h3 className="sec-h">历史审校统计</h3>
-      <p className="sec-desc">{review.note}</p>
+      <p className="hint">历史审校记录不代表当前稿已通过。</p>
       {review.finding_total === 0
-        ? <StateBlock
-          type="empty"
-          size="mini"
-          title={(review.review_run_count ?? 0) > 0 ? '有历史审校记录，暂无可统计意见' : '还没有审校记录'}
-          description={(review.review_run_count ?? 0) > 0 ? `可统计的历史记录包含 ${review.review_run_count} 次审稿，覆盖 ${review.reviewed_chapter_count} 章。改稿后需在审阅面板确认当前稿是否已审，不能据此判断当前稿没有问题。` : '这个项目没有可统计的审校记录。这不等于「零问题」。'}
-          nextStep="生成一章正文后审校会自动跟着跑；也可以在右栏「审阅」里对当前章单独发起。"
-        />
+        ? <p className="stats-empty-line">{(review.review_run_count ?? 0) > 0 ? `有 ${review.review_run_count} 次历史审校记录，暂无可统计意见` : '还没有审校记录'}，可在章节的审阅面板发起。</p>
         : <>
           <div className="metric-grid">
             <div className="metric">
@@ -303,15 +300,9 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
     {/* ── 修订接受率（9d） ────────────────────────────────────── */}
     <section className="sec">
       <h3 className="sec-h">AI 改写的处置</h3>
-      <p className="sec-desc">{revision.note}</p>
+
       {revision.patch_total === 0
-        ? <StateBlock
-          type="empty"
-          size="mini"
-          title="还没有 AI 改写记录"
-          description="跑过修订之后，这里会显示你接受了多少、拒绝了多少。"
-          nextStep="在正文里选一段用改写、扩写或润色，产出的修订会进「修订记录」等你逐条处置。"
-        />
+        ? <p className="stats-empty-line">还没有 AI 改写记录，可在编辑器选中文字后发起改写。</p>
         : <div className="metric-grid">
           <div className="metric">
             <div className="metric-label">接受率</div>
@@ -346,40 +337,10 @@ export function StatsPanel({ projectId, onOpenWizard, onOpenUsage }: Props) {
         </div>}
     </section>
 
-    {/* ── 刻意不提供的指标 ────────────────────────────────────── */}
-    <section className="sec">
-      <h3 className="sec-h">这里没有的数，与为什么</h3>
-      <p className="sec-desc">
-        不编造没有数据源的指标。下面每一条都说明是「算不出来」还是「有意不放在这一屏」。
-      </p>
-      {/*
-        每条走设计稿的 `.note`：左侧一道竖条 + 淡底，正是「这是一段说明」的
-        写法。此前是自造的 `.stats-unavailable li`（四边灰边框），在一屏
-        指标卡里反而更像一张失败的卡片。
-      */}
-      <ul style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {data.unavailable.map(item => (
-          <li key={item.metric}>
-            <p className="note">
-              <b>{item.metric}</b>：{item.reason}
-            </p>
-          </li>
-        ))}
-      </ul>
-      {/*
-        这里原来挂着 `.acts`，但设计稿的 `.acts` 只在三个父级下有定义
-        （`.ov-hd` / `.errow` / `.state-box`），这个 `<section>` 不是其中任何一个，
-        那个类名一条规则都匹配不上。真正在起作用的一直是旁边的内联 marginTop。
-        留着一个不生效的类名，下一个人会以为间距是它给的。
-      */}
-      {onOpenUsage != null && (
-        <div style={{ marginTop: 14 }}>
-          <button type="button" className="btn small" onClick={onOpenUsage}>
-            去看 token 与费用
-          </button>
-        </div>
-      )}
-    </section>
+    <details className="stats-definitions"><summary>统计口径与暂未提供的指标</summary>
+      <p>{writing.note}</p><p>{writing.streak_note}</p><p>{review.note}</p><p>{revision.note}</p>
+      <ul>{data.unavailable.map(item => <li key={item.metric}><b>{item.metric}</b>：{item.reason}</li>)}</ul>
+    </details>
   </div>;
 }
 

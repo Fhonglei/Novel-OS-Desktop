@@ -289,7 +289,7 @@ describe('换项目时章节不能留在旧项目', () => {
     expect(screen.queryByText('还没有章节')).toBeNull();
 
     await backHome();
-    await screen.findByText('其它项目');
+    await screen.findByText('作品切换与整理');
 
     // 「其它项目」那一行：`onEnterWorkspace(p2, '')`。
     screen.getByText('魔女收容所').click();
@@ -312,13 +312,13 @@ describe('换项目时章节不能留在旧项目', () => {
     expect(screen.queryByText('还没有章节')).toBeNull();
 
     await backHome();
-    await screen.findByText('其它项目');
+    await screen.findByText('作品切换与整理');
 
     // 当前项目入口同样调用 `onEnterWorkspace(p1, '')`。
     // 首页顶栏也会显示当前项目名；用标题角色锁定项目驾驶舱主标题，避免
     // 同一项目在顶栏和正文各出现一次时产生歧义。
     await screen.findByRole('heading', { name: '《项目一》' });
-    screen.getByRole('button', { name: '打开编辑器' }).click();
+    screen.getByRole('button', { name: '打开工作区' }).click();
 
     await inWorkspace();
     // c1 还在，所以纸面不是空态。

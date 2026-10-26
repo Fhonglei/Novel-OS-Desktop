@@ -1,6 +1,27 @@
 .workspace-agent > .dock-body { display: block; overflow-y: auto; overscroll-behavior: contain; }
-.workspace-agent-model { display: flex; align-items: center; gap: var(--s2); padding: var(--s2); font-size: var(--fs-1); }
-.workspace-agent-model > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.workspace-agent .session-picker { flex: 0 0 28px; width: 28px; height: 28px; }
+.session-current-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-1); color: var(--ink-2); }
+.rail-bible-entry { width: calc(100% - 16px); margin: 8px; justify-content: flex-start; gap: 8px; }
+.workspace-agent > .context-bar { border: 0; padding: 3px 12px; min-height: 24px; background: transparent; font-size: var(--fs-1); }
+.composer { border-top: 0; padding: 4px 10px 10px; background: transparent; gap: 4px; }
+.composer-input-shell { border: 1px solid var(--ed-line); border-radius: 16px; padding: 8px; background: var(--ed-head); }
+.composer-input-shell:focus-within { border-color: var(--accent); }
+.composer .composer-input-shell textarea { width: 100%; box-sizing: border-box; min-height: 44px; max-height: 180px; resize: none; border: 0; background: transparent; box-shadow: none; outline: none; padding: 4px; field-sizing: content; }
+.composer-input-shell .composer-row { gap: 8px; padding-top: 3px; }
+.composer-input-shell .intent-select { width: auto; max-width: 140px; border: 0; background: transparent; font-size: var(--fs-1); }
+.composer .composer-input-shell .composer-row .send-button { flex: 0 0 30px; width: 30px; min-width: 30px; height: 30px; padding: 4px; border-radius: 50%; margin-left: auto; order: 3; }
+.composer-help { position: relative; color: var(--ink-3); font-size: var(--fs-1); }
+.composer-help > summary { cursor: pointer; list-style: none; padding: 4px; }
+.composer-help > p { position: absolute; bottom: 28px; left: 0; width: 200px; padding: 8px; background: var(--ed-head); border: 1px solid var(--ed-line); border-radius: 8px; z-index: 5; }
+.composer-config-notice { display: flex; align-items: flex-start; gap: 8px; padding: 2px 4px; font-size: var(--fs-1); color: var(--ink-3); }
+.composer-config-notice details { flex: 1; min-width: 0; }
+.composer-config-notice summary { cursor: pointer; color: var(--down); }
+.composer-config-notice p { padding-top: 8px; overflow-wrap: anywhere; }
+.composer-config-notice > button { flex-shrink: 0; }
+.workspace-agent .session-rail { flex-shrink: 0; }
+.agent-customization { scroll-margin-top: 12px; }
+.agent-customization textarea { width: 100%; box-sizing: border-box; }
+.agent-customization pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
 .workspace-agent > .dock-body .run-stream { overflow: visible; flex: none; }
 .workspace-steps { border: 1px solid var(--line, #303342); border-radius: var(--r); margin: var(--s2) 0; padding: var(--s2); }
 .workspace-steps-heading { display: flex; justify-content: space-between; color: var(--ink-2); font-size: var(--fs-1); margin-bottom: var(--s2); }

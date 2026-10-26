@@ -166,8 +166,8 @@ export async function streamMessage(
     }
   });
 }
-export function confirmAction(requestId: string): Promise<{ ok: boolean; status: string }> {
-  return callSidecar(`/api/chat/actions/${encodeURIComponent(requestId)}/confirm`, { method: 'POST' });
+export function confirmAction(requestId: string, selection?: import('@/types/chat').BatchApproval): Promise<{ ok: boolean; status: string }> {
+  return callSidecar(`/api/chat/actions/${encodeURIComponent(requestId)}/confirm`, { method: 'POST', ...(selection ? { body: JSON.stringify(selection) } : {}) });
 }
 export function rejectAction(requestId: string): Promise<{ ok: boolean; status: string }> {
   return callSidecar(`/api/chat/actions/${encodeURIComponent(requestId)}/reject`, { method: 'POST', body: JSON.stringify({ reason: '用户拒绝' }) });

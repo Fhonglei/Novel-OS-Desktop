@@ -266,6 +266,11 @@ input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:dis
   border-color: var(--border-strong);
 }
 
+/* 原生下拉弹层不能使用透明背景，否则 Windows 深色主题会出现白底浅字。 */
+select { color-scheme: dark; }
+select option, select optgroup { background-color: var(--input); color: var(--ink-1); }
+:root[data-theme='light'] select { color-scheme: light; }
+
 input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: none;
   border-color: var(--accent);

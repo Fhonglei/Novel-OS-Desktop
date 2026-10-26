@@ -307,7 +307,7 @@ describe('生产 UI 无开发残留文案', () => {
   it('AI 坞的更多操作菜单展开后', async () => {
     const user = userEvent.setup();
     const { container } = renderShell();
-    await waitFor(() => expect(screen.getByText('AI 助手')).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('button', { name: '历史会话' })).toBeTruthy());
 
     await user.click(screen.getByLabelText('更多操作'));
     expect(screen.getByRole('button', { name: '导出这个会话' })).toBeTruthy();

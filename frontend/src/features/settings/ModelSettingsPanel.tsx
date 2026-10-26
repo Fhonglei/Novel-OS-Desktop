@@ -128,7 +128,15 @@ export function ModelSettingsPanel({
    * 会让点开其中一个把另一个也切进编辑态。
    */
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
+  const [modelFormOpen, setModelFormOpen] = useState(false);
   const [priceFocusId, setPriceFocusId] = useState<string | null>(null);
+  const [capabilityFocusId, setCapabilityFocusId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!modelFormOpen || !capabilityFocusId || capabilityFocusId !== editingModelId) return;
+    const control = document.getElementById('model-structured-capability');
+    control?.scrollIntoView?.({ block: 'center' });
+    control?.focus();
+  }, [modelFormOpen, capabilityFocusId, editingModelId]);
 
   const [discovered, setDiscovered] = useState<DiscoveredModel[]>([]);
   const [discoverLoading, setDiscoverLoading] = useState(false);
@@ -444,6 +452,9 @@ export function ModelSettingsPanel({
    * 但语义得对——下一个人会按语义读它。
    */
   function beginEditModel(model: ModelConfig) {
+    setCapabilityFocusId(null);
+    setPriceFocusId(null);
+    setModelFormOpen(true);
     setEditing(model.model_config_id);
     setModelForm({
       wireModelId: '',
@@ -453,6 +464,8 @@ export function ModelSettingsPanel({
       maxOutputTokens: model.max_output_tokens === null ? '' : String(model.max_output_tokens),
       supportsStructured: model.supports_structured,
       supportsStreaming: model.supports_streaming,
+      structuredOutputMode: model.structured_output_mode ?? 'json_schema',
+      completionTransport: model.completion_transport ?? 'default',
       supportsEmbedding: model.supports_embedding,
       embeddingDimensions: model.embedding_dimensions === null
         ? '' : String(model.embedding_dimensions),
@@ -460,15 +473,12 @@ export function ModelSettingsPanel({
       priceOutput: model.price_output_per_1m === null ? '' : String(model.price_output_per_1m),
       extraBody: model.extra_body === null ? '' : JSON.stringify(model.extra_body, null, 2),
     });
-    /*
-      表单在这一页的下半段，卡片在上半段：不滚过去的话点了 ⚙ 看起来毫无反应。
-      `?.()` 是因为 jsdom 没实现 scrollIntoView（同 ModelSection 里那张 add 卡）。
-    */
-    document.getElementById('model-add')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+
   }
 
   function cancelEditModel() {
     setEditing(null);
+    setModelFormOpen(false);
     setModelForm(EMPTY_MODEL_FORM);
     setPriceFocusId(null);
   }
@@ -490,6 +500,8 @@ export function ModelSettingsPanel({
           max_output_tokens: modelForm.maxOutputTokens ? Number(modelForm.maxOutputTokens) : null,
           supports_structured: modelForm.supportsStructured,
           supports_streaming: modelForm.supportsStreaming,
+          structured_output_mode: modelForm.structuredOutputMode,
+          completion_transport: modelForm.completionTransport,
           supports_embedding: modelForm.supportsEmbedding,
           embedding_dimensions: modelForm.embeddingDimensions
             ? Number(modelForm.embeddingDimensions) : null,
@@ -500,6 +512,7 @@ export function ModelSettingsPanel({
         });
         setEditing(null);
         setModelForm(EMPTY_MODEL_FORM);
+        setModelFormOpen(false);
         return '模型配置已更新。';
       });
       return;
@@ -518,6 +531,8 @@ export function ModelSettingsPanel({
         max_output_tokens: modelForm.maxOutputTokens ? Number(modelForm.maxOutputTokens) : null,
         supports_structured: modelForm.supportsStructured,
         supports_streaming: modelForm.supportsStreaming,
+        structured_output_mode: modelForm.structuredOutputMode,
+        completion_transport: modelForm.completionTransport,
         supports_embedding: modelForm.supportsEmbedding,
         embedding_dimensions: modelForm.embeddingDimensions ? Number(modelForm.embeddingDimensions) : null,
         price_input_per_1m: modelForm.priceInput.trim() === '' ? null : Number(modelForm.priceInput),
@@ -526,6 +541,7 @@ export function ModelSettingsPanel({
         extra_body: extraBody,
       });
       setModelForm(EMPTY_MODEL_FORM);
+      setModelFormOpen(false);
       return `已添加模型 ${wireModelId}。`;
     });
   }
@@ -698,19 +714,13 @@ export function ModelSettingsPanel({
           </div>
           <div className="acts">
             {page === 'models' && <>
-              {/*
-                「添加模型」滚到本页下方的添加段（设计稿把它放在这里）。
-                它不另开一个弹窗：添加要先选 wire model ID，而那个选择器
-                连着「获取模型列表」的结果，搬进弹窗就得把整条状态也搬一份。
-                jsdom 里没有 scrollIntoView，所以可选调用——不然测试会
-                以 TypeError 的形式失败，看起来像产品缺陷。
-              */}
+              {/* 复用现有表单状态，在侧栏内添加配置。 */}
               <button
                 type="button"
                 className="btn primary"
                 onClick={() => {
-                  const target = document.getElementById('model-add');
-                  target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+                  if (editingModelId !== null) cancelEditModel();
+                  setModelFormOpen(true);
                 }}
               >
                 <Icon name="plus" small />
@@ -751,6 +761,7 @@ export function ModelSettingsPanel({
           3. 加载中不画。原先 `readiness === null` 与「正在读」不可分，于是
              每次打开这一页都先闪一条横幅——用户学会的是「顶部那条不用看」。
         */}
+        {page === 'models' && <p className="hint">批量测试仅针对当前服务商「{selectedProvider?.display_name ?? '未选择'}」的 {testable.length} 个已启用模型，逐个发送真实请求，可能产生费用；结果逐项显示。</p>}
         <ModelSetupChecklist
           providers={providers}
           models={models}
@@ -764,10 +775,12 @@ export function ModelSettingsPanel({
           consented={consented}
           onGoto={setPage}
           onRecheck={() => void refreshAll()}
+          agentNames={Object.fromEntries(agents.map(agent => [agent.agent_id, agent.agent_name]))}
+          onEditModel={model => { setPage('models'); beginEditModel(model); setCapabilityFocusId(model.model_config_id); }}
         />
 
         {loading && <p className="notice" role="status">正在读取模型配置…</p>}
-        {errorMessage !== null && <p className="error-note" role="alert">{errorMessage}</p>}
+        {errorMessage !== null && !(page === 'models' && modelFormOpen) && <p className="error-note" role="alert">{errorMessage}</p>}
         {notice !== null && <p className="success-note" role="status">{notice}</p>}
 
         {/*
@@ -829,6 +842,11 @@ export function ModelSettingsPanel({
         />}
 
         {page === 'models' && <ModelSection
+          showForm={modelFormOpen}
+          formError={errorMessage}
+          onOpenForm={() => setModelFormOpen(true)}
+          onCloseForm={() => setModelFormOpen(false)}
+          readiness={readiness}
           hasProvider={selectedProviderId !== ''}
           /*
             比 `hasProvider` 多给出「是哪一个」：添加区顶部那条上下文用它显示

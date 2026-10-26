@@ -4,9 +4,9 @@ import { listManagedProjects, moveChapter, renameVolume, setProjectHidden } from
 import type { ManagedProject } from '@/services/organizationClient';
 import type { VolumeWithChapters } from '@/types/novel';
 
-export function OrganizationPanel({ onChanged }: { onChanged?: (hiddenProjectId?: string) => void }) {
+export function OrganizationPanel({ onChanged, compact = false }: { onChanged?: (hiddenProjectId?: string) => void; compact?: boolean }) {
   const [open, setOpen] = useState(false);
-  return <section className="home-panel">
+  return <section className={compact ? 'home-organization-compact' : 'home-panel'}>
     <header className="home-panel-head">
       <button type="button" className="btn small" aria-expanded={open} onClick={() => setOpen(!open)}>作品与目录整理</button>
     </header>

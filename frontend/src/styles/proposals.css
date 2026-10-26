@@ -18,3 +18,9 @@
 .proposal-editor-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .proposal .proposal-actions .btn,
 .proposal-editor-actions .btn { min-height: 32px; }
+.proposal-selection {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-block: 0.5rem;
+}

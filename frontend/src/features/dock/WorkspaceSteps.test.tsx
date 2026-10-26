@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { WorkspaceSteps, type WorkspaceStep } from './WorkspaceSteps';
+import { WorkspaceSteps, WorkspaceAttachment, type WorkspaceStep } from './WorkspaceSteps';
 import { callSidecar } from '@/services/sidecarClient';
+import type { NavigateWorkspace } from '@/services/workspaceCommandClient';
 
 vi.mock('@/services/sidecarClient', () => ({ callSidecar: vi.fn(), downloadFile: vi.fn() }));
 const pending: WorkspaceStep = {
@@ -9,8 +10,74 @@ const pending: WorkspaceStep = {
   title: '删除第十章', status: 'pending', arguments: { path: { chapter_id: 'chapter-10' } }, result: null,
 };
 
+it('上传正文文件后交给助手准备分析，上传本身不发送模型请求', async () => {
+  vi.mocked(callSidecar).mockResolvedValueOnce({ filename: '人物.md' });
+  const uploaded = vi.fn();
+  render(<WorkspaceAttachment disabled={false} getSession={async () => 'session-upload'} onUploaded={uploaded} />);
+  fireEvent.change(screen.getByLabelText('选择附件文件'), { target: { files: [new File(['林舟是港口守灯人。'], '人物.md', { type: 'text/markdown' })] } });
+  await waitFor(() => expect(uploaded).toHaveBeenCalledWith('人物.md'));
+  expect(callSidecar).toHaveBeenCalledWith('/api/chat/sessions/session-upload/attachments', { method: 'POST', body: expect.any(FormData) });
+});
+
 describe('助手执行记录', () => {
   beforeEach(() => vi.resetAllMocks());
+  it('成果按钮携带实际文档 ID，卸载后旧导航不再有效', async () => {
+    vi.mocked(callSidecar).mockResolvedValue([{ ...pending, turn_id: 'task', status: 'succeeded',
+      result: { data: { document: { document_id: 'source-1' } } } }]);
+    const navigate = vi.fn<NavigateWorkspace>(async () => true);
+    const view = render(<WorkspaceSteps sessionId="session" taskId="task" running={false} onChanged={vi.fn()} onNavigate={navigate} />);
+    fireEvent.click(await screen.findByText('删除第十章'));
+    fireEvent.click(await screen.findByRole('button', { name: '查看资料原文' }));
+    expect(navigate).toHaveBeenCalledWith({ view: 'knowledge', chapter_id: null, document_id: 'source-1' }, expect.any(Function));
+    const active = navigate.mock.calls[0]![1];
+    expect(active()).toBe(true);
+    view.rerender(<WorkspaceSteps sessionId="other-session" taskId="other-task" running={false} onChanged={vi.fn()} onNavigate={navigate} />);
+    expect(active()).toBe(false);
+    view.rerender(<WorkspaceSteps sessionId="session" taskId="task" running={false} onChanged={vi.fn()} onNavigate={navigate} />);
+    expect(active()).toBe(false);
+    fireEvent.click(await screen.findByText('删除第十章'));
+    fireEvent.click(await screen.findByRole('button', { name: '查看资料原文' }));
+    const currentActive = navigate.mock.calls[1]![1];
+    expect(currentActive()).toBe(true);
+    view.unmount();
+    expect(currentActive()).toBe(false);
+  });
+  it('候选审批期间持续跟进原任务，发现审批后新增的导航并提交回执', async () => {
+    const endpoint = '/api/chat/sessions/session-candidates/tasks/task-candidates/commands/navigation';
+    const read: WorkspaceStep = { ...pending, turn_id: 'task-candidates', status: 'succeeded',
+      operation: 'GET /api/chat/sessions/{session_id}/attachments/{attachment_id}/text', title: '读取资料' };
+    const navigation: WorkspaceStep = { ...read, step_id: 'navigation', status: 'waiting_interface',
+      operation: 'OPEN workspace', title: '打开设定库', arguments: {
+        navigation: { view: 'bible', chapter_id: null }, command_hash: 'candidate-navigation', revision: 1,
+      } };
+    let approved = false;
+    vi.mocked(callSidecar).mockImplementation(async path => {
+      if (path === `${endpoint}/claim`) return { claim_id: 'navigation-claim', completed: false };
+      if (path === `${endpoint}/receipt`) return { status: 'succeeded' };
+      return [read, ...(approved ? [navigation] : [])];
+    });
+    const locks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+      request: async (_name: string, callback: () => Promise<void>) => callback(),
+    } });
+    localStorage.clear();
+    const navigate = vi.fn(async () => true);
+    const view = render(<WorkspaceSteps sessionId="session-candidates" taskId="task-candidates"
+      running={false} followTask onChanged={vi.fn()} onNavigate={navigate} />);
+    try {
+      await screen.findByText('已完成');
+      expect(navigate).not.toHaveBeenCalled();
+      approved = true;
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith({ view: 'bible', chapter_id: null }, expect.any(Function)), { timeout: 2500 });
+      await waitFor(() => expect(callSidecar).toHaveBeenCalledWith(`${endpoint}/receipt`, {
+        method: 'POST', body: JSON.stringify({ command_hash: 'candidate-navigation', claim_id: 'navigation-claim', observed: { view: 'bible', chapter_id: null } }),
+      }));
+    } finally {
+      view.unmount();
+      if (locks) Object.defineProperty(navigator, 'locks', locks);
+      else Reflect.deleteProperty(navigator, 'locks');
+    }
+  });
   it('主助手结束后仍跟进子任务，状态改变时刷新工作台', async () => {
     const changed = vi.fn();
     const step: WorkspaceStep = { ...pending, status: 'succeeded',

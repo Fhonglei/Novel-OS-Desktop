@@ -232,7 +232,7 @@ describe('数据统计', () => {
     render(<StatsPanel projectId="p1" onOpenUsage={onOpenUsage} />);
 
     expect(await screen.findByText(/在模型配置的「调用统计」里/)).toBeTruthy();
-    await userEvent.click(screen.getByRole('button', { name: '去看 token 与费用' }));
+    await userEvent.click(screen.getByRole('button', { name: '查看 AI 用量' }));
     expect(onOpenUsage).toHaveBeenCalledOnce();
   });
 
@@ -277,7 +277,7 @@ describe('数据统计', () => {
     }));
     render(<StatsPanel projectId="p1" />);
 
-    expect(await screen.findByText('这个窗口内还没有正文落库')).toBeTruthy();
+    expect(await screen.findByText(/这个窗口内还没有正文落库/)).toBeTruthy();
   });
 
   it('柱图按整个窗口排格子，只有一天有产出也不会撑满整幅', async () => {
@@ -320,8 +320,8 @@ it('完整审稿零意见显示历史口径，不宣称当前稿已审', async (
   value.review = { ...value.review, finding_total: 0, review_run_count: 1, reviewed_chapter_count: 1 };
   mockedFetch.mockResolvedValue(value);
   render(<StatsPanel projectId="p1" />);
-  expect(await screen.findByText('有历史审校记录，暂无可统计意见')).toBeTruthy();
-  expect(screen.getByText(/改稿后需在审阅面板确认当前稿是否已审/)).toBeTruthy();
+  expect(await screen.findByText(/有 1 次历史审校记录，暂无可统计意见/)).toBeTruthy();
+  expect(screen.getByText(/历史审校记录不代表当前稿已通过/)).toBeTruthy();
   expect(screen.queryByText('已审校，当前无意见')).toBeNull();
   expect(screen.queryByText('还没有审校记录')).toBeNull();
 });

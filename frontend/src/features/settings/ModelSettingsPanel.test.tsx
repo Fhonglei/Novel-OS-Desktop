@@ -218,7 +218,12 @@ function renderPanel(consented = false, overrides: {
  * 不触发 onChange，测试会以「没调接口」的形式失败，很容易误判成产品缺陷。
  * 所以凡是需要已加载 Provider 的用例，先等这一句。
  */
+async function openModelForm() {
+  fireEvent.click(await screen.findByRole('button', { name: '添加模型' }));
+}
+
 async function ready() {
+  await openModelForm();
   /*
    * 等的是「输入框不再是 disabled」，而不是「屏幕上出现了 Provider 的名字」。
    *
@@ -419,6 +424,7 @@ describe('模型发现流程', () => {
   it('还没拉过时说明还没拉过，而不是显示成没有模型', async () => {
     baseline({ providers: [providerStub()] });
     renderPanel();
+    await ready();
     expect(await screen.findByText(/还没有获取过模型列表/)).toBeTruthy();
     expect(client.discoverModels).not.toHaveBeenCalled();
   });
@@ -433,6 +439,7 @@ describe('模型发现流程', () => {
       message: '已取回 2 个模型。', fetched_at: 'now',
     });
     renderPanel();
+    await ready();
     fireEvent.click(await screen.findByRole('button', { name: '获取模型列表' }));
 
     await waitFor(() => expect(client.discoverModels).toHaveBeenCalledWith('p1'));
@@ -466,6 +473,7 @@ describe('模型发现流程', () => {
     });
     client.createModel.mockResolvedValue(modelStub());
     renderPanel();
+    await ready();
     fireEvent.click(await screen.findByRole('button', { name: '获取模型列表' }));
     fireEvent.click(await screen.findByRole('button', { name: /upstream-model-a/ }));
     fireEvent.change(screen.getByLabelText('上下文窗口'), { target: { value: '200000' } });
@@ -488,6 +496,7 @@ describe('模型发现流程', () => {
       message: '上游没有这个路径。请确认 Base URL 是否多带了 /v1。', fetched_at: 'now',
     });
     renderPanel();
+    await ready();
     fireEvent.click(await screen.findByRole('button', { name: '获取模型列表' }));
 
     /*
@@ -524,6 +533,7 @@ describe('模型发现流程', () => {
   it('没确定 wire ID 时添加按钮禁用并说明原因', async () => {
     baseline({ providers: [providerStub()] });
     renderPanel();
+    await ready();
     const submit = await screen.findByRole('button', { name: '添加模型配置' }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
     expect(screen.getByText('还没有确定 模型 ID，按钮暂不可用。')).toBeTruthy();
@@ -537,6 +547,7 @@ describe('模型发现流程', () => {
      */
     baseline();
     renderPanel();
+    await openModelForm();
     expect(await screen.findByText('请先在上一步选择一个 Provider。')).toBeTruthy();
     /*
      * 两处提示的措辞都跟着改了：以前写「请先在左栏供应商列表里选中一个」，
@@ -666,6 +677,19 @@ describe('一个 Key 下多个模型', () => {
     而解析器在需要 JSON 的槽位上对每个模型都挂一条兼容性警告，
     用户没有任何办法把它标成支持。
   */
+  it('明确选择 JSON Object 与流式接收并保存', async () => {
+    baseline({ providers: [providerStub({ provider_type: 'openai_compatible' })], models: [modelStub()] });
+    client.updateModel.mockResolvedValue(modelStub({ structured_output_mode: 'json_object', completion_transport: 'stream' }));
+    renderPanel(); await ready();
+    fireEvent.click(within(modelsSection()).getByRole('button', { name: '编辑模型 real-wire-id' }));
+    fireEvent.change(await screen.findByLabelText('结构化输出格式'), { target: { value: 'json_object' } });
+    fireEvent.change(screen.getByLabelText('完整回复接收方式'), { target: { value: 'stream' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }));
+    await waitFor(() => expect(client.updateModel).toHaveBeenCalledWith('m1', expect.objectContaining({
+      structured_output_mode: 'json_object', completion_transport: 'stream',
+    })));
+  });
+
   it('能力开关能勾上并随 PATCH 发出', async () => {
     baseline({
       providers: [providerStub()],
@@ -717,8 +741,8 @@ describe('连接测试', () => {
     }
     fireEvent.change(screen.getByLabelText('手动填写模型 ID'), { target: { value: changed === 'wire' ? 'another-wire' : 'shared-wire' } });
     await act(async () => { complete(connectionResult()); });
-    expect(screen.queryByText('这个模型可用')).toBeNull();
-    expect(screen.queryByText(/点「添加模型配置」把它留下来/)).toBeNull();
+    expect(screen.queryByText('连接通过')).toBeNull();
+    expect(screen.queryByText(/接口已响应，可添加模型配置/)).toBeNull();
   });
 
   it('连接请求失败在当前验证区域保留原因，重新读取配置不会吞掉错误', async () => {
@@ -811,6 +835,7 @@ describe('先验证再保存', () => {
       message: '', fetched_at: 'now',
     });
     renderPanel();
+    await ready();
     fireEvent.click(await screen.findByRole('button', { name: '获取模型列表' }));
     fireEvent.click(await screen.findByRole('button', { name: /upstream-model-a/ }));
   }
@@ -825,9 +850,9 @@ describe('先验证再保存', () => {
     await waitFor(() => expect(client.testProvider).toHaveBeenCalledWith(
       'p1', { wireModelId: 'upstream-model-a' },
     ));
-    expect(await screen.findByText('这个模型可用')).toBeTruthy();
+    expect(await screen.findByText('连接通过')).toBeTruthy();
     // 验证过了才提示去保存，顺序不能反。
-    expect(screen.getByText(/点「添加模型配置」把它留下来/)).toBeTruthy();
+    expect(screen.getByText(/接口已响应，可添加模型配置/)).toBeTruthy();
     expect(client.createModel).not.toHaveBeenCalled();
   });
 
@@ -841,8 +866,8 @@ describe('先验证再保存', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '先验证这个模型' }));
 
-    const alert = await findAlertContaining('这个模型不可用');
-    expect(alert.textContent).toContain('这个模型不可用');
+    const alert = await findAlertContaining('连接失败');
+    expect(alert.textContent).toContain('连接失败');
     expect(alert.textContent).toContain('503');
     expect(alert.textContent).toContain('upstream_unavailable');
     expect(alert.textContent).toContain('https://example.test/v1/chat/completions');
@@ -1735,4 +1760,41 @@ describe('读取失败', () => {
     const alert = await findAlertContaining('HTTP 500');
     expect(alert.textContent).toContain('HTTP 500');
   });
+});
+
+it('同一模型的问题合并后可直达能力字段，勾选前不会取消阻断', async () => {
+  baseline({ providers: [providerStub()], models: [modelStub({ supports_structured: false })] });
+  const issue = '模型未声明结构化输出支持。';
+  const operation = (agent: string) => ({
+    ready: false, requires_cloud_consent: true, issues: [issue],
+    consumers: [{ agent_id: agent, model_config_id: 'm1', wire_model_id: 'real-wire-id', is_local: false }],
+    issue_details: [{ agent_id: agent, model_config_id: 'm1', message: issue }],
+  });
+  renderPanel(false, { readiness: { ...readiness, operations: {
+    chapter_generate: operation('reviewer_editor'), setting_structuring: operation('setting_structurer'),
+  } } });
+  expect(await screen.findByText('正文模型 · 影响 2 项用途')).toBeTruthy();
+  expect(screen.getAllByText(issue)).toHaveLength(1);
+  expect(screen.queryByRole('dialog', { name: '模型配置表单' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '检查模型能力' }));
+  const checkbox = screen.getByRole<HTMLInputElement>('checkbox', { name: /结构化输出（JSON）/ });
+  expect(checkbox.checked).toBe(false);
+  expect(document.activeElement).toBe(checkbox);
+  expect(client.updateModel).not.toHaveBeenCalled();
+});
+
+it('侧栏保存失败保留输入和原因，Escape 只收起表单', async () => {
+  baseline({ providers: [providerStub()], models: [modelStub()] });
+  client.updateModel.mockRejectedValue(new Error('写入失败，请稍后重试'));
+  renderPanel();
+  fireEvent.click(await screen.findByRole('button', { name: '编辑模型 real-wire-id' }));
+  const dialog = screen.getByRole('dialog', { name: '模型配置表单' });
+  const name = within(dialog).getByLabelText('显示名称（仅界面显示，不参与请求）');
+  fireEvent.change(name, { target: { value: '保留的模型名称' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: '保存修改' }));
+  expect(await within(dialog).findByText(/写入失败，请稍后重试/)).toBeTruthy();
+  expect((name as HTMLInputElement).value).toBe('保留的模型名称');
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  expect(screen.queryByRole('dialog', { name: '模型配置表单' })).toBeNull();
+  expect(screen.getByRole('heading', { name: '模型管理' })).toBeTruthy();
 });

@@ -31,6 +31,8 @@ import { StateBlock } from '@/components/StateBlock';
 import { OrganizationPanel } from './OrganizationPanel';
 import { usePanelData } from '@/hooks/usePanelData';
 import { fetchDashboard } from '@/services/dashboardClient';
+import { getChapter } from '@/services/chapterClient';
+import { countWords } from '@/features/manuscript/wordCount';
 import { dismissJob } from '@/services/inspectorClient';
 import { getJob } from '@/services/wizardClient';
 import type { DashboardProjectCard, DashboardTask } from '@/types/dashboard';
@@ -71,6 +73,10 @@ interface HomeDashboardProps {
 
 function formatNumber(value: number): string {
   return value.toLocaleString('zh-CN');
+}
+
+function genreLabel(value: string): string {
+  return !value.trim() || value === 'default' ? '题材未设置' : value;
 }
 
 /** 带符号的增量。0 也显示为 +0，与「暂不可用」区分开。 */
@@ -175,6 +181,8 @@ const SLOT_INFO: Record<CapabilitySlot, { label: string; impact: string }> = {
 };
 
 export function HomeDashboard(props: HomeDashboardProps) {
+  const [projectSearch, setProjectSearch] = useState('');
+  const [projectSort, setProjectSort] = useState('recent');
   const { data, loading, error, reload } = usePanelData(
     () => fetchDashboard(), [], '读取首页数据失败。',
   );
@@ -340,6 +348,10 @@ export function HomeDashboard(props: HomeDashboardProps) {
   const nextChapterLabel = currentChapter?.label
     ?? (card.project_id === data.suggested_project_id ? data.suggested_chapter_label : null);
   const others = data.projects.filter(item => item.project_id !== card.project_id);
+  const visibleProjects = others.filter(item => item.title.toLocaleLowerCase().includes(projectSearch.trim().toLocaleLowerCase()))
+    .sort((a, b) => projectSort === 'title' ? a.title.localeCompare(b.title, 'zh-CN')
+      : projectSort === 'words' ? b.committed_words - a.committed_words
+        : (b.last_activity_at ?? b.updated_at ?? '').localeCompare(a.last_activity_at ?? a.updated_at ?? ''));
   // 只在 others 范围内判重：当前项目不在这个列表里，把它算进去会让「只跟当前
   // 项目同名」的那一行凭空多出标记，而它在列表里本来就是独一份。
   //
@@ -353,13 +365,12 @@ export function HomeDashboard(props: HomeDashboardProps) {
   const runningCount = data.tasks.length - needsCount;
 
   return <div className="home-page"><div className="home-in">
-    <OrganizationPanel onChanged={hiddenId => { void reload(); props.onOrganizationChanged?.(hiddenId); }} />
     <header className="home-head">
       <div>
         <p className="home-eyebrow">项目驾驶舱 / {todayLabel()}</p>
         <h1 className="home-title">《{card.title}》</h1>
         <p className="home-sub">
-          {card.genre} · {card.volume_count} 卷 · {isEmptyProject
+          {genreLabel(card.genre)} · {card.volume_count} 卷 · {isEmptyProject
             ? '项目刚建好，还没有章节'
             : `最近活动 ${formatTime(card.last_activity_at)}`}
         </p>
@@ -373,6 +384,8 @@ export function HomeDashboard(props: HomeDashboardProps) {
           className="btn small"
           onClick={() => props.onOpenInProject(card.project_id, 'wizard')}
         >新建章节</button>
+        <button type="button" className="btn small" onClick={() => props.onOpenInProject(card.project_id, 'bible')}>设定库</button>
+        <button type="button" className="btn small" onClick={() => props.onOpenInProject(card.project_id, 'knowledge')}>导入资料</button>
         {/*
           进工作区不设模型门禁：手打正文不依赖任何模型（规格 18.5 的
           「编辑器本身可用」）。AI 门禁在工作区内部的每个 AI 入口上。
@@ -394,12 +407,24 @@ export function HomeDashboard(props: HomeDashboardProps) {
     {nextChapterLabel !== null && <p className="home-next">
       {currentChapter ? '继续编辑:' : '下一步:'}{' '}{nextChapterLabel}
     </p>}
+    {nextChapterId && <ResumeInfo key={nextChapterId} projectId={card.project_id} chapterId={nextChapterId} />}
+    {card.progress_ratio === null
+      ? <p className="hint">没设目标总字数，可在作品设置中补充。</p>
+      : <div className="home-progress">
+        <div className="home-progress-track"><div className="home-progress-fill" style={{ width: `${Math.round(card.progress_ratio * 100)}%` }} /></div>
+        <span className="home-progress-label">{Math.round(card.progress_ratio * 100)}% · 目标 {formatNumber(card.target_total_words ?? 0)} 字正式正文</span>
+      </div>}
 
     <section className="metric-grid">
       <div className="metric">
-        <p className="metric-label">总字数</p>
+        <p className="metric-label">正式正文</p>
         <p className="metric-value">{formatNumber(card.committed_words)}</p>
         <p className="metric-note">已提交入库的正文，草稿不计</p>
+      </div>
+      <div className="metric">
+        <p className="metric-label">草稿字数</p>
+        <p className="metric-value">{card.draft_words === undefined ? '待读取' : formatNumber(card.draft_words)}</p>
+        <p className="metric-note">当前已保存草稿，独立于正式正文</p>
       </div>
       <div className="metric">
         <p className="metric-label">章节</p>
@@ -407,18 +432,18 @@ export function HomeDashboard(props: HomeDashboardProps) {
         <p className="metric-note">已提交 / 已建章节</p>
       </div>
       <div className="metric">
-        <p className="metric-label">今日产出</p>
-        {data.today_words_total === null
+        <p className="metric-label">今日正文净增 · 当前作品</p>
+        {card.today_words === null
           ? <p className="metric-value is-empty">暂不可用</p>
-          : <p className="metric-value">{formatDelta(data.today_words_total)}</p>}
+          : <p className="metric-value">{formatDelta(card.today_words)}</p>}
         <p className="metric-note">
-          {formatNumber(data.today_run_count)} 次模型调用 · {data.today_cost_is_partial ? '费用未完整计价' : data.today_cost >= 1
+          全部作品：{formatNumber(data.today_run_count)} 次模型调用 · {data.today_cost_is_partial ? '费用未完整计价' : data.today_cost >= 1
             ? `$${data.today_cost.toFixed(2)}`
             : `$${data.today_cost.toFixed(4)}`}
         </p>
       </div>
       <div className="metric">
-        <p className="metric-label">编辑部状态</p>
+        <p className="metric-label">任务状态 · 全部作品</p>
         <p className="metric-value is-text">
           {data.tasks.length === 0 ? '空闲'
             : needsCount > 0 ? `${needsCount} 项等你`
@@ -435,81 +460,13 @@ export function HomeDashboard(props: HomeDashboardProps) {
     {data.today_cost_is_partial && <p className="hint">
       有模型没填价格，上面的金额低于实际花费。
     </p>}
-    {data.today_words_total === null && <p className="hint">
+    {card.today_words === null && <p className="hint">
       还没有正文版本记录，算不出今日产出。只统计落到正文的字数，草稿不计。
     </p>}
 
-    <div className="home-main">
+    <div className="home-main home-main-focused">
       <section className="home-panel">
-        <header className="home-panel-head">
-          <h2>当前项目</h2>
-          <span className="home-panel-aside">最近活动 {formatTime(card.last_activity_at)}</span>
-        </header>
-        <div className="home-panel-body">
-          <div className="home-cover-row">
-            {/* 封面是字符排版而不是图片：项目没有封面资源，别放一张假的。 */}
-            <div className="home-cover" aria-hidden="true">
-              <span className="home-cover-label">
-                {card.title.slice(0, 2)}{card.title.length > 2 && <br />}{card.title.slice(2, 4)}
-              </span>
-            </div>
-            <div className="home-book">
-              <p className="home-book-title">{card.title}</p>
-              <div className="home-book-tags">
-                <span className="tag tag-accent">{card.genre}</span>
-                <span className="tag">{card.volume_count} 卷</span>
-                <span className="tag">{isEmptyProject ? '新项目' : '连载中'}</span>
-              </div>
-              <div className="home-book-flags">
-                {card.overdue_foreshadow_count > 0 && <span className="tag tag-warn">
-                  ⚠ {card.overdue_foreshadow_count} 条伏笔已过期
-                </span>}
-                {card.pending_foreshadow_count > 0 && <span className="tag">
-                  {card.pending_foreshadow_count} 条伏笔待回收
-                </span>}
-                {card.pending_proposal_count > 0 && <span className="tag tag-accent">
-                  {card.pending_proposal_count} 条设定等你确认
-                </span>}
-                {(card.unresolved_findings.blocker ?? 0) > 0 && <span className="tag tag-down">
-                  {card.unresolved_findings.blocker} 条必须解决的审校意见
-                </span>}
-              </div>
-            </div>
-          </div>
-
-          {/* 进度条只在填了目标总字数时出现：没有分母就没有百分比。 */}
-          {card.progress_ratio === null
-            ? <p className="hint">没设目标总字数，所以不显示整体进度。可在项目设置里补上。</p>
-            : <div className="home-progress">
-                <div className="home-progress-track">
-                  <div
-                    className="home-progress-fill"
-                    style={{ width: `${Math.round(card.progress_ratio * 100)}%` }}
-                  />
-                </div>
-                <span className="home-progress-label">
-                  {Math.round(card.progress_ratio * 100)}%
-                  · 目标 {formatNumber(card.target_total_words ?? 0)} 字
-                </span>
-              </div>}
-
-          <div className="home-quick">
-            <button
-              type="button"
-              className="btn primary small"
-              onClick={() => props.onEnterWorkspace(card.project_id, nextChapterId ?? '')}
-            >打开编辑器</button>
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => props.onOpenInProject(card.project_id, 'bible')}
-            >查看设定</button>
-          </div>
-        </div>
-      </section>
-
-      <section className="home-panel">
-        <header className="home-panel-head"><h2>待你处理</h2></header>
+        <header className="home-panel-head"><h2>待你处理</h2><span className="hint">当前作品事项 · 全部作品的最近任务</span></header>
         <div className="home-panel-body">
           {/* 划掉失败了必须说出来：点了没反应用户只会一直点。
               放在列表上方而不是那一行里——重新拉数据后行的身份可能已经变了。 */}
@@ -538,11 +495,19 @@ export function HomeDashboard(props: HomeDashboardProps) {
       项目」的语义；从首页一步进到另一个项目，少一次弹层。只有一个项目时
       不渲染——一张卡重复两遍没有信息量。
     */}
-    {others.length > 0 && <section className="home-panel">
-      <header className="home-panel-head"><h2>其它项目</h2></header>
+    <section className="home-panel">
+      <header className="home-panel-head"><h2>作品切换与整理</h2>
+        <button type="button" className="btn small" onClick={props.onCreateProject}>新建作品</button>
+      </header>
+      <div className="home-project-tools">
+        <input type="search" aria-label="搜索作品" placeholder="搜索作品名称" value={projectSearch} onChange={event => setProjectSearch(event.target.value)} />
+        <select aria-label="作品排序" value={projectSort} onChange={event => setProjectSort(event.target.value)}>
+          <option value="recent">最近活动</option><option value="title">名称排序</option><option value="words">正式正文字数</option>
+        </select>
+      </div>
       <div className="home-panel-body">
         <ul className="home-project-list">
-          {others.map(item => <li key={item.project_id}>
+          {visibleProjects.map(item => <li key={item.project_id}>
             <button
               type="button"
               className="home-project-row"
@@ -562,7 +527,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
             >
               <span className="home-project-title">{item.title}</span>
               <span className="home-project-meta">
-                {item.genre} · {formatNumber(item.committed_words)} 字
+                {genreLabel(item.genre)} · 正式正文 {formatNumber(item.committed_words)} 字
                 · {item.committed_chapter_count}/{item.chapter_count} 章
               </span>
               {/*
@@ -580,7 +545,9 @@ export function HomeDashboard(props: HomeDashboardProps) {
           </li>)}
         </ul>
       </div>
-    </section>}
+        {visibleProjects.length === 0 && <p className="hint">{projectSearch ? '没有匹配的作品' : '暂无其他作品'}</p>}
+      <OrganizationPanel compact onChanged={hiddenId => { void reload(); props.onOrganizationChanged?.(hiddenId); }} />
+    </section>
   </div></div>;
 }
 
@@ -597,6 +564,16 @@ export function HomeDashboard(props: HomeDashboardProps) {
  * 那条路径也有处理（见 `dismissTask` 的 catch）。
  */
 const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+
+function ResumeInfo({ projectId, chapterId }: { projectId: string; chapterId: string }) {
+  const { data, error, loading, reload } = usePanelData(() => getChapter(chapterId), [chapterId], '读取最近章节失败。');
+  if (error) return <p className="home-resume-info">章节字数暂未读到 <button type="button" className="btn small" onClick={reload}>重试读取</button></p>;
+  if (loading || !data || data.project_id !== projectId) return <p className="home-resume-info">正在读取章节字数…</p>;
+  return <p className="home-resume-info">
+    {data.draft_content === null ? '正文' : '草稿'} {formatNumber(countWords(data.draft_content ?? data.content))} 字
+    <span>· 章节更新于 {formatTime(data.updated_at)}</span>
+  </p>;
+}
 
 function isTerminalJobStatus(status: string): boolean {
   return TERMINAL_JOB_STATUSES.has(status);
@@ -623,7 +600,7 @@ function PendingList(props: {
 
   const hasAny = needs.length > 0 || running.length > 0 || !props.readinessReady
     || card.pending_proposal_count > 0 || card.overdue_foreshadow_count > 0
-    || card.unapplied_memory_patch_count > 0;
+    || card.unapplied_memory_patch_count > 0 || (card.unresolved_findings.blocker ?? 0) > 0;
 
   if (!hasAny) {
     return <StateBlock
@@ -631,11 +608,17 @@ function PendingList(props: {
       type="empty"
       icon="✓"
       title="没有待处理项"
-      description="待办来自写作过程：Canon 变更、到期伏笔、审校问题。现在没有等你的事。"
+      description="当前作品没有待确认设定、过期伏笔或待应用记忆更新；最近任务列表暂无待办。会话内的工具确认请在对应对话中处理。"
     />;
   }
 
   return <ul className="home-task-list">
+    {(card.unresolved_findings.blocker ?? 0) > 0 && <li>
+      <button type="button" className="home-task-row is-needs" onClick={() => props.onOpenInProject(card.project_id, 'stats')}>
+        <span className="home-task-main"><b>{card.unresolved_findings.blocker} 条历史阻断意见待核对</b><span>当前作品 · 先查看审校统计，再核对对应章节的当前稿</span></span>
+        <span className="home-task-act">查看</span>
+      </button>
+    </li>}
     {needs.map(task => {
       /*
         终态任务多给一个「不用管了」。

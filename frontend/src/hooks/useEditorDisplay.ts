@@ -23,6 +23,7 @@
  */
 
 import { useEffect, useState } from 'react';
+import { persistPreference } from './preferencePersistence';
 
 export const EDITOR_DISPLAY_STORAGE_KEY = 'novel-os.editor-display.v1';
 
@@ -80,9 +81,12 @@ export function useEditorDisplay() {
     catch { return DEFAULT_EDITOR_DISPLAY; }
   });
   useEffect(() => {
-    try {
-      localStorage.setItem(EDITOR_DISPLAY_STORAGE_KEY, JSON.stringify(display));
-    } catch { /* 隐私模式下写不进去，只保留当前会话。 */ }
+    const reload = () => { try { setDisplay(parseEditorDisplay(localStorage.getItem(EDITOR_DISPLAY_STORAGE_KEY))); } catch { /* 保存失败由任务面板展示。 */ } };
+    window.addEventListener('novel-os:preferences-updated', reload);
+    return () => window.removeEventListener('novel-os:preferences-updated', reload);
+  }, []);
+  useEffect(() => {
+    persistPreference(EDITOR_DISPLAY_STORAGE_KEY, JSON.stringify(display), '编辑器显示');
   }, [display]);
   /** 单项翻转。工具条上的行号钮与设置页的复选框都走这一个入口。 */
   const toggle = (key: keyof EditorDisplay) =>

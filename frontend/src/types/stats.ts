@@ -22,6 +22,7 @@ export interface StatsDailyOutput {
 
 export interface StatsWriting {
   committed_words: number;
+  draft_words?: number;
   committed_chapter_count: number;
   chapter_count: number;
   target_total_words: number | null;

@@ -507,10 +507,6 @@
   font-size: var(--fs-1);
 }
 
-.context-bar-label {
-  color: var(--ink-3);
-  font-size: var(--fs-1);
-}
 
 .mention-chip {
   display: inline-flex;

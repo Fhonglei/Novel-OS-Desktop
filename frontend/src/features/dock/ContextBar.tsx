@@ -21,15 +21,14 @@ export function ContextBar({ onOpenDetail }: Props) {
   const identity = chapter.aiContext?.identity ?? null;
 
   return <div className="context-bar">
-    <span className="context-bar-label">上下文</span>
 
     {identity === null
-      ? <span className="hint">没有选中章节</span>
+      ? <span className="hint">当前作品</span>
       : <span className="mention-chip">
           @第 {identity.chapter_number} 章
         </span>}
 
-    <button
+    {identity !== null && <button
       type="button"
       className={`context-lock ${chapter.pinned ? 'is-locked' : ''}`}
       aria-pressed={chapter.pinned}
@@ -37,7 +36,7 @@ export function ContextBar({ onOpenDetail }: Props) {
         ? '已钉住：切章时上下文不再跟随'
         : '钉住后切换章节，这里引用的章节不变'}
       onClick={chapter.togglePinned}
-    >{chapter.pinned ? '已锁定' : '锁定'}</button>
+    >{chapter.pinned ? '已锁定' : '锁定'}</button>}
 
     {/*
       刻意留在 `.btn-quiet`，没跟着全局统一到 `.btn` 那套：下面的内联样式
@@ -49,6 +48,7 @@ export function ContextBar({ onOpenDetail }: Props) {
       className="btn-quiet"
       style={{ minHeight: 20, padding: '1px 6px', fontSize: 'var(--fs-1)' }}
       onClick={onOpenDetail}
-    >实际注入了什么</button>
+      title="查看实际注入了什么"
+    >上下文详情</button>
   </div>;
 }

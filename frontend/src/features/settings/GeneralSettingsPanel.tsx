@@ -7,6 +7,7 @@ import type { EditorDisplay } from '@/hooks/useEditorDisplay';
 import { PROSE_FONTS, type ProsePreferences } from '@/hooks/useProsePreferences';
 import type { ThemeController } from '@/hooks/useTheme';
 import type { ThemeMode } from '@/types/ui';
+import { usePreferencePersistence } from '@/hooks/preferencePersistence';
 import '@/styles/project-settings.css';
 
 interface Props {
@@ -48,6 +49,7 @@ const BOUND_KEYS = [
 ];
 
 export function GeneralSettingsPanel(props: Props) {
+  const persistence = usePreferencePersistence();
   const [page, setPage] = useState<GeneralSettingsPage>(DEFAULT_GENERAL_SETTINGS_PAGE);
   const meta = generalPageMetaOf(page);
   return <MkScope><div className="ov-split general-settings-workspace">
@@ -63,7 +65,11 @@ export function GeneralSettingsPanel(props: Props) {
       <button type="button" className="ov-nav-item" onClick={props.onOpenArchive}>数据导出与还原</button>
     </nav>
     <div className="ov-main">
-      <div className="ov-hd"><div><h1>{meta.label}</h1><p>{meta.hint}</p></div></div>
+      <div className="ov-hd"><div><h1>{meta.label}</h1><p>应用设置 · 当前设备的所有作品</p><p>{meta.hint}</p></div></div>
+      {persistence.error && <div className="note warn" role="alert">
+        {persistence.error}保存失败，本次选择仍然有效，关闭应用后可能丢失。
+        <button type="button" className="btn small" onClick={persistence.retry}>重试保存偏好</button>
+      </div>}
       {page === 'general' && <GeneralPage theme={props.theme} />}
       {page === 'editor' && <EditorPage prose={props.prose} onChange={props.onProseChange} onReset={props.onResetProse}
         display={props.display} onDisplayChange={props.onDisplayChange} />}
@@ -76,18 +82,20 @@ export function GeneralSettingsPanel(props: Props) {
 function GeneralPage({ theme }: { theme: ThemeController }) {
   return <>
     <Sec title="界面">
-      <Row label="主题" stack desc="按环境和阅读习惯选择，手稿纸面会跟随主题变化。">
+      <Row label="主题" desc="按环境和阅读习惯选择，手稿纸面会跟随主题变化。">
         <div className="set-radios" role="radiogroup" aria-label="主题">{THEMES.map(choice => <label key={choice.value} className="set-opt">
           <input type="radio" name="theme-mode" value={choice.value} checked={theme.mode === choice.value}
             onChange={() => theme.setTheme(choice.value)} aria-label={choice.label} /><span>{choice.label}</span>
         </label>)}</div>
       </Row>
       {theme.mode === 'system' && <p className="hint">当前系统偏好为<strong>{theme.theme === 'dark' ? '深色' : '浅色'}</strong>。</p>}
-      <Row label="界面语言"><span className="set-val">简体中文</span></Row>
     </Sec>
-    <Sec title="启动与保存">
-      <Row label="启动位置" desc="自动恢复最近打开的作品和章节。"><span className="set-val">记住上次位置</span></Row>
-      <Row label="偏好保存" desc="主题、排版与编辑器显示随修改自动保存。"><span className="set-val">当前设备</span></Row>
+    <Sec title="当前状态" desc="以下为应用当前行为，无需设置。">
+      <dl className="settings-status-list">
+        <div><dt>界面语言</dt><dd>简体中文</dd></div>
+        <div><dt>启动位置</dt><dd>自动恢复最近打开的作品和章节</dd></div>
+        <div><dt>偏好保存</dt><dd>修改后写入当前设备，保存失败会提示</dd></div>
+      </dl>
     </Sec>
   </>;
 }

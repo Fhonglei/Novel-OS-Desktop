@@ -24,6 +24,7 @@ interface Props {
   initialSectionId: string;
   onAskAssistant?: ((asset: AssetView) => void) | undefined;
   initialAssetId?: string | undefined;
+  initialAssetType?: string | undefined;
   onOpenKnowledge?: (() => void) | undefined;
   /** 项目级候选确认，携带具体设定或导入批次。 */
   onOpenCanon?: ((target?: AssetProposalTarget) => void) | undefined;
@@ -39,7 +40,7 @@ const MODE_LABEL: Record<MainMode, string> = {
 };
 
 export function BibleOverlay({
-  projectId, initialSectionId, initialAssetId, onOpenKnowledge, onOpenCanon, onAskAssistant,
+  projectId, initialSectionId, initialAssetId, initialAssetType, onOpenKnowledge, onOpenCanon, onAskAssistant,
   onOpenChapter, chapterNavigationDisabled, refreshSignal = 0, onOutlineChanged,
 }: Props) {
   const [sectionId, setSectionId] = useState(
@@ -73,8 +74,11 @@ export function BibleOverlay({
   }, [projectId, refreshToken, refreshSignal]);
 
   useEffect(() => {
-    const initialType = findBibleSection(initialSectionId)?.assetType;
+    const initialType = initialAssetType ?? (initialSectionId === 'outline' ? 'outline' : findBibleSection(initialSectionId)?.assetType);
     if (!initialAssetId || !initialType) return;
+    setSectionId(findBibleSection(initialSectionId)?.id ?? BIBLE_SECTIONS[0]!.id);
+    setSearchScope(initialSectionId === 'all' ? 'all' : 'category');
+    setQuery(''); setStatusFilter('all'); setSelected(null); setSelectionError(null);
     let cancelled = false;
     const intent = ++selectionIntent.current;
     fetchAsset(initialType, initialAssetId).then(asset => {
@@ -83,7 +87,7 @@ export function BibleOverlay({
       if (!cancelled && intent === selectionIntent.current) setSelectionError('这条设定已不可用，可从列表重新选择，或到回收站查看。');
     });
     return () => { cancelled = true; };
-  }, [projectId, initialAssetId, initialSectionId]);
+  }, [projectId, initialAssetId, initialAssetType, initialSectionId]);
 
   const selectedId = selected?.asset_id;
   const selectedType = selected?.asset_type;
@@ -187,6 +191,7 @@ export function BibleOverlay({
             statusFilter={statusFilter}
             selectedId={selected?.asset_id ?? null} onSelect={chooseAsset} />
             : section.assetType === null ? <OutlineList projectId={projectId} query={query} reloadToken={refreshed}
+                initialAssetId={initialSectionId === 'outline' ? initialAssetId : undefined}
                 onChanged={() => { refreshAfterExtraction(); onOutlineChanged?.(); }}
                 onOpenChapter={onOpenChapter} navigationDisabled={chapterNavigationDisabled} />
             : <AssetList projectId={projectId} assetType={section.assetType} label={section.label}

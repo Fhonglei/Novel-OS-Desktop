@@ -17,11 +17,14 @@ import { Icon } from '@/components/IconSprite';
 import { ModelPicker } from '@/components/ModelPicker';
 import { StateBlock } from '@/components/StateBlock';
 import { ModelConnectionResult } from '@/features/settings/ModelConnectionResult';
+import { ModelEditorDrawer } from './ModelEditorDrawer';
+import { OPERATION_LABELS, groupReadinessIssues } from './modelReadiness';
+import { SLOT_LABELS } from './slots';
 import { modelTestKey } from '@/features/settings/modelConnectionTests';
 import type { ModelConnectionTest } from '@/features/settings/modelConnectionTests';
 import type {
   AgentModelStatus, CapabilityBinding, ConnectionTestResult, DiscoveredModel, ModelConfig,
-  ProviderView,
+  ProviderView, ReadinessReport,
 } from '@/types/models';
 
 export interface ModelFormState {
@@ -33,6 +36,8 @@ export interface ModelFormState {
   maxOutputTokens: string;
   supportsStructured: boolean;
   supportsStreaming: boolean;
+  structuredOutputMode: 'json_schema' | 'json_object';
+  completionTransport: 'default' | 'stream';
   supportsEmbedding: boolean;
   embeddingDimensions: string;
   priceInput: string;
@@ -64,11 +69,17 @@ export function parseExtraBody(text: string): Record<string, unknown> | null {
 export const EMPTY_MODEL_FORM: ModelFormState = {
   wireModelId: '', manualWireModelId: '', displayName: '', contextWindow: '',
   maxOutputTokens: '', supportsStructured: false, supportsStreaming: false,
+  structuredOutputMode: 'json_schema', completionTransport: 'default',
   supportsEmbedding: false, embeddingDimensions: '', priceInput: '', priceOutput: '',
   extraBody: '',
 };
 
 interface ModelSectionProps {
+  showForm: boolean;
+  formError: string | null;
+  onOpenForm: () => void;
+  onCloseForm: () => void;
+  readiness: ReadinessReport | null;
   hasProvider: boolean;
   discovered: DiscoveredModel[];
   discoverLoading: boolean;
@@ -166,6 +177,7 @@ interface ModelSectionProps {
 }
 
 export function ModelSection({
+  showForm, formError, onOpenForm, onCloseForm, readiness,
   hasProvider, discovered, discoverLoading, discoverError, discoverFetched, onDiscover,
   form, onFormChange, onSubmit, disabled, testing, onVerifyBeforeSave, verifyResult,
   verifyError = null,
@@ -211,6 +223,7 @@ export function ModelSection({
   const handleAddEmbedding = () => {
     if (editing) onCancelEdit();
     onFormChange({ ...EMPTY_MODEL_FORM, supportsEmbedding: true });
+    onOpenForm();
     // jsdom 不实现 scrollIntoView，可选调用让测试环境不至于因为一个滚动动作报错。
     document.getElementById('model-add')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
   };
@@ -300,10 +313,7 @@ export function ModelSection({
                     {hasProvider && <button
                       type="button"
                       className="btn primary small"
-                      onClick={() => {
-                        const target = document.getElementById('model-add');
-                        target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-                      }}
+                      onClick={onOpenForm}
                     >添加第一个模型</button>}
                     {onGotoProviders !== undefined && <button
                       type="button"
@@ -352,6 +362,8 @@ export function ModelSection({
                 <div className="minfo"><span>提供商</span>
                   <b>{providerNames.get(model.provider_id) ?? model.provider_id}</b>
                 </div>
+                <ModelPurpose model={model} readiness={readiness} />
+                <details className="model-card-details"><summary>参数与能力声明</summary>
                 <div className="minfo"><span>来源</span>
                   <b>{model.discovered_from === 'manual' ? '手填 ID' : '列表选取'}</b>
                 </div>
@@ -359,15 +371,14 @@ export function ModelSection({
                   <b className="mono">{model.context_window.toLocaleString('zh-CN')}</b>
                 </div>
                 <div className="minfo"><span>结构化输出</span>
-                  {/* 不支持用琥珀色（设计稿这一格就是 --amber）：它不是错误，
-                      是「这个模型做不了需要结构化输出的那些 Agent」。 */}
+                  {/* 未勾选只能说明未声明，不能冒充能力验证结论。 */}
                   <b className={model.supports_structured ? '' : 'st-txt wait'}>
-                    {model.supports_structured ? '支持' : '不支持'}
+                    {model.supports_structured ? '已声明支持' : '未声明支持'}
                   </b>
                 </div>
                 <div className="minfo"><span>流式输出</span>
                   <b className={model.supports_streaming ? '' : 'st-txt wait'}>
-                    {model.supports_streaming ? '支持' : '不支持'}
+                    {model.supports_streaming ? '已声明支持' : '未声明支持'}
                   </b>
                 </div>
                 {/*
@@ -382,6 +393,7 @@ export function ModelSection({
                   三个槽位的模型，那三个槽位立刻变未绑定、相关功能阻断，
                   而用户在点删除的那一刻完全看不到这个后果。
                 */}
+                </details>
                 <UsageLine model={model} bindings={bindings} agents={agents} />
 
                 {/*
@@ -452,18 +464,7 @@ export function ModelSection({
                 <ModelConnectionResult test={connectionTests[modelTestKey(model.provider_id, model.model_config_id, model.wire_model_id)]} />
               </article>)}
 
-              {/*
-                设计稿 `.mcards` 的最后一格是一张虚线「添加模型」卡。
-
-                它不只是装饰：卡片排到这里就断了，而真正的添加表单在下面
-                `#model-add` 那一段——不滚下去看不到。稿把入口放在这一排的末尾，
-                正好补上那一跳。
-
-                稿里它是个 `<button>`，点开弹窗。本项目没有那个弹窗，添加是页内
-                的一整段表单（ModelPicker + 手填通道 + 显示名等字段），
-                所以这里滚过去并聚焦那一段，而不是新做一个弹窗——
-                同一件事有两个入口、两套校验，是更贵的错。
-              */}
+              {/* 添加入口与编辑入口共用侧栏中的同一份表单。 */}
               {/*
                 不跟着 `disabled` 禁用：这张卡只是滚到下面那一段，不改任何数据。
                 保存正在飞的时候把「翻下去看看」也一起锁掉没有道理，
@@ -479,24 +480,8 @@ export function ModelSection({
                   在一屏里读到两个同名按钮，分不出差别；按名字取控件的测试
                   也会一次撞上两个。可见文字仍按稿保持四个字。
                 */
-                aria-label="添加模型：跳到下方的添加段"
-                onClick={() => {
-                  const target = document.getElementById('model-add');
-                  /*
-                    `scrollIntoView` 也要可选调用：jsdom 没实现它，直接调会抛
-                    TypeError，测试里看起来像产品缺陷。页头那个「添加模型」
-                    按钮同样这么写（ModelSettingsPanel.tsx:479）。
-                  */
-                  target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-                  /*
-                    滚过去还不够：得让键盘焦点也跟过去，否则用 Tab 的人点了这张卡
-                    之后焦点还留在原处。`.section-body` 里第一个可聚焦控件就是
-                    ModelPicker 的按钮。
-                  */
-                  target?.querySelector<HTMLElement>(
-                    'button:not([disabled]), select:not([disabled]), input:not([disabled])',
-                  )?.focus();
-                }}
+                aria-label="添加模型：打开配置侧栏"
+                onClick={onOpenForm}
               >
                 {/*
                   `text-align` 照稿写在行内（稿 2256 行就是这么写的）：
@@ -527,6 +512,8 @@ export function ModelSection({
       onAdd={handleAddEmbedding}
     />
 
+    {showForm && <ModelEditorDrawer onClose={onCloseForm} disabled={disabled}>
+    {formError && <p className="error-note" role="alert">{formError}</p>}
     <section className="sec" id="model-add" aria-labelledby="discover-heading">
       {/*
         标题跟着状态变：这一段既是「添加」也是「编辑」。不变的话，点了卡上的 ⚙
@@ -694,6 +681,7 @@ export function ModelSection({
               <input
                 type="checkbox"
                 checked={form.supportsStructured}
+                id="model-structured-capability"
                 onChange={event => onFormChange({
                   ...form, supportsStructured: event.target.checked,
                 })}
@@ -747,6 +735,25 @@ export function ModelSection({
                 })}
               />
             </label>}
+          </fieldset>
+
+          <fieldset className="cap-set" style={{ gridColumn: '1 / -1' }}>
+            <legend>回复格式与接收方式</legend>
+            <label>结构化输出格式
+              <select aria-label="结构化输出格式" value={form.structuredOutputMode} disabled={disabled}
+                onChange={event => onFormChange({ ...form, structuredOutputMode: event.target.value as 'json_schema' | 'json_object' })}>
+                <option value="json_schema">JSON Schema</option>
+                <option value="json_object">JSON Object（本地仍校验完整结构）</option>
+              </select>
+            </label>
+            <label>完整回复接收方式
+              <select aria-label="完整回复接收方式" value={form.completionTransport} disabled={disabled}
+                onChange={event => onFormChange({ ...form, completionTransport: event.target.value as 'default' | 'stream' })}>
+                <option value="default">协议默认</option>
+                <option value="stream">流式接收，完整核验后交付</option>
+              </select>
+            </label>
+            <p className="hint">按服务商实际能力选择。JSON Object 适用于 OpenAI 兼容接口；流式接收需先声明支持流式输出。</p>
           </fieldset>
 
           {/*
@@ -828,7 +835,7 @@ export function ModelSection({
           >
             <p className="test-verdict">
               <span aria-hidden="true">{verifyResult.success ? '✓' : '✕'}</span>
-              {verifyResult.success ? '这个模型可用' : '这个模型不可用'}
+              {verifyResult.success ? '连接通过' : '连接失败'}
               {/*
                 红色走设计稿的 .red（`.mk .tag.red` 压得住），等宽仍留给 .tag-mono——
                 `.mk .tag` 没有声明 font-family，所以这一半不会被抢走。
@@ -845,12 +852,13 @@ export function ModelSection({
               <dd>{verifyResult.request_url ?? '未记录'}</dd>
             </dl>
             {verifyResult.success && <p className="hint">
-              确认可用了，点「添加模型配置」把它留下来。
+              接口已响应，可添加模型配置；用途就绪仍取决于能力声明与绑定。
             </p>}
           </div>}
         </form>
       </div>
     </section>
+    </ModelEditorDrawer>}
   </>;
 }
 
@@ -1192,12 +1200,25 @@ function UsageLine({ model, bindings, agents }: {
    * 所以这里也不给图标：没绑定就没有「绑到哪里去」这件事可指。
    */
   if (slotCount === 0 && agentCount === 0) {
-    return <div className="mbound is-idle">还没有槽位或 Agent 绑定它，删掉不影响任何功能</div>;
+    return <div className="mbound is-idle">尚未分配用途</div>;
   }
   return <div className="mbound">
     <Icon name="layers" small />
-    已绑 {slotCount} 个槽位
-    {agentCount > 0 && ` · ${agentCount} 个 Agent 单独绑定`}
-    {slotCount > 0 && '，删掉会让这些槽位变成未绑定'}
+    {[...new Set([
+      ...bindings.filter(binding => binding.model_config_id === model.model_config_id).map(binding => SLOT_LABELS[binding.capability_slot]),
+      ...agents.filter(agent => agent.resolution?.resolved_model.model_config_id === model.model_config_id
+        && agent.resolution.resolved_by === 'agent_binding').map(agent => agent.agent_name),
+    ])].join('、')}
+  </div>;
+}
+
+function ModelPurpose({ model, readiness }: { model: ModelConfig; readiness: ReadinessReport | null }) {
+  const blocked = groupReadinessIssues(readiness).find(group => group.modelId === model.model_config_id);
+  const ready = Object.entries(readiness?.operations ?? {}).filter(([, state]) => state.ready
+    && state.consumers.some(consumer => consumer.model_config_id === model.model_config_id));
+  return <div className="model-purpose">
+    {!model.enabled ? '用途配置：模型已停用' : blocked ? `用途配置：${blocked.operations.length} 项待处理`
+      : ready.length ? `配置可用于：${ready.map(([id]) => OPERATION_LABELS[id] ?? id).join('、')}`
+        : readiness?.operations ? '用途配置：尚无就绪用途' : '用途配置：待检查'}
   </div>;
 }

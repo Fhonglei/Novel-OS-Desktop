@@ -149,6 +149,43 @@ beforeEach(() => {
 });
 
 describe('知识库异步请求按作品与资料隔离', () => {
+  it('助手定位实际资料并加载原文，后续渲染不会抢走作者的手动选择', async () => {
+    const documents = [documentStub(), documentStub({ document_id: 'doc-2', title: '航海资料.txt' })];
+    mocked.overview.mockResolvedValue(overviewStub({ documents }));
+    mocked.content.mockImplementation(async (projectId, documentId) => ({
+      project_id: projectId, document_id: documentId, title: documentId === 'doc-2' ? '航海资料.txt' : '参考小说.txt',
+      text: documentId === 'doc-2' ? '核定载重吨位三千吨。' : '作者手动查看的资料。', source_url: null,
+    }));
+    const view = render(<KnowledgePanel projectId="p1" initialDocumentId="doc-2" />);
+    await screen.findByText('核定载重吨位三千吨。');
+    expect(screen.getByRole('button', { name: '航海资料.txt' }).getAttribute('aria-pressed')).toBe('true');
+    expect(mocked.content).toHaveBeenCalledWith('p1', 'doc-2');
+    await userEvent.click(screen.getByRole('button', { name: '参考小说.txt' }));
+    await screen.findByText('作者手动查看的资料。');
+    view.rerender(<KnowledgePanel projectId="p1" initialDocumentId="doc-2" />);
+    expect(screen.getByRole('button', { name: '参考小说.txt' }).getAttribute('aria-pressed')).toBe('true');
+    expect(mocked.content).toHaveBeenCalledTimes(2);
+  });
+
+  it('新定位目标清除标题筛选，不允许借旧作品的文档 ID 加载原文', async () => {
+    mocked.overview.mockResolvedValue(overviewStub({ documents: [
+      documentStub(), documentStub({ document_id: 'doc-2', title: '航海资料.txt' }),
+    ] }));
+    const view = render(<KnowledgePanel projectId="p1" />);
+    await screen.findByRole('button', { name: '参考小说.txt' });
+    await userEvent.type(screen.getByLabelText('按标题筛选资料'), '参考小说');
+    expect(screen.queryByRole('button', { name: '航海资料.txt' })).toBeNull();
+    view.rerender(<KnowledgePanel projectId="p1" initialDocumentId="doc-2" />);
+    await waitFor(() => expect(mocked.content).toHaveBeenCalledWith('p1', 'doc-2'));
+    expect((screen.getByLabelText('按标题筛选资料') as HTMLInputElement).value).toBe('');
+    expect(screen.getByRole('button', { name: '航海资料.txt' }).getAttribute('aria-pressed')).toBe('true');
+    mocked.overview.mockResolvedValue(overviewStub({ project_id: 'p2', documents: [] }));
+    view.rerender(<KnowledgePanel projectId="p2" initialDocumentId="doc-2" />);
+    await screen.findByText('要打开的资料已不在当前作品中，请刷新后重新选择。');
+    expect(mocked.content).not.toHaveBeenCalledWith('p2', 'doc-2');
+    expect(screen.queryByRole('button', { name: '航海资料.txt' })).toBeNull();
+  });
+
   it('旧作品概览迟到时不能覆盖新作品', async () => {
     const oldOverview = pendingResult<KnowledgeOverview>();
     mocked.overview.mockReturnValueOnce(oldOverview.promise);

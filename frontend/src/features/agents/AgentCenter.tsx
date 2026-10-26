@@ -80,6 +80,10 @@ export function AgentCenter({ agents, loading, error, onRetry, onOpenPrompts, on
     </main>
     {selected && <aside ref={detailRef} tabIndex={-1} className="agent-directory-detail" aria-label="Agent 详情" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closeDetail(); } }}>
       <button className="btn small" onClick={closeDetail}>关闭详情</button>
+      {selected.implemented && promptVersions[selected.agent_id] && <div className="acts">
+        <button className="btn primary small" onClick={() => detailRef.current?.querySelector('.agent-customization')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>编辑指令与技能</button>
+        {onOpenPrompts && <button className="btn small" onClick={() => onOpenPrompts(selected.agent_id)}>编辑内置提示词</button>}
+      </div>}
       <AgentDetail key={selected.agent_id} agent={selected} promptVersion={promptVersions[selected.agent_id] ?? null} aiStyleSlotBound={aiStyleSlotBound} showPermissions={showPermissions} onTogglePermissions={() => setShowPermissions(v => !v)} onOpenPrompts={onOpenPrompts} onOpenSettings={onOpenSettings} onLimitsSaved={onRetry} />
       {selected.implemented && promptVersions[selected.agent_id] && <AgentCustomization key={`config:${selected.agent_id}`} agentId={selected.agent_id} />}
     </aside>}

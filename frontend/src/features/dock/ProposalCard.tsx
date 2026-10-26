@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 
-import type { ActionCard } from '@/types/chat';
+import type { ActionCard, BatchApproval } from '@/types/chat';
 
 import '@/styles/proposals.css';
 
@@ -138,7 +138,7 @@ const STATUS_LABELS: Record<ProposalStatus, string> = {
 
 export function ProposalCard({ proposal, onAccept, onReject, onEdit }: {
   proposal: Proposal;
-  onAccept: () => Promise<void>;
+  onAccept: (selection?: BatchApproval) => Promise<void>;
   onReject: () => Promise<void>;
   onEdit: (changes: Record<string, unknown>) => Promise<boolean>;
 }) {
@@ -147,8 +147,12 @@ export function ProposalCard({ proposal, onAccept, onReject, onEdit }: {
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [excluded, setExcluded] = useState<Set<number>>(new Set());
   const pending = proposal.status === 'pending';
   const actionable = pending || proposal.status === 'confirmed';
+  const selectable = pending && Array.isArray(proposal.card.items) && Boolean(proposal.card.payload_hash);
+  const selected = proposal.segments.map((_, index) => index).filter(index => !excluded.has(index));
+  const partial = proposal.card.batch_results?.some(item => item.state === 'failed');
   async function perform(action: () => Promise<void>) {
     if (busy) return;
     setBusy(true);
@@ -174,12 +178,21 @@ export function ProposalCard({ proposal, onAccept, onReject, onEdit }: {
     {proposal.body.length > 160 && <button className="btn small" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? '收起说明' : '展开说明'}
     </button>}
-    {proposal.segments.map(segment => <details className="proposal-content" key={segment.id} open={proposal.segments.length === 1}>
+    {proposal.segments.map((segment, index) => <details className="proposal-content" key={segment.id} open={proposal.segments.length === 1}>
       <summary>{segment.label}</summary>
+      {selectable && <label className="proposal-selection">
+        <input type="checkbox" checked={!excluded.has(index)} disabled={busy || editing} aria-label={`批准${segment.label}`} onChange={event => {
+          const checked = event.target.checked;
+          setExcluded(current => { const next = new Set(current); if (checked) next.delete(index); else next.add(index); return next; });
+        }} />批准此项
+      </label>}
       <div className="proposal-diff">
         <div><p className="diff-label">原值</p><p className="diff-old">{segment.before ?? '新增提案，无旧值'}</p></div>
         <div><p className="diff-label">拟保存内容</p><p className="diff-new">{segment.after}</p></div>
       </div>
+      {proposal.card.batch_results?.filter(item => item.item_index === index).map(item => <p className="proposal-result" key={item.item_index}>
+        {item.state === 'succeeded' ? '已保存' : item.state === 'rejected' ? '未批准' : item.state === 'failed' ? `失败：${item.error}` : '已批准，待执行'}
+      </p>)}
     </details>)}
     <details className="proposal-source">
       <summary>查看来源与依据</summary>
@@ -205,8 +218,10 @@ export function ProposalCard({ proposal, onAccept, onReject, onEdit }: {
     </form>}
     {proposal.resultNote && <p className="proposal-result" role={proposal.status === 'confirmed' ? 'alert' : 'status'}>{proposal.resultNote}</p>}
     {!editing && actionable && <div className="proposal-actions">
-      <button type="button" className="btn small primary" disabled={busy} onClick={() => void perform(onAccept)}>
-        {busy ? '处理中…' : proposal.status === 'confirmed' ? '重试执行' : '批准并继续'}
+      <button type="button" className="btn small primary" disabled={busy || (selectable && selected.length === 0)} onClick={() => void perform(() => onAccept(
+        selectable ? { selected_item_indices: selected, expected_payload_hash: proposal.card.payload_hash! } : undefined,
+      ))}>
+        {busy ? '处理中…' : proposal.status === 'confirmed' ? partial ? '重试失败项' : '重试执行' : selectable && selected.length < proposal.segments.length ? `批准所选（${selected.length} 项）` : '批准并继续'}
       </button>
       {pending && proposal.fields.length > 0 && <button type="button" className="btn small" disabled={busy} onClick={() => {
         setValues(Object.fromEntries(proposal.fields.map(field => [field.path.join('.'), field.value])));

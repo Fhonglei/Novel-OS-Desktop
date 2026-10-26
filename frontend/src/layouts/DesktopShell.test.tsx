@@ -149,16 +149,18 @@ function renderShell(
   layout = createLayout(),
   overlay: OverlayView | null = null,
   handlers: {
+    chapterId?: string;
+    tree?: ReturnType<typeof novelTreeStub>;
     onProjectIdChange?: (value: string) => void;
     onChapterIdChange?: (value: string) => void;
   } = {},
 ) {
   const onOverlayChange = vi.fn();
   const onRefreshStudioProvider = vi.fn(async () => {});
-  const tree = novelTreeStub();
+  const tree = handlers.tree ?? novelTreeStub();
   const rendered = render(<DesktopShell
     projectId="project-1"
-    chapterId="chapter-1"
+    chapterId={handlers.chapterId ?? 'chapter-1'}
     onProjectIdChange={handlers.onProjectIdChange ?? vi.fn()}
     onChapterIdChange={handlers.onChapterIdChange ?? vi.fn()}
     novelTree={tree}
@@ -188,6 +190,16 @@ function renderShell(
 }
 
 describe('DesktopShell', () => {
+  it.each(['chapter-1', 'deleted-chapter'])('仅恢复当前作品目录里存在的章节：%s', async saved => {
+    localStorage.setItem('novel-os:resume-chapter:project-1', saved);
+    const onChapterIdChange = vi.fn();
+    renderShell(createLayout(), null, { chapterId: '', onChapterIdChange,
+      tree: novelTreeStub({ tree: [volumeStub({ project_id: 'project-1' }, [chapterStub({ chapter_id: 'chapter-1' })])] }),
+    });
+    if (saved === 'chapter-1') await waitFor(() => expect(onChapterIdChange).toHaveBeenCalledWith(saved));
+    else expect(onChapterIdChange).not.toHaveBeenCalled();
+    localStorage.removeItem('novel-os:resume-chapter:project-1');
+  });
   it('渲染三栏与底部状态线', () => {
     // aria-label 跟着改版一起改了：「小说浏览器」→「卷章与设定」
     //（浏览器是文件管理器的词，这些是设定不是文件），

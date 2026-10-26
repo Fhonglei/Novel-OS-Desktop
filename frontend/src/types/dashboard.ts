@@ -10,6 +10,8 @@ export interface DashboardProjectCard {
   title: string;
   genre: string;
   committed_words: number;
+  /** 已保存草稿的独立快照；旧版服务未提供时显示未知。 */
+  draft_words?: number;
   target_total_words: number | null;
   /** 0 到 1。null 表示用户没填目标总字数，此时不画进度条。 */
   progress_ratio: number | null;

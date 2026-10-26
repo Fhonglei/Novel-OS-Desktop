@@ -54,7 +54,13 @@ export interface ActionCard {
   result_note?: string | null;
   reject_reason?: string | null;
   result_ref?: string | null;
+  payload_hash?: string;
+  batch_results?: { item_index: number; name: string; state: 'approved' | 'rejected' | 'succeeded' | 'failed'; result_ref: string | null; error: string | null }[];
   [key: string]: unknown;
+}
+export interface BatchApproval {
+  selected_item_indices: number[];
+  expected_payload_hash: string;
 }
 export interface ChatMessage { message_id: string; role: MessageRole; content: string; tags?: string[]; cards: ActionCard[]; [key: string]: unknown; }
 export interface MessageSendResponse { message_id: string; intent: string; confidence: number; content: string; cards: ActionCard[]; needs_clarification: boolean; clarifying_question: string | null; }

@@ -1,0 +1,9 @@
+[
+  {"command":"preferences.theme","name":"切换深浅主题","source":"frontend/src/hooks/useTheme.ts","status":"已接入设备落盘、回读与持久化回执"},
+  {"command":"preferences.prose","name":"正文字号、字体与排版","source":"frontend/src/hooks/useProsePreferences.ts","status":"已接入字号、字体、行距、页面宽度及幂等回执"},
+  {"command":"preferences.editor","name":"编辑器显示选项","source":"frontend/src/hooks/useEditorDisplay.ts","status":"已接入目标、字数、AI 标记、行号开关及落盘回执"},
+  {"command":"workspace.navigate","name":"切换章节与功能页面","source":"frontend/src/layouts/DesktopShell.tsx","status":"已接入当前作品的章节定位、离开保护和持久化回执；跨作品先由作者切换"},
+  {"command":"workspace.overlay","name":"打开设定、大纲及任务结果","source":"frontend/src/layouts/OverlayRouter.tsx","status":"按真实资产、资料与任务 ID 定位成果；支持大纲正文、原文与原任务人审，沿用离开保护和回执"},
+  {"command":"attachment.select","name":"选择本机附件","source":"frontend/src/features/dock/AiDock.tsx","status":"需要作者选择文件"},
+  {"command":"archive.download","name":"下载导出文件","source":"frontend/src/features/dock/WorkspaceSteps.tsx","status":"需要浏览器下载交互"}
+]

@@ -1,6 +1,11 @@
 /* 应用与作品两个作用范围，共用现有颜色与控件。 */
 .mk .general-settings-workspace { grid-template-columns: 190px minmax(0, 1fr); }
 .general-settings-workspace > .ov-main { width: 100%; max-width: 840px; }
+.mk .general-settings-workspace .set-row { display: grid; grid-template-columns: minmax(180px, 240px) minmax(0, 1fr); gap: 24px; align-items: center; }
+.mk .general-settings-workspace .set-ctl { justify-self: start; justify-content: flex-start; margin-left: 0; }
+.settings-status-list { margin: 0; color: var(--muted); }
+.settings-status-list > div { display: grid; grid-template-columns: 130px 1fr; padding: 12px 0; gap: var(--s4); }
+.settings-status-list dd { margin: 0; color: var(--text); }
 .settings-availability { padding: 12px 0; border-top: 1px solid var(--ac-line); }
 .settings-availability > summary { cursor: pointer; color: var(--ink-2); }
 .project-settings-page { min-height: 0; height: 100%; overflow: auto; padding: 20px 28px; }
@@ -13,7 +18,7 @@
 .project-settings-form .field { min-width: 0; margin: 0; }
 .project-settings-form > legend { grid-column: 1 / -1; padding: 0 0 12px; font-weight: 600; }
 .project-settings-form .inline-field { align-items: flex-start; }
-.project-settings-save { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 22px; padding: 14px 0; border-top: 1px solid var(--ac-line); background: var(--ac-panel); }
+.project-settings-save { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-top: 22px; padding: 14px 0; border-top: 1px solid var(--ac-line); background: var(--ac-panel); }
 .project-settings-save > .hint { flex: 1 1 240px; margin: 0; }
 @media (max-width: 900px) {
   .mk .general-settings-workspace { grid-template-columns: 150px minmax(0, 1fr); }
@@ -21,5 +26,8 @@
   .project-settings-head { flex-wrap: wrap; }
 }
 @media (max-width: 650px) {
+  .mk .general-settings-workspace { grid-template-columns: 125px minmax(0, 1fr); }
+  .mk .general-settings-workspace .set-row { grid-template-columns: minmax(0, 1fr); gap: var(--s2); }
+  .settings-status-list > div { grid-template-columns: minmax(0, 1fr); gap: var(--s2); }
   .project-settings-form { grid-template-columns: minmax(0, 1fr); }
 }

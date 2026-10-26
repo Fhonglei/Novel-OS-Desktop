@@ -27,6 +27,8 @@ import { MkScope } from '@/components/MkScope';
 import { PaneDivider } from '@/components/PaneDivider';
 import { useEditorDisplay } from '@/hooks/useEditorDisplay';
 import { useNarrowViewport } from '@/hooks/useNarrowViewport';
+import { readResumeChapter, rememberResumeChapter } from '@/hooks/chapterResume';
+import { DEFAULT_LAYOUT } from '@/hooks/usePersistentLayout';
 import { DEFAULT_PROSE, useProsePreferences } from '@/hooks/useProsePreferences';
 import { bibleSectionForAssetType } from '@/features/browser/bibleSections';
 import { ChapterContextProvider, useChapterContext } from '@/features/chapter/ChapterContextProvider';
@@ -54,6 +56,8 @@ import type { DockMode } from '@/types/layout';
 import type { ProviderType } from '@/types/models';
 import type { SidecarStatus } from '@/stores/sidecarStore';
 import { OVERLAY_TITLES, type OverlayView, type SettingsFocus } from '@/types/ui';
+import { callSidecar } from '@/services/sidecarClient';
+import type { AssetView } from '@/types/inspector';
 
 interface WorkflowTarget {
   projectId: string;
@@ -183,11 +187,26 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
    */
   const [dockDrawerOpen, setDockDrawerOpen] = useState(false);
   const currentProject = novelTree.projects.find(item => item.project_id === props.projectId);
+  const resumedProjectRef = useRef('');
+  useEffect(() => {
+    const chapters = novelTree.tree.flatMap(entry => entry.chapters);
+    if (novelTree.treeLoading || novelTree.treeError || chapters.length === 0) return;
+    if (chapters.some(item => item.chapter_id === props.chapterId)) {
+      rememberResumeChapter(props.projectId, props.chapterId);
+    }
+    if (resumedProjectRef.current === props.projectId) return;
+    resumedProjectRef.current = props.projectId;
+    if (props.chapterId) return;
+    const saved = readResumeChapter(props.projectId);
+    if (chapters.some(item => item.chapter_id === saved)) props.onChapterIdChange(saved);
+  }, [props.projectId, props.chapterId, props.onChapterIdChange, novelTree.tree, novelTree.treeLoading, novelTree.treeError]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [restoreInProgress, setRestoreInProgress] = useState(false);
   const [bibleSection, setBibleSection] = useState('characters');
   /** 打开设定库时要定位到哪一条（`view_character` 卡的 target_id）。 */
   const [bibleAssetId, setBibleAssetId] = useState<string | null>(null);
+  const [bibleAssetType, setBibleAssetType] = useState<string | null>(null);
+  const [knowledgeDocumentId, setKnowledgeDocumentId] = useState<string | null>(null);
   /**
    * 打开设置时要落在哪个控件上。跟 `bibleSection` 同一形状：覆盖层身份
    * 在 App（`overlay`），落点在外壳。关覆盖层时清掉，避免下次从齿轮进来
@@ -250,6 +269,7 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
       return;
     }
     if (view === null) setWorkflowTarget(null);
+    if (view !== 'knowledge') setKnowledgeDocumentId(null);
     if (view !== 'patches') setInitialFindingId(null);
     setSettingsFocus(view === 'settings' ? focus : null);
     props.onOverlayChange(view);
@@ -401,25 +421,13 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
     return '';
   }
 
-  /**
-   * 纸面空态「有章节但没选中」那一档要的两样：总章数，与「继续写哪一章」。
-   *
-   * ## 为什么不是「最近编辑的一章」
-   *
-   * `ChapterSummary`（`types/novel.ts`）没有 `updated_at`——树接口不返回时间戳。
-   * 所以「最近编辑」在这一层**算不出来**。硬按某个顺序挑一章却把按钮写成
-   * 「打开最近编辑的一章」，是用一句新的假话替换旧的那句。
-   *
-   * 拿得到的最强信号是 `has_draft`：有草稿意味着那一章动过笔。规则因此是
-   * 「最后一个有草稿的章，没有就第 1 章」——它是「写到哪儿了」的可解释近似，
-   * 而按钮名直接写出章号与标题，用户点之前就知道会打开哪一章，
-   * 不依赖这条规则猜得准不准。
-   */
+  /** 优先恢复本作品最近打开的章节；首次使用时以最后一个草稿章作为继续入口。 */
   const chapterSummary = useMemo(() => {
     const all = novelTree.tree.flatMap(entry => entry.chapters);
     if (all.length === 0) return { count: 0, resume: null };
     const drafted = all.filter(item => item.has_draft);
-    const target = drafted.length > 0 ? drafted[drafted.length - 1] : all[0];
+    const target = all.find(item => item.chapter_id === readResumeChapter(props.projectId))
+      ?? (drafted.length > 0 ? drafted[drafted.length - 1] : all[0]);
     if (target === undefined) return { count: all.length, resume: null };
     return {
       count: all.length,
@@ -428,7 +436,7 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
         label: `第 ${target.chapter_number} 章 ${target.title || '未命名'}`,
       },
     };
-  }, [novelTree.tree]);
+  }, [novelTree.tree, props.projectId, props.chapterId]);
 
 
   /** 选中即问：把选区连同意图送进 AI 坞的输入框。 */
@@ -547,6 +555,37 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
         setBibleSection('characters');
         setBibleAssetId(assetId);
         openOverlay('bible');
+      }}
+      onNavigate={async (target, active) => {
+        if (!active() || restoreInProgress) return false;
+        if (target.view === 'chapter' && target.chapter_id) return chapter.open(target.chapter_id, active);
+        if (target.view === 'wizard' && target.job_id) {
+          const job = await callSidecar<{ project_id: string; chapter_id: string | null }>(`/api/jobs/${encodeURIComponent(target.job_id)}`);
+          if (job.project_id !== props.projectId || !job.chapter_id || (target.chapter_id && target.chapter_id !== job.chapter_id)) throw new Error('任务与当前作品或章节不匹配，请重新读取执行结果。');
+          if (!active() || !await chapter.open(job.chapter_id, active) || !active()) return false;
+          openWizard(target.job_id, job.chapter_id);
+          return true;
+        }
+        let asset: AssetView | null = null;
+        if (target.asset_id) {
+          if (!target.asset_type) throw new Error('成果缺少设定类别，请重新读取执行结果。');
+          asset = await callSidecar<AssetView>(`/api/bible/${encodeURIComponent(target.asset_type)}/${encodeURIComponent(target.asset_id)}`);
+          if (target.view !== 'bible' || asset.project_id !== props.projectId) throw new Error('设定与目标页面不匹配，请重新读取成果。');
+        }
+        if (target.document_id) {
+          const doc = await callSidecar<{ project_id: string }>(`/api/knowledge/${encodeURIComponent(props.projectId)}/documents/${encodeURIComponent(target.document_id)}/content`);
+          if (target.view !== 'knowledge' || doc.project_id !== props.projectId) throw new Error('资料不属于当前作品，请重新读取成果。');
+        }
+        if (!active() || !(target.view in OVERLAY_TITLES) || !await chapter.prepareToLeave() || !active()) return false;
+        if (asset) {
+          setBibleSection(asset.asset_type === 'outline' && asset.status !== 'candidate' ? 'outline'
+            : bibleSectionForAssetType(asset.asset_type)?.id ?? 'all');
+          setBibleAssetId(asset.asset_id); setBibleAssetType(asset.asset_type);
+        }
+        if (target.document_id) setKnowledgeDocumentId(target.document_id);
+        openOverlay(target.view as OverlayView);
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        return active();
       }}
       onActionResult={result => {
         if (result.workspace_changed === true) {
@@ -682,6 +721,8 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
                       {currentProject.volume_count} 卷 · {currentProject.chapter_count} 章
                     </span>}
                   </div>
+                  <button type="button" className="btn-icon" aria-label="恢复推荐栏宽" title="恢复推荐栏宽"
+                    onClick={() => { layout.setWidth('left', DEFAULT_LAYOUT.leftWidth); layout.setWidth('right', DEFAULT_LAYOUT.rightWidth); }}>↔</button>
                   <button
                     type="button"
                     className="btn-icon"
@@ -868,6 +909,7 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
       />
 
       <OverlayRouter
+        initialKnowledgeDocumentId={knowledgeDocumentId}
         initialFindingId={initialFindingId}
         onLocatePassage={(chapterId, excerpt) => setPassageLocation(previous => ({ chapterId, excerpt, sequence: (previous?.sequence ?? 0) + 1 }))}
         initialWizardJobId={workflowTarget?.projectId === props.projectId
@@ -895,6 +937,7 @@ function DesktopShellContent(props: DesktopShellProps & { onWorkspaceReset: () =
         projectId={props.projectId}
         bibleSection={bibleSection}
         bibleAssetId={bibleAssetId}
+        bibleAssetType={bibleSection === 'all' ? bibleAssetType : null}
         operation={operation}
         readiness={props.readiness}
         cloudTransmission={props.cloudTransmission}
