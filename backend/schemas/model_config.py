@@ -234,6 +234,8 @@ class ModelConfig(BaseModel):
     max_output_tokens: int | None = Field(default=None, gt=0)
     supports_structured: bool = False
     supports_streaming: bool = False
+    structured_output_mode: Literal['json_schema', 'json_object'] = 'json_schema'
+    completion_transport: Literal['default', 'stream'] = 'default'
     supports_embedding: bool = False
     #: 维度变化必须触发向量索引重建（规格 3.4）。
     embedding_dimensions: int | None = Field(default=None, gt=0)
@@ -269,6 +271,8 @@ class ResolvedModel(BaseModel):
     max_output_tokens: int | None
     supports_structured: bool
     supports_streaming: bool
+    structured_output_mode: Literal['json_schema', 'json_object'] = 'json_schema'
+    completion_transport: Literal['default', 'stream'] = 'default'
     supports_embedding: bool
     embedding_dimensions: int | None
     price_input_per_1m: float | None = None
@@ -386,11 +390,21 @@ class OperationConsumer(BaseModel):
     is_local: bool
 
 
+class OperationIssue(BaseModel):
+    """保留问题对应的模型和职责，供界面合并展示与定位。"""
+
+    model_config = _BASE
+    agent_id: str
+    model_config_id: str | None = None
+    message: str
+
+
 class OperationReadiness(BaseModel):
     model_config = _BASE
     ready: bool
     requires_cloud_consent: bool
     issues: list[str] = Field(default_factory=list)
+    issue_details: list[OperationIssue] = Field(default_factory=list)
     consumers: list[OperationConsumer] = Field(default_factory=list)
     # 配置声明和实际连接/结构化/章节效果是不同证据，不预先声称验证通过。
     validation_scope: str = "配置检查；连接、结构化输出与实际任务效果需分别验证。"
@@ -434,8 +448,9 @@ class ConnectionTestResult(BaseModel):
     model_config = _BASE
 
     success: bool
+    test_id: str | None = None
     provider_id: str
-    #: 实际测试用的模型配置。未指定时取该 Provider 下第一个启用的模型。
+    #: 实际测试用的模型配置；直接测试 wire ID 时为空，不自动选模型。
     model_config_id: str | None = None
     latency_ms: int | None = None
     #: 实际请求地址。失败时尤其重要（规格 25.1.1 第 5 条）。
@@ -563,6 +578,8 @@ class ModelConfigCreateRequest(BaseModel):
     max_output_tokens: int | None = Field(default=None, gt=0)
     supports_structured: bool = False
     supports_streaming: bool = False
+    structured_output_mode: Literal['json_schema', 'json_object'] = 'json_schema'
+    completion_transport: Literal['default', 'stream'] = 'default'
     supports_embedding: bool = False
     embedding_dimensions: int | None = Field(default=None, gt=0)
     price_input_per_1m: float | None = Field(default=None, ge=0)
@@ -618,6 +635,8 @@ class ModelConfigUpdateRequest(BaseModel):
     max_output_tokens: int | None = Field(default=None, gt=0)
     supports_structured: bool | None = None
     supports_streaming: bool | None = None
+    structured_output_mode: Literal['json_schema', 'json_object'] | None = None
+    completion_transport: Literal['default', 'stream'] | None = None
     supports_embedding: bool | None = None
     embedding_dimensions: int | None = Field(default=None, gt=0)
     price_input_per_1m: float | None = Field(default=None, ge=0)

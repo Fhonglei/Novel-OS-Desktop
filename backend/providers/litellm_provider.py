@@ -63,6 +63,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -476,6 +477,7 @@ class _RecordingTransport(httpx.AsyncBaseTransport):
         self._extra_body = extra_body
         self.last_status: int | None = None
         self.last_error: BaseException | None = None
+        self.stream_evidence = None
 
     def _with_extra_body(self, request: httpx.Request) -> httpx.Request:
         if not self._extra_body or request.method != "POST":
@@ -508,6 +510,9 @@ class _RecordingTransport(httpx.AsyncBaseTransport):
             self.last_error = exc
             raise
         self.last_status = response.status_code
+        if self.stream_evidence is not None:
+            from providers.stream_completion import ObservedStream
+            response.stream = ObservedStream(response.stream, self.stream_evidence)
         return response
 
     async def aclose(self) -> None:
@@ -560,6 +565,8 @@ class LiteLLMProvider(ModelProvider):
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         transport: httpx.AsyncBaseTransport | None = None,
         extra_body: dict[str, Any] | None = None,
+        complete_via_stream: bool = False,
+        structured_output_mode: str = 'json_schema',
     ) -> None:
         """
         Args:
@@ -585,6 +592,12 @@ class LiteLLMProvider(ModelProvider):
         self._timeout = timeout_seconds
         self._transport = transport
         self._extra_body = dict(extra_body) if extra_body else None
+        self._complete_via_stream = complete_via_stream
+        if structured_output_mode not in {'json_schema', 'json_object'}:
+            raise ValueError('不支持的结构化输出格式。')
+        if structured_output_mode == 'json_object' and provider_type in _ANTHROPIC_TYPES:
+            raise ValueError('JSON Object 模式仅适用于 OpenAI 兼容协议，请选择 JSON Schema。')
+        self._structured_output_mode = structured_output_mode
 
     # ---------- 映射结果的只读视图 ----------
 
@@ -716,6 +729,10 @@ class LiteLLMProvider(ModelProvider):
             # OpenAI 留在 messages 里。本层不需要区分。
             messages.append({"role": "system", "content": request.system_prompt})
         messages.extend(request.messages)
+        if request.response_schema is not None and self._structured_output_mode == 'json_object':
+            # JSON Object 仅保证语法，完整业务契约仍交给模型并由原 Agent 严格校验。
+            messages.insert(0, {'role': 'system', 'content': '仅输出一个符合以下 JSON Schema 的 JSON 对象，'
+                '不要省略必填字段，不要添加解释或 Markdown：\n' + json.dumps(request.response_schema, ensure_ascii=False)})
 
         kwargs: dict[str, Any] = {
             "model": self.model_string(request.model_name),
@@ -775,6 +792,8 @@ class LiteLLMProvider(ModelProvider):
                     "strict": True,
                 },
             }
+            if self._structured_output_mode == 'json_object':
+                kwargs['response_format'] = {'type': 'json_object'}
         # 工具清单原样透传：litellm 负责把 OpenAI function-calling 格式翻译成
         # 目标协议（Anthropic 的 `tools` 顶层字段与 `input_schema`）。
         #
@@ -799,8 +818,23 @@ class LiteLLMProvider(ModelProvider):
 
         url = self.request_url
         kwargs, recorder = self._build_kwargs(request)
+        stream = None
+        if self._complete_via_stream:
+            from providers.stream_completion import AnthropicStreamEvidence, OpenAIStreamEvidence
+            recorder.stream_evidence = (AnthropicStreamEvidence() if self.provider_type in _ANTHROPIC_TYPES
+                else OpenAIStreamEvidence())
+            kwargs.update(stream=True, stream_options={"include_usage": True})
         try:
-            response = await litellm.acompletion(**kwargs)
+            if self._complete_via_stream:
+                stream = await litellm.acompletion(**kwargs)
+                _raise_if_http_error_swallowed(recorder, request_url=url, timeout_seconds=self._timeout)
+                chunks = [chunk async for chunk in stream]
+                usage = recorder.stream_evidence.verified_usage(url)
+                response = litellm.stream_chunk_builder(chunks, messages=request.messages)
+            else:
+                response = await litellm.acompletion(**kwargs)
+        except ProviderError:
+            raise
         except Exception as orig:  # noqa: BLE001
             # 全部翻译成 ProviderError。这里必须 catch 宽泛的 Exception：
             # litellm 的异常层次会随版本变化，漏掉一类就会让原始异常
@@ -812,11 +846,20 @@ class LiteLLMProvider(ModelProvider):
                 observed_status=recorder.last_status,
                 observed_transport_error=recorder.last_error,
             ) from orig
+        finally:
+            if stream is not None:
+                await stream.aclose()
 
         _raise_if_http_error_swallowed(
             recorder, request_url=url, timeout_seconds=self._timeout,
         )
-        return self._parse_response(response, request, url)
+        try:
+            result = self._parse_response(response, request, url)
+        except ProviderError as exc:
+            if self._complete_via_stream:
+                exc.usage = usage
+            raise
+        return replace(result, usage=usage) if self._complete_via_stream else result
 
     def _parse_response(
         self, response: Any, request: CompletionRequest, url: str
@@ -870,6 +913,7 @@ class LiteLLMProvider(ModelProvider):
                 "finish_reason": getattr(choices[0], "finish_reason", None),
                 "response_id": getattr(response, "id", None),
             },
+            reasoning_content=getattr(message, 'reasoning_content', None),
         )
 
     async def stream_complete(

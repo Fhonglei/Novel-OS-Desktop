@@ -77,6 +77,7 @@ class RoundResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)
     latency_ms: int = 0
+    reasoning_content: str | None = None
 
     @property
     def wants_tools(self) -> bool:
@@ -209,6 +210,7 @@ class ToolConversationAgent:
             tool_calls=list(response.tool_calls),
             usage=response.usage,
             latency_ms=latency_ms,
+            reasoning_content=response.reasoning_content,
         )
 
     def _output_tokens(self) -> int:

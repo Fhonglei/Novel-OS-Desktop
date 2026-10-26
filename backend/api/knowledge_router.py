@@ -111,7 +111,11 @@ def build_knowledge_router() -> APIRouter:
         request: Request,
         project_id: str,
         file: UploadFile = File(...),
-        category: str = Form("external"),
+        category: str = Form(
+            "external",
+            description="目标资料库的 library_id，须从本作品资料库列表或创建结果读取。"
+            "指定自建资料库时必须传其真实 ID；external 仅表示默认外部资料库。",
+        ),
     ) -> KnowledgeImportResult:
         """导入一份资料。
 

@@ -64,6 +64,9 @@ def test_configured_chat_does_not_prove_structured_task_capability(setup):
     report = resolver.operation_readiness("setting_structuring")
     assert not report.ready
     assert any("结构化" in issue for issue in report.issues)
+    assert len(report.issue_details) == 1
+    assert report.issue_details[0].model_config_id == local.model_config_id
+    assert report.issue_details[0].agent_id == "setting_structurer"
     with pytest.raises(ModelResolutionError):
         resolver.assert_ready_for(["setting_structurer"])
 

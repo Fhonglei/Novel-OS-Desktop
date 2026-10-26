@@ -99,10 +99,12 @@ class ToolName(str, Enum):
 
     # ---- 读取（规格 4.2）----
     DISCOVER_OPERATIONS = "discover_operations"
+    READ_TASK_RECORD = "read_task_record"
     LIST_DELEGATIONS = "list_delegations"
     DELEGATE_AGENT = "delegate_agent"
     INSPECT_DELEGATION = "inspect_delegation"
     UPDATE_PLAN = "update_plan"
+    SET_WORKSPACE_PREFERENCES = "set_workspace_preferences"
     READ_WORKSPACE = "read_workspace"
     EXECUTE_OPERATION = "execute_operation"
     OPEN_WORKSPACE_VIEW = "open_workspace_view"
@@ -128,6 +130,8 @@ class ToolName(str, Enum):
 #: 一个写操作绕过了确认闸门 —— 按 CLAUDE.md 的说法，这类违规会在几十章之后
 #: 表现为「设定莫名其妙变了」，届时极难追查。
 TOOL_KINDS: dict[ToolName, ToolKind] = {
+    ToolName.READ_TASK_RECORD: ToolKind.READ,
+    ToolName.SET_WORKSPACE_PREFERENCES: ToolKind.WRITE,
     ToolName.LIST_DELEGATIONS: ToolKind.READ,
     ToolName.DELEGATE_AGENT: ToolKind.WRITE,
     ToolName.INSPECT_DELEGATION: ToolKind.READ,
@@ -307,6 +311,8 @@ class ProposedSettingItem(BaseModel):
         description=(
             "设定正文。要具体到后续写作能直接引用，"
             "不要写「他很强」这类推不出任何内容的话。"
+            "从资料提取时保留对应原句，标题可放入 name；不得为了具体而扩写、合并推断或补充行动。"
+            "只有作者明确要求创作补充时才可以加入新设定。"
         ),
     )
     #: 这条设定的依据。模型自己编的要标明，从用户话里来的要指出是哪句。
@@ -321,6 +327,7 @@ class ProposedSettingItem(BaseModel):
         description=(
             "这条设定的来源。是作者说过的就指出是哪一句，"
             "是你补充的就说明依据什么推出来的。作者靠这句话决定要不要批准。"
+            "资料提取时每条都须写明附件名或 ID 及原句位置，标注推测不能替代作者对创作补充的授权。"
         ),
     )
 
@@ -403,6 +410,35 @@ class UpdatePlanArgs(BaseModel):
     model_config = _DTO
     steps: list[PlanStep] = Field(min_length=1, max_length=12)
     explanation: str = Field(default="", max_length=1000)
+    completion_mode: Literal["business", "read_only"] | None = Field(default=None,
+        description="仅查询、分析且不要求生成或保存产物时登记read_only；创建候选、修改对象、委派及界面操作用business。不得将未完成写入改报只读。")
+    goals: list[str] = Field(default_factory=list, max_length=30, description="本任务要达成的目标，不能把已失败目标省略后声称完成。")
+    prohibitions: list[str] = Field(default_factory=list, max_length=30, description="作者明确要求不要改变的内容。")
+    acceptance: list[dict[str, Any]] = Field(default_factory=list, max_length=100,
+        description="章节验收项：item_id、chapter_id、field（title/content/draft_content/volume_id）、kind（equals/unchanged）。equals 带 expected；unchanged 的基准由服务器读取。首次写入前登记。")
+
+
+class WorkspacePreferencesArgs(BaseModel):
+    model_config = _DTO
+    theme: Literal["light", "dark", "system"] | None = None
+    font_size: int | None = Field(default=None, ge=12, le=28)
+    font_size_delta: int | None = Field(default=None, ge=-4, le=4)
+    font: Literal["song", "kai", "hei"] | None = Field(default=None, description="宋体、楷体、黑体，使用已有字体选项。")
+    line_height: float | None = Field(default=None, ge=1.2, le=2.6)
+    page_width: int | None = Field(default=None, ge=480, le=1200)
+    show_goal: bool | None = None
+    show_word_count: bool | None = None
+    show_ai_marks: bool | None = None
+    show_line_numbers: bool | None = None
+    reason: str = Field(min_length=1, max_length=300)
+
+    @model_validator(mode="after")
+    def valid_change(self):
+        if self.font_size is not None and self.font_size_delta is not None:
+            raise ValueError("字号绝对值和增量只能选择一种。")
+        if all(value is None for key, value in self.model_dump().items() if key != "reason"):
+            raise ValueError("请指定主题、正文排版或编辑器显示选项。")
+        return self
 
 
 class DiscoverOperationsArgs(BaseModel):
@@ -410,6 +446,14 @@ class DiscoverOperationsArgs(BaseModel):
     query: str = Field(default="", max_length=200, description="功能关键词，可用中文或路径词如 chapters、models、export；空串列出全部，使用 offset 翻页。")
     operation: str | None = Field(default=None, description="功能清单返回的完整 operation。执行前必须用此字段获取输入参数及 Schema。")
     offset: int = Field(default=0, ge=0)
+    category: str | None = Field(default=None, max_length=80, description="按作品、卷章、设定、知识库、项目调查等目录领域筛选；省略时搜索全部领域。")
+
+
+class ReadTaskRecordArgs(BaseModel):
+    model_config = _DTO
+    action_id: str | None = Field(default=None, max_length=150, description="省略时列举当前任务执行记录；填写原 logical_action_id 可分页读取完整结果。")
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=6000, ge=1, le=20000)
 
 
 class WorkspaceOperationArgs(BaseModel):
@@ -420,17 +464,22 @@ class WorkspaceOperationArgs(BaseModel):
     body: dict[str, Any] | None = Field(default=None, description="按输入 Schema 构造的 JSON 请求体。")
     reason: str = Field(min_length=1, max_length=300, description="给作者看的具体操作说明，写清对象、目的和变更。")
     wait_seconds: int = Field(default=0, ge=0, le=30, description="读取后台任务状态时可先等待 1 到 30 秒，避免频繁查询；写操作必须为 0。")
-    attachment_id: str | None = Field(default=None, description="本会话作者上传的附件 ID。multipart 功能以 file 字段上传，body 作为表单字段；归档上传功能发送原始文件。")
+    attachment_id: str | None = Field(default=None, description="仅上传操作使用的本会话附件 ID。读取附件正文时不要填写此顶层字段，应在 path 中填写 session_id 和 attachment_id。multipart 功能以 file 字段上传，body 作为表单字段；归档上传功能发送原始文件。")
 
 
 class OpenWorkspaceViewArgs(BaseModel):
     model_config = _DTO
-    view: Literal["chapter", "settings", "knowledge", "agents", "stats", "bible", "archive", "context", "console", "prompts", "craft", "style", "patches", "canon", "asset-proposals"]
+    view: Literal["chapter", "settings", "knowledge", "agents", "stats", "bible", "archive", "context", "console", "prompts", "craft", "style", "patches", "canon", "asset-proposals", "wizard"]
     chapter_id: str | None = Field(default=None, description="打开章节时填写已查询到的真实章节 ID。")
+    asset_id: str | None = Field(default=None, description="在 bible 页定位一条真实设定或大纲资产。")
+    document_id: str | None = Field(default=None, description="在 knowledge 页定位已导入的资料。")
+    job_id: str | None = Field(default=None, description="在 wizard 页打开已有章节任务的产物和人审，不启动新任务。")
     reason: str = Field(min_length=1, max_length=300)
 
 
 TOOL_ARGS: dict[ToolName, type[BaseModel]] = {
+    ToolName.READ_TASK_RECORD: ReadTaskRecordArgs,
+    ToolName.SET_WORKSPACE_PREFERENCES: WorkspacePreferencesArgs,
     ToolName.LIST_DELEGATIONS: ListDelegationsArgs,
     ToolName.DELEGATE_AGENT: DelegateAgentArgs,
     ToolName.INSPECT_DELEGATION: InspectDelegationArgs,
@@ -457,12 +506,14 @@ TOOL_ARGS: dict[ToolName, type[BaseModel]] = {
 #: 写得含糊的后果不是它不调，是它**在错误的时机调** —— 例如把
 #: `propose_settings` 当成保存草稿的地方，一轮提二十条没依据的设定。
 TOOL_DESCRIPTIONS: dict[ToolName, str] = {
+    ToolName.READ_TASK_RECORD: "按页回读当前任务原始执行记录。长结果或历史轮次被压缩后，用 action_id、offset、limit 继续调查；无 action_id 时列举记录。",
+    ToolName.SET_WORKSPACE_PREFERENCES: "修改当前设备主题、正文字号、字体、行距、页宽与编辑器显示选项。界面实际保存并回读后才完成；页面关闭时等待。字号调大一级使用 font_size_delta=1。",
     ToolName.LIST_DELEGATIONS: "列出可用的五类专业 Agent、按需调用说明与当前会话已有委派；继续任务时先查它。",
     ToolName.DELEGATE_AGENT: "按需委派一个专业 Agent，复用真实 LangGraph 创作任务。先发现对应业务接口获取参数 Schema。只调用当前需要的角色；独立章节可先分别启动再等待。返回 202 只表示已启动，不表示完成。",
     ToolName.INSPECT_DELEGATION: "查询本会话子任务状态，必要时等待最多30秒，并在结束或暂停后读取蓝图、正文和审稿结果。看到实际结果后才能安排依赖它的下一步。",
     ToolName.UPDATE_PLAN: "维护复杂任务的简短步骤与进度，让作者看到当前安排。计划仅为进度记录，不会自动执行；完成状态必须有实际结果支持。简单任务无需计划。",
     ToolName.DISCOVER_OPERATIONS: "查找工作台全部业务功能：作品、卷章、正文、大纲、设定、知识库、创作审稿、任务、导入导出、备份、模型与提示词配置。先搜索清单，再用 operation 获取参数要求。",
-    ToolName.READ_WORKSPACE: "调用已发现的 GET 功能读取工作台数据，包括章节目录、任务进度、统计、配置。不允许修改数据。",
+    ToolName.READ_WORKSPACE: "调用注册表标明 effect=read 的功能读取数据，包括章节目录、任务进度、统计、配置和只读搜索；即使是 GET，有副作用也不能调用。",
     ToolName.EXECUTE_OPERATION: "执行已发现的工作台功能，复用界面按钮的真实接口。普通草稿任务直接执行；需要确认时界面展示操作，作者批准后自动继续。202 仅代表任务启动，须查询 job 状态，不得宣称已完成。",
     ToolName.OPEN_WORKSPACE_VIEW: "在工作台打开指定功能页面或章节，方便作者查看结果。打开章节须先查询 ID。",
     ToolName.READ_PROJECT_INFO: (

@@ -136,10 +136,16 @@ class ProjectService:
     def set_project_visibility(self, project_id: str, is_hidden: bool) -> ProjectView:
         self._require_project(project_id)
         try:
-            self._state.set_project_visibility(project_id, is_hidden)
+            from services.workspace_invocation import require_invocation, record_operation_receipt
+            with self._db.transaction():
+                invocation = require_invocation(self._db)
+                # 隐藏入口由当前助手发起时只排除它本身；创作子任务与其他任务仍须结束。
+                self._state.set_project_visibility(project_id, is_hidden, control_job_id=invocation["task_id"] if invocation else None)
+                result = self.get_project(project_id)
+                record_operation_receipt(self._db, result.model_dump(mode="json"))
         except CanonWriteError as exc:
             raise ProjectServiceError(str(exc)) from exc
-        return self.get_project(project_id)
+        return result
 
     def move_chapter(self, chapter_id: str, volume_id: str, expected_volume_id: str) -> ChapterView:
         try:

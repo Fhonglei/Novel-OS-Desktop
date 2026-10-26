@@ -31,6 +31,7 @@ from schemas.stats import (
     StatsWriting,
 )
 from services.bible_service import ProjectMissingError
+from services.draft_stats import draft_words_by_project
 
 logger = logging.getLogger("novel_os.stats")
 
@@ -179,6 +180,7 @@ class StatsService:
 
         return StatsWriting(
             committed_words=committed_words,
+            draft_words=draft_words_by_project(self._db, project_id).get(project_id, 0),
             committed_chapter_count=committed_chapters,
             chapter_count=chapter_count,
             target_total_words=target_words,
@@ -200,8 +202,8 @@ class StatsService:
                 # 不写 markdown 星号。这个字段前端按**纯文本**渲染（没有也不该有
                 # markdown 解析器），星号会原样显示在屏幕上——实测可见
                 # 「字数一律指**已经落到正文的字数**」。强调一律用「」。
-                "字数一律指「已经落到正文的字数」：草稿不进版本记录，"
-                "所以这里的数字与「今天在编辑器里敲了多少」不是一回事。"
+                "草稿字数为当前已保存草稿的快照，正式正文只统计已提交章节，二者不相加。"
+                "日产出为正文版本的净增字数，不代表当天在编辑器输入的工作量。"
             ),
         )
 

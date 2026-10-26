@@ -40,6 +40,7 @@ from schemas.model_config import (
     CompatibilityWarning,
     ModelResolution,
     OperationConsumer,
+    OperationIssue,
     OperationReadiness,
     ReadinessReport,
     ResolvedBy,
@@ -575,6 +576,7 @@ class ModelResolver:
         )
         consumers: list[OperationConsumer] = []
         issues: list[str] = []
+        issue_details: list[OperationIssue] = []
         for agent_id in agent_ids:
             try:
                 resolution = self.resolve(agent_id, job_id=job_id)
@@ -583,11 +585,17 @@ class ModelResolver:
                     agent_id=agent_id, model_config_id=model.model_config_id,
                     wire_model_id=model.wire_model_id, is_local=model.is_local,
                 ))
-                issues.extend(self._operation_config_issues(resolution))
+                model_issues = self._operation_config_issues(resolution)
+                issues.extend(model_issues)
+                issue_details.extend(OperationIssue(
+                    agent_id=agent_id, model_config_id=model.model_config_id, message=message,
+                ) for message in model_issues)
             except ModelResolutionError as exc:
                 issues.append(exc.message)
+                issue_details.append(OperationIssue(agent_id=agent_id, message=exc.message))
         return OperationReadiness(
-            ready=not issues, consumers=consumers, issues=issues,
+            ready=not issues, consumers=consumers, issues=list(dict.fromkeys(issues)),
+            issue_details=issue_details,
             requires_cloud_consent=any(not item.is_local for item in consumers),
         )
 

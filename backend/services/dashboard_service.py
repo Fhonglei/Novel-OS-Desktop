@@ -187,6 +187,9 @@ class DashboardService:
             """
         )
 
+        from services.draft_stats import draft_words_by_project
+
+        drafts = draft_words_by_project(self._db)
         today = self._today_words_by_project(day_start, day_end)
         foreshadows = self._foreshadow_counts()
         proposals = self._pending_proposal_counts()
@@ -213,6 +216,7 @@ class DashboardService:
                     title=row["title"],
                     genre=row["genre"],
                     committed_words=committed_words,
+                    draft_words=drafts.get(project_id, 0),
                     target_total_words=int(target) if target else None,
                     progress_ratio=ratio,
                     chapter_count=int(row["chapter_count"] or 0),

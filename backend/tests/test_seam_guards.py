@@ -420,7 +420,8 @@ class TestWriteToolGateSeam:
         )
 
         for name in sorted(write_tools(), key=lambda n: n.value):
-            if name in {ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW, ToolName.DELEGATE_AGENT, ToolName.UPDATE_PLAN}:
+            if name in {ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW, ToolName.DELEGATE_AGENT,
+                        ToolName.UPDATE_PLAN, ToolName.SET_WORKSPACE_PREFERENCES}:
                 # 工作台执行模式的审批由持久化步骤和原接口控制；缺少网关时必须关闭执行入口。
                 arguments = ({"operation": "POST /api/projects", "reason": "新建作品"}
                              if name is ToolName.EXECUTE_OPERATION else {"view": "settings", "reason": "打开设置"})
@@ -428,10 +429,13 @@ class TestWriteToolGateSeam:
                     arguments = {"agent_id": "plot_planner", "chapter_id": "chapter", "instruction": "规划冲突", "task_key": "plan"}
                 elif name is ToolName.UPDATE_PLAN:
                     arguments = {"steps": [{"title": "规划", "status": "pending"}]}
+                elif name is ToolName.SET_WORKSPACE_PREFERENCES:
+                    arguments = {"theme": "light", "reason": "切换阅读主题"}
                 result = executor.execute(project_id="p-guard", call_id="guard-workspace", tool_name=name.value,
                                           arguments=json.dumps(arguments, ensure_ascii=False))
                 assert result.outcome is ToolOutcome.FAILED
                 assert "尚未就绪" in result.message
+                assert not result.cards
                 continue
             assert name in sample_args, (
                 f"写入工具 {name.value} 没有样例参数，这条守卫无法验证它。"

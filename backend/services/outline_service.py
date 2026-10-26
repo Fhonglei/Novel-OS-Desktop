@@ -87,7 +87,13 @@ class OutlineService:
         self._chapters = chapter_repo
 
     def create_proposal(self, patch: OutlinePatch) -> OutlinePatchProposal:
-        request_id = self._state_manager.create_outline_patch_proposal(patch)
+        from services.workspace_invocation import workspace_invocation, record_operation_receipt
+        invocation = workspace_invocation.get()
+        def record(request_id):
+            if invocation:
+                record_operation_receipt(invocation["db"], {"project_id": patch.project_id, "request_id": request_id,
+                    "status": "pending", "patch": patch.model_copy(update={"request_id": request_id}).model_dump(mode="json")}, status_code=201)
+        request_id = self._state_manager.create_outline_patch_proposal(patch, on_created=record if invocation else None)
         return OutlinePatchProposal(
             patch=patch.model_copy(update={"request_id": request_id}),
             summary=f"大纲 Patch 已创建，等待用户确认：{patch.reason}",

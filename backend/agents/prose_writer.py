@@ -37,10 +37,11 @@ from __future__ import annotations
 
 from utils.json_text import fence_body
 import json
+import re
 import threading
 from typing import Any
 
-from agents.base import AgentExecutionResult, BaseAgent
+from agents.base import AgentExecutionResult, AgentOutputFormatError, BaseAgent
 from agents.prompt_loader import load_prompt_metadata
 from providers.base import CompletionRequest, ModelProvider, ProviderError, ProviderErrorType
 from schemas.writing import ProseDraft
@@ -338,6 +339,9 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
             "length_requirement": _length_requirement(
                 chapter_target_words, chapter_word_tolerance
             ),
+            # 数字同时供本地终验，不能只留在自然语言提示里。
+            "chapter_target_words": chapter_target_words,
+            "chapter_word_tolerance": chapter_word_tolerance,
             # 题材 / 视角 / 场景数 / 章末钩子，已由编排层渲染好（规格 29.2）。
             # None 时同样明说未设置，不编默认值。
             "creative_requirements": creative_requirements
@@ -348,6 +352,14 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
             "style_profile": _render_style_profile(style_profile),
             "craft_reference": _render_craft_reference(craft_reference),
         }
+        scenes = chapter_blueprint.get("scene_list") or []
+        if chapter_target_words and scenes:
+            context["length_requirement"] += f"本章共有{len(scenes)}场，平均每场约{round(chapter_target_words / len(scenes))}字；展开每场动作、阻力、对白与结果，不要把整章压成梗概。"
+        return self.run(context, job_id=job_id, node_name=node_name)
+
+    def run(self, context, *, job_id=None, node_name=None):
+        self._target_words = context.get("chapter_target_words")
+        self._word_tolerance = context.get("chapter_word_tolerance")
         return super().run(context, job_id=job_id, node_name=node_name)
 
     def _execute(self, prompt: str, retry_count: int):
@@ -382,16 +394,29 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
         try:
             payload = json.loads(stripped)
         except json.JSONDecodeError as error:
-            from agents.base import AgentOutputFormatError
             raise AgentOutputFormatError(
-                f"模型响应不是合法 JSON（{error.msg}，第 {error.lineno} 行第 {error.colno} 列）。"
+                f"模型响应不是合法 JSON（{error.msg}，第 {error.lineno} 行第 {error.colno} 列）。",
+                retryable=response.usage.output_tokens < self._output_tokens(8192),
             ) from error
 
         if not isinstance(payload, dict):
-            from agents.base import AgentOutputFormatError
             raise AgentOutputFormatError("模型响应顶层必须是 JSON 对象。")
 
+        # 先校验原始字段与类型，再从完整正文复核统计；不信任模型自报字数。
+        draft = self.output_schema.model_validate(payload)
+        draft = draft.model_copy(update={
+            "word_count": len(re.findall(r"[\u4e00-\u9fff]", draft.content)),
+            "paragraph_count": len([p for p in re.split(r"\n\s*\n", draft.content) if p.strip()]),
+        })
+        target, tolerance = getattr(self, "_target_words", None), getattr(self, "_word_tolerance", None)
+        if target and target > 0 and tolerance is not None and 0 <= tolerance < 1:
+            lower, upper = int(target * (1 - tolerance)), int(target * (1 + tolerance))
+            if not lower <= draft.word_count <= upper:
+                raise AgentOutputFormatError(
+                    f"正文实测{draft.word_count}个汉字，要求{lower}到{upper}字。请完整展开全部场景，使整章达到目标；不得修改统计数字冒充完成。",
+                    retryable=response.usage.output_tokens < self._output_tokens(8192),
+                )
         return AgentExecutionResult(
-            output=self.output_schema.model_validate(payload),
+            output=draft,
             usage=response.usage,
         )

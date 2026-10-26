@@ -827,6 +827,14 @@ class OutlineLevel(str, Enum):
     CHAPTER = "chapter"      # 单章纲，当前 1 章
 
 
+class NarrativeLineLinkInput(BaseModel):
+    """大纲与叙事线共享同一关联契约，归档和大纲写入必须能够相互读回。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, protected_namespaces=())
+    line_asset_id: str = Field(min_length=1)
+    role: str = Field(default="advance", min_length=1, max_length=64)
+
+
 class OutlinePayload(AssetPayload):
     """卷纲 / 近纲 / 单章纲（规格第 10 章第 15 类，层级按第 13 章）。
 
@@ -834,11 +842,14 @@ class OutlinePayload(AssetPayload):
     近纲必须滚动更新；卷纲变更需用户确认（后者由 status 的
     candidate → canon 迁移天然满足）。
 
-    与 `outlines` 表的关系同 `narrative_line`：本阶段只写 `bible_assets`，
-    独立表留给 Phase 6。
+    Phase 6 的 Patch 同时写入权威资产与 `outlines` 投影；两种入口必须
+    使用兼容的字段契约，否则已有大纲会在归档校验时被错误拒绝。
     """
 
     level: OutlineLevel
+    #: 兼容 Patch 保存的名称与卷归属；早期手工资产可以没有这两个字段。
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    volume_id: str | None = Field(default=None, min_length=1)
     #: 覆盖的章节区间。单章纲两者相等。
     covers_from: ChapterNumber | None = None
     covers_to: ChapterNumber | None = None
@@ -849,6 +860,7 @@ class OutlinePayload(AssetPayload):
     beats: list[str] = Field(default_factory=list)
     #: 本段大纲要推进哪几条叙事线。
     target_line_asset_ids: list[str] = Field(default_factory=list)
+    narrative_lines: list[NarrativeLineLinkInput] = Field(default_factory=list)
     #: 滚动更新的版次。近纲每章提交后更新一次（规格第 13 章）。
     revision: int = Field(default=1, ge=1)
 

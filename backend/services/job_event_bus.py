@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -35,6 +36,12 @@ class JobEventBus:
         self._lock = threading.RLock()
         self._subscriptions: dict[str, dict[str, _Subscription]] = {}
         self._terminals: dict[str, JobEvent] = {}
+        self._observers: list[Any] = []
+
+    def add_observer(self, observer) -> None:
+        """后台助手复用现有事件总线，在实际状态变化后核对持久依赖。"""
+        with self._lock:
+            self._observers.append(observer)
 
     def subscribe(
         self,
@@ -66,12 +73,18 @@ class JobEventBus:
 
     def publish(self, event: JobEvent) -> None:
         with self._lock:
+            observers = list(self._observers)
             subscribers = list(self._subscriptions.get(event.job_id, {}).values())
             if event.event_type.terminal and subscribers:
                 # 终态单独保留：慢消费者的中间进度被丢弃也不能丢终态。
                 self._terminals[event.job_id] = event
         for subscription in subscribers:
             self._schedule_put(subscription, event)
+        for observer in observers:
+            try:
+                observer(event)
+            except Exception:
+                logging.getLogger(__name__).exception("任务事件观察者失败；任务事实已保留")
 
     def _schedule_put(self, subscription: _Subscription, event: JobEvent) -> None:
         def deliver() -> None:
@@ -115,5 +128,6 @@ class JobEventBus:
 
     def close(self) -> None:
         with self._lock:
+            self._observers.clear()
             self._subscriptions.clear()
             self._terminals.clear()

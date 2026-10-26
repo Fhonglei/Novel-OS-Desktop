@@ -79,12 +79,16 @@ SELECT mc.model_config_id, mc.provider_id, mc.model_name, mc.display_name,
        mc.created_at, mc.updated_at,
        COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id,
        COALESCE(mci.discovered_from, 'manual')    AS discovered_from,
-       mro.extra_body                             AS extra_body
+       mro.extra_body                             AS extra_body,
+       COALESCE(mresponse.structured_output_mode, 'json_schema') AS structured_output_mode,
+       COALESCE(mresponse.completion_transport, 'default') AS completion_transport
 FROM model_configs AS mc
 LEFT JOIN model_config_identity AS mci
        ON mci.model_config_id = mc.model_config_id
 LEFT JOIN model_request_options AS mro
        ON mro.model_config_id = mc.model_config_id
+LEFT JOIN model_response_options AS mresponse
+       ON mresponse.model_config_id = mc.model_config_id
 """
 
 #: 解析结果的标准投影：模型配置 + 其 Provider 摊平成一行。
@@ -96,12 +100,16 @@ SELECT mc.model_config_id, mc.model_name, mc.context_window,
        mc.price_input_per_1m, mc.price_output_per_1m,
        COALESCE(mci.wire_model_id, mc.model_name) AS wire_model_id,
        mro.extra_body AS extra_body,
+       COALESCE(mresponse.structured_output_mode, 'json_schema') AS structured_output_mode,
+       COALESCE(mresponse.completion_transport, 'default') AS completion_transport,
        mp.provider_id, mp.provider_type, mp.base_url, mp.api_key_ref
 FROM model_configs AS mc
 LEFT JOIN model_config_identity AS mci
        ON mci.model_config_id = mc.model_config_id
 LEFT JOIN model_request_options AS mro
        ON mro.model_config_id = mc.model_config_id
+LEFT JOIN model_response_options AS mresponse
+       ON mresponse.model_config_id = mc.model_config_id
 JOIN model_providers AS mp ON mp.provider_id = mc.provider_id
 """
 
@@ -322,6 +330,8 @@ class ModelConfigStore:
         price_output_per_1m: float | None = None,
         enabled: bool = True,
         extra_body: dict[str, Any] | None = None,
+        structured_output_mode: str = 'json_schema',
+        completion_transport: str = 'default',
     ) -> ModelConfig:
         """新增模型配置（规格 26.1 `POST /api/models`）。
 
@@ -350,6 +360,7 @@ class ModelConfigStore:
             )
 
         extra_body = _checked_extra_body(extra_body)
+        self._check_response_options(structured_output_mode, completion_transport, supports_streaming)
         model_config_id = _new_id()
         now = _utcnow_iso()
 
@@ -382,6 +393,7 @@ class ModelConfigStore:
             )
             if extra_body is not None:
                 self._write_extra_body(model_config_id, extra_body, now)
+            self._write_response_options(model_config_id, structured_output_mode, completion_transport, now)
 
         stored = self.get_model_config(model_config_id)
         if stored is None:
@@ -433,6 +445,11 @@ class ModelConfigStore:
         # 额外请求参数同样在副表（迁移 026）。键在而值为 None 表示清除。
         extra_body_given = "extra_body" in changes
         new_extra_body = _checked_extra_body(changes.pop("extra_body", None))
+        response_given = bool({'structured_output_mode', 'completion_transport'} & changes.keys())
+        structured_mode = changes.pop('structured_output_mode', None) or existing.structured_output_mode
+        completion_transport = changes.pop('completion_transport', None) or existing.completion_transport
+        self._check_response_options(structured_mode, completion_transport,
+            changes.get('supports_streaming') if changes.get('supports_streaming') is not None else existing.supports_streaming)
 
         allowed = {
             "model_name", "display_name", "context_window", "max_output_tokens",
@@ -465,7 +482,7 @@ class ModelConfigStore:
                                             "embedding_dimensions",
                                             "price_input_per_1m", "price_output_per_1m"}
         }
-        if not updates and not identity_changes and not extra_body_given:
+        if not updates and not identity_changes and not extra_body_given and not response_given:
             return existing, None
 
         dimension_change: EmbeddingDimensionChange | None = None
@@ -521,6 +538,8 @@ class ModelConfigStore:
                     )
                 else:
                     self._write_extra_body(model_config_id, new_extra_body, now)
+            if response_given:
+                self._write_response_options(model_config_id, structured_mode, completion_transport, now)
 
             if dimensions_changed:
                 enqueued = self._enqueue_vector_rebuild(model_config_id)
@@ -543,6 +562,20 @@ class ModelConfigStore:
             )
 
         return stored, dimension_change
+
+    @staticmethod
+    def _check_response_options(mode, transport, supports_streaming):
+        if mode not in {'json_schema', 'json_object'} or transport not in {'default', 'stream'}:
+            raise ModelConfigError('结构化格式或完整回复接收方式无效。')
+        if transport == 'stream' and not supports_streaming:
+            raise ModelConfigError('使用流式接收完整回复前，请先确认模型支持流式输出。')
+
+    def _write_response_options(self, model_config_id, mode, transport, now):
+        self._db.execute('''INSERT INTO model_response_options
+            (model_config_id, structured_output_mode, completion_transport, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(model_config_id) DO UPDATE SET structured_output_mode=excluded.structured_output_mode,
+                completion_transport=excluded.completion_transport, updated_at=excluded.updated_at''',
+            (model_config_id, mode, transport, now))
 
     def _write_extra_body(
         self, model_config_id: str, extra_body: dict[str, Any], now: str
@@ -1175,6 +1208,8 @@ def _row_to_resolved_model(row: Any) -> ResolvedModel:
         price_input_per_1m=row["price_input_per_1m"],
         price_output_per_1m=row["price_output_per_1m"],
         extra_body=_parse_extra_body(row),
+        structured_output_mode=row['structured_output_mode'],
+        completion_transport=row['completion_transport'],
     )
 
 
@@ -1224,6 +1259,8 @@ def _row_to_model_config(row: Any) -> ModelConfig:
         price_output_per_1m=row["price_output_per_1m"],
         enabled=bool(row["enabled"]),
         extra_body=_parse_extra_body(row),
+        structured_output_mode=row['structured_output_mode'],
+        completion_transport=row['completion_transport'],
         created_at=datetime.fromisoformat(row["created_at"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
     )

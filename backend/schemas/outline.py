@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from schemas.bible import NarrativeLineState, OutlineLevel
+from schemas.bible import NarrativeLineLinkInput, NarrativeLineState, OutlineLevel
 
 _MODEL = ConfigDict(extra="forbid", str_strip_whitespace=True, protected_namespaces=())
 
@@ -24,12 +24,6 @@ class OutlineWriteStatus(str, Enum):
     """Patch 不可请求直接写 Canon，只能创建 proposal 层。"""
     CANDIDATE = "candidate"
     PLAN = "plan"
-
-
-class NarrativeLineLinkInput(BaseModel):
-    model_config = _MODEL
-    line_asset_id: str = Field(min_length=1)
-    role: str = Field(default="advance", min_length=1, max_length=64)
 
 
 class OutlineSnapshot(BaseModel):

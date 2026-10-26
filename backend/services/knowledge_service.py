@@ -197,6 +197,8 @@ class KnowledgeService:
         plan = plan_chunks(parsed.text, max_input_tokens=self._max_input_tokens())
 
         with self._db.transaction():
+            from services.workspace_invocation import require_invocation, record_operation_receipt
+            require_invocation(self._db)
             self._db.execute(
                 """
                 INSERT INTO knowledge_documents
@@ -226,6 +228,11 @@ class KnowledgeService:
                         chunk.estimated_tokens, now, now,
                     ),
                 )
+
+            # 文本、切块与来源凭据同事务。索引有独立状态，尚未完成也不能丢失导入事实。
+            stored_document = self._document_view(document_id)
+            record_operation_receipt(self._db, KnowledgeImportResult(document=stored_document, chunk_count=len(plan.chunks),
+                notes=list(parsed.notes), message="资料已保存，索引状态请按文档详情核对。").model_dump(mode="json"), status_code=201)
 
         indexed, failed = self.index_document(document_id)
 
@@ -796,6 +803,8 @@ class KnowledgeService:
         library_id = new_id()
         now = utcnow_iso()
         with self._db.transaction():
+            from services.workspace_invocation import require_invocation, record_operation_receipt
+            require_invocation(self._db)
             self._db.execute(
                 """
                 INSERT INTO knowledge_libraries
@@ -808,7 +817,9 @@ class KnowledgeService:
                     1 if retrieval_enabled else 0, now, now,
                 ),
             )
-        return self._library_view(project_id, library_id)
+            result = self._library_view(project_id, library_id)
+            record_operation_receipt(self._db, result.model_dump(mode="json"), status_code=201)
+        return result
 
     def update_library(
         self,

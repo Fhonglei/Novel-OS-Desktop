@@ -406,6 +406,34 @@ class StateManager:
             # 所以库行会跟着落到新项目下。与 chapter_lifecycle 同一形态。
             "knowledge_libraries",
         )
+        history_id_columns = {
+            **id_table_by_column,
+            "document_id": "knowledge_documents",
+            "patch_id": "outline_patch_proposals", "confirmed_request_id": "chat_action_requests",
+            "blueprint_job_id": "jobs", "task_id": "jobs", "parent_task_id": "jobs",
+            "line_asset_id": "bible_assets", "target_line_asset_id": "bible_assets",
+            "source_message_id": "chat_messages", "source_asset_id": "bible_assets",
+            "attachment_id": "chat_attachments",
+        }
+        history_targets: dict[str, str | None] = {}
+        for source, mapped in id_map.items():
+            source_id = source.split(":", 1)[1]
+            history_targets[source_id] = None if source_id in history_targets else mapped
+
+        def remap_history(value: Any, key: str = "") -> Any:
+            # 历史卡仍有查看入口，结构化引用必须指向副本；不改写正文中的原始证据。
+            if isinstance(value, dict):
+                return {name: remap_history(item, name) for name, item in value.items()}
+            if isinstance(value, list):
+                singular = key[:-1] if key.endswith("_ids") else key
+                return [remap_history(item, singular) for item in value]
+            target_table = history_id_columns.get(key)
+            if isinstance(value, str) and target_table:
+                return id_map.get(f"{target_table}:{value}")
+            if isinstance(value, str) and key in {"target_id", "result_ref"}:
+                return history_targets.get(value)
+            return value
+
         counts: dict[str, int] = {}
         with self._db.transaction():
             for table in order:
@@ -451,6 +479,23 @@ class StateManager:
                         # 运行快照和 Agent run 不属于可移植闭包，消息正文仍可保留。
                         row["packet_id"] = None
                         row["run_id"] = None
+                    elif table in {"chat_action_cards", "chat_action_requests", "outline_patch_proposals"}:
+                        payload_column = "patch_json" if table == "outline_patch_proposals" else "payload"
+                        row[payload_column] = json.dumps(
+                            remap_history(json.loads(row.get(payload_column) or "{}")), ensure_ascii=False,
+                        )
+                        if table == "chat_action_requests":
+                            archive_action_status = row.get("status")
+                            if archive_action_status not in {"pending", "confirmed", "rejected", "executed"}:
+                                raise CanonWriteError("归档中的操作请求状态无效，拒绝导入。")
+                            # 迁移 006 的确认闸门始终生效；在同一事务内落到历史终态，
+                            # 不经过执行服务，也不把源作品的未完成授权带到新作品。
+                            row["status"] = "pending"
+                            if archive_action_status in {"pending", "confirmed"}:
+                                row["reject_reason"] = "归档导入只保留历史，原审批已失效；如需执行，请重新提出请求。"
+                                row["rejected_at"] = utcnow_iso()
+                            if row.get("result_ref"):
+                                row["result_ref"] = history_targets.get(row["result_ref"])
                     elif table == "canon_change_decisions":
                         source_table = {
                             "asset": "bible_assets", "truth_event": "truth_events",
@@ -470,6 +515,10 @@ class StateManager:
                     elif table == "bible_assets":
                         row["proposed_by_agent"] = None
                         row["proposed_in_run"] = None
+                        if row.get("asset_type") == "outline":
+                            row["payload"] = json.dumps(remap_history(json.loads(row["payload"])), ensure_ascii=False)
+                    elif table == "outlines":
+                        row["payload"] = json.dumps(remap_history(json.loads(row["payload"])), ensure_ascii=False)
                     elif table == "bible_asset_history":
                         # 历史描述原作者与原文依据；导入归因不能覆盖既有证据。
                         pass
@@ -488,6 +537,13 @@ class StateManager:
                         f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})",
                         tuple(row[column] for column in columns),
                     )
+                    if table == "chat_action_requests":
+                        statuses = ("confirmed", "executed") if archive_action_status == "executed" else ("rejected",)
+                        for status in statuses:
+                            self._db.execute(
+                                "UPDATE chat_action_requests SET status=? WHERE request_id=?",
+                                (status, row["request_id"]),
+                            )
                     inserted += 1
                 counts[table] = inserted
 
@@ -1419,7 +1475,7 @@ class StateManager:
 
     # ---------- Phase 6 大纲权威资产与运行态投影 ----------
 
-    def create_outline_patch_proposal(self, patch: Any) -> str:
+    def create_outline_patch_proposal(self, patch: Any, *, on_created=None) -> str:
         """创建待确认大纲 Patch 单据；此时不写 Canon 与运行态投影。"""
         from schemas.outline import OutlinePatch
 
@@ -1457,6 +1513,9 @@ class StateManager:
                  "plan" if "plan" in target_statuses else "candidate",
                  json.dumps(payload, ensure_ascii=False), patch.reason, now),
             )
+            if on_created is not None:
+                # 凭据与提案共用提交边界；回调只能保存同步本地数据。
+                on_created(request_id)
         return request_id
 
     def apply_confirmed_outline_patch(self, request_id: str) -> list[str]:
@@ -2603,12 +2662,12 @@ class StateManager:
         if affected == 0:
             raise CanonWriteError(f"项目 {project_id} 不存在。")
 
-    def set_project_visibility(self, project_id: str, is_hidden: bool) -> None:
+    def set_project_visibility(self, project_id: str, is_hidden: bool, *, control_job_id: str | None = None) -> None:
         """仅收起日常入口；恢复不需要重建任何数据。"""
         with self._db.transaction():
             if is_hidden and self._db.query_one(
-                "SELECT 1 FROM jobs WHERE project_id = ? AND status IN ('pending','running','paused','awaiting_user') LIMIT 1",
-                (project_id,),
+                "SELECT 1 FROM jobs WHERE project_id = ? AND job_id != COALESCE(?, '') AND status IN ('pending','running','paused','awaiting_user') LIMIT 1",
+                (project_id, control_job_id),
             ):
                 raise CanonWriteError("作品还有未结束的任务，请先完成或取消任务，再隐藏作品。")
             self._db.execute(

@@ -294,7 +294,9 @@ class ChatQueryService:
             if not chapter_info:
                 return {"error": f"第 {chapter_number} 章不存在"}
             if chapter_info["status"] != "committed":
-                return {"error": f"第 {chapter_number} 章尚未提交，暂无正文"}
+                return {"error": f"第 {chapter_number} 章尚未提交，暂无已提交正文",
+                    "error_type": "chapter_not_committed", "chapter_id": chapter_info['chapter_id'],
+                    "chapter_number": chapter_number, "status": chapter_info['status']}
             return {"error": f"第 {chapter_number} 章无正文内容"}
 
         memory = self._summary_evidence.get(chapter_info["chapter_id"], project_id=project_id)

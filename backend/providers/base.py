@@ -64,12 +64,18 @@ class ProviderError(Exception):
         *,
         request_url: str | None = None,
         status_code: int | None = None,
+        usage: TokenUsage | None = None,
+        finish_reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.error_type = error_type
         self.message = message
         self.request_url = request_url
         self.status_code = status_code
+        # 响应失败不代表用量未知；只有经协议核实的服务端用量才能填写。
+        self.usage = usage
+        # 保留服务端终止原因，使调用层区分截断和可通过格式提醒纠正的错误。
+        self.finish_reason = finish_reason
 
     def __str__(self) -> str:
         parts = [self.message]
@@ -167,6 +173,8 @@ class CompletionResponse:
     #: 这样）。所以适配器层不能再把「content 为空」一律当成 EMPTY_RESPONSE：
     #: 判据变成「正文与工具调用都为空」才是真的空响应。
     tool_calls: list[ToolCall] = field(default_factory=list)
+    #: 部分兼容协议要求下一轮原样回传；不作为正文展示，也不写入用量日志。
+    reasoning_content: str | None = None
 
     @property
     def wants_tools(self) -> bool:

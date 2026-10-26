@@ -245,6 +245,11 @@ class ActionEditRequest(BaseModel):
     changes: dict[str, Any]
 
 
+class ActionConfirmRequest(BaseModel):
+    selected_item_indices: list[int] = Field(min_length=1)
+    expected_payload_hash: str = Field(min_length=64, max_length=64)
+
+
 # ========================================================================
 # 界面档位与检索标签的分离
 # ========================================================================
@@ -575,7 +580,8 @@ def build_chat_router() -> APIRouter:
         store = WorkspaceAgentStore(_db(request))
         rows = store.list(session_id)
         for row in rows:
-            if row["status"] in {"pending", "approved", "running"} and not _CHAT_TURNS.is_running(row["turn_id"]):
+            durable = _db(request).query_one("SELECT 1 FROM workspace_assistant_tasks WHERE job_id=?", (row["turn_id"],))
+            if not durable and row["status"] in {"pending", "approved", "running"} and not _CHAT_TURNS.is_running(row["turn_id"]):
                 status = "interrupted" if row["status"] == "running" else "cancelled"
                 store.update(row["step_id"], status, {"message": "原执行进程已结束，请核对结果后重新发送任务。"})
                 row["status"] = status
@@ -611,12 +617,45 @@ def build_chat_router() -> APIRouter:
             await file.close()
         return {"attachment_id": attachment_id, "filename": file.filename, "bytes": size}
 
+    @router.get("/sessions/{session_id}/attachments/{attachment_id}/text")
+    def read_workspace_attachment(session_id: str, attachment_id: str, request: Request, offset: int = 0, limit: int = 12000) -> dict:
+        """读取当前会话附件正文。按 next_offset 继续读取，直到为空；不写入设定库。"""
+        row = _db(request).query_one("SELECT * FROM workspace_agent_attachments WHERE session_id=? AND attachment_id=?", (session_id, attachment_id))
+        if row is None:
+            raise HTTPException(status_code=404, detail="附件不存在或不属于当前会话。")
+        if offset < 0 or not 1 <= limit <= 20000:
+            raise HTTPException(status_code=400, detail="正文读取范围无效。")
+        from services.assistant_attachment_text import read_attachment_text
+        try:
+            path = Path(row["stored_path"])
+            cache = path.with_suffix(path.suffix + ".text-cache")
+            if cache.exists():
+                text = cache.read_text(encoding="utf-8")
+            else:
+                text = read_attachment_text(path)
+                temporary = cache.with_suffix("." + uuid4().hex + ".tmp")
+                try:
+                    temporary.write_text(text, encoding="utf-8")
+                    temporary.replace(cache)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="文件解析失败，请检查文件是否损坏或加密，或转为 TXT 后重试。") from exc
+        end = min(len(text), offset + limit)
+        return {"attachment_id": attachment_id, "filename": row["filename"], "text": text[offset:end],
+                "total_chars": len(text), "offset": offset, "next_offset": end if end < len(text) else None}
+
     @router.post("/sessions/{session_id}/steps/{step_id}/decision")
     def workspace_decision(session_id: str, step_id: str, body: WorkspaceDecisionRequest, request: Request) -> dict:
         try:
             WorkspaceAgentStore(_db(request)).decide(session_id, step_id, body.approved)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        assistant = getattr(request.app.state, "workspace_assistant", None)
+        if assistant is not None:
+            assistant.wake_session(session_id)
         return {"status": "approved" if body.approved else "rejected"}
 
     @router.post("/sessions/{session_id}/agentic/{turn_id}/cancel")
@@ -787,8 +826,12 @@ def build_chat_router() -> APIRouter:
         try:
             result = action_service.execute_action(body.request_id)
             succeeded = result.get("success") is not False
+            assistant = getattr(request.app.state, "workspace_assistant", None)
+            action = _chat_repo(request).get_action_request(body.request_id)
+            if assistant is not None and action and action.get("session_id"):
+                assistant.wake_session(action["session_id"])
             return ActionExecuteResponse(
-                status="completed" if succeeded else "failed", result=result,
+                status="partial" if succeeded and result.get("retryable") else "completed" if succeeded else "failed", result=result,
                 error=None if succeeded else result.get("result_note", "操作未执行成功，请查看原因后重试。"),
             )
         except ValueError as exc:
@@ -798,7 +841,7 @@ def build_chat_router() -> APIRouter:
             return ActionExecuteResponse(status="failed", error=f"执行失败：{exc}")
 
     @router.post("/actions/{request_id}/confirm")
-    def confirm_action(request_id: str, request: Request) -> dict[str, Any]:
+    def confirm_action(request_id: str, request: Request, body: ActionConfirmRequest | None = None) -> dict[str, Any]:
         """确认操作请求（前端点「确认」按钮时调用）。
 
         补充接口：规格 4.3 确认闸门需要两个端点（确认/拒绝），26.4 只列了
@@ -808,10 +851,16 @@ def build_chat_router() -> APIRouter:
         """
         sm = _state_manager(request)
         try:
-            sm.confirm_action_request(request_id)
+            if body is not None:
+                from services.chat_candidate_batch import confirm_selection
+                status = confirm_selection(request.app.state.db, sm, request_id,
+                    selected=body.selected_item_indices, expected_hash=body.expected_payload_hash)
+            else:
+                sm.confirm_action_request(request_id)
+                status = "confirmed"
         except CanonWriteError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"ok": True, "request_id": request_id, "status": "confirmed"}
+        return {"ok": True, "request_id": request_id, "status": status}
 
     @router.patch("/actions/{request_id}")
     def edit_action(request_id: str, body: ActionEditRequest, request: Request) -> dict[str, Any]:
@@ -832,6 +881,10 @@ def build_chat_router() -> APIRouter:
             sm.reject_action_request(request_id, reason=reason)
         except CanonWriteError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        assistant = getattr(request.app.state, "workspace_assistant", None)
+        action = _chat_repo(request).get_action_request(request_id)
+        if assistant is not None and action and action.get("session_id"):
+            assistant.wake_session(action["session_id"])
         return {"ok": True, "request_id": request_id, "status": "rejected"}
 
     # ========================================================================

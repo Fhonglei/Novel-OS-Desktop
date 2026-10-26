@@ -39,8 +39,6 @@ Phase 7/8 的实现早已存在（`ChapterOperationsService`、`chapter_goal_ite
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 import json
 import logging
 from typing import TYPE_CHECKING, Any
@@ -104,6 +102,31 @@ class ChatActionService:
         self._postcommit = postcommit
 
     def execute_action(self, request_id: str) -> dict[str, Any]:
+        """候选提案的业务数据、原审批状态及整批凭据必须同时提交。"""
+        row = self._db.query_one("SELECT action_type,payload FROM chat_action_requests WHERE request_id=?", (request_id,))
+        if row and row["action_type"] == "create_candidate_proposal":
+            items = json.loads(row["payload"]).get("items")
+            if isinstance(items, list) and items:
+                from services.chat_candidate_batch import execute_batch
+                return execute_batch(self._db, self._sm, request_id)
+        if row and row["action_type"] in {"create_candidate_proposal", "create_plan_proposal"}:
+            class LocalActionFailed(Exception):
+                pass
+            try:
+                with self._db.transaction():
+                    result = self._execute_action(request_id)
+                    if not result.get("success"):
+                        raise LocalActionFailed()
+                    self._db.execute("INSERT INTO chat_action_receipts(request_id,result_json) VALUES(?,?)",
+                                     (request_id, json.dumps(result, ensure_ascii=False)))
+            except LocalActionFailed:
+                # 分派层会捕获异常并返回失败；外层仍须回滚已写入的本地对象。
+                self._sm.record_action_request_failure(request_id, result_note=result["result_note"])
+                return result
+            return result
+        return self._execute_action(request_id)
+
+    def _execute_action(self, request_id: str) -> dict[str, Any]:
         """执行一条已确认的操作请求。
 
         **必须** status=confirmed 才执行。pending 或 rejected 抛异常。
@@ -249,28 +272,7 @@ class ChatActionService:
     def _execute_create_candidate_proposal(
         self, project_id: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        """确认后创建 candidate 层提案，绝不接受 canon 目标。
-
-        ## 两种载荷形状
-
-        单条（历史形状）：`asset_type` / `name` / `content` 在顶层。
-        批次（工具循环的 `propose_settings`）：`items` 是一个列表。
-
-        按 `items` 在不在分派，而不是给批次单开一个 `ActionType`：规格 4.3 的
-        10 类操作由数据库钉住（迁移 006 的 `chat_action_operation`），加一类要
-        动迁移，而这两种载荷做的是同一件事——创建 candidate 提案。
-
-        ## 为什么必须显式处理批次
-
-        不处理的话，批次载荷会落到单条那条路上：`payload.get("asset_type")`
-        取不到值，于是造出一条名叫「未命名提案」、类型 `term` 的资产，
-        而用户卡面上写的是「确认导入 5 条设定」。**它不会报错**——五条设定
-        变成一条垃圾记录，而界面显示操作成功。
-        """
-        items = payload.get("items")
-        if isinstance(items, list) and items:
-            return self._execute_candidate_batch(project_id, items)
-
+        """处理历史单条候选；批次在公开入口走逐项审批和执行凭据。"""
         asset_type = str(payload.get("asset_type") or payload.get("target_asset_type") or "term")
         name = str(payload.get("name") or payload.get("suggested_name") or "未命名提案").strip()
         content = payload.get("proposed_fields") or payload.get("payload")
@@ -299,77 +301,6 @@ class ChatActionService:
             reason="用户确认后的对话 Candidate 提案",
         )
         return {"result_ref": asset_id, "result_note": "Candidate 提案已创建，状态为 candidate。"}
-
-    def _execute_candidate_batch(
-        self, project_id: str, items: list[Any]
-    ) -> dict[str, Any]:
-        """一次确认落一批 candidate（工具循环的 `propose_settings`）。
-
-        ## 为什么部分失败也要把成功的那些留下
-
-        整批回滚听起来更干净，但代价是：二十条里有一条 `asset_type` 不合法，
-        用户点了确认，什么都没发生 —— 而他不知道是哪一条的问题，只能让 AI
-        重来一遍。
-
-        所以逐条落，失败的记进 `result_note`。用户看到「18 条已创建，2 条失败：
-        XXX」，可以只补那两条。这个取舍对 candidate 层是安全的：它们不影响
-        后续生成（规格 10.1），半批落库不会污染任何东西。
-
-        ## `rationale` 为什么进 payload 而不是 summary
-
-        `summary` 是设定本身的摘要，会进 ContextPacket 喂给写作 Agent。
-        而 `rationale` 说的是「这条设定是怎么来的」——那是给用户审批用的元信息，
-        混进 summary 会让它出现在写作提示词里，模型会把「作者说过这一点」
-        当成设定内容的一部分。
-        """
-        created: list[str] = []
-        failures: list[str] = []
-
-        for raw in items:
-            if not isinstance(raw, dict):
-                failures.append(f"载荷不是对象：{raw!r}"[:80])
-                continue
-            name = str(raw.get("name") or "").strip()
-            asset_type = str(raw.get("asset_type") or "").strip()
-            body = str(raw.get("content") or "").strip()
-            if not name or not asset_type:
-                failures.append(f"缺名字或类型：{name or '(空)'}")
-                continue
-
-            fields: dict[str, str] = {"proposal": body or "待补充的候选设定"}
-            rationale = str(raw.get("rationale") or "").strip()
-            if rationale:
-                fields["rationale"] = rationale
-
-            try:
-                asset_id = self._sm.create_asset(
-                    project_id=project_id,
-                    asset_type=asset_type,
-                    name=name,
-                    summary=body[:200] or None,
-                    payload={"custom_fields": fields},
-                    status="candidate",
-                    tags=[],
-                    reason="用户确认后的对话 Candidate 提案（批量）",
-                )
-            except Exception as exc:  # noqa: BLE001
-                # 逐条兜住：一条的类型不合法不该让其余十九条一起丢。
-                failures.append(f"{name}：{exc}"[:120])
-                continue
-            created.append(asset_id)
-
-        if not created:
-            raise CanonWriteError(
-                "这一批设定一条都没能创建。"
-                + ("原因：" + "；".join(failures) if failures else "")
-            )
-
-        note = f"已创建 {len(created)} 条 Candidate 提案，状态为 candidate。"
-        if failures:
-            note += f"另有 {len(failures)} 条失败：" + "；".join(failures)
-        # `result_ref` 只放第一条：那一列是单个引用，放不下一批。
-        # 完整清单在 note 里，而条数是用户真正要核对的东西。
-        return {"result_ref": created[0], "result_note": note}
 
     def _execute_create_chapter_goal_draft(
         self, payload: dict[str, Any]

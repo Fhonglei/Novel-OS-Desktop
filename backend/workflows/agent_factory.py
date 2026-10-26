@@ -35,8 +35,8 @@ from providers.registry import build_provider
 from services.secret_store import SecretStore
 
 
-#: 可选槽位未绑定、只跑本地检测时记进 agent_runs.model_name 的值。
-UNBOUND_LOCAL_ONLY_MODEL_ID = "未绑定（仅本地检测）"
+#: 保留信封要求的 provider/model 格式；审计页的模型名明确说明只有本地检测。
+UNBOUND_LOCAL_ONLY_MODEL_ID = "local/未绑定（仅本地检测）"
 
 
 class _BudgetProvider(ModelProvider):
@@ -215,6 +215,11 @@ class WorkflowAgentFactory:
         model = resolution.resolved_model
         provider = build_provider(model, self._secret_store)
         if job_id:
+            dependency = self._db.query_one("SELECT * FROM workspace_assistant_dependencies WHERE child_job_id=?", (job_id,))
+            if dependency:
+                from services.workspace_budget import WorkspaceBudgetProvider
+                if not isinstance(provider, WorkspaceBudgetProvider):
+                    provider = WorkspaceBudgetProvider(provider, db=self._db, dependency=dependency, model=model)
             from workflows.checkpointer import NovelOSCheckpointer
             row = self._db.query_one("SELECT thread_id FROM jobs WHERE job_id = ?", (job_id,))
             checkpoint = (NovelOSCheckpointer(self._db, job_id=job_id).get_tuple(

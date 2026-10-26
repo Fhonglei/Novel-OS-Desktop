@@ -71,6 +71,10 @@ class JobsService:
 
     def pause(self, job_id: str, reason: str | None = None) -> JobView:
         self.get(job_id)
+        assistant = getattr(self.executor, "workspace_assistant", None)
+        if assistant is not None and assistant.owns(job_id):
+            assistant.pause(job_id)
+            return self.view(self.job_store.get_required(job_id))
         result = self.job_store.transition(job_id, JobStatus.PAUSED, progress_note=reason)
         self.cancellation.request_pause(job_id)
         if self.executor is not None:

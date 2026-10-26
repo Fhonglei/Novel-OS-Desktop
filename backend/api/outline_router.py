@@ -34,8 +34,8 @@
 ## 分层约束
 
 router 只做参数校验、调 service、拼响应，不直接执行 SQL。
-Provider 由 `_director_service` 组装：本轮只接 Fake Provider 之外的注入点，
-真实模型解析属 Phase 7 的事，这里不自行选模型（规格最高原则 15、16）。
+Provider 由 `_director_service` 在请求时通过现有模型工厂解析，沿用作者的绑定、
+密钥存储与预算；测试可显式注入替身，不自行选择模型（规格最高原则 15、16）。
 """
 
 from __future__ import annotations
@@ -100,13 +100,7 @@ def _line_service(request: Request) -> NarrativeLineService:
 
 
 def _director_service(request: Request):
-    """组装第 5、6 步的编排服务。
-
-    Agent 的 Provider 从 `app.state.outline_director_provider` 取：
-    本轮不接真实模型解析（那是 Phase 7 的能力槽位解析），
-    测试注入 Fake Provider，未就绪时明确报 503 而不是静默降级
-    （规格 23.1、最高原则 16「找不到就阻止运行，不静默回退」）。
-    """
+    """请求时解析当前绑定；避免设置已保存却仍沿用启动时的空 Provider。"""
     from agents.outline_director import OutlineDirectorAgent
     from database.agent_run_audit import AgentRunAuditStore
     from services.context_builder import ContextBuilder
@@ -115,23 +109,23 @@ def _director_service(request: Request):
     db = _db(request)
     provider = getattr(request.app.state, "outline_director_provider", None)
     if provider is None:
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "大纲导演还没有可用的模型 Provider。"
-                "请先在设置里为 planning_reasoning 能力槽位绑定模型，再重试。"
-            ),
-        )
-
-    model_id = getattr(request.app.state, "outline_director_model_id", None)
-    if not model_id:
-        raise HTTPException(
-            status_code=503,
-            detail="大纲导演缺少已解析模型标识，无法创建可审计的 Agent。",
-        )
+        from workflows.agent_factory import WorkflowAgentFactory
+        secret_store = getattr(request.app.state, "secret_store", None)
+        if secret_store is None:
+            raise HTTPException(503, "密钥存储尚未就绪，请重新打开工作台。")
+        try:
+            agent = WorkflowAgentFactory(db, secret_store).outline_director(_invoking_task(request))
+        except RuntimeError as exc:
+            raise HTTPException(503, "大纲模型不可用：" + str(exc)
+                + " 请在设置里为 planning_reasoning 槽位或大纲导演独立绑定模型后重试。") from exc
+    else:
+        model_id = getattr(request.app.state, "outline_director_model_id", None)
+        if not model_id:
+            raise HTTPException(503, "大纲导演缺少已解析模型标识，无法创建可审计的 Agent。")
+        agent = OutlineDirectorAgent(provider, model_id=model_id)
 
     return OutlineDirectorService(
-        agent=OutlineDirectorAgent(provider, model_id=model_id),
+        agent=agent,
         outline_service=_outline_service(request),
         narrative_line_service=_line_service(request),
         project_repo=ProjectRepository(db),
@@ -142,6 +136,13 @@ def _director_service(request: Request):
         # 它的 token 与成本不会进 `agent_runs`，首页统计里就少了这一块。
         audit_store=AgentRunAuditStore(db),
     )
+
+
+def _invoking_task(request: Request) -> str | None:
+    # 来源由内部网关注入，普通请求不能伪造任务归属。
+    from services.workspace_invocation import require_invocation
+    invocation = require_invocation(_db(request))
+    return invocation["task_id"] if invocation else None
 
 
 # ========================================================================
@@ -300,7 +301,7 @@ def build_outline_router() -> APIRouter:
         """
         service = _director_service(request)
         try:
-            result = service.propose_volume_outline_revision(project_id, payload)
+            result = service.propose_volume_outline_revision(project_id, payload, job_id=_invoking_task(request))
         except OutlineGenerationBlocked as exc:
             detail = str(exc)
             raise HTTPException(
@@ -424,13 +425,14 @@ def _propose(request: Request, project_id: str, *, step: str) -> dict[str, Any]:
     （失败源在模型侧，不是用户请求的错）。
     """
     service = _director_service(request)
+    job_id = _invoking_task(request)
     try:
         if step == "volume":
-            proposal = service.propose_first_volume_outline(project_id)
+            proposal = service.propose_first_volume_outline(project_id, job_id=job_id)
         elif step == "roll":
-            proposal = service.propose_rolling_near_term_update(project_id)
+            proposal = service.propose_rolling_near_term_update(project_id, job_id=job_id)
         else:
-            proposal = service.propose_first_near_term_outline(project_id)
+            proposal = service.propose_first_near_term_outline(project_id, job_id=job_id)
     except OutlineGenerationBlocked as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (NarrativeLineProjectionError, OutlineProjectionError) as exc:

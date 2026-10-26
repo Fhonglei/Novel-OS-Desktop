@@ -82,6 +82,12 @@ class RetryingProvider(ModelProvider):
     （日志、错误文案），包装不应该改变 Provider 的身份。
     """
 
+    def limit_attempts(self, maximum: int) -> None:
+        """持久化助手逐次预留预算，禁止装饰器在预算层之外暗中重发。"""
+        if maximum < 1:
+            raise ValueError("调用次数上限至少为 1。")
+        self._max_retries = min(self._max_retries, maximum - 1)
+
     def __init__(
         self,
         inner: ModelProvider,

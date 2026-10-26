@@ -40,6 +40,7 @@ class DashboardProjectCard(BaseModel):
     genre: str
     #: 已提交章节的字数合计。草稿不计（规格最高原则 13）。
     committed_words: int = 0
+    draft_words: int = 0
     target_total_words: int | None = None
     #: 已提交字数占目标的比例，0 到 1。目标未填时为 None，UI 不画进度条。
     progress_ratio: float | None = None

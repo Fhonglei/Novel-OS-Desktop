@@ -181,6 +181,7 @@ class ChatToolLoop:
                     system_prompt=system_prompt, messages=thread
                 )
             except ProviderError as exc:
+                total = _add_usage(total, exc.usage or TokenUsage())
                 self._record_provider_failure(exc)
                 return LoopOutcome(
                     stop=ToolLoopStop.FAILED,
@@ -368,6 +369,7 @@ class ChatToolLoop:
                 system_prompt=system_prompt, messages=thread, allow_tools=False
             )
         except ProviderError as exc:
+            total = _add_usage(total, exc.usage or TokenUsage())
             self._record_provider_failure(exc)
             return LoopOutcome(
                 stop=ToolLoopStop.FAILED,
@@ -424,6 +426,7 @@ class ChatToolLoop:
                 system_prompt=system_prompt, messages=thread, allow_tools=False
             )
         except ProviderError as exc:
+            total = _add_usage(total, exc.usage or TokenUsage())
             self._record_provider_failure(exc)
             return LoopOutcome(
                 stop=ToolLoopStop.FAILED,
@@ -463,10 +466,10 @@ class ChatToolLoop:
         # 归因前缀与 BaseAgent 保持一致，避免同类失败在报表中分成两行。
         # 既有审计数值列不可空，只能兼容写入 0，并在错误详情中说明未知。
         self._record_round(
-            usage=TokenUsage(), latency_ms=0,
+            usage=exc.usage or TokenUsage(), latency_ms=0,
             status=AgentRunStatus.MODEL_ERROR,
             error_type=f"provider_{exc.error_type.value}",
-            error_detail=(
+            error_detail=(f"{exc}；实际用量已记录，失败内容未交付。" if exc.usage is not None else
                 f"{exc}；模型未返回本轮用量，本轮用量与费用未知。"
                 "审计数值 0 仅为字段占位，不表示未计费。"
             ),
@@ -533,6 +536,7 @@ def _assistant_message(result: RoundResult) -> dict[str, Any]:
     """
     return {
         "role": "assistant",
+        **({'reasoning_content': result.reasoning_content} if result.reasoning_content is not None else {}),
         "content": result.text or None,
         "tool_calls": [
             {

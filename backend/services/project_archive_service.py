@@ -115,6 +115,16 @@ OPTIONAL_ARCHIVE_TABLES = {
 }
 
 EXCLUDED_ENTITIES: dict[str, str] = {
+    "chat_candidate_batch_items": "本机逐项批准与重试凭据，项目导入不得继续执行。",
+    "chat_action_receipts": "本机审批执行凭据，项目导入不得重放。",
+    "workspace_assistant_tasks": "本机助手任务与预算，项目导入不得创建可执行任务。",
+    "workspace_assistant_actions": "本机操作执行凭据，项目导入不得重放。",
+    "workspace_assistant_revisions": "本机运行任务修订历史，不属于可移植小说事实。",
+    "workspace_assistant_steps": "本机助手任务与步骤的关联，项目导入不得重放。",
+    "workspace_assistant_dependencies": "本机子任务启动意图，项目导入不得重放。",
+    "workspace_assistant_child_calls": "本机父子任务累计预算凭据，不可移植。",
+    "workspace_assistant_command_claims": "本机界面命令派发凭据，项目导入不得重放。",
+    "workspace_assistant_operation_receipts": "本机业务执行回执，项目导入不得重放。",
     "workspace_agent_steps": "本机助手执行审计，含工作台级操作和旧对象 ID；作品导入不得重放这些操作，全库备份仍保留。",
     "workspace_agent_attachments": "本机会话上传暂存文件的引用，不属于作品内容；正式导入的知识库资料由 knowledge_documents 导出。",
     "project_visibility": "作品隐藏状态是工作台偏好；导入的新作品默认显示，全库还原点保留该偏好。",
@@ -128,6 +138,7 @@ EXCLUDED_ENTITIES: dict[str, str] = {
     # 与主表同属全局配置。
     "model_config_identity": "模型 wire ID 与来源属于全局模型配置，不属于项目数据",
     "model_request_options": "模型的额外请求参数属于全局模型配置，不属于项目数据",
+    "model_response_options": "模型响应格式与传输选择属于全局模型配置，不属于项目数据",
     "provider_model_listings": "上游模型列表缓存属于本机运行态，可重新拉取",
     "capability_bindings": "全局能力槽位字典由迁移提供，不属于项目数据",
     "capability_fallbacks": "备用候选属于全局模型配置，不属于项目数据",

@@ -46,6 +46,9 @@ class WorkspaceDelegation:
             if delegation.get("task_key") == task_key:
                 if delegation != {"agent_id": agent_id, "chapter_id": chapter_id, "instruction": instruction, "task_key": task_key} or args.get("delegation_parameters") != parameters:
                     raise ValueError("task_key 已用于另一项委派。新任务请使用新标识，重试原任务须保留原参数。")
+                if g.durable and row["turn_id"] == g.turn_id and row["status"] in {"pending", "approved"}:
+                    # 同一图节点从确认等待恢复，要继续原网关步骤，而不是返回一个空的复用结果。
+                    break
                 return {"reused": True, "step_id": row["step_id"], "launch_status": row["status"],
                         "result": json.loads(row["result_json"] or "null"),
                         "message": "此任务已登记，请核实执行记录和任务状态，不要重复启动。"}
@@ -90,6 +93,8 @@ class WorkspaceDelegation:
                               reason="核对子任务状态与成果", read_only=True, wait_seconds=wait)
             job = read("", wait_seconds)
             data = job.get("data", {})
+            if g.durable and data.get("status") in {"pending", "running"}:
+                return {"waiting": {"kind": "dependency", "job_id": job_id}, "message": "等待已登记的子任务，完成后继续原助手任务。"}
             response = {"task_key": task_key, "job": job,
                         "message": "只有 completed 表示任务执行结束；awaiting_user 需要作者处理，不能自行批准。正文与记忆仍按原有确认规则生效。"}
             if data.get("status") in {"completed", "awaiting_user", "paused", "failed"}:
@@ -98,10 +103,12 @@ class WorkspaceDelegation:
             return response
         raise ValueError("当前会话没有这个子任务，请先列出委派记录。")
 
-    def plan(self, *, steps, explanation):
+    def plan(self, *, steps, explanation, goals=None, prohibitions=None, acceptance=None, completion_mode=None):
         g = self.gateway
         if not g.allow_execute or g.cancelled():
             raise ValueError("当前不能修改执行计划。")
+        from services.workspace_task_contract import update_contract
+        update_contract(g, goals=goals or [], prohibitions=prohibitions or [], acceptance=acceptance or [], completion_mode=completion_mode)
         data = {"steps": steps, "explanation": explanation}
         step_id = g.store.add(g.session_id, g.turn_id, "PLAN workspace", "更新任务计划", data, "running")
         g.store.update(step_id, "succeeded", {"data": data})

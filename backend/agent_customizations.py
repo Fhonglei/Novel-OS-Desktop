@@ -76,6 +76,16 @@ def save_skill(skill):
     return {"skill_id": key, **skill.model_dump()}
 
 
+def update_skill(skill_id, skill):
+    with _lock:
+        data = read_config()
+        if skill_id not in data["skills"]:
+            raise KeyError(skill_id)
+        data["skills"][skill_id] = skill.model_dump()
+        save_config(data)
+    return {"skill_id": skill_id, **skill.model_dump()}
+
+
 def render_customization(agent_id, context):
     data = read_config()
     config = Instructions.model_validate(data["agents"].get(agent_id, {}))

@@ -66,7 +66,7 @@ LEGAL_JOB_TRANSITIONS: Mapping[JobStatus, frozenset[JobStatus]] = {
         }
     ),
     JobStatus.PAUSED: frozenset({JobStatus.RUNNING, JobStatus.CANCELLED}),
-    JobStatus.AWAITING_USER: frozenset({JobStatus.RUNNING, JobStatus.CANCELLED}),
+    JobStatus.AWAITING_USER: frozenset({JobStatus.RUNNING, JobStatus.PAUSED, JobStatus.CANCELLED}),
     JobStatus.COMPLETED: frozenset(),
     JobStatus.FAILED: frozenset(),
     JobStatus.CANCELLED: frozenset(),

@@ -29,6 +29,7 @@ from providers.litellm_provider import LiteLLMProvider
 from providers.retrying import RetryingProvider
 from schemas.model_config import (
     IMPLEMENTED_PROVIDER_TYPES,
+    ModelConfig,
     ProviderType,
     ResolvedModel,
 )
@@ -129,13 +130,17 @@ def build_provider(
         timeout_seconds=timeout_seconds,
         transport=transport,
         extra_body=resolved.extra_body,
+        complete_via_stream=(getattr(resolved, 'completion_transport', 'default') == 'stream'
+            or (provider_type is ProviderType.ANTHROPIC and resolved.supports_streaming)),
+        structured_output_mode=getattr(resolved, 'structured_output_mode', 'json_schema'),
     )
     # 瞬时错误重试（规格 17.5）。包在这里而不是 `_instantiate` 里：
     # `build_provider_for_test()` 走的是同一个 `_instantiate`，而连接测试
     # 不该重试——它要报告的是「现在通不通」，重试会把限流中的配置显示成正常。
     #
     # 只有生产调用路径经过本函数，所以这一层的作用域恰好正确。
-    return RetryingProvider(inner)
+    from services.workspace_budget import budget_for_invocation
+    return budget_for_invocation(RetryingProvider(inner), resolved)
 
 
 def build_provider_for_test(
@@ -146,6 +151,7 @@ def build_provider_for_test(
     timeout_seconds: float = 30.0,
     transport: httpx.AsyncBaseTransport | None = None,
     extra_body: dict[str, Any] | None = None,
+    probe_model: ModelConfig | None = None,
 ) -> ModelProvider:
     """用明文参数直接构造，绕过 SecretStore。
 
@@ -157,14 +163,20 @@ def build_provider_for_test(
     if provider_type not in IMPLEMENTED_PROVIDER_TYPES:
         raise UnsupportedProviderTypeError(provider_type)
 
-    return _instantiate(
+    inner = _instantiate(
         provider_type=provider_type,
         base_url=base_url,
         api_key=api_key,
         timeout_seconds=timeout_seconds,
         transport=transport,
         extra_body=extra_body,
+        complete_via_stream=bool(probe_model and (probe_model.completion_transport == 'stream'
+            or (provider_type is ProviderType.ANTHROPIC and probe_model.supports_streaming))),
+        structured_output_mode=probe_model.structured_output_mode if probe_model else 'json_schema',
     )
+    # 助手触发的显式探测同样要计费；界面独立调用没有 invocation，保持原行为。
+    from services.workspace_budget import budget_for_invocation
+    return budget_for_invocation(inner, probe_model)
 
 
 def _instantiate(
@@ -175,6 +187,8 @@ def _instantiate(
     timeout_seconds: float,
     transport: httpx.AsyncBaseTransport | None,
     extra_body: dict[str, Any] | None = None,
+    complete_via_stream: bool = False,
+    structured_output_mode: str = 'json_schema',
 ) -> ModelProvider:
     """构造 Provider 实例。
 
@@ -196,6 +210,8 @@ def _instantiate(
         timeout_seconds=timeout_seconds,
         transport=transport,
         extra_body=extra_body,
+        complete_via_stream=complete_via_stream,
+        structured_output_mode=structured_output_mode,
     )
 
 

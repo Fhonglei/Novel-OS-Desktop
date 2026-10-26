@@ -164,6 +164,18 @@ def make_executor(db, job_store, *, deps=None, registry=None):
     )
 
 
+@pytest.mark.parametrize("status", ["cancelled", "completed", "failed"])
+def test_late_model_completion_cannot_change_terminal_job(db, job_store, monkeypatch, status):
+    project_id = make_project(db)
+    job_id, _ = make_job(db, project_id, status=status)
+    executor = make_executor(db, job_store)
+    before = job_store.get_required(job_id)
+    monkeypatch.setattr(job_store, "finish", lambda *args, **kwargs: pytest.fail("迟到结果不得修改终态"))
+    executor._fail(job_id, "late_failure", "请求结束时任务已经终止")
+    executor._succeed(job_id)
+    assert job_store.get_required(job_id) == before
+
+
 def test_api_resume_is_background_and_does_not_hold_database_lock(db, job_store, monkeypatch):
     import threading
     from workflows.ports import WorkflowDomainError

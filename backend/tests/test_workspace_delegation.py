@@ -14,6 +14,7 @@ def delegated(environment):
     app, store, saved = environment
     store.db.execute("INSERT INTO chapters VALUES('chapter','book')")
     store.db.execute_script("CREATE TABLE jobs(job_id TEXT,status TEXT,current_node TEXT,progress_note TEXT,tokens_used INTEGER,cost_used REAL,error_detail TEXT,chapter_id TEXT,project_id TEXT);")
+    store.db.execute_script("CREATE TABLE findings(finding_id TEXT PRIMARY KEY,job_id TEXT);")
 
     def endpoint(name):
         def run(chapter_id: str, body: dict | None = None):
@@ -51,6 +52,8 @@ def test_each_role_uses_existing_endpoint(delegated, role):
         result = await asyncio.to_thread(g.delegation.delegate, agent_id=role, chapter_id="chapter",
                                          instruction="完成指定任务", parameters=params, task_key=role)
         assert result["status_code"] == 202
+        assert result["outcome"] == "started"
+        assert result["verification"]["state"] == "pending"
         row = g.store.list("session")[0]
         assert row["arguments"]["delegation"]["agent_id"] == role
         assert row["job"]["status"] == "running"

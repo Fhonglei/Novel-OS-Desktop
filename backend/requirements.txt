@@ -77,6 +77,9 @@ importlib-metadata==8.9.0
 # importlib-metadata 的传递依赖，一并锁定。
 zipp==4.1.0
 
+# 助手附件的 PDF 正文读取；已有运行环境实测版本。
+pdfminer.six==20260107
+
 # ---------- 测试 ----------
 pytest==9.1.1
 pytest-asyncio==1.4.0

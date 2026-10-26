@@ -36,6 +36,7 @@ from pydantic import ValidationError
 
 from schemas.bible import AssetType
 from schemas.chat import CardType
+from schemas.workspace_operations import WorkspacePathValidationError
 from schemas.chat_tools import (  # noqa: F401 — ReadChapterArgs 等由 TOOL_ARGS 间接使用
     TOOL_ARGS,
     AskUserArgs,
@@ -135,12 +136,16 @@ class ChatToolExecutor:
             # 解析或校验失败，已经组好 FAILED 结果。
             return parsed.model_copy(update={"call_id": call_id})
 
-        if name in {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW,
+        if name in {ToolName.READ_TASK_RECORD, ToolName.SET_WORKSPACE_PREFERENCES, ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW,
                     ToolName.LIST_DELEGATIONS, ToolName.DELEGATE_AGENT, ToolName.INSPECT_DELEGATION, ToolName.UPDATE_PLAN}:
             try:
                 if self._workspace is None:
                     raise ValueError("工作台执行入口尚未就绪，请重新打开助手。")
-                if name is ToolName.LIST_DELEGATIONS:
+                if name is ToolName.READ_TASK_RECORD:
+                    data = self._workspace.read_task_record(**parsed.model_dump())
+                elif name is ToolName.SET_WORKSPACE_PREFERENCES:
+                    data = self._workspace.request_preferences(**parsed.model_dump())
+                elif name is ToolName.LIST_DELEGATIONS:
                     data = {**self._workspace.delegation.catalog(), "tasks": json.loads(self._workspace.context())["delegations"]}
                 elif name is ToolName.DELEGATE_AGENT:
                     data = self._workspace.delegation.delegate(**parsed.model_dump())
@@ -157,7 +162,14 @@ class ChatToolExecutor:
                 if data.get("status") == "deferred_restore":
                     return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.AWAITING_ANSWER,
                                       pending_question=data["message"], message=data["message"])
+                if data.get("outcome") in {"failed", "verification_failed", "unknown"} or data.get("status") in {"unknown", "interrupted"}:
+                    return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.FAILED,
+                                      data=data, message=data.get("verification", {}).get("message")
+                                      or data.get("message") or "操作结果待核对，请查询实际对象或任务，勿重复提交。")
                 return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.OK, data=data)
+            except WorkspacePathValidationError as exc:
+                return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.FAILED,
+                                  data={"preflight_rejection": "path_parameters", "executed": False}, message=str(exc))
             except ValueError as exc:
                 return ToolResult(call_id=call_id, tool_name=tool_name, outcome=ToolOutcome.FAILED, message=str(exc))
         handler = self._handlers()[name]
@@ -348,6 +360,13 @@ class ChatToolExecutor:
         模型下一步可能试第 98 章，再试第 97 章。给出总章数它一次就能问对。
         """
         result = self._query.query_chapter_content(project_id, args.chapter_number)
+        if isinstance(result, dict) and result.get('error_type') == 'chapter_not_committed':
+            # 未提交章节是正常的查询结果，不能把首次规划永久卡在失败终验。
+            return self._ok(call_id, ToolName.READ_CHAPTER, {
+                'available': False, 'kind': 'no_result', 'content_layer': 'committed',
+                'chapter_id': result['chapter_id'], 'chapter_number': args.chapter_number,
+                'status': result['status'], 'reason': result['error'],
+                'guidance': '未读取任何草稿或正文。章节目标与草稿请通过工作台章节查询读取，草稿不作为正式事实。'})
         error = result.get("error") if isinstance(result, dict) else None
         if error:
             return ToolResult(
@@ -458,6 +477,11 @@ class ChatToolExecutor:
         一批一张卡把点击从 2N 降到 1 + N，而闸门一道没少。
         """
         names = "、".join(item.name for item in args.items)
+        if self._workspace is not None and self._workspace.durable:
+            try:
+                self._workspace.assert_proposal_allowed([item.model_dump(mode="json") for item in args.items])
+            except ValueError as exc:
+                return ToolResult(call_id=call_id, tool_name=ToolName.PROPOSE_SETTINGS.value, outcome=ToolOutcome.FAILED, message=str(exc))
         return ToolResult(
             call_id=call_id,
             tool_name=ToolName.PROPOSE_SETTINGS.value,
@@ -499,8 +523,8 @@ class ChatToolExecutor:
         在构造后调用一次，把「加了工具忘接线」从运行期 KeyError 提前到
         启动期 —— 那种 KeyError 会在用户正好触发那个工具时才出现。
         """
-        workspace_tools = {ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW,
-                           ToolName.LIST_DELEGATIONS, ToolName.DELEGATE_AGENT, ToolName.INSPECT_DELEGATION, ToolName.UPDATE_PLAN}
+        workspace_tools = {ToolName.READ_TASK_RECORD, ToolName.DISCOVER_OPERATIONS, ToolName.READ_WORKSPACE, ToolName.EXECUTE_OPERATION, ToolName.OPEN_WORKSPACE_VIEW,
+                           ToolName.LIST_DELEGATIONS, ToolName.DELEGATE_AGENT, ToolName.INSPECT_DELEGATION, ToolName.UPDATE_PLAN, ToolName.SET_WORKSPACE_PREFERENCES}
         missing = sorted(n.value for n in ToolName if n not in self._handlers() and n not in workspace_tools)
         if missing:
             raise ChatToolExecutorError(

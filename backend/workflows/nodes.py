@@ -1118,6 +1118,11 @@ def make_write_prose(
             "recurring_phrases": list(state.recurring_phrases),
         }
 
+        # 复用蓝图时不会再经过规划节点；本次生成要求也必须直接交给写手。
+        instruction = intent_params(state).get("instruction")
+        if isinstance(instruction, str) and instruction.strip():
+            context["creative_requirements"] += "\n\n作者本次生成要求：\n" + instruction.strip()
+
         written = prose_writer_port.write(
             context=context, job_id=state.job_id, node_name=node_name
         )

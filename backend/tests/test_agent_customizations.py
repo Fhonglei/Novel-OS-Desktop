@@ -54,3 +54,25 @@ def test_shared_skill_is_reused_by_two_roles():
         custom.set_configuration(role, custom.Instructions(skills=[custom.Binding(skill_id=skill["skill_id"], mode="always")]))
         assert "检查原文出处" in custom.render_customization(role, {})
     assert len(custom.read_config()["skills"]) == 1
+
+
+def test_edit_shared_skill_preserves_bindings_and_updates_execution():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.agent_customizations_router import build_agent_customizations_router
+    skill = custom.save_skill(custom.Skill(name="核对", content="旧内容"))
+    roles = ("prose_writer", "conversation_responder")
+    for role in roles:
+        custom.set_configuration(role, custom.Instructions(skills=[custom.Binding(skill_id=skill["skill_id"], mode="always")]))
+    old = custom.render_customization(roles[0], {})
+    app = FastAPI()
+    app.include_router(build_agent_customizations_router())
+    client = TestClient(app)
+    response = client.put(f'/api/agent-customizations/skills/{skill["skill_id"]}', json={"name": "核对", "content": "新内容", "keywords": []})
+    assert response.status_code == 200
+    for role in roles:
+        updated = custom.render_customization(role, {})
+        assert "新内容" in updated and "旧内容" not in updated
+        assert updated != old
+    assert len(custom.read_config()["skills"]) == 1
+    assert client.put('/api/agent-customizations/skills/missing', json={"name": "无", "content": "无"}).status_code == 404

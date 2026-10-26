@@ -133,6 +133,10 @@ def _rebind_runtime_services(app: FastAPI, old_db: Any, new_db: Any, paths: Runt
     services = build_runtime_services(new_db, paths, app.state.secret_store)
     # 路由在每次请求中读取 app.state；构建失败时仍保留原对象集供回滚重建。
     app.state._state.update(services)
+    previous = getattr(app.state, "workspace_assistant", None)
+    if previous is not None:
+        from services.workspace_assistant_service import install_workspace_assistant
+        install_workspace_assistant(app, loop=previous.loop, token=previous.token)
 
 
 def pick_free_port() -> int:
@@ -221,6 +225,9 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
             raise
         app.state._state.update(services)
         app.state.restore_lock = threading.RLock()
+        import asyncio
+        from services.workspace_assistant_service import install_workspace_assistant
+        install_workspace_assistant(app, loop=asyncio.get_running_loop(), token=launch_token)
         logger.info("章节工作流执行器、操作服务与提交闭环服务已注入")
 
         try:
@@ -265,6 +272,10 @@ def create_app(launch_token: str, paths: RuntimePaths) -> FastAPI:
     app.add_middleware(RuntimeLeaseMiddleware)
     # 令牌校验覆盖所有后续路由（规格 19.2）。
     app.add_middleware(LaunchTokenMiddleware, launch_token=launch_token)
+    from api.workspace_assistant_router import build_workspace_assistant_router
+    app.include_router(build_workspace_assistant_router())
+    from api.workspace_evidence_router import build_workspace_evidence_router
+    app.include_router(build_workspace_evidence_router())
 
     # CORS 必须在令牌中间件**之后**注册，这样它才是更外层。
     #

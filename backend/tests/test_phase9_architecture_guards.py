@@ -375,6 +375,12 @@ class TestPostcommitTaskContract:
             "063_chapter_summary_evidence.sql",
             "064_workspace_agent.sql",
             "065_chapter_references.sql",
+            "066_workspace_assistant_tasks.sql",
+            "067_chat_action_receipts.sql",
+            "068_workspace_runtime_receipts.sql",
+            "069_workspace_operation_receipts.sql",
+            "070_chat_candidate_batch_items.sql",
+            "071_model_response_options.sql",
         ]
 
     @pytest.mark.parametrize(
@@ -400,6 +406,12 @@ class TestPostcommitTaskContract:
             "063_chapter_summary_evidence.sql",
             "064_workspace_agent.sql",
             "065_chapter_references.sql",
+            "066_workspace_assistant_tasks.sql",
+            "067_chat_action_receipts.sql",
+            "068_workspace_runtime_receipts.sql",
+            "069_workspace_operation_receipts.sql",
+            "070_chat_candidate_batch_items.sql",
+            "071_model_response_options.sql",
         ],
     )
     def test_new_migration_is_idempotent(self, filename: str) -> None:

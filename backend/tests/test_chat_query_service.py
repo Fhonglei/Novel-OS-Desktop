@@ -343,6 +343,13 @@ class TestBasicQueries:
         assert result["title"] == "第一章"
         assert result["content"] == "这是第一章的内容。"
 
+    def test_uncommitted_content_is_not_exposed_as_fact(self, query_service, sample_project, db):
+        db.execute("UPDATE chapters SET status='drafting',draft_content='尚未确认的合成草稿' WHERE project_id=?",(sample_project,))
+        result=query_service.query_chapter_content(sample_project,1)
+        assert result['error_type']=='chapter_not_committed'
+        assert result['chapter_id'] and result['status']=='drafting'
+        assert 'content' not in result and 'draft_content' not in result
+
     def test_query_redlines(
         self, query_service: ChatQueryService, sample_project: str
     ) -> None:

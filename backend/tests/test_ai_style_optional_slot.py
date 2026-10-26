@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from database.connection import Database
+from database.agent_run_audit import AgentRunAuditStore
 from database.model_config_store import ModelConfigStore
 from models.resolver import ModelResolutionError
 from providers.base import ProviderError
@@ -54,6 +55,13 @@ def test_unbound_detector_still_runs_local_rules(db: Database) -> None:
     assert report.model_layer_status == "unavailable"
     # 用量页上看到的是「没有模型参与」，不是一个编出来的模型名。
     assert envelope.model_id == UNBOUND_LOCAL_ONLY_MODEL_ID
+    # 本地检测同样必须留下记录，不能在审计转换时丢失。
+    run_id = AgentRunAuditStore(db).record(envelope)
+    audit = db.query_one("SELECT * FROM agent_runs WHERE run_id=?", (run_id,))
+    assert audit["provider"] == "local"
+    assert audit["model_name"] == "未绑定（仅本地检测）"
+    assert audit["input_tokens"] == audit["output_tokens"] == 0
+    assert audit["model_config_id"] is None
 
 
 def test_unbound_provider_refuses_instead_of_calling_any_model(db: Database) -> None:

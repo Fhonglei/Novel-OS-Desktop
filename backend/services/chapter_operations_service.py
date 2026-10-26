@@ -523,7 +523,9 @@ class ChapterOperationsService:
     ) -> JobAcceptedResponse:
         self._chapter(chapter_id, project_id)
         executor = self._executor()
-        job = self.job_store.create(
+        intent = ChapterOperationIntent(operation=operation, payload=payload).model_dump(mode="json")
+        from services.workspace_invocation import create_child_job
+        job, reused = create_child_job(self.job_store, intent=intent,
             project_id=project_id,
             chapter_id=chapter_id,
             job_type=job_type,
@@ -533,6 +535,8 @@ class ChapterOperationsService:
             operation=operation,
             payload=payload,
         ).model_dump(mode="json")
+        if reused:
+            return JobAcceptedResponse(job=JobView.model_validate(job), stream_url=f"/api/jobs/{job['job_id']}/stream")
         try:
             executor.start_operation(
                 job_id=job["job_id"],

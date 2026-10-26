@@ -269,7 +269,12 @@ def test_draft_does_not_count_as_output(
     assert writing["daily_output"] == []
     assert writing["committed_words"] == 0
     # 口径必须随数据下发，不能靠前端自己写一句。
-    assert "已经落到正文的字数" in writing["note"]
+    assert writing["draft_words"] == 5000
+    dashboard_card = next(card for card in client.get("/api/dashboard").json()["projects"]
+                          if card["project_id"] == project_id)
+    assert dashboard_card["draft_words"] == 5000
+    assert dashboard_card["committed_words"] == 0
+    assert "二者不相加" in writing["note"]
 
 
 def test_version_outside_window_does_not_inflate_first_day(

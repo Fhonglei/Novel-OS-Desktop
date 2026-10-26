@@ -349,10 +349,15 @@ def build_commit_router() -> APIRouter:
         `run` 是字面量段，与 `{task_id}` 同段但方法+路径不同，
         Starlette 按注册顺序先匹配到字面量路由。
         """
+        from services.workspace_operation_scope import postcommit_invocation_scope
+        try:
+            scoped = postcommit_invocation_scope(database(request), payload.model_dump())
+        except ValueError as exc:
+            raise HTTPException(409, detail={"error": "workspace_scope", "message": str(exc)}) from exc
         try:
             result = postcommit_service(request).run_pending(
-                chapter_id=payload.chapter_id,
-                project_id=payload.project_id,
+                chapter_id=scoped["chapter_id"],
+                project_id=scoped["project_id"],
                 limit=payload.limit,
             )
         except Exception as exc:
@@ -419,6 +424,11 @@ def build_commit_router() -> APIRouter:
 
     @router.post("/postcommit-tasks/{task_id}/retry", response_model=PostcommitRetryResponse)
     def retry_postcommit_task(task_id: str, request: Request) -> PostcommitRetryResponse:
+        from services.workspace_operation_scope import postcommit_invocation_scope
+        try:
+            postcommit_invocation_scope(database(request), {"task_id": task_id})
+        except ValueError as exc:
+            raise HTTPException(409, detail={"error": "workspace_scope", "message": str(exc)}) from exc
         try:
             row = store(request).request_retry(task_id)
         except Exception as exc:

@@ -48,6 +48,95 @@ def test_project_archive_round_trip_preserves_content_and_creates_new_project(db
     assert db.query_scalar("SELECT COUNT(*) FROM bible_assets WHERE project_id = ?", (imported.project_id,)) == 1
 
 
+@pytest.mark.parametrize("source_status", ["pending", "confirmed", "rejected", "executed"])
+@pytest.mark.parametrize("entrypoint", ["service", "state_manager"])
+def test_imported_action_history_is_terminal_and_references_only_the_copy(db, source_status, entrypoint):
+    from database.repositories.chat import ChatRepository
+    from services.chat_action_service import ChatActionService
+
+    project_id, chapter_id = _project(db)
+    sm = StateManager(db)
+    session_id = sm.create_chat_session(project_id=project_id, mode="chat")
+    cards = [{"card_type": "save_as_plan", "title": "保留历史审批", "requires_confirmation": True,
+              "payload": {"chapter_id": chapter_id, "content": "当时的计划内容。"}},
+             {"card_type": "open_related_chapter", "title": "查看原有章节", "payload": {"target_id": chapter_id}}]
+    sm.append_chat_message(session_id=session_id, role="assistant", content="旧对话记录", cards=cards)
+    request_id = cards[0]["request_id"]
+    if source_status in {"confirmed", "executed"}:
+        sm.confirm_action_request(request_id)
+    if source_status == "executed":
+        sm.mark_action_request_executed(request_id, result_ref=chapter_id, result_note="历史操作已完成。")
+    elif source_status == "rejected":
+        sm.reject_action_request(request_id, reason="作者原先拒绝。")
+    before = dict(db.query_one("SELECT * FROM chat_action_requests WHERE request_id=?", (request_id,)))
+    service = ProjectArchiveService(db)
+    exported = Path(service.export_project(project_id, db.path.parent / "exports").path)
+    bundle = service.inspect_archive(exported)
+    if entrypoint == "service":
+        copy_id = service.import_archive(exported).project_id
+    else:
+        copy_id = sm.import_project_archive(bundle.tables)["project_id"]
+    copied = db.query_one("SELECT * FROM chat_action_requests WHERE project_id=?", (copy_id,))
+    assert copied["status"] == ("executed" if source_status == "executed" else "rejected")
+    copy_chapter = db.query_scalar("SELECT chapter_id FROM chapters WHERE project_id=?", (copy_id,))
+    assert copied["request_id"] != request_id and json.loads(copied["payload"])["chapter_id"] == copy_chapter
+    message_id = db.query_scalar("SELECT message_id FROM chat_action_cards WHERE card_id=?", (copied["card_id"],))
+    history = ChatRepository(db).list_cards(message_id)
+    assert history[0]["request_id"] == copied["request_id"] and history[0]["request_status"] == copied["status"]
+    assert history[1]["target_id"] == copy_chapter
+    if source_status in {"pending", "confirmed"}:
+        assert "导入" in copied["reject_reason"] and copied["rejected_at"]
+    elif source_status == "executed":
+        assert copied["result_ref"] == copy_chapter and copied["executed_at"] == before["executed_at"]
+    else:
+        assert copied["reject_reason"] == before["reject_reason"]
+    with pytest.raises(CanonWriteError):
+        sm.confirm_action_request(copied["request_id"])
+    with pytest.raises(CanonWriteError):
+        ChatActionService(db, sm).execute_action(copied["request_id"])
+    assert dict(db.query_one("SELECT * FROM chat_action_requests WHERE request_id=?", (request_id,))) == before
+    assert bundle.tables["chat_action_requests"][0]["status"] == source_status
+    assert not db.query_all("PRAGMA foreign_key_check")
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_import_preserves_outline_proposal_and_projection_history_without_replay(db, applied):
+    from tests.conftest_outline import create_outline_patch, make_outline_service
+
+    project_id, _ = _project(db)
+    sm = StateManager(db)
+    line_id = make_asset(db, project_id, asset_type="narrative_line", name="归档主线",
+                         payload={"line_type": "main", "state": "active"}, status="plan")
+    request_id = sm.create_outline_patch_proposal(create_outline_patch(project_id, line_ids=[line_id]))
+    if applied:
+        sm.confirm_action_request(request_id)
+        asset_ids = sm.apply_confirmed_outline_patch(request_id)
+        sm.mark_action_request_executed(request_id, result_ref=asset_ids[0])
+    service = ProjectArchiveService(db)
+    exported = service.export_project(project_id, db.path.parent / "exports")
+    copy_id = service.import_archive(Path(exported.path)).project_id
+    proposal = db.query_one("SELECT * FROM outline_patch_proposals WHERE project_id=?", (copy_id,))
+    request = db.query_one("SELECT * FROM chat_action_requests WHERE request_id=?", (proposal["request_id"],))
+    payload = json.loads(proposal["patch_json"])
+    assert payload["project_id"] == copy_id and payload["patch_id"] == proposal["patch_id"]
+    copy_line_id = db.query_scalar("SELECT asset_id FROM bible_assets WHERE project_id=? AND asset_type='narrative_line'", (copy_id,))
+    assert payload["items"][0]["draft"]["narrative_lines"][0]["line_asset_id"] == copy_line_id
+    assert request["status"] == ("executed" if applied else "rejected")
+    assert db.query_scalar("SELECT COUNT(*) FROM outlines WHERE project_id=?", (copy_id,)) == int(applied)
+    if applied:
+        projection = db.query_one("SELECT * FROM outline_asset_projections WHERE project_id=?", (copy_id,))
+        assert projection["confirmed_request_id"] == request["request_id"]
+        assert projection["asset_id"] == request["result_ref"]
+        outline_payload = json.loads(db.query_scalar("SELECT payload FROM bible_assets WHERE asset_id=?", (projection["asset_id"],)))
+        assert outline_payload["target_line_asset_ids"] == [copy_line_id]
+        assert outline_payload["narrative_lines"][0]["line_asset_id"] == copy_line_id
+        assert not make_outline_service(db)[0].validate_projection_consistency(copy_id).mismatches
+    with pytest.raises(CanonWriteError):
+        sm.apply_confirmed_outline_patch(request["request_id"])
+    assert db.query_scalar("SELECT status FROM chat_action_requests WHERE request_id=?", (request_id,)) == ("executed" if applied else "pending")
+    assert not db.query_all("PRAGMA foreign_key_check")
+
+
 def test_dismissed_jobs_stay_dismissed_after_round_trip(db):
     """划掉过的任务在导入端仍然是划掉状态，不重新爬回待办。
 

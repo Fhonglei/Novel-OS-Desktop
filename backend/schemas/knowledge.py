@@ -316,7 +316,11 @@ class KnowledgeUrlImportRequest(BaseModel):
     #: 要导入的网址。上限给得宽松：带一长串查询参数的文章地址很常见。
     url: str = Field(min_length=1, max_length=2_000)
     #: 归到哪个库（存的是 `knowledge_documents.category`，即 library_id）。
-    category: str = Field(default="external", max_length=60)
+    category: str = Field(
+        default="external", max_length=60,
+        description="目标资料库的 library_id，须从本作品资料库列表或创建结果读取。"
+        "指定自建资料库时必须传其真实 ID；external 仅表示默认外部资料库。",
+    )
 
 
 class KnowledgeDeleteResult(BaseModel):

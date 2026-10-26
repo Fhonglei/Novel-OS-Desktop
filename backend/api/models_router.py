@@ -447,12 +447,14 @@ def build_models_router() -> APIRouter:
                 base_url=config.base_url,
                 api_key=effective_key,
                 transport=_http_transport(request),
+                extra_body=model.extra_body if model else None,
+                probe_model=model,
             )
             result = await run_connection_test(provider, wire_model_id, probe=probe)
             request_url = result.get("request_url")
             request_path = _safe_request_path(request_url)
 
-            store.record_test_result(
+            test_id = store.record_test_result(
                 provider_id=provider_id,
                 model_config_id=model_config_id,
                 success=True,
@@ -461,6 +463,7 @@ def build_models_router() -> APIRouter:
             )
             return ConnectionTestResult(
                 success=True,
+                test_id=test_id,
                 provider_id=provider_id,
                 model_config_id=model_config_id,
                 latency_ms=result.get("latency_ms"),
@@ -484,7 +487,7 @@ def build_models_router() -> APIRouter:
             http_status = getattr(exc, "status_code", None)
             message = getattr(exc, "message", str(exc))
 
-            store.record_test_result(
+            test_id = store.record_test_result(
                 provider_id=provider_id,
                 model_config_id=model_config_id,
                 success=False,
@@ -495,6 +498,7 @@ def build_models_router() -> APIRouter:
             )
             return ConnectionTestResult(
                 success=False,
+                test_id=test_id,
                 provider_id=provider_id,
                 model_config_id=model_config_id,
                 request_url=request_path,
@@ -651,6 +655,8 @@ def build_models_router() -> APIRouter:
                 price_output_per_1m=payload.price_output_per_1m,
                 enabled=payload.enabled,
                 extra_body=payload.extra_body,
+                structured_output_mode=payload.structured_output_mode,
+                completion_transport=payload.completion_transport,
             )
         except ModelConfigError as exc:
             raise _bad_request(str(exc)) from exc

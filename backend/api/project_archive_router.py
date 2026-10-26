@@ -280,6 +280,9 @@ def build_project_archive_router() -> APIRouter:
         with lock:
             if database.maintenance:
                 raise HTTPException(409, detail={"error": "restore_busy", "message": "数据库正在安全恢复，请稍后重试。"})
+            executor = getattr(app.state, "job_executor", None)
+            if executor is not None and callable(getattr(executor, "has_active_work", None)) and executor.has_active_work():
+                raise HTTPException(409, detail={"error": "restore_busy", "message": "后台任务仍在执行，请先暂停并等待当前步骤结束后恢复。"})
             database.set_maintenance(True)
             old_db = database
             replacement = None

@@ -11,6 +11,7 @@ Windows DPAPI，不 mock。密钥目录由 pytest 的 tmp_path 提供，
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -26,6 +27,19 @@ def _mock_transport_ok() -> httpx.MockTransport:
     """模拟一个正常响应的 Anthropic 兼容站。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content).get("stream"):
+            # 已保存且声明支持流式的配置通过 SSE 汇总测试连接；模拟站也遵守请求协议。
+            events = [
+                {"type": "message_start", "message": {"id": "msg_fake", "type": "message", "role": "assistant",
+                    "model": FAKE_MODEL, "content": [], "stop_reason": None, "usage": {"input_tokens": 5, "output_tokens": 0}}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "pong"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+                {"type": "message_stop"},
+            ]
+            body = "".join("event: " + event["type"] + "\ndata: " + json.dumps(event) + "\n\n" for event in events)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=httpx.ByteStream(body.encode()))
         return httpx.Response(
             200,
             json={

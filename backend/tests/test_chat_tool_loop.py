@@ -449,6 +449,14 @@ class TestReadTools:
         assert result.outcome is ToolOutcome.FAILED
         assert "12 章" in result.message
 
+    def test_existing_uncommitted_chapter_is_an_explicit_empty_query(self) -> None:
+        executor=make_executor(chapter={'error':'第 1 章尚未提交，暂无已提交正文',
+            'error_type':'chapter_not_committed','chapter_id':'chapter-1','status':'drafting'})
+        result=executor.execute(project_id='p1',call_id='c1',tool_name='read_chapter',arguments='{"chapter_number":1}')
+        assert result.outcome is ToolOutcome.OK
+        assert result.data['available'] is False and result.data['content_layer']=='committed'
+        assert 'content' not in result.data and 'draft_content' not in result.data
+
     def test_search_passes_keyword_through(self) -> None:
         executor = make_executor(fulltext={"matches": ["命中一"], "keyword": "林越"})
         result = executor.execute(

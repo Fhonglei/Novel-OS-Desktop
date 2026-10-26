@@ -167,7 +167,8 @@ class ChatRepository:
     _CARD_SELECT = """
         SELECT c.*, r.request_id AS request_id, r.status AS request_status,
                r.result_note AS result_note, r.result_ref AS result_ref,
-               r.reject_reason AS reject_reason
+               r.reject_reason AS reject_reason, r.payload AS request_payload_raw,
+               (SELECT result_json FROM chat_action_receipts WHERE request_id=r.request_id) AS action_result_raw
         FROM chat_action_cards c
         LEFT JOIN chat_action_requests r ON r.request_id = (
             SELECT request_id FROM chat_action_requests
@@ -196,6 +197,13 @@ class ChatRepository:
         万一同名的键盖掉。
         """
         card = dict(row)
+        request_payload = card.pop("request_payload_raw", None)
+        result_raw = card.pop("action_result_raw", None)
+        if request_payload:
+            from database.workspace_assistant_store import digest
+            card["payload_hash"] = digest(json.loads(request_payload))
+        if result_raw:
+            card["batch_results"] = json.loads(result_raw).get("item_results", [])
         raw = card.pop("payload", None)
         if isinstance(raw, str) and raw:
             try:

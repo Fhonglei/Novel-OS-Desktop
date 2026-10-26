@@ -60,6 +60,7 @@ class StatsWriting(BaseModel):
     model_config = _DTO
 
     committed_words: int
+    draft_words: int = 0
     committed_chapter_count: int
     chapter_count: int
     target_total_words: int | None

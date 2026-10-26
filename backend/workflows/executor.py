@@ -137,6 +137,8 @@ class ChapterWorkflowExecutor:
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="novel-workflow")
         self._futures: dict[str, Future[None]] = {}
         self._future_lock = threading.RLock()
+        self.workspace_assistant = None
+        self._closing = False
 
     # ========================================================================
     # 内部工具
@@ -474,6 +476,11 @@ class ChapterWorkflowExecutor:
         *, before_resume: Callable[[], None] | None = None,
     ) -> None:
         """API 只登记续跑，耗时模型调用在提交事务后由线程池执行。"""
+        if self.workspace_assistant is not None and self.workspace_assistant.owns(job_id):
+            if checkpoint_id or before_resume is not None:
+                raise WorkflowDomainError("助手任务只能从最新检查点继续，模型配置变更需核对后新建任务。")
+            self.workspace_assistant.submit(job_id)
+            return
         with self._future_lock:
             existing = self._futures.get(job_id)
             if existing is not None and not existing.done():
@@ -556,17 +563,16 @@ class ChapterWorkflowExecutor:
         NovelOSCheckpointer 持久化。状态先迁移为 running，避免返回一个永远
         pending 的“已启动”任务。
         """
-        self._cancellation.register(job_id)
-        self._job_store.transition(
-            job_id,
-            JobStatus.RUNNING,
-            current_node="confirm_intent",
-            progress_note="任务已开始执行",
-        )
         with self._future_lock:
             existing = self._futures.get(job_id)
             if existing is not None and not existing.done():
                 raise WorkflowDomainError(f"任务 {job_id} 已在执行")
+            if self._closing:
+                raise WorkflowDomainError("应用正在关闭，任务尚未派发。")
+            self._cancellation.register(job_id)
+            row = self._job_store.get_required(job_id)
+            if row["status"] != JobStatus.RUNNING.value:
+                self._job_store.transition(job_id, JobStatus.RUNNING, current_node="confirm_intent", progress_note="任务已开始执行")
             future = self._pool.submit(
                 self.start_chapter_workflow,
                 job_id=job_id,
@@ -576,6 +582,25 @@ class ChapterWorkflowExecutor:
                 intent_request=intent_request,
             )
             self._futures[job_id] = future
+
+    def ensure_assistant_child(self, dependency: dict) -> None:
+        """只在原助手明确继续后恢复其已登记子任务，复用任务 ID 与共享执行占用。"""
+        import json
+        job_id = dependency["child_job_id"]
+        with self._future_lock:
+            active = self._futures.get(job_id)
+            if active is not None and not active.done():
+                return
+            row = self._job_store.get_required(job_id)
+            if row["status"] not in {"pending", "running"}:
+                return
+            checkpoint = self._checkpointer(job_id).get_tuple({"configurable": {"thread_id": row["thread_id"]}})
+            if checkpoint:
+                self.submit_resume_from_checkpoint(job_id, None)
+            else:
+                # 没有首个检查点说明尚未进入模型节点，持久化意图可安全派发一次。
+                self.start_operation(job_id=job_id, project_id=row["project_id"], chapter_id=row["chapter_id"],
+                    thread_id=row["thread_id"], intent_request=json.loads(dependency["intent_json"]))
 
     def update_blueprint(
         self,
@@ -605,7 +630,31 @@ class ChapterWorkflowExecutor:
 
     def shutdown(self) -> None:
         """应用退出时停止接收新任务并等待现有节点收敛。"""
+        self._closing = True
+        if self.workspace_assistant is not None:
+            for task_id, future in list(self._futures.items()):
+                if not future.done() and self.workspace_assistant.owns(task_id):
+                    self._cancellation.request_pause(task_id)
         self._pool.shutdown(wait=True, cancel_futures=False)
+
+    def submit_assistant(self, task_id: str, *, claim: Callable[[], str], run: Callable[[str], None]) -> bool:
+        """助手复用同一个工作池和占用登记；并发继续只产生一个执行者。"""
+        with self._future_lock:
+            if self._closing:
+                return False
+            current = self._futures.get(task_id)
+            if current is not None and not current.done():
+                return False
+            token = claim()
+            self._cancellation.register(task_id)
+            self._cancellation.clear_pause(task_id)
+            self._futures[task_id] = self._pool.submit(run, token)
+            self._futures[task_id].add_done_callback(lambda _: self.workspace_assistant.on_idle(task_id))
+            return True
+
+    def has_active_work(self) -> bool:
+        with self._future_lock:
+            return any(not future.done() for future in self._futures.values())
 
     def start_chapter_workflow(
         self,
@@ -787,19 +836,25 @@ class ChapterWorkflowExecutor:
         正文与设定的正式提交仍由显式确认入口处理。
         """
         try:
-            self._job_store.finish(job_id, status=JobStatus.COMPLETED)
+            with self._db.transaction():
+                if self._job_store.get_required(job_id)["status"] in {"completed", "failed", "cancelled"}:
+                    return
+                self._job_store.finish(job_id, status=JobStatus.COMPLETED)
         except Exception:  # noqa: BLE001
             logger.exception("[executor] job=%s 置 completed 失败", job_id)
 
     def _fail(self, job_id: str, error_type: str, detail: str) -> None:
         """把 job 置为 failed。已是终态则不重复写。"""
         try:
-            self._job_store.finish(
-                job_id,
-                status=JobStatus.FAILED,
-                error_type=error_type,
-                error_detail=detail,
-            )
+            with self._db.transaction():
+                if self._job_store.get_required(job_id)["status"] in {"completed", "failed", "cancelled"}:
+                    return
+                self._job_store.finish(
+                    job_id,
+                    status=JobStatus.FAILED,
+                    error_type=error_type,
+                    error_detail=detail,
+                )
         except Exception:  # noqa: BLE001
             # 状态收尾失败不应掩盖原始错误，只记日志。
             logger.exception("[executor] job=%s 置 failed 失败", job_id)

@@ -89,6 +89,10 @@ class AgentOutputFormatError(ValueError):
     两者都必须归类为 schema_error，允许严格提示后的重试。
     """
 
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+
 
 # Provider 错误类型 → 面向用户的中文说明（规格 23.1）。
 _PROVIDER_ERROR_LABELS: dict[str, str] = {
@@ -182,6 +186,8 @@ class BaseAgent(ABC, Generic[OutputT]):
                     retry_count=retry_count,
                 )
             except (ValidationError, AgentOutputFormatError, ProviderError) as error:
+                if isinstance(error, ProviderError) and error.usage is not None:
+                    self._charge(error.usage)
                 latency_ms = int((time.time() - start_time) * 1000)
                 last_failure = self._classify_failure(error)
                 errors.append(
@@ -357,7 +363,12 @@ class BaseAgent(ABC, Generic[OutputT]):
         `ProviderError` 只重试白名单里那两类，理由见
         `_AGENT_RETRYABLE_PROVIDER_ERRORS` 的注释。
         """
+        if isinstance(error, AgentOutputFormatError):
+            return error.retryable
         if isinstance(error, ProviderError):
+            # 达到输出上限时，追加更长的格式提醒没有解决依据；保留失败与用量。
+            if error.finish_reason == "length":
+                return False
             return error.error_type in _AGENT_RETRYABLE_PROVIDER_ERRORS
         return True
 
