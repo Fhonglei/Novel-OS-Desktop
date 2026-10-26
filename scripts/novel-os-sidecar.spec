@@ -111,6 +111,7 @@ a = Analysis(
     datas=[
         (str(backend / "database" / "migrations"), "database/migrations"),
         (str(backend / "prompts"), "prompts"),
+        (str(backend / "services" / "workspace_operations.json"), "services"),
         (str(site_packages / "crewai" / "translations"), "crewai/translations"),
         # 无扩展名的 BPE 文件，必须显式带上，否则离线首启崩溃。
         (str(litellm_tokenizers), "litellm/litellm_core_utils/tokenizers"),

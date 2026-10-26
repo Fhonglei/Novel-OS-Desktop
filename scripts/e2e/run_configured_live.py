@@ -38,13 +38,18 @@ def read_configuration(source_dir: Path, model_config_id: str) -> tuple[dict, st
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         identity = "model_config_identity" in tables
         options = "model_request_options" in tables
+        response_options = 'model_response_options' in tables
+        mode = "COALESCE(rsp.structured_output_mode, 'json_schema')" if response_options else "'json_schema'"
+        transport = "COALESCE(rsp.completion_transport, 'default')" if response_options else "'default'"
         wire = "COALESCE(mi.wire_model_id, mc.model_name)" if identity else "mc.model_name"
         extra = "ro.extra_body" if options else "NULL"
         query = f"""SELECT mc.*, p.provider_type, p.base_url, p.api_key_ref,
-                    p.enabled AS provider_enabled, {wire} AS selected_wire_id, {extra} AS extra_body
+                    p.enabled AS provider_enabled, {wire} AS selected_wire_id, {extra} AS extra_body,
+                    {mode} AS structured_output_mode, {transport} AS completion_transport
                     FROM model_configs mc JOIN model_providers p ON p.provider_id=mc.provider_id
                     {'LEFT JOIN model_config_identity mi ON mi.model_config_id=mc.model_config_id' if identity else ''}
                     {'LEFT JOIN model_request_options ro ON ro.model_config_id=mc.model_config_id' if options else ''}
+                    {'LEFT JOIN model_response_options rsp ON rsp.model_config_id=mc.model_config_id' if response_options else ''}
                     WHERE mc.model_config_id=?"""
         row = connection.execute(query, (model_config_id,)).fetchone()
         if row is None or not row["enabled"] or not row["provider_enabled"]:
@@ -67,6 +72,8 @@ def read_configuration(source_dir: Path, model_config_id: str) -> tuple[dict, st
                 "context_window": row["context_window"],
                 "max_output_tokens": min(row["max_output_tokens"] or MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS),
                 "supports_structured": True, "supports_streaming": bool(row["supports_streaming"]),
+                'structured_output_mode': row['structured_output_mode'],
+                'completion_transport': row['completion_transport'],
                 "price_input_per_1m": row["price_input_per_1m"],
                 "price_output_per_1m": row["price_output_per_1m"],
                 "extra_body": json.loads(row["extra_body"]) if row["extra_body"] else None,

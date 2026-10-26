@@ -10,6 +10,8 @@
 唯一权威来源是 [`Novel-OS-Desktop-开发规格书.md`](Novel-OS-Desktop-开发规格书.md)。
 本目录其他任何文档与它冲突时，以规格书为准。
 
+工作台助手已接入持久化任务、原任务恢复、批量审批、设备设置、精确成果定位及逐项目标核验。使用方式见 [工作台执行助手](workspace-agent.md)，范围与验收门槛见 [实施计划](history/2026-10-08-workspace-agent-implementation-plan.md)，C01–C14、恢复矩阵、测试及性能证据见 [实施记录](history/2026-10-08-workspace-agent-progress.md)。真实模型验收与确定性测试分别记录，42实例 dry-run 不等于真实模型通过。
+
 ## 先读这几份
 
 新加入的开发者或接手的 AI，按这个顺序读：
