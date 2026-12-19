@@ -35,22 +35,33 @@ AI 生成的草稿、记忆提案和审稿意见不会自动写入正式设定�
 
 ## 本机运行
 
-当前开发脚本面向 Windows，默认使用 `D:\Novel-OS-Desktop`，并要求 D 盘至少有 15 GiB 可用空间。项目仍在完善跨机器的安装与首次启动流程。
+当前开发脚本面向 Windows。脚本根据仓库位置解析项目根目录，默认将运行数据放在仓库旁的 `<仓库名>-Data` 文件夹。可以在启动前设置 `NOVEL_OS_DATA_DIR` 将作品数据库、索引、备份和密钥放到其他目录。
 
-需要 Python 3.13 和 Node.js 24。克隆到默认目录后，在 PowerShell 中执行：
+需要 Python 3.13 和 Node.js 24。以下命令使用 Python Launcher；若未安装 Launcher，请将 Python 3.13 加入 PATH，并把 `py -3.13` 替换为 `python`。
 
 ```powershell
-git clone https://github.com/Fhonglei/Novel-OS-Desktop.git D:\Novel-OS-Desktop
-Set-Location D:\Novel-OS-Desktop
+$sourceDirectory = Join-Path $env:USERPROFILE 'src'
+New-Item -ItemType Directory -Force $sourceDirectory | Out-Null
+$projectDirectory = Join-Path $sourceDirectory 'Novel-OS-Desktop'
+git clone https://github.com/Fhonglei/Novel-OS-Desktop.git $projectDirectory
+Set-Location $projectDirectory
 
-python -m venv backend\.venv
+py -3.13 -m venv backend\.venv
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 npm --prefix frontend ci
 
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev-web.ps1
 ```
 
-脚本启动本地后端与前端开发服务器，并打开 `http://127.0.0.1:5183`。停止时在 PowerShell 窗口按 `Ctrl+C`。
+如需自选运行数据目录，可在启动前设置环境变量：
+
+```powershell
+$env:NOVEL_OS_DATA_DIR = 'E:\Novel-OS-Desktop-Data'
+```
+
+随后运行脚本启动本地后端与前端开发服务器，并打开 `http://127.0.0.1:5183`。停止时在 PowerShell 窗口按 `Ctrl+C`。
+
+自选的数据目录应位于仓库外，且不要放在 `%APPDATA%` 或 `%LOCALAPPDATA%` 下。未设置环境变量时，脚本默认使用仓库上级目录中的 `<仓库名>-Data` 文件夹。
 
 模型由使用者自行配置。可以使用本机 OpenAI 兼容服务，也可以连接已配置凭据的模型服务。程序不会自动下载模型，本机服务失败时也不会静默改用云端服务。
 
@@ -88,4 +99,4 @@ Set-Location backend
 
 ## 项目状态
 
-这是仍在开发中的个人创作工具。当前仓库没有正式安装包，也没有声明开源许可证。桌面安装、跨机器首次启动和真实模型的长期质量表现仍需单独验证。
+这是仍在开发中的个人创作工具。当前交付目标是公开源码供查看，暂未授予代码复用许可，也没有正式安装包。桌面安装和真实模型的长期质量表现仍需单独验证。

@@ -116,6 +116,6 @@ class TestHealthPayload:
     def test_health_uses_given_data_dir(
         self, client: TestClient, token: str, temp_data_dir: Path
     ) -> None:
-        """测试必须用临时目录，不能碰真实的 D:\\Novel-OS-Desktop-Data。"""
+        """测试必须用临时目录，不能碰真实运行数据。"""
         body = client.get("/health", headers={TOKEN_HEADER: token}).json()
         assert Path(body["data_dir"]) == temp_data_dir.resolve()

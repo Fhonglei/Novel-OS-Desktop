@@ -3,7 +3,7 @@
 ## 这个文件守的三件事
 
 1. **导入 → 落盘 → 解析 → 切块** 整条链真的走通，而不是返回 201 就算成功。
-   所以断言落在「文件真的在 D 盘运行数据目录里」「块真的入库了」上。
+   所以断言落在「文件真的在运行数据目录里」「块真的入库了」上。
 
 2. **embedding 未绑定时导入照样完成**，块停在 pending 并说清为什么检索不到。
    向量检索是可选槽位（规格 3.1）；未绑定就拒绝导入，会让用户以为知识库
@@ -178,7 +178,7 @@ def test_import_writes_file_to_data_dir_and_chunks_to_db(
     assert document["char_count"] > 0
     assert document["source_format"] == "txt"
 
-    # 原始文件必须落在 D 盘运行数据目录下的 knowledge/（规格 25.2）。
+    # 原始文件必须落在运行数据目录下的 knowledge/（规格 25.2）。
     stored = list((paths.knowledge_dir / project_id).glob("*"))
     assert len(stored) == 1, "原始文件应当落盘一份"
     assert stored[0].read_bytes()

@@ -19,34 +19,36 @@ Tauri + React + TypeScript 前端，Python FastAPI 作为 sidecar 后端。
 设定与记忆模型可绑定本机 OpenAI 兼容服务或 API Key 服务；不自动安装模型、
 不因本机失败静默切到云端。测试数量与通过情况必须使用本次实际结果。
 
-## 环境：一切固定在 D 盘
+## 环境
 
-这是本项目最容易踩的坑。规格第 25.2 节要求工具链、缓存、构建产物、
-运行数据全部落在 D 盘，不允许回退到 C 盘。
+启动脚本根据自身位置解析仓库根目录，可将仓库克隆到任意可写目录。缓存、
+构建产物和临时文件默认放在仓库的忽略目录中。运行数据默认放在仓库旁边，
+也可用 `NOVEL_OS_DATA_DIR` 指定其他位置。
 
-每次开发、测试、构建前，在**当前** PowerShell 进程内点号引入环境脚本：
+需要在当前 PowerShell 会话运行测试或构建时，点号引入环境脚本：
 
 ```powershell
-. D:\Novel-OS-Desktop\scripts\dev-env.ps1
+. .\scripts\dev-env.ps1
 ```
 
 必须用点号（dot-sourcing）。直接执行会让环境变量只在子进程生效，回到当前
 会话就丢了。
 
-固定路径分工：
+默认目录分工：
 
 | 路径 | 用途 |
 |---|---|
-| `D:\Novel-OS-Desktop` | 工作区（本仓库） |
-| `D:\Novel-OS-Desktop-Data` | 运行数据：数据库、日志、备份、导出、密钥 |
-| `D:\Novel-OS-Desktop-vendor` | vendor 只读源码，在工作区之外 |
+| 仓库目录 | 源码、工具缓存、构建产物和临时文件 |
+| `<仓库上级目录>\<仓库名>-Data` | 默认运行数据：数据库、日志、备份、导出、密钥 |
+| `<仓库上级目录>\<仓库名>-vendor` | 可选的 vendor 只读源码目录 |
 | `.tooling/` `.cache/` `.build/` `.tmp/` | 工具链、缓存、构建产物、临时文件 |
 
-后四个目录已在 `.gitignore` 中，不入库。
+`.tooling/`、`.cache/`、`.build/`、`.tmp/` 均在 `.gitignore` 中。启动前设置
+`NOVEL_OS_DATA_DIR` 可以将运行数据放在其他非仓库目录。
 
 ## 命令
 
-跑起来（浏览器模式，规格 19.5——当前主形态，桌面打包暂缓）：
+跑起来（浏览器模式是当前主要使用方式，桌面打包暂缓）：
 
 ```powershell
 # 日常写作：按需构建前端 + 起后端，入口 http://127.0.0.1:8760
@@ -81,9 +83,8 @@ cargo fmt --manifest-path frontend/src-tauri/Cargo.toml -- --check
 cargo test --manifest-path frontend/src-tauri/Cargo.toml
 ```
 
-`backend/pytest.ini` 把 `--basetemp` 写死为 `D:/Novel-OS-Desktop/.tmp/pytest`：
-Git Bash 下 Python 的 `tempfile` 读不到 `dev-env.ps1` 导出的 `TEMP`/`TMP`，
-不写死就会把临时文件建到 C 盘。该目录每次运行会被清理，别往里放别的东西。
+`backend/pytest.ini` 把 `--basetemp` 相对设置为仓库根目录的 `.tmp/pytest`，
+因此仓库移动后测试仍使用同一个隔离目录。该目录每次运行会被清理，别往里放其他文件。
 
 改了 backend 生产代码后，安装态验证前必须先重建 sidecar，否则验的还是旧产物：
 

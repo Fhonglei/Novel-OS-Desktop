@@ -6,7 +6,7 @@
 
 这些测试同时覆盖 DPAPI 密钥存储的真实往返——`SecretStore` 走真实
 Windows DPAPI，不 mock。密钥目录由 pytest 的 tmp_path 提供，
-落在 D 盘（见 pytest.ini 的 --basetemp）。
+落在仓库临时目录（见 pytest.ini 的 --basetemp）。
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
 """Phase 9 检查点 A：StateManager 原子提交与提交闸门。
 
-全部用临时 SQLite，不触碰 D:\\Novel-OS-Desktop-Data\\novel_os.db。
+全部用临时 SQLite，不触碰真实运行数据目录中的数据库。
 """
 
 from __future__ import annotations

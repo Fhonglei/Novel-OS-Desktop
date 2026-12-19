@@ -1,4 +1,4 @@
-"""CrewAI 落盘位置必须在 D 盘数据目录下（规格 25.2 规则 6）。
+"""CrewAI 落盘位置必须位于项目隔离的临时目录。
 
 ## 为什么需要这道守卫
 
@@ -31,28 +31,23 @@ import pytest
 
 
 class TestStorageDirIsSetBeforeCrewaiImport:
-    """测试进程自身也不许写 C 盘。"""
+    """测试进程不得把 CrewAI 状态写入真实用户数据。"""
 
     def test_env_var_is_set(self) -> None:
         assert os.environ.get("CREWAI_STORAGE_DIR"), (
             "conftest.py 必须在导入 crewai 之前设置 CREWAI_STORAGE_DIR，"
-            "否则测试进程会往 %LOCALAPPDATA%\\CrewAI\\ 写库。"
+            "否则测试进程会使用 CrewAI 的默认用户目录。"
         )
 
-    def test_env_var_points_to_d_drive(self) -> None:
+    def test_env_var_points_to_project_temp_directory(self) -> None:
         target = Path(os.environ["CREWAI_STORAGE_DIR"]).resolve()
-        assert target.drive.upper() == "D:", f"CrewAI 落盘目录不在 D 盘：{target}"
-
-    def test_env_var_is_not_under_appdata(self) -> None:
-        target = str(Path(os.environ["CREWAI_STORAGE_DIR"]).resolve()).lower()
-        for forbidden in ("appdata", "localappdata"):
-            assert forbidden not in target, (
-                f"CrewAI 落盘目录落在 {forbidden} 下：{target}（规格 25.2 规则 6）"
-            )
-
+        project_temp = Path(__file__).resolve().parents[2] / ".tmp" / "crewai-test"
+        assert target.is_relative_to(project_temp.resolve()), (
+            f"CrewAI 测试数据不在项目临时目录：{target}"
+        )
 
 class TestProductionEntrypointDerivesTheDir:
-    """生产入口的推导函数：环境变量 > 规格兜底值，且尊重 --data-dir。"""
+    """生产入口的推导函数尊重环境变量、默认目录和 --data-dir。"""
 
     def test_explicit_data_dir_wins(self, tmp_path: Path) -> None:
         import main
@@ -66,7 +61,7 @@ class TestProductionEntrypointDerivesTheDir:
         monkeypatch.setenv("NOVEL_OS_DATA_DIR", str(tmp_path))
         assert Path(main._crewai_storage_dir()) == tmp_path / "crewai"
 
-    def test_falls_back_to_spec_default_when_env_missing(self, monkeypatch) -> None:
+    def test_falls_back_to_repository_sibling_when_env_missing(self, monkeypatch) -> None:
         import main
 
         from utils.paths import DEFAULT_DATA_DIR
@@ -74,22 +69,12 @@ class TestProductionEntrypointDerivesTheDir:
         monkeypatch.delenv("NOVEL_OS_DATA_DIR", raising=False)
         assert Path(main._crewai_storage_dir()) == DEFAULT_DATA_DIR / "crewai"
 
-    def test_never_returns_an_appdata_path(self, monkeypatch) -> None:
-        """兜底路径本身也不许在 %APPDATA% 下——兜底值改错了这里会红。"""
-        import main
-
-        monkeypatch.delenv("NOVEL_OS_DATA_DIR", raising=False)
-        result = main._crewai_storage_dir().lower()
-        assert "appdata" not in result
-
-
 class TestImportingMainDoesNotHijackTheTestDir:
     """`import main` 不许把测试的落盘目录改掉。
 
     这一条是真被咬出来的：顶部原先直接赋值，于是任何测试 `import main` 都会把
-    conftest.py 设好的 `.tmp` 路径盖成真实数据目录，全量跑确实往
-    `D:\\Novel-OS-Desktop-Data\\crewai\\` 写了文件。没有任何测试会因此变红——
-    症状只有「C 盘（或真实数据目录）里多了东西」，所以必须钉住。
+    conftest.py 设好的 `.tmp` 路径盖成真实数据目录。没有任何测试会因此变红，
+    所以必须钉住导入前设置与导入后的稳定性。
     """
 
     def test_env_var_survives_importing_main(self) -> None:

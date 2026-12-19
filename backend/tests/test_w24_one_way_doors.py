@@ -4,7 +4,7 @@
 4.3（finding_kind 与 severity 正交）。
 
 测试库一律用 tmp_path 临时库，不触碰运行库
-（D:\\Novel-OS-Desktop-Data\\novel_os.db 严禁访问）。
+（真实运行数据目录中的数据库严禁访问）。
 """
 
 from __future__ import annotations

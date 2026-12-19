@@ -215,10 +215,10 @@ class SecretStore:
         self._dir = Path(secrets_dir)
         # 目录必须存在。RuntimePaths.resolve() 已经建好，这里兜底。
         self._dir.mkdir(parents=True, exist_ok=True)
-        self._assert_not_on_c_drive()
+        self._assert_not_in_appdata()
 
-    def _assert_not_on_c_drive(self) -> None:
-        """规格 25.2 规则 6：密文不得写入 %APPDATA% / %LOCALAPPDATA% / 桌面。
+    def _assert_not_in_appdata(self) -> None:
+        """规格 25.2 规则 6：密文不得写入 %APPDATA% 或 %LOCALAPPDATA%。
 
         这是硬性检查而非注释提醒：一旦有人改错了路径配置，
         启动就失败，而不是悄悄把密钥写到 C 盘。
@@ -229,7 +229,7 @@ class SecretStore:
             if forbidden and resolved.startswith(str(Path(forbidden).resolve()).lower()):
                 raise SecretStoreError(
                     f"密钥目录 {self._dir} 位于 {env_name} 之下，违反规格 25.2 规则 6。"
-                    "运行数据必须统一由 NOVEL_OS_DATA_DIR 定位到 D 盘。"
+                    "请通过 NOVEL_OS_DATA_DIR 将密钥放到仓库外的专用目录。"
                 )
 
     @property

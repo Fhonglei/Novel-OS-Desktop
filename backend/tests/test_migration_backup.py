@@ -134,7 +134,7 @@ class TestBackupIsCreatedWhenMigrationsArePending:
         """备份目录必须由 db.path 推导，不能走 RuntimePaths。
 
         走 RuntimePaths 的话，每个建库的测试都会往真实的
-        D:\\Novel-OS-Desktop-Data\\backups 里写文件——测试污染真实数据目录，
+        真实运行数据目录的 backups 里写文件——测试污染用户数据，
         而且现象很晚才会被发现（那个目录平时没人看）。
         """
         db = _db_at_version(tmp_path, 8)

@@ -110,7 +110,7 @@ def web_server(tmp_path_factory: pytest.TempPathFactory):
 
     模块级而非函数级：每次启动都要跑全部迁移与服务装配（数秒），
     而本文件所有用例都是只读或被拒的请求，互不污染状态。
-    数据目录是 pytest 临时目录，绝不碰真实的 D:\\Novel-OS-Desktop-Data。
+    数据目录是 pytest 临时目录，绝不碰真实运行数据。
     """
     data_dir = tmp_path_factory.mktemp("web-mode-data")
     server = LiveWebServer(data_dir, _free_port())

@@ -4,7 +4,7 @@
 # 起后端、打开浏览器。
 #
 # 用法（在 PowerShell 里直接跑，不需要先手动引环境）：
-#   powershell -NoProfile -ExecutionPolicy Bypass -File D:\Novel-OS-Desktop\scripts\serve-web.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\serve-web.ps1
 #
 # 常用开关：
 #   -Rebuild        强制重新构建前端（改了前端代码后用）
@@ -22,15 +22,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$PROJECT_ROOT = 'D:\Novel-OS-Desktop'
-$FRONTEND_DIR = "$PROJECT_ROOT\frontend"
-$DIST_DIR     = "$FRONTEND_DIR\dist"
+$PROJECT_ROOT = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$FRONTEND_DIR = Join-Path $PROJECT_ROOT 'frontend'
+$DIST_DIR = Join-Path $FRONTEND_DIR 'dist'
 
 # ---------- 引入环境（点号，规格 25.2） ----------
 #
 # 必须点号引入：直接执行会让环境变量只在子进程生效，回到本会话就丢了，
 # 于是 NOVEL_OS_DATA_DIR 没设上，后端会去找默认目录。
-. "$PROJECT_ROOT\scripts\dev-env.ps1"
+. (Join-Path $PROJECT_ROOT 'scripts\dev-env.ps1')
 
 # 解释器路径必须在**点号引入之后**定义，且不能叫 $PYTHON_EXE。
 #
@@ -48,7 +48,7 @@ $VENV_PYTHON = "$PROJECT_ROOT\backend\.venv\Scripts\python.exe"
 # 会命中 Windows Store 的占位 stub——退出码 9009，**一行输出都没有**。
 # 那个现象看起来像脚本什么都没做，极难联想到解释器没找对。
 if (-not (Test-Path -LiteralPath $VENV_PYTHON)) {
-    throw "找不到后端虚拟环境的解释器：$VENV_PYTHON`n请先创建虚拟环境并安装依赖：`n  & `$env:NOVEL_OS_PYTHON -m venv $PROJECT_ROOT\backend\.venv`n  & $VENV_PYTHON -m pip install -r $PROJECT_ROOT\backend\requirements.txt"
+    throw "找不到后端虚拟环境的解释器：$VENV_PYTHON`n请用 Python 3.13 创建 backend\.venv，并安装 backend\requirements.txt 中的依赖。"
 }
 
 # ---------- 前端构建 ----------

@@ -1,39 +1,59 @@
 ﻿# Novel OS Desktop 开发环境入口
 #
-# 用途：把所有由本项目控制的缓存、工具链、构建产物和运行数据固定到 D 盘。
-# 规格依据：开发规格书第 25.2 节。
+# 用途：把本项目的缓存、工具链、构建产物和运行数据集中到可配置目录。
 #
 # 用法：每次开发、测试、构建前，在当前 PowerShell 进程内先执行
-#   . D:\Novel-OS-Desktop\scripts\dev-env.ps1
+#   . .\scripts\dev-env.ps1
 # 注意用点号引入（dot-sourcing），否则环境变量只在子进程生效，回到当前会话就丢了。
 
 $ErrorActionPreference = 'Stop'
 
-# ---------- 固定路径常量（规格 25.2，不得改回 C 盘） ----------
+# ---------- 根据脚本位置与环境变量解析路径 ----------
 
-$PROJECT_ROOT = 'D:\Novel-OS-Desktop'
-$VENDOR_ROOT  = 'D:\Novel-OS-Desktop-vendor'
-$RUNTIME_ROOT = 'D:\Novel-OS-Desktop-Data'
-$TOOLING_ROOT = "$PROJECT_ROOT\.tooling"
-$CACHE_ROOT   = "$PROJECT_ROOT\.cache"
-$BUILD_ROOT   = "$PROJECT_ROOT\.build"
-$TEMP_ROOT    = "$PROJECT_ROOT\.tmp"
-
-# 本机 Python 解释器完整路径。
-# 不要用 C:\Users\<用户>\AppData\Local\Microsoft\WindowsApps\python.exe，
-# 那是 Microsoft Store 的转发器，建不出可用的虚拟环境（规格 25 节末尾）。
-$PYTHON_EXE = 'C:\Users\Honglei\AppData\Local\Programs\Python\Python313\python.exe'
-
-# ---------- 前置检查：D 盘可用空间不少于 15 GiB（规格 25.2 规则 1） ----------
-
-$driveD = Get-PSDrive -Name D -ErrorAction SilentlyContinue
-if ($null -eq $driveD) {
-    throw '未找到 D 盘。本项目要求工作区、缓存、构建产物和运行数据全部位于 D 盘，不允许回退到 C 盘。请先挂载 D 盘后重试。'
+$PROJECT_ROOT = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$PROJECT_PARENT = Split-Path -Parent $PROJECT_ROOT
+$PROJECT_NAME = Split-Path -Leaf $PROJECT_ROOT
+$VENDOR_ROOT = if ($env:NOVEL_OS_VENDOR_ROOT) {
+    [System.IO.Path]::GetFullPath($env:NOVEL_OS_VENDOR_ROOT)
+} else {
+    Join-Path $PROJECT_PARENT "$PROJECT_NAME-vendor"
 }
+$RUNTIME_ROOT = if ($env:NOVEL_OS_DATA_DIR) {
+    [System.IO.Path]::GetFullPath($env:NOVEL_OS_DATA_DIR)
+} else {
+    Join-Path $PROJECT_PARENT "$PROJECT_NAME-Data"
+}
+$TOOLING_ROOT = Join-Path $PROJECT_ROOT '.tooling'
+$CACHE_ROOT = Join-Path $PROJECT_ROOT '.cache'
+$BUILD_ROOT = Join-Path $PROJECT_ROOT '.build'
+$TEMP_ROOT = Join-Path $PROJECT_ROOT '.tmp'
 
-$freeGiB = [math]::Round($driveD.Free / 1GB, 2)
-if ($driveD.Free -lt (15GB)) {
-    throw "D 盘可用空间仅 $freeGiB GiB，低于规格要求的 15 GiB。请先清理磁盘，不要改用 C 盘。"
+# 优先通过 Python Launcher 找到 Python 3.13，再检查 PATH 中的 python.exe。
+$PYTHON_EXE = $null
+$pythonLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+if ($pythonLauncher) {
+    $pythonCandidate = & $pythonLauncher.Source -3.13 -c 'import sys; print(sys.executable)' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $pythonCandidate) {
+        $pythonCandidate = ($pythonCandidate | Select-Object -First 1).Trim()
+        if (Test-Path -LiteralPath $pythonCandidate) {
+            $PYTHON_EXE = $pythonCandidate
+        }
+    }
+}
+if (-not $PYTHON_EXE) {
+    $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($pythonCommand) {
+        $pythonCandidate = & $pythonCommand.Source -c 'import sys; print(sys.version_info.major, sys.version_info.minor); print(sys.executable)' 2>$null
+        if ($LASTEXITCODE -eq 0 -and $pythonCandidate.Count -ge 2 -and $pythonCandidate[0].Trim() -eq '3 13') {
+            $candidatePath = $pythonCandidate[1].Trim()
+            if (Test-Path -LiteralPath $candidatePath) {
+                $PYTHON_EXE = $candidatePath
+            }
+        }
+    }
+}
+if (-not $PYTHON_EXE) {
+    Write-Warning '未找到 Python 3.13。安装 Python 3.13 并启用 Python Launcher，或将 python.exe 加入 PATH。'
 }
 
 # ---------- 目录自愈：缺失则补建，已存在不动 ----------
@@ -94,7 +114,7 @@ foreach ($traceVar in @('LANGCHAIN_TRACING_V2', 'LANGCHAIN_TRACING', 'LANGSMITH_
     }
 }
 
-# PATH 前置 cargo bin，让本会话优先用 D 盘的工具链。重复引入脚本时不重复追加。
+# PATH 前置项目 Cargo bin。重复引入脚本时不重复追加。
 $cargoBin = "$env:CARGO_HOME\bin"
 if ($env:PATH -notlike "*$cargoBin*") {
     $env:PATH = "$cargoBin;$env:PATH"
@@ -106,7 +126,7 @@ Write-Host 'Novel OS Desktop 开发环境已就绪' -ForegroundColor Green
 Write-Host "  工作区      $PROJECT_ROOT"
 Write-Host "  运行数据    $env:NOVEL_OS_DATA_DIR"
 Write-Host "  vendor 只读 $VENDOR_ROOT"
-Write-Host "  D 盘可用    $freeGiB GiB"
+Write-Host "  Python      $(if ($PYTHON_EXE) { $PYTHON_EXE } else { '未找到 Python 3.13' })"
 Write-Host "  CARGO_HOME  $env:CARGO_HOME"
 Write-Host "  构建产物    $env:CARGO_TARGET_DIR"
 Write-Host "  pip 缓存    $env:PIP_CACHE_DIR"
@@ -116,7 +136,7 @@ Write-Host "  遥测        CREWAI_DISABLE_TELEMETRY=$env:CREWAI_DISABLE_TELEMET
 
 $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
 if ($null -eq $cargoCmd) {
-    Write-Host '  Rust        未安装（Phase 0 需先安装到 D 盘，见规格 25.2 规则 2）' -ForegroundColor Yellow
+    Write-Host '  Rust        未安装（仅构建 Tauri 桌面端时需要）' -ForegroundColor Yellow
 } else {
     Write-Host "  Rust        $(& cargo --version)  $($cargoCmd.Source)"
 }

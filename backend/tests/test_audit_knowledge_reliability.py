@@ -1,4 +1,4 @@
-"""审查 K1–K7 与待验证并发问题的跨服务回归；仅使用 D 盘隔离数据。"""
+"""审查 K1–K7 与待验证并发问题的跨服务回归；仅使用隔离数据目录。"""
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path

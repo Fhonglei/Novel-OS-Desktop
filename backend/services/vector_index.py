@@ -130,7 +130,7 @@ def resolve_chroma_dir(indexes_dir: Path) -> Path:
     """派生索引目录：`<data_dir>/indexes/chroma`（规格 25.2）。
 
     刻意要求显式传入 `indexes_dir`，不在这里调用 `RuntimePaths.resolve()`：
-    那会在没有 `NOVEL_OS_DATA_DIR` 时按规格兜底创建真实的 D 盘数据目录，
+    那会在没有 `NOVEL_OS_DATA_DIR` 时按规格默认值创建真实运行数据目录，
     测试里一旦误调就会碰到真实运行数据。
     """
     return Path(indexes_dir) / CHROMA_SUBDIR

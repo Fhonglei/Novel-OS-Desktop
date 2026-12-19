@@ -54,7 +54,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 # CrewAI 的落盘位置：同样必须早于 crewai 导入。
 #
 # 规格依据：第 25.2 节规则 6——运行数据不得写入 %APPDATA% / %LOCALAPPDATA%，
-# 统一由 NOVEL_OS_DATA_DIR 定位到 D 盘。
+# 统一由 NOVEL_OS_DATA_DIR 定位到运行数据目录。
 #
 # 不设这个变量时，crewai 走 `appdirs.user_data_dir(Path.cwd().name, "CrewAI")`
 # （vendor 源码 crewai_core/paths.py:16-26），在 Windows 上落到
@@ -89,7 +89,7 @@ def _crewai_storage_dir(data_dir: str | _Path | None = None) -> str:
 #
 # 这个标记是被咬出来的。原先两处都直接赋值，于是**测试**里只要有谁 `import main`，
 # conftest.py 设好的 .tmp 路径就被盖成真实数据目录，全量跑真的往
-# D:\Novel-OS-Desktop-Data\crewai\ 写了东西——而测试绝不能碰真实运行数据
+# 仓库旁的真实运行数据目录写了东西——而测试绝不能碰真实运行数据
 # （见 conftest.py 里 `temp_data_dir` 的约定）。
 CREWAI_STORAGE_DIR_IS_EXTERNAL = bool(os.environ.get("CREWAI_STORAGE_DIR"))
 

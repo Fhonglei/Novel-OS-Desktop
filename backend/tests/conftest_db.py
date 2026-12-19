@@ -31,8 +31,8 @@ def _template_db(basetemp: Path) -> Path:
     if _template is not None and _template.is_file():
         return _template
 
-    # 放 basetemp 根下：pytest.ini 把它钉在 D:/Novel-OS-Desktop/.tmp/pytest，
-    # 而各测试的 tmp_path 是它的子目录。落在这里才不会跑到 C 盘去。
+    # 放 basetemp 根下：pytest.ini 将其定位到仓库根目录的 .tmp/pytest，
+    # 而各测试的 tmp_path 是它的子目录。
     path = basetemp / "_schema_template.db"
     db = Database(path)
     try:
@@ -48,7 +48,7 @@ def _template_db(basetemp: Path) -> Path:
 def make_test_db(tmp_path: Path, name: str = "test.db", *, fresh: bool = False) -> Database:
     """建一个跑完全部迁移的临时数据库。
 
-    测试绝不能碰真实的 D:\\Novel-OS-Desktop-Data\\novel_os.db。
+    测试绝不能碰仓库旁真实运行数据目录中的 novel_os.db。
 
     默认从本进程的模板库复制（见 `_template`），得到的库与真跑一遍迁移的库
     在表、索引、种子数据、`schema_migrations` 行上完全一致。

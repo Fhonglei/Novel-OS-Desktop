@@ -33,8 +33,8 @@ FAKE_KEY = "test-key-not-real-abcdefghijklmnop9876"
 def store(tmp_path: Path) -> SecretStore:
     """密钥目录用 tmp_path。
 
-    pytest.ini 的 --basetemp 把它钉在 D 盘，
-    因此不会触发 SecretStore 的 C 盘守卫。
+    pytest.ini 将它放在仓库忽略的临时目录中，
+    因此不会触发 SecretStore 的用户数据目录守卫。
     """
     return SecretStore(tmp_path / "secrets")
 
@@ -180,7 +180,7 @@ class TestPathSafety:
         """密文不得写入 %APPDATA% / %LOCALAPPDATA%。
 
         这是硬性检查而非注释提醒：路径配错时启动即失败，
-        而不是悄悄把密钥写到 C 盘。
+            而不是悄悄把密钥写到不合规目录。
         """
         localappdata = os.environ.get("LOCALAPPDATA")
         if not localappdata:
@@ -190,11 +190,10 @@ class TestPathSafety:
             SecretStore(Path(localappdata) / "novel-os-should-not-be-here")
 
         assert "25.2" in str(exc.value)
-        assert "D 盘" in str(exc.value)
+        assert "仓库外" in str(exc.value)
 
-    def test_accepts_d_drive_directory(self, tmp_path: Path) -> None:
-        """tmp_path 由 --basetemp 钉在 D 盘，应被接受。"""
-        assert str(tmp_path).upper().startswith("D:")
+    def test_accepts_repository_sibling_directory(self, tmp_path: Path) -> None:
+        """仓库相邻的隔离目录可用于本地密钥存储测试。"""
         SecretStore(tmp_path / "secrets")
 
     @pytest.mark.parametrize(

@@ -9,7 +9,7 @@
 # 令牌从头到尾不进浏览器（比生产注入更强），也不打印、不落盘。
 #
 # 用法：
-#   powershell -NoProfile -ExecutionPolicy Bypass -File D:\Novel-OS-Desktop\scripts\dev-web.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dev-web.ps1
 #
 # 打开的地址是 http://127.0.0.1:5183（vite），不是 8760。
 # 停止：在本窗口按 Ctrl+C，脚本会顺带结束后台的后端进程。
@@ -22,17 +22,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$PROJECT_ROOT = 'D:\Novel-OS-Desktop'
-$FRONTEND_DIR = "$PROJECT_ROOT\frontend"
+$PROJECT_ROOT = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$FRONTEND_DIR = Join-Path $PROJECT_ROOT 'frontend'
 
 # 必须点号引入（规格 25.2）：直接执行的话环境变量只在子进程生效。
-. "$PROJECT_ROOT\scripts\dev-env.ps1"
+. (Join-Path $PROJECT_ROOT 'scripts\dev-env.ps1')
 
 # 解释器路径必须在点号引入之后定义、且不能叫 $PYTHON_EXE——
 # dev-env.ps1 里有同名变量会把它覆盖成系统 Python。教训见 serve-web.ps1。
 $VENV_PYTHON = "$PROJECT_ROOT\backend\.venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $VENV_PYTHON)) {
-    throw "找不到后端虚拟环境的解释器：$VENV_PYTHON`n请先创建虚拟环境并安装依赖（命令见 scripts\serve-web.ps1 的报错提示）。"
+    throw "找不到后端虚拟环境的解释器：$VENV_PYTHON`n请用 Python 3.13 创建 backend\.venv，并安装 backend\requirements.txt 中的依赖。"
 }
 
 # ---------- 一次性联调令牌 ----------

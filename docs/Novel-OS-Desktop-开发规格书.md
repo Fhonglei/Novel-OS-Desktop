@@ -2,13 +2,13 @@
 
 本文档是交给 Claude Code 执行的唯一主规格。用户只需要把这一份文档交给 Claude Code；收到文档即代表已授权 Claude Code 按第 30 章开始 Phase 0，不需要用户再复制启动提示词，也不要一次生成整个项目。
 
-本项目仅作者自用，不对外发行。第 25.1 节列出了因此可以放宽的要求。
+本项目当前面向作者个人使用，GitHub 仓库公开供查看，暂未授予代码复用许可，也没有正式安装包。第 25.1 节列出了自用场景可采用的要求。
 
-**唯一开发工作区是 `D:\Novel-OS-Desktop`。** 无论 Claude Code 从哪个目录启动，都必须先创建或切换到这个目录再写任何项目文件。禁止在桌面、用户目录、临时目录或 C 盘另建项目副本。
+开发工作区由 Git 仓库的实际位置决定。脚本从自身位置解析仓库根目录，不要求固定盘符或固定文件夹。运行数据默认放在仓库上级目录的 `<仓库名>-Data` 文件夹，也可通过 `NOVEL_OS_DATA_DIR` 指定独立目录。
 
-LangGraph 与 CrewAI 的完整参考源码已迁到 `D:\Novel-OS-Desktop-vendor`。Claude Code 必须按第 9 章自动读取其中的 `ORIGIN.md` 与 `THIRD_PARTY_NOTICES.md`；用户不需要再单独提供这两个文档。框架源码只读，不属于项目工作区。
+LangGraph 与 CrewAI 的完整参考源码可放在仓库旁的 `<仓库名>-vendor` 目录，或通过 `NOVEL_OS_VENDOR_ROOT` 指定。框架源码只读，不属于项目工作区。浏览器模式启动和测试不依赖该目录。
 
-项目源码、Python 虚拟环境、`node_modules`、Rust 编译产物、依赖缓存、运行数据库、日志和备份都必须放在 D 盘。C 盘只允许继续调用已经安装好的 Python、Node、Git 等程序文件，以及 Windows 无法避免的少量系统组件。完整路径规则见第 25.2 节。
+Python 虚拟环境、`node_modules`、Rust 编译产物、依赖缓存和临时文件默认位于仓库的忽略目录中。完整路径规则见第 25.2 节。
 
 全文共 30 章。第 25 到 29 章是技术选型、API 清单、Agent ID 表、Prompt 规范、冷启动流程，这些是动手写代码前必须先看的落地细节。
 
@@ -585,10 +585,11 @@ Candidate 设定提案：
 
 ### 9.3 本地框架源码位置
 
-两个框架的完整源码已下载到本地，供开发时查阅实现细节、调试和确认 API。
+两个框架的完整源码可放在仓库旁的 `<仓库名>-vendor` 目录，或通过
+`NOVEL_OS_VENDOR_ROOT` 指定，供开发时查阅实现细节、调试和确认 API。
 
 ```text
-D:\Novel-OS-Desktop-vendor\
+<NOVEL_OS_VENDOR_ROOT>\
 ├── ORIGIN.md                  版本、commit SHA、依赖清单、遥测说明、许可义务
 ├── THIRD_PARTY_NOTICES.md     两份 MIT 全文，自用项目仍保留
 ├── langgraph\                 langchain-ai/langgraph  1.2.11
@@ -599,7 +600,7 @@ D:\Novel-OS-Desktop-vendor\
 
 两者均为 MIT 许可。LangGraph 版权方 LangChain, Inc.，CrewAI 版权方 crewAI, Inc.
 
-开始 Phase 0 之前，Claude Code 必须自动读取 `D:\Novel-OS-Desktop-vendor\ORIGIN.md` 和 `D:\Novel-OS-Desktop-vendor\THIRD_PARTY_NOTICES.md`，再读下面两个目录的源码确认 API。若任一路径不存在，立即停止并报告缺失路径，不得重新下载未知版本代替：
+需要核对框架实现细节时，先读取 vendor 目录的 `ORIGIN.md` 和 `THIRD_PARTY_NOTICES.md`，再按下方路径查看源码。vendor 缺失时，在报告中说明限制，不得下载来源或版本未经确认的替代源码：
 
 ```text
 langgraph\libs\langgraph\langgraph\graph\                       StateGraph 定义
@@ -1489,71 +1490,72 @@ Python 依赖统一用虚拟环境管理，`backend/.venv`，用 `requirements.t
 4. Provider 连通性自检不能只探测主机可达（`GET /` 返回 200 只说明网站活着）。必须真发一次 `POST /v1/messages` 并断言返回体里有 `content`。
 5. 上游返回 404 时，错误提示要同时给出实际请求 URL，不能只说模型不可用。这是一类高频误诊来源。
 
-### 25.2 固定 D 盘工作区与磁盘规则
+### 25.2 可移动工作区与运行数据目录
 
-以下路径是硬性配置，不是示例。Claude Code 不得自行改回 C 盘：
+所有路径从仓库根目录动态推导。默认目录如下：
 
 ```text
-PROJECT_ROOT   D:\Novel-OS-Desktop
-VENDOR_ROOT    D:\Novel-OS-Desktop-vendor
-RUNTIME_ROOT   D:\Novel-OS-Desktop-Data
-TOOLING_ROOT   D:\Novel-OS-Desktop\.tooling
-CACHE_ROOT     D:\Novel-OS-Desktop\.cache
-BUILD_ROOT     D:\Novel-OS-Desktop\.build
-TEMP_ROOT      D:\Novel-OS-Desktop\.tmp
+PROJECT_ROOT   当前 Git 仓库根目录
+VENDOR_ROOT    仓库上级目录\<仓库名>-vendor，可由 NOVEL_OS_VENDOR_ROOT 覆盖
+RUNTIME_ROOT   仓库上级目录\<仓库名>-Data，可由 NOVEL_OS_DATA_DIR 覆盖
+TOOLING_ROOT   <仓库根目录>\.tooling
+CACHE_ROOT     <仓库根目录>\.cache
+BUILD_ROOT     <仓库根目录>\.build
+TEMP_ROOT      <仓库根目录>\.tmp
 ```
 
 目录职责：
 
 ```text
-D:\Novel-OS-Desktop\
-├── docs\                         本规格书、阶段设计记录、架构决策
-├── scripts\dev-env.ps1           开发环境入口，设置下方环境变量
+<仓库根目录>\
+├── docs\                         规格书、设计记录与架构决策
+├── scripts\dev-env.ps1           开发环境入口
 ├── backend\.venv\                Python 虚拟环境
-├── frontend\node_modules\        前端依赖；若脚手架放在根目录则用根目录 node_modules
-├── .tooling\cargo\               Cargo 本体与 bin
-├── .tooling\rustup\              Rust toolchains
-├── .cache\pip\                   pip 缓存
-├── .cache\npm\                   npm 缓存
-├── .build\cargo-target\          Rust / Tauri 编译产物
-├── .build\sidecar\               PyInstaller work 与 dist
-└── .tmp\                          仅本项目构建时使用的临时文件
+├── frontend\node_modules\        前端依赖
+├── .tooling\                     项目工具链
+├── .cache\                       pip 与 npm 缓存
+├── .build\                       Rust、Tauri 与 sidecar 构建产物
+└── .tmp\                          测试与临时文件
 
-D:\Novel-OS-Desktop-Data\
+<仓库名>-Data\
 ├── novel_os.db                    SQLite 唯一事实库
-├── indexes\                       Chroma 等可重建派生索引
+├── indexes\                       可重建的向量索引
 ├── logs\                          本地滚动日志
 ├── backups\                       自动备份与还原点
 ├── exports\                       用户主动导出的项目
 └── secrets\                       DPAPI 加密后的本地密钥文件
 ```
 
-Phase 0 必须创建 `scripts\dev-env.ps1`，每次开发、测试、构建前先执行。脚本至少在当前 PowerShell 进程内设置：
+每次在当前 PowerShell 会话执行开发、测试或构建命令前，点号引入环境脚本：
 
 ```powershell
-$env:CARGO_HOME = 'D:\Novel-OS-Desktop\.tooling\cargo'
-$env:RUSTUP_HOME = 'D:\Novel-OS-Desktop\.tooling\rustup'
-$env:CARGO_TARGET_DIR = 'D:\Novel-OS-Desktop\.build\cargo-target'
-$env:PIP_CACHE_DIR = 'D:\Novel-OS-Desktop\.cache\pip'
-$env:npm_config_cache = 'D:\Novel-OS-Desktop\.cache\npm'
-$env:TEMP = 'D:\Novel-OS-Desktop\.tmp'
-$env:TMP = 'D:\Novel-OS-Desktop\.tmp'
-$env:NOVEL_OS_DATA_DIR = 'D:\Novel-OS-Desktop-Data'
-$env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
+. .\scripts\dev-env.ps1
+```
+
+脚本根据 `$PSScriptRoot` 解析仓库位置，并设置以下变量：
+
+```powershell
+$env:CARGO_HOME = Join-Path $PROJECT_ROOT '.tooling\cargo'
+$env:RUSTUP_HOME = Join-Path $PROJECT_ROOT '.tooling\rustup'
+$env:CARGO_TARGET_DIR = Join-Path $PROJECT_ROOT '.build\cargo-target'
+$env:PIP_CACHE_DIR = Join-Path $PROJECT_ROOT '.cache\pip'
+$env:npm_config_cache = Join-Path $PROJECT_ROOT '.cache\npm'
+$env:TEMP = Join-Path $PROJECT_ROOT '.tmp'
+$env:TMP = Join-Path $PROJECT_ROOT '.tmp'
+$env:NOVEL_OS_DATA_DIR = Join-Path (Split-Path -Parent $PROJECT_ROOT) "$(Split-Path -Leaf $PROJECT_ROOT)-Data"
 ```
 
 规则：
 
-1. 若 `D:` 不存在或可用空间不足 15 GiB，停止并向用户报告，不得自动回退到 C 盘。
-2. 若未安装 Rust，先设置 `CARGO_HOME` 与 `RUSTUP_HOME`，再将 `rustup-init.exe` 下载到 `.tooling\downloads\`，使用 `--no-modify-path` 安装 stable minimal toolchain；不得先按默认路径安装到 `%USERPROFILE%\.cargo`。
-3. Python 解释器可以从 C 盘现有安装调用，但 `.venv`、wheel、pip cache 必须在 D 盘。禁止使用 Microsoft Store 的 Python 转发器。
-4. Node 可从 C 盘现有安装调用。前端统一使用 npm 和 `package-lock.json`，`node_modules` 与 npm cache 必须在 D 盘。
-5. PyInstaller 必须显式指定 D 盘的 `--workpath`、`--distpath`、`--specpath`；Tauri/Rust 必须使用 `CARGO_TARGET_DIR`。
-6. 业务数据库、索引、日志、备份、导出与 DPAPI 密文不得写入 `%APPDATA%`、`%LOCALAPPDATA%`、桌面或项目 git 目录，统一由 `NOVEL_OS_DATA_DIR` 定位。
-7. Windows、WebView2、Python、Node、Git 等已安装程序不可避免的系统级小文件可以留在 C 盘；不得为它们复制一套安装。项目可控制的大文件一律在 D 盘。
-8. `.tooling/`、`.cache/`、`.build/`、`.tmp/`、`.venv/`、`node_modules/` 和运行数据必须加入 `.gitignore`；规格书、锁文件、迁移脚本和测试必须进 git。
-9. `D:\Novel-OS-Desktop-vendor` 始终只读，不复制进项目、不加入项目 git、不修改其中源码。
-10. 第一次启动时把当前收到的规格书复制为 `D:\Novel-OS-Desktop\docs\Novel-OS-Desktop-开发规格书.md`，后续以该工作区副本为项目内依据；桌面副本只是交接入口。
+1. 工作区可以位于任何可写目录。脚本不得假设固定盘符、固定用户名或固定克隆路径。
+2. 运行数据默认放在仓库上级目录，不能落入 Git 工作区。用户可在启动前设置 `NOVEL_OS_DATA_DIR` 指向独立目录；现有目录必须保留，不得自动清空或迁移。
+3. API Key 使用当前 Windows 用户的 DPAPI 加密，密文放在运行数据目录的 `secrets` 子目录。密钥目录不得配置到 `%APPDATA%` 或 `%LOCALAPPDATA%`。
+4. 使用 Python 3.13。优先通过 Python Launcher 定位解释器，虚拟环境放在仓库的 `backend\.venv`。
+5. 前端使用 npm 和 `package-lock.json`。Node.js 从系统 PATH 调用，依赖与 npm 缓存放在仓库或其忽略目录中。
+6. Tauri/Rust 使用 `CARGO_HOME`、`RUSTUP_HOME` 与 `CARGO_TARGET_DIR`，构建产物留在 `.build`。
+7. `.tooling/`、`.cache/`、`.build/`、`.tmp/`、`.venv/`、`node_modules/` 和运行数据不得加入 git；规格书、锁文件、迁移脚本和测试必须进 git。
+8. vendor 源码只读，默认位于仓库旁，也可通过 `NOVEL_OS_VENDOR_ROOT` 指定。浏览器模式启动和测试无需 vendor 源码。
+9. 规格书副本保存在当前仓库的 `docs/Novel-OS-Desktop-开发规格书.md`。更新时先读取现有版本，不静默覆盖用户内容。
 
 ---
 
@@ -1926,12 +1928,12 @@ MVP 阶段只做 `default.yaml`，其余留空文件与加载逻辑，后续加�
 
 按以下顺序执行：
 
-1. 检查 `D:` 存在且可用空间不少于 15 GiB。
-2. 检查 `D:\Novel-OS-Desktop-vendor\ORIGIN.md`、`THIRD_PARTY_NOTICES.md`、`langgraph\`、`crewAI\` 是否存在；读取两个文档并核对第 9 章指定的源码位置。vendor 全程只读。
-3. 检查 `D:\Novel-OS-Desktop`。若不存在则创建；若已存在则先读取现有文件、git 状态和项目指令，不覆盖、不删除用户已有工作。
-4. 创建 `docs\`，把当前收到的本文档复制为 `docs\Novel-OS-Desktop-开发规格书.md`。如果工作区已有该文件且内容不同，保留两者并向用户报告差异，不静默覆盖。
-5. 创建第 25.2 节规定的 D 盘目录和 `scripts\dev-env.ps1`，执行脚本后再运行所有安装、构建与测试命令。
-6. 检查 Python 3.13.13、pip、Node、npm、Git、Rust、Cargo、MSVC Build Tools 和 WebView2。已可用的程序不重复安装。Rust/Cargo 缺失时按第 25.2 节安装到 D 盘；需要管理员权限或图形安装器时，给用户一条明确操作并在原地等待。
+1. 从 `scripts/dev-env.ps1` 的位置解析仓库根目录，检查工作区可写。
+2. 若任务需要阅读框架实现，检查 `NOVEL_OS_VENDOR_ROOT` 或仓库旁 vendor 目录中的 `ORIGIN.md`、`THIRD_PARTY_NOTICES.md` 与源码。vendor 全程只读。浏览器模式开发不要求 vendor 目录。
+3. 读取当前仓库的 git 状态和项目指令，不覆盖、不删除用户已有工作。
+4. 创建 `docs/`，把当前收到的本文档复制为 `docs/Novel-OS-Desktop-开发规格书.md`。如果已有文件且内容不同，保留两者并报告差异，不静默覆盖。
+5. 执行 `scripts/dev-env.ps1`，按第 25.2 节在仓库位置及运行数据目录旁创建忽略目录。
+6. 检查 Python 3.13、pip、Node.js 24、npm 和 Git。仅在构建 Tauri 桌面端时额外检查 Rust、Cargo、MSVC Build Tools 与 WebView2。
 7. 初始化 git 仓库和 `.gitignore`，但除非用户明确要求，不执行 commit、push 或创建远程仓库。
 8. 创建 `docs\phase-0-design.md`，写入第 30.2 节的 14 项设计。发现可自行确定的小问题时，采用本规格与既有技术栈最一致的保守默认值，并在设计记录中写清假设；不要因为非阻断问题停工。
 9. 设计记录完成后不等待额外确认，继续实现 Phase 0：创建 Tauri + React + TypeScript 前端、FastAPI sidecar、随机端口与高熵启动令牌、健康检查、主窗口退出时清理 sidecar，以及 CrewAI 遥测关闭代码与测试。
@@ -1962,7 +1964,7 @@ MVP 阶段只做 `default.yaml`，其余留空文件与加载逻辑，后续加�
 
 第 22 章 Phase 0 的条件必须全部满足，并额外验证：
 
-- `scripts\dev-env.ps1` 生效，受控缓存和构建产物实际写在 D 盘。
+- `scripts\dev-env.ps1` 生效，受控缓存和构建产物实际写在当前仓库的忽略目录。
 - Tauri 窗口能启动并访问 sidecar 健康检查。
 - sidecar 只绑定 `127.0.0.1` 随机端口；缺少或伪造启动令牌的请求被拒绝。
 - 关闭主窗口后 sidecar 在规定超时内退出，无僵尸进程。
@@ -1972,8 +1974,8 @@ MVP 阶段只做 `default.yaml`，其余留空文件与加载逻辑，后续加�
 
 ### 30.4 只有这些情况才阻断并询问用户
 
-- D 盘不存在、可用空间少于 15 GiB或无法写入。
-- 本地 vendor 路径缺失、commit 与 `ORIGIN.md` 不一致或许可证异常。
+- 当前工作区不可写。
+- 执行依赖特定 vendor 源码的任务时，vendor 路径缺失、commit 与 `ORIGIN.md` 不一致或许可证异常。
 - 安装 Rust/MSVC/WebView2 需要管理员确认或图形界面操作。
 - 工作区已有内容与本规格发生不可兼容冲突，继续会覆盖或删除用户文件。
 - 两条规格互相矛盾，且不同选择会改变数据模型、用户正文或核心架构。
@@ -1992,5 +1994,6 @@ MVP 阶段只做 `default.yaml`，其余留空文件与加载逻辑，后续加�
 - 面向用户的所有文案用中文。
 - LangGraph 与 CrewAI 按第 9 章的边界使用，不扩大它们的职责范围。
 - vendor 目录只读，不修改；本地源码不进项目 git 仓库。
-- 所有项目可控的大文件按第 25.2 节放 D 盘，不得为了方便回退到 C 盘。
-- 本项目自用，不发行。第 25.1 节列出的放宽项与不可放宽项必须执行。
+- 运行数据放在仓库外的独立目录，缓存和构建产物留在仓库的忽略目录。
+- 项目目前按个人本机使用维护。GitHub 源码公开，但尚未授予代码复用许可，也没有正式安装包。
+- 第 25.1 节列出的自用场景要求与不可放宽项必须执行。

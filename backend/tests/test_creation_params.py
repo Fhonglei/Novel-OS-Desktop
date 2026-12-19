@@ -4,7 +4,7 @@
 不得成为 Agent 或 Crew 的决策结果。
 
 测试只使用 FastAPI ``TestClient`` 创建的临时运行目录，绝不连接真实运行库
-``D:\\Novel-OS-Desktop-Data\\novel_os.db``。
+仓库旁默认运行数据目录中的真实数据库。
 """
 
 from __future__ import annotations

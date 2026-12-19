@@ -23,15 +23,15 @@ for _trace_var in (
 ):
     os.environ.pop(_trace_var, None)
 
-# CrewAI 的落盘位置（规格 25.2 规则 6：不得写入 %APPDATA% / %LOCALAPPDATA%）。
+# CrewAI 的落盘位置放在仓库内的隔离测试目录。
 #
 # 不设时 crewai 走 appdirs，在 Windows 上落到
 # %LOCALAPPDATA%\CrewAI\<当前工作目录名>\latest_kickoff_task_outputs.db。
 # 测试进程一样会写——实测 C:\Users\...\AppData\Local\CrewAI\backend\ 就是跑
 # pytest 攒出来的（目录名取自 cwd，所以是 "backend"）。
 #
-# 测试不许碰真实数据目录，所以指到 .tmp 下。pytest.ini 已把 basetemp 写死在
-# .tmp/pytest，这里同级放一个 crewai 目录，跟着一起留在 D 盘。
+# 测试不许碰真实数据目录，所以指到 .tmp 下。pytest.ini 将 basetemp 设置在
+# 仓库根目录的 .tmp/pytest，这里同级放一个 crewai 目录。
 #
 # 并行（pytest-xdist）时每个 worker 一个子目录：crewai 往里写一个 SQLite 库，
 # 多个进程同写一个库会互相锁住。xdist 在导入 conftest 之前就设好了
@@ -58,7 +58,7 @@ if str(BACKEND_ROOT) not in sys.path:
 def temp_data_dir(tmp_path: Path) -> Path:
     """临时运行数据目录。
 
-    测试绝不能碰真实的 D:\\Novel-OS-Desktop-Data。
+    测试绝不能碰仓库旁的真实运行数据目录。
     """
     data_dir = tmp_path / "novel-os-data"
     data_dir.mkdir()

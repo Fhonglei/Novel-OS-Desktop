@@ -1,9 +1,10 @@
 """运行数据路径解析。
 
-规格依据：第 25.2 节。所有运行数据（数据库、索引、日志、备份、导出、密钥）
-统一由 NOVEL_OS_DATA_DIR 定位，默认 D:\\Novel-OS-Desktop-Data。
+所有运行数据（数据库、索引、日志、备份、导出、密钥）统一由
+NOVEL_OS_DATA_DIR 定位。未设置时，默认使用仓库目录旁的
+<仓库目录名>-Data 文件夹。
 
-硬性规则：不得写入 %APPDATA%、%LOCALAPPDATA%、桌面或项目 git 目录。
+数据目录不放在仓库内部，避免把作品数据混入源码管理。
 """
 
 from __future__ import annotations
@@ -12,9 +13,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-# 规格 25.2 规定的 RUNTIME_ROOT。环境变量缺失时的兜底值，
-# 不是可配置的默认目录，改这里等于违反规格。
-DEFAULT_DATA_DIR = Path(r"D:\Novel-OS-Desktop-Data")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DATA_DIR = PROJECT_ROOT.parent / f"{PROJECT_ROOT.name}-Data"
 
 
 @dataclass(frozen=True)
@@ -35,7 +35,7 @@ class RuntimePaths:
     def resolve(cls, explicit_dir: str | None = None) -> RuntimePaths:
         """解析运行数据根目录并确保子目录存在。
 
-        优先级：命令行参数 > 环境变量 NOVEL_OS_DATA_DIR > 规格默认值。
+        优先级：命令行参数 > 环境变量 NOVEL_OS_DATA_DIR > 仓库旁的默认目录。
         """
         if explicit_dir:
             data_dir = Path(explicit_dir)

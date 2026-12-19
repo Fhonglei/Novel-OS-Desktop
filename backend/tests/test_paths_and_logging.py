@@ -1,12 +1,11 @@
 """运行数据路径与日志脱敏测试。
 
 规格依据：第 19.3 节（日志不记录完整 Key、不记录完整正文）、
-第 25.2 节规则 6（运行数据不得写入 %APPDATA% 等位置）。
+运行数据路径可配置，默认放在仓库目录旁。
 """
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -32,10 +31,12 @@ class TestRuntimePaths:
         paths = RuntimePaths.resolve(None)
         assert paths.data_dir == target.resolve()
 
-    def test_default_matches_spec(self, monkeypatch) -> None:
-        """环境变量缺失时的兜底值必须是规格 25.2 规定的 RUNTIME_ROOT。"""
+    def test_default_is_next_to_the_repository(self, monkeypatch) -> None:
+        """默认运行数据目录与仓库相邻，且可随仓库移动。"""
         monkeypatch.delenv("NOVEL_OS_DATA_DIR", raising=False)
-        assert DEFAULT_DATA_DIR == Path(r"D:\Novel-OS-Desktop-Data")
+        project_root = Path(__file__).resolve().parents[2]
+        expected = project_root.parent / f"{project_root.name}-Data"
+        assert DEFAULT_DATA_DIR == expected
 
     def test_subdirs_created(self, tmp_path: Path) -> None:
         paths = RuntimePaths.resolve(str(tmp_path / "data"))
@@ -54,18 +55,14 @@ class TestRuntimePaths:
         assert paths.db_path.name == "novel_os.db"
         assert paths.db_path.parent == paths.data_dir
 
-    def test_never_resolves_into_appdata(self, monkeypatch) -> None:
-        """规格 25.2 规则 6：运行数据不得落在 %APPDATA% / %LOCALAPPDATA%。
+    def test_default_stays_outside_repository(self, monkeypatch) -> None:
+        """默认目录位于仓库外，避免源码目录混入运行数据。
 
-        这里验证的是默认值本身不在那些位置。用户显式传参是另一回事，
-        由 dev-env.ps1 与 Tauri 侧保证传的是 D 盘路径。
+        用户可以通过 NOVEL_OS_DATA_DIR 显式选择其他位置。
         """
         monkeypatch.delenv("NOVEL_OS_DATA_DIR", raising=False)
-        default = str(DEFAULT_DATA_DIR).lower()
-        for env_name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
-            bad = os.environ.get(env_name)
-            if bad:
-                assert not default.startswith(bad.lower())
+        project_root = Path(__file__).resolve().parents[2]
+        assert not DEFAULT_DATA_DIR.is_relative_to(project_root)
 
 
 class TestMaskApiKey:
