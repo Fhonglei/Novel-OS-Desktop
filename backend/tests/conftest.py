@@ -32,8 +32,13 @@ for _trace_var in (
 #
 # 测试不许碰真实数据目录，所以指到 .tmp 下。pytest.ini 已把 basetemp 写死在
 # .tmp/pytest，这里同级放一个 crewai 目录，跟着一起留在 D 盘。
+#
+# 并行（pytest-xdist）时每个 worker 一个子目录：crewai 往里写一个 SQLite 库，
+# 多个进程同写一个库会互相锁住。xdist 在导入 conftest 之前就设好了
+# PYTEST_XDIST_WORKER，串行运行时没有这个变量，路径与原先一致。
 os.environ["CREWAI_STORAGE_DIR"] = str(
     Path(__file__).resolve().parent.parent.parent / ".tmp" / "crewai-test"
+    / os.environ.get("PYTEST_XDIST_WORKER", "")
 )
 
 # --- 以上必须最先执行 ---

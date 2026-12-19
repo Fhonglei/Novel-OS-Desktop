@@ -760,6 +760,14 @@ class ModelResolver:
 
         return statuses
 
+    def output_limit_for(self, agent_id: str) -> int | None:
+        """该 Agent 解析到的模型声明的输出上限；用户没填时为 None（不猜）。
+
+        供生成前预检判断「整章一次写得下」（规格 3.4：任务开始前就要发现问题），
+        避免先付规划的钱、写正文时才失败。解析失败照常抛，与 `assert_ready_for` 一致。
+        """
+        return self.resolve(agent_id).resolved_model.max_output_tokens
+
     def assert_ready_for(self, agent_ids: list[str]) -> None:
         """批量检查一组 Agent 是否都能解析到模型。
 

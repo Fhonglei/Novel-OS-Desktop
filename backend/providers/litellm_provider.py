@@ -77,6 +77,7 @@ from providers.base import (
     TokenUsage,
     ToolCall,
     base_url_mode,
+    reasoning_split_note,
     redact_error_detail,
     strip_base_url_marker,
 )
@@ -520,7 +521,8 @@ class _RecordingTransport(httpx.AsyncBaseTransport):
 
 
 def _empty_response_message(
-    *, finish_reason: Any, reasoning: Any, max_output_tokens: int
+    *, finish_reason: Any, reasoning: Any, max_output_tokens: int,
+    usage: TokenUsage | None = None,
 ) -> str:
     """空正文的诊断文案：按上游给的证据区分成因，不再一律猜「内容过滤」。
 
@@ -528,7 +530,16 @@ def _empty_response_message(
     max_tokens；额度用完时 `content` 为空、`finish_reason=length`，全部输出都在
     `reasoning_content` 里。原文案指向内容过滤与输出上限，用户会去调提示词或
     盲目加大上限——真正该改的是关掉思考。规格 23.1：说清发生了什么、怎么做。
+
+    上游单列了思考 Token 时再补一句实际比例（`reasoning_split_note`）。
     """
+    note = reasoning_split_note(usage)
+    message = _empty_response_cause(finish_reason, reasoning, max_output_tokens)
+    return f"{message}{note}" if note else message
+
+
+def _empty_response_cause(finish_reason: Any, reasoning: Any, max_output_tokens: int) -> str:
+    """按 finish_reason 与思考内容区分空正文的成因。"""
     reasoning_chars = len(reasoning) if isinstance(reasoning, str) else 0
     if finish_reason == "length" and reasoning_chars:
         return (
@@ -829,7 +840,11 @@ class LiteLLMProvider(ModelProvider):
                 stream = await litellm.acompletion(**kwargs)
                 _raise_if_http_error_swallowed(recorder, request_url=url, timeout_seconds=self._timeout)
                 chunks = [chunk async for chunk in stream]
-                usage = recorder.stream_evidence.verified_usage(url)
+                try:
+                    usage = recorder.stream_evidence.verified_usage(url)
+                except ProviderError as truncated:
+                    _attach_partial_text(truncated, chunks, request)
+                    raise
                 response = litellm.stream_chunk_builder(chunks, messages=request.messages)
             else:
                 response = await litellm.acompletion(**kwargs)
@@ -884,18 +899,35 @@ class LiteLLMProvider(ModelProvider):
         # （实测 Claude 与 GPT 都这样），那会让工具循环第一轮就被自己的
         # 适配器判成「上游返回了空内容」。而错误文案指向内容过滤与输出上限，
         # 两个都不是真因——排查会从一开始就走错方向。
+        # 用量先取再判空：空正文最常见的成因是思考吃满了额度，那次调用照样计费。
+        # 此前判空在前，这笔用量没进 `_charge`，成本闸门与审计都少记了它。
+        raw_usage = getattr(response, "usage", None)
+        usage = _usage_from(raw_usage)
+        finish_reason = getattr(choices[0], "finish_reason", None)
+        if finish_reason == "length" and (tool_calls or getattr(message, "tool_calls", None)):
+            # 截断的工具调用不交付，与两条流式汇总路径同一规则。半截参数可能恰好拼成
+            # 合法 JSON，执行助手会把它当成模型真想发的调用执行。纯正文截断照常返回
+            # （finish_reason 在 raw_meta 里），正文写手据此续写。
+            raise ProviderError(
+                ProviderErrorType.INVALID_RESPONSE,
+                "上游输出达到长度上限，工具调用被截断，未交付执行。可以调大该模型的输出上限后重试。",
+                request_url=url,
+                usage=usage if raw_usage is not None else None,
+                finish_reason=finish_reason,
+            )
         if not text and not tool_calls:
             raise ProviderError(
                 ProviderErrorType.EMPTY_RESPONSE,
                 _empty_response_message(
-                    finish_reason=getattr(choices[0], "finish_reason", None),
+                    finish_reason=finish_reason,
                     reasoning=getattr(message, "reasoning_content", None) if message else None,
                     max_output_tokens=request.max_output_tokens,
+                    usage=usage,
                 ),
                 request_url=url,
+                usage=usage if raw_usage is not None else None,
+                finish_reason=finish_reason,
             )
-
-        usage = _usage_from(getattr(response, "usage", None))
 
         return CompletionResponse(
             # 只有工具调用时 text 为空串而不是 None：下游多数是字符串拼接，
@@ -910,7 +942,7 @@ class LiteLLMProvider(ModelProvider):
             usage=usage,
             raw_meta={
                 "provider": self.provider_type,
-                "finish_reason": getattr(choices[0], "finish_reason", None),
+                "finish_reason": finish_reason,
                 "response_id": getattr(response, "id", None),
             },
             reasoning_content=getattr(message, 'reasoning_content', None),
@@ -1072,6 +1104,38 @@ class LiteLLMProvider(ModelProvider):
         }
 
 
+def _attach_partial_text(
+    error: ProviderError, chunks: list[Any], request: CompletionRequest
+) -> None:
+    """流式截断时把已生成的正文挂到异常上，供正文写手从断点续写。
+
+    只在三件事同时成立时挂：终止原因是 `length`、用量已核实、**没有工具调用**。
+
+    - 工具调用一律不挂：执行助手依赖「截断的工具调用不执行」，半截参数哪怕
+      能拼成合法 JSON 也不是模型想发的那次调用。
+    - 用量没核实不挂：续写要先记账再用这段正文，拿不到真实用量就等于让这次
+      调用免费，成本闸门随之失效（规格 3.3）。
+    - 仍然抛异常：不读 `partial_text` 的调用方照旧把截断当失败，行为不变。
+    """
+    if error.finish_reason != "length" or error.usage is None:
+        return
+    import litellm
+
+    try:
+        built = litellm.stream_chunk_builder(chunks, messages=request.messages)
+    except Exception:  # noqa: BLE001 - 拼不出来就当没有正文，原异常照常抛出
+        return
+    choices = getattr(built, "choices", None) or []
+    message = getattr(choices[0], "message", None) if choices else None
+    # 看原始字段而不是 `_tool_calls_from`：后者会丢掉缺 id 的条目，
+    # 半截的工具调用恰恰可能缺 id，那样会被误当成「纯正文」。
+    if message is None or getattr(message, "tool_calls", None):
+        return
+    text = getattr(message, "content", None)
+    if isinstance(text, str) and text:
+        error.partial_text = text
+
+
 def _strip_provider_prefix(model: str) -> str:
     """剥掉 litellm 的 `<provider>/` 前缀，还原成用户配置的 wire ID。"""
     for prefix in ("anthropic/", "openai/"):
@@ -1092,10 +1156,17 @@ def _usage_from(usage_obj: Any) -> TokenUsage:
     """
     details = getattr(usage_obj, "prompt_tokens_details", None)
     cached = getattr(details, "cached_tokens", 0) if details is not None else 0
+    output = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+    # 思考 Token 只作诊断（见 TokenUsage.reasoning_tokens）。大于总输出说明上游
+    # 报得不自洽，宁可当作没报，也不让文案写出「思考占 120%」。
+    completion = getattr(usage_obj, "completion_tokens_details", None)
+    reasoning = getattr(completion, "reasoning_tokens", 0) if completion is not None else 0
+    reasoning = int(reasoning or 0) if isinstance(reasoning, int) else 0
     return TokenUsage(
         input_tokens=int(getattr(usage_obj, "prompt_tokens", 0) or 0),
-        output_tokens=int(getattr(usage_obj, "completion_tokens", 0) or 0),
+        output_tokens=output,
         cached_tokens=int(cached or 0),
+        reasoning_tokens=reasoning if 0 <= reasoning <= output else 0,
     )
 
 

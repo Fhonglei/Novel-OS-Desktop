@@ -413,13 +413,20 @@ class BaseAgent(ABC, Generic[OutputT]):
 
         prompt = base_prompt + "\n\n---\n【重试上下文】\n" + "\n".join(errors)
         if retry_count >= 2:
-            prompt += (
-                "\n\n---\n"
-                "【重要提醒】\n"
-                "请严格遵守上述 JSON Schema。字段名、类型、必填项必须完全一致。"
-                "不要增删字段，不要改写字段名，不要为了填满字段而编造内容。"
-            )
+            prompt += "\n\n---\n【重要提醒】\n" + self._strict_output_reminder(base_prompt)
         return prompt
+
+    def _strict_output_reminder(self, base_prompt: str) -> str:
+        """第 3 次尝试追加的「更严格的输出提示」。
+
+        默认是 JSON Schema 提醒。输出纯文本的 Agent（正文写手 v2 模板）必须覆盖它：
+        对着「只输出正文」的模板追加「严格遵守 JSON Schema」，等于在最后一次机会
+        上亲手把输出格式改错。
+        """
+        return (
+            "请严格遵守上述 JSON Schema。字段名、类型、必填项必须完全一致。"
+            "不要增删字段，不要改写字段名，不要为了填满字段而编造内容。"
+        )
 
     @staticmethod
     def _compute_input_hash(context: dict[str, Any]) -> str:

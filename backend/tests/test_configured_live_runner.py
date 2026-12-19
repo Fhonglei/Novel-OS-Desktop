@@ -67,7 +67,12 @@ def test_read_configuration_supports_old_schema_without_writing_or_reading_secre
     config, ref = runner.read_configuration(source, "selected")
     assert ref == "test-ref"
     assert config["model"]["wire_model_id"] == "fake-wire-model"
-    assert config["model"]["max_output_tokens"] == 8192
+    # 模型填了 32000，被花费闸门夹到默认上限；默认值必须放得下默认目标字数的整章。
+    assert config["model"]["max_output_tokens"] == runner.MAX_OUTPUT_TOKENS
+    from utils.prose_budget import prose_token_budget
+    assert runner.MAX_OUTPUT_TOKENS >= prose_token_budget(3000, 0.2).preferred_tokens
+    capped, _ = runner.read_configuration(source, "selected", 9000)
+    assert capped["model"]["max_output_tokens"] == 9000
     assert config["model"]["price_input_per_1m"] is None
     assert "api_key" not in json.dumps(config)
     assert (source / "novel_os.db").read_bytes() == before
@@ -118,7 +123,7 @@ async def test_call_limit_caps_output_and_records_only_usage(runner, tmp_path):
         await provider.complete(make_request())
     with pytest.raises(RuntimeError, match="16"):
         await provider.complete(make_request())
-    assert seen == [8192] * 16
+    assert seen == [runner.MAX_OUTPUT_TOKENS] * 16
     assert len(calls) == 16
     assert calls[0]["chapter_number"] == 2
     assert calls[0]["input_tokens"] == 20

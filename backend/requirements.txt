@@ -83,6 +83,10 @@ pdfminer.six==20260107
 # ---------- 测试 ----------
 pytest==9.1.1
 pytest-asyncio==1.4.0
+# 本地可选并行（`-n 4`）。每个 worker 有独立 basetemp 与 CrewAI 目录（tests/conftest.py）；
+# 默认仍串行，CI 不加 -n。2026-10-26 本机实测安装的版本。
+pytest-xdist==3.8.0
+execnet==2.1.2
 httpx==0.28.1
 
 # ---------- 打包（Phase 11 使用，此处先锁定） ----------

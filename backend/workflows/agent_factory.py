@@ -56,7 +56,14 @@ class _BudgetProvider(ModelProvider):
 
     async def complete(self, request):
         self._check()
-        response = await self._delegate.complete(request)
+        try:
+            response = await self._delegate.complete(request)
+        except ProviderError as error:
+            # 失败也可能已计费：流式截断带着核实过的用量，正文写手随后会续写。
+            # 不计入的话，续写前这道预算检查看不到刚花掉的那一次。
+            if error.usage is not None:
+                self._pending_tokens += error.usage.input_tokens + error.usage.output_tokens
+            raise
         self._pending_tokens += response.usage.input_tokens + response.usage.output_tokens
         return response
 

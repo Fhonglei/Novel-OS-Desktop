@@ -32,6 +32,14 @@ def outline_patch(project_id):
             level="volume", volume_number=1, name="航海卷纲", content="林舟抵达北港，追查妹妹留下的航海线索。"))]).model_dump(mode="json")
 
 
+#: 正文写手 v2 模板 OUTPUT 段的第一句；截断续写的指令里也有同一句。
+PLAIN_PROSE_MARKER = "只输出正文本身"
+
+
+def _asks_for_plain_prose(request):
+    return any(PLAIN_PROSE_MARKER in str(message.get("content", "")) for message in request.messages)
+
+
 class ScenarioProvider(FakeProvider):
     def __init__(self, db):
         super().__init__()
@@ -41,9 +49,13 @@ class ScenarioProvider(FakeProvider):
 
     def _next_text(self, request):
         schema = (request.response_schema or {}).get("title")
+        if schema is None and _asks_for_plain_prose(request):
+            # 正文写手 v2 只要正文本身、请求不带 Schema，按模板的输出要求认出它。
+            return PROSE
         if schema == "ChapterPlanBundle":
             value = PLAN
         elif schema == "ProseDraft":
+            # 作者固定 v1 时写手仍走 JSON，保留这一支。
             value = {"content": PROSE, "word_count": len(PROSE), "paragraph_count": 65}
         elif schema in {"ComprehensiveReviewReport", "ReviewReport"}:
             findings = []

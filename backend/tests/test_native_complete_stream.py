@@ -92,6 +92,37 @@ async def test_native_completion_never_returns_partial_tools_or_estimated_usage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tools", [True, False])
+@pytest.mark.parametrize("stop,finish", [("max_tokens", "length"), ("refusal", "content_filter"),
+                                         ("pause_turn", "pause_turn")])
+async def test_native_stream_not_ending_normally_is_never_delivered(tools, stop, finish):
+    """`max_tokens` 截断的工具调用不得交付执行；正文截断带上已生成部分供写手续写。
+
+    此前这条路不看 stop_reason，截断照常返回——两个半截工具调用会被执行助手执行。
+    """
+    rows = events(tools=tools)
+    rows[-2]["delta"]["stop_reason"] = stop
+    with pytest.raises(ProviderError) as caught:
+        await provider(rows, []).complete(request())
+    error = caught.value
+    assert error.finish_reason == finish
+    assert (error.usage.input_tokens, error.usage.output_tokens) == (23, 12), "截断的那次也已计费"
+    if tools or finish != "length":
+        assert error.partial_text is None
+    else:
+        assert error.partial_text == '{"标题":"北港"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["end_turn", "stop_sequence"])
+async def test_native_stream_normal_stops_are_delivered(stop):
+    rows = events(tools=False)
+    rows[-2]["delta"]["stop_reason"] = stop
+    result = await provider(rows, []).complete(request())
+    assert result.text == '{"标题":"北港"}'
+
+
+@pytest.mark.asyncio
 async def test_native_stream_failure_preserves_http_category_and_never_retries():
     calls = []
 

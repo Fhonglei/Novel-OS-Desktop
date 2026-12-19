@@ -31,6 +31,22 @@ def version_usage(agent_id: str, version: str, meta: dict[str, Any]) -> str:
             return usage
     return 'default'
 
+#: 版本可声明的输出形式。目前只有正文写手用（v1 json / v2 plain_text）。
+OUTPUT_MODES = frozenset({'json', 'plain_text'})
+
+
+def version_output(version: str, meta: dict[str, Any]) -> str | None:
+    """该版本在 meta.yaml 里声明的输出形式；没声明返回 None（由调用方决定如何回退）。
+
+    显式声明而不是从模板内容猜：作者基于 v2 改模板时误删或误加一句话，
+    不该让解析路径悄悄换掉。新建版本时由 Prompt 编辑器从来源版本继承。
+    """
+    for item in meta.get('versions') or []:
+        if isinstance(item, dict) and item.get('version') == version and 'output' in item:
+            return str(item['output'])
+    return None
+
+
 def current_versions(agent_id: str, meta: dict[str, Any]) -> dict[str, str]:
     result = {'default': str(meta.get('current_version') or 'v1'), **VARIANT_BASES.get(agent_id, {})}
     configured = meta.get('current_versions')

@@ -22,10 +22,17 @@ from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
 MAX_CALLS = 16
-MAX_OUTPUT_TOKENS = 8192
+#: 单次调用的输出上限，是本入口的**花费闸门**，不是模型能力。
+#:
+#: 原先是 8192。2026-10-26 起正文写手按目标字数申请额度：3000 字、容差 20%
+#: 申请 13574（正文约 5400 + 思考预留 8192，见 backend/utils/prose_budget.py）。
+#: 夹在 8192 会把思考预留吃掉，测出来的是「被截断」而不是模型能力，白付一轮钱。
+#: 16384 覆盖默认目标字数；写更长的章节用 `--max-output-tokens` 显式调高。
+MAX_OUTPUT_TOKENS = 16384
 
 
-def read_configuration(source_dir: Path, model_config_id: str) -> tuple[dict, str]:
+def read_configuration(source_dir: Path, model_config_id: str,
+                       output_cap: int = MAX_OUTPUT_TOKENS) -> tuple[dict, str]:
     """只读取选定模型及其 Provider 元数据，返回配置和未解密的引用键。"""
     source_dir = source_dir.resolve(strict=True)
     if source_dir.drive.lower() != "d:":
@@ -70,7 +77,9 @@ def read_configuration(source_dir: Path, model_config_id: str) -> tuple[dict, st
             "model": {
                 "wire_model_id": row["selected_wire_id"], "display_name": "隔离验收模型",
                 "context_window": row["context_window"],
-                "max_output_tokens": min(row["max_output_tokens"] or MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS),
+                # 写进隔离库的模型上限也取这个闸门：生成前预检按它判「整章放不放得下」，
+                # 与下面请求层的夹取用同一个数，两处不会判出不同结论。
+                "max_output_tokens": min(row["max_output_tokens"] or output_cap, output_cap),
                 "supports_structured": True, "supports_streaming": bool(row["supports_streaming"]),
                 'structured_output_mode': row['structured_output_mode'],
                 'completion_transport': row['completion_transport'],
@@ -98,7 +107,8 @@ def summarize_calls(calls: list[dict], configuration: dict) -> dict:
             "calls_by_chapter": dict(Counter(str(call["chapter_number"]) for call in calls))}
 
 
-def measured_provider_factory(driver, calls: list[dict], configuration: dict):  # noqa: ANN001
+def measured_provider_factory(driver, calls: list[dict], configuration: dict,  # noqa: ANN001
+                              output_cap: int = MAX_OUTPUT_TOKENS):
     """仅改变隔离验收的重试与计量，不替换上游响应或业务逻辑。"""
     from providers.base import ProviderError, ProviderErrorType
     from providers.retrying import RetryingProvider
@@ -137,7 +147,7 @@ def measured_provider_factory(driver, calls: list[dict], configuration: dict):  
                 active += 1
             started = time.monotonic()
             try:
-                request = replace(request, max_output_tokens=min(request.max_output_tokens, MAX_OUTPUT_TOKENS))
+                request = replace(request, max_output_tokens=min(request.max_output_tokens, output_cap))
                 result = await self.inner.complete(request)
                 usage = result.usage
                 # 适配器在缺 usage 时填零；真实非空请求不应把这种零当作已知用量。
@@ -215,9 +225,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-data-dir", required=True, type=Path, help="仅供读取指定模型配置和密钥的 D 盘目录")
     parser.add_argument("--model-config-id", required=True, help="明确指定已配置模型的 ID")
+    parser.add_argument("--max-output-tokens", type=int, default=MAX_OUTPUT_TOKENS,
+                        help=f"单次调用输出上限（花费闸门），默认 {MAX_OUTPUT_TOKENS}；不会超过模型自己填的上限")
     args = parser.parse_args(argv)
+    if args.max_output_tokens <= 0:
+        parser.error("--max-output-tokens 必须是正整数。")
     source = args.source_data_dir.resolve(strict=True)
-    configuration, key_ref = read_configuration(source, args.model_config_id)
+    configuration, key_ref = read_configuration(source, args.model_config_id, args.max_output_tokens)
     # 只认显式配置来源；不让旧会话中的 live/续跑/Key 变量改变这次验收范围。
     for name in list(os.environ):
         if name.startswith("NOVEL_OS_E2E_"):
@@ -248,13 +262,13 @@ def main(argv: list[str] | None = None) -> int:
         os.environ[name] = "true"
     calls: list[dict] = []
     original_factory = registry.RetryingProvider
-    bounded_factory = measured_provider_factory(driver, calls, configuration)
+    bounded_factory = measured_provider_factory(driver, calls, configuration, args.max_output_tokens)
     registry.RetryingProvider = bounded_factory
     driver.BEFORE_STOP = bounded_factory.close_gate
     started = time.monotonic()
     exit_code = 1
     failure_type = None
-    print(f"隔离两章验收：{work}；每次输出最多 {MAX_OUTPUT_TOKENS} token，总调用最多 {MAX_CALLS} 次。")
+    print(f"隔离两章验收：{work}；每次输出最多 {args.max_output_tokens} token，总调用最多 {MAX_CALLS} 次。")
     try:
         exit_code = driver.main()
     except (Exception, SystemExit) as error:

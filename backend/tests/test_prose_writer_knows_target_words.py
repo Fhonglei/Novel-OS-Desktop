@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
+
 from agents.prose_writer import ProseWriterAgent, _length_requirement
 
 
@@ -72,13 +74,14 @@ class TestWiring:
         assert "chapter_target_words" in params
         assert "chapter_word_tolerance" in params
 
-    def test_prompt_declares_the_variable(self) -> None:
-        """提示词模板要声明它，否则渲染时这个键会被丢掉。"""
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    def test_prompt_declares_the_variable(self, version: str) -> None:
+        """提示词模板要声明它，否则渲染时这个键会被丢掉。两份整章模板都要。"""
         from pathlib import Path
 
         prompt = (
             Path(__file__).resolve().parents[1]
-            / "prompts" / "prose_writer" / "v1.md"
+            / "prompts" / "prose_writer" / f"{version}.md"
         ).read_text(encoding="utf-8")
         assert "{{length_requirement}}" in prompt
 

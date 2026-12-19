@@ -42,8 +42,11 @@ def test_generation_instruction_reaches_writer_request(nested):
     assert instruction in prompt
     assert '旧顶层要求' not in prompt
     assert '3000' in prompt and '2400' in prompt
-    assert requests[0].max_output_tokens == 8192
-    assert requests[0].response_schema['additionalProperties'] is False
+    # 额度按目标字数换算（utils.prose_budget），不再是写死的 8192。
+    from utils.prose_budget import prose_token_budget
+    assert requests[0].max_output_tokens == prose_token_budget(3000, 0.2).preferred_tokens
+    # 默认模板 v2 只要正文本身：请求不带 Schema。模型仍按旧习惯整段回 JSON 时取 content。
+    assert requests[0].response_schema is None
 
 
 def test_complete_but_length_limited_writer_stops_without_prompt_retry(tmp_path, monkeypatch):
@@ -82,22 +85,29 @@ def test_complete_but_length_limited_writer_stops_without_prompt_retry(tmp_path,
 
 
 @pytest.mark.parametrize('counts', [{'word_count': 9999, 'paragraph_count': 88}, {}])
-def test_writer_recounts_complete_content_without_loosening_schema(counts):
+@pytest.mark.parametrize('version', ['v1', 'v2'])
+def test_writer_recounts_complete_content_without_loosening_schema(counts, version):
     from providers.fake import FakeProvider, FakeProviderConfig
     provider = FakeProvider(FakeProviderConfig(structured_response={
         'content': '林舟。\n\n离港！', **counts}))
-    result = ProseWriterAgent(provider=provider, model_id='fake/synthetic', max_attempts=1).write_prose(
+    agent = ProseWriterAgent(provider=provider, model_id='fake/synthetic', max_attempts=1)
+    agent.prompt_version = version
+    result = agent.write_prose(
         context_packet='合成背景', chapter_blueprint={'scene_list': []}, pacing_plan={},
         foreshadow_plan={}, character_constraints=[], worldbuilding_constraints=[])
-    if counts:
+    if counts or version == 'v2':
+        # v2 不要求模型报数，整段 JSON 只取 content；两种模板都由本地重新统计。
         assert (result.output.word_count, result.output.paragraph_count) == (4, 2)
         assert result.output.content == '林舟。\n\n离港！'
     else:
+        # v1 的 JSON 契约不因改造放宽：缺必填字段仍按校验失败处理。
         assert result.output is None
         assert result.error_type == 'validation_error'
 
 
-@pytest.mark.parametrize('length,valid', [(1035, False), (2399, False), (2400, True), (3600, True), (3601, False)])
+#: 低于下限作废；高于上限照常交付（规格 29.3 too_long 是 minor，由字数报告标出），
+#: 理由见 `ProseWriterAgent._check_range`。
+@pytest.mark.parametrize('length,valid', [(1035, False), (2399, False), (2400, True), (3600, True), (3601, True), (9000, True)])
 def test_writer_checks_actual_target_range_before_delivering_draft(length, valid):
     from providers.fake import FakeProvider, FakeProviderConfig
     provider = FakeProvider(FakeProviderConfig(structured_response={

@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from prompt_versions import PROMPTS_ROOT, VERSION_PATTERN, current_versions, version_usage
+from prompt_versions import PROMPTS_ROOT, VERSION_PATTERN, current_versions, version_output, version_usage
 from prompt_registry import ALL_PROMPT_VARIABLES
 
 _PROMPTS_DIR = PROMPTS_ROOT
@@ -199,8 +199,13 @@ def build_prompts_router() -> APIRouter:
                 path.unlink(missing_ok=True)
                 raise HTTPException(status_code=500, detail="Prompt 新版本写入失败") from exc
             versions = list(meta.get("versions") or [])
-            versions.append({"version": body.version, "created_at": datetime.now(timezone.utc).isoformat(),
-                             "note": body.note, "based_on": source, "usage": version_usage(agent_id, source, meta)})
+            entry = {"version": body.version, "created_at": datetime.now(timezone.utc).isoformat(),
+                     "note": body.note, "based_on": source, "usage": version_usage(agent_id, source, meta)}
+            # 输出形式随来源版本继承（正文写手 v1 json / v2 纯文本），见 prompt_versions.version_output。
+            output = version_output(source, meta)
+            if output is not None:
+                entry["output"] = output
+            versions.append(entry)
             meta["versions"] = versions
             try:
                 _write_meta(directory, meta)

@@ -1,0 +1,18 @@
+# 换行约定：仓库里（索引）一律 LF，工作区换行交给各机器的 core.autocrlf。
+#
+# 为什么要写这份：此前完全依赖本机 core.autocrlf=true。换一台 autocrlf=false 的机器
+# 或 CI 默认配置，CRLF 会被原样提交，下一次有人用 LF 机器改一行，整个文件变成改动，
+# 真正改的那一行淹没在几千行的 diff 里。text=auto 让 Git 自己保证索引是 LF，与机器设置无关。
+#
+# 不写 eol=lf：那会强制所有人的工作区变成 LF，属于环境变更，不在这里顺手做。
+# 2026-10-26 加入时索引已经全是 LF（git ls-files --eol 核对），所以不产生任何重写。
+* text=auto
+
+# .ps1 刻意不设 eol：现有脚本工作区是 LF 且能正常运行，强制 CRLF 会在下次检出时
+# 改写它们。PowerShell 5.1 的硬要求是含中文的脚本带 BOM（见 CLAUDE.md），与换行无关。
+
+# 二进制：显式声明，不让 Git 按内容猜。
+*.png binary
+*.ico binary
+*.icns binary
+*.bin binary

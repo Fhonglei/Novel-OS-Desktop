@@ -11,7 +11,22 @@ prose_writer Agent 根据章节蓝图、节奏计划、伏笔计划与约束，�
 - worldbuilding_constraints：世界观约束（worldbuilding_keeper 产出）
 
 输出：
-- ProseDraft：正文初稿（content + word_count + paragraph_count）
+- ProseDraft：正文初稿（content + word_count + paragraph_count）。字数与段数一律由
+  本地按 content 统计，模型自报的数字从未被采用。
+
+## 两种输出模式（2026-10-26 起）
+
+按生效版本在 meta.yaml 里声明的 `output`（`json` / `plain_text`）决定，新建版本从
+来源继承；没有声明的旧版本，才看本次渲染的模板里有没有 Schema：
+
+- 纯文本（v2 起的默认）：模型只输出正文本身，请求不带 `response_schema`，本地组装
+  `ProseDraft`。整章正文塞进 JSON 字符串有三个代价：截断即整次作废（半个 JSON
+  解析不了）、有的服务商拒绝 JSON Schema、转义让输出 Token 白白变多。
+- JSON（v1）：模板里渲染了 `output_schema` 时沿用原解析路径。作者可能在 Prompt
+  编辑器里固定了 v1 或基于 v1 建了自己的版本，那些版本不能因为改造而坏掉。
+
+纯文本路径在截断时从断点续写（`MAX_CONTINUATIONS` 次为限），JSON 路径不续写：
+半截 JSON 没有可靠的断点。
 
 Prompt 必须强调：
 1. 严格遵循蓝图的场景列表与关键节拍
@@ -37,18 +52,150 @@ from __future__ import annotations
 
 from utils.json_text import fence_body
 import json
+import logging
 import re
 import threading
 from typing import Any
 
 from agents.base import AgentExecutionResult, AgentOutputFormatError, BaseAgent
 from agents.prompt_loader import load_prompt_metadata
-from providers.base import CompletionRequest, ModelProvider, ProviderError, ProviderErrorType
+from providers.base import (
+    CompletionRequest,
+    CompletionResponse,
+    ModelProvider,
+    ProviderError,
+    ProviderErrorType,
+    TokenUsage,
+    reasoning_split_note,
+)
 from schemas.writing import ProseDraft
 from utils.async_bridge import ensure_single_thread_executor, run_coroutine_sync
+from utils.prose_budget import (
+    ProseTokenBudget,
+    ceiling_shortfall_message,
+    prose_token_budget,
+    tokens_for_words,
+)
+
+logger = logging.getLogger(__name__)
 
 _BRIDGE_EXECUTOR: Any = None
 _BRIDGE_LOCK = threading.Lock()
+
+#: 一次整章最多从断点续写几次。每次续写都是一次完整计费调用，且上下文随已写
+#: 正文变长；两次之后还写不完，多半是模型上限或思考设置不适合整章，继续续写
+#: 只是在烧钱，应当让作者换模型或调目标字数。
+MAX_CONTINUATIONS = 2
+
+#: 续写时为「收尾」留的最少字数。前文已接近目标上限时，剩余字数可能是 0，
+#: 但被截断的正文仍缺结尾场景与章末钩子；按 0 申请额度会让续写必然再被截断。
+MIN_CONTINUATION_WORDS = 600
+
+#: 截断续写的指令。不复用 `v1_continue.md`：那份是编辑器光标续写用的，要求 JSON
+#: 且明确禁止收尾，而这里恰恰要写完全章。放在模块常量而不是 v*.md：
+#: Prompt 编辑器按 v*.md 收集版本，单独一份文件会被当成可选的整章模板。
+CONTINUE_INSTRUCTION = (
+    "上面的正文因输出长度上限在断点处被截断。请从断点接着写完本章，不重复前文，"
+    "按蓝图完成剩余场景与章末钩子。从断点之后写起，只输出正文本身，不加标题、说明、"
+    "代码块或任何包装。"
+)
+
+#: 句末标点。只有一段时按它截断；「」』紧跟在句号后面时整体保留。
+_SENTENCE_END = "。！？…」』"
+
+#: 去重时最多比对多长的前后缀。续写偶尔会把前文最后一两段再抄一遍，
+#: 超过这个长度的重复已经不是「接得不齐」，而是模型没理解续写，不再替它修。
+_OVERLAP_LIMIT = 2000
+
+
+def _trim_edges(text: str) -> str:
+    """只去掉首尾的换行与半角空格。
+
+    **不能用 `.strip()`**：`\\u3000` 是 Unicode 空白，会把首段的全角缩进一起删掉
+    （章节 DTO 曾因 `str_strip_whitespace` 每次保存删一次，见 `test_prose_whitespace.py`）。
+    """
+    return text.strip("\r\n ")
+
+
+def _clean_plain_text(text: str) -> str:
+    """纯文本响应的外壳清理：首尾空行、代码块围栏、整段 JSON 包装。
+
+    整段 `{"content": ...}` 只认这一种形状并取 `content`：模型习惯性按旧格式输出时
+    不该让整章作废。顶层是 JSON 对象却没有可用的 `content` 时明确报错——
+    把一段 JSON 当正文交付，字数闸门可能恰好放行。
+    """
+    cleaned = _trim_edges(text)
+    if cleaned.startswith("```"):
+        cleaned = _trim_edges("\n".join(fence_body(cleaned.splitlines())))
+    # 正文不会以 { 开头；以它开头又解析不了的是半截 JSON，不能当正文交付——
+    # 没设目标字数时字数闸门不生效，一个「{"」就会作为整章进入审稿。
+    if cleaned.startswith("{"):
+        try:
+            payload = json.loads(cleaned)
+        except json.JSONDecodeError as error:
+            raise AgentOutputFormatError(
+                f"模型返回的是不完整的 JSON（{error.msg}），不是正文。本模板要求只输出正文本身。"
+            ) from error
+        if not isinstance(payload, dict):
+            raise AgentOutputFormatError("模型返回了 JSON 而不是正文。本模板要求只输出正文本身。")
+        content = payload.get("content")
+        if not isinstance(content, str) or not _trim_edges(content):
+            raise AgentOutputFormatError(
+                "模型返回了 JSON 对象而不是正文，且对象里没有可用的 content。"
+                "本模板要求只输出正文本身。"
+            )
+        return _trim_edges(content)
+    return cleaned
+
+
+def _keep_complete_part(text: str) -> str:
+    """截断的正文只保留完整的部分。
+
+    多段时去掉最后一个不完整段落（截断点后面那段一定没写完）；只有一段时截到
+    最后一个句末标点。都找不到就返回空串——半句话接不上，续写会从一个错位的
+    断点开始。原文恰好以换行结尾说明最后一段已经写完，整段保留。
+    """
+    if text.endswith("\n"):
+        return _trim_edges(text)
+    body = _trim_edges(text)
+    cut = body.rfind("\n")
+    if cut > 0:
+        return _trim_edges(body[:cut])
+    last = max(body.rfind(mark) for mark in _SENTENCE_END)
+    if last < 0:
+        return ""
+    end = last + 1
+    # 句号后紧跟的闭引号属于同一句（「……。」），一起保留。
+    while end < len(body) and body[end] in "」』":
+        end += 1
+    return body[:end]
+
+
+def _paragraph_separator(text: str) -> str:
+    """沿用前文的段落分隔：有空行分段就用空行，否则单换行。"""
+    return "\n\n" if "\n\n" in text else "\n"
+
+
+def _drop_repeated_head(previous: str, continuation: str) -> str:
+    """续写开头若重复了前文末尾，去掉重复部分。
+
+    从长到短找最长的「前文后缀 = 续写前缀」；只认 8 字以上的重复，
+    更短的重合（一个「他」、一个句号）是正常行文。先原样比，再忽略续写开头的
+    缩进比一次（模型重抄上一段时常会补上或丢掉全角缩进）。没有重复时
+    续写原样保留，包括它自己的首段缩进。
+    """
+    head = continuation.lstrip("\r\n")
+    limit = min(len(previous), len(head), _OVERLAP_LIMIT)
+    for size in range(limit, 7, -1):
+        if previous.endswith(head[:size]):
+            return _trim_edges(head[size:])
+    stripped_prev = previous.rstrip()
+    stripped_head = head.lstrip(" 　")
+    limit = min(len(stripped_prev), len(stripped_head), _OVERLAP_LIMIT)
+    for size in range(limit, 7, -1):
+        if stripped_prev.endswith(stripped_head[:size]):
+            return _trim_edges(stripped_head[size:])
+    return _trim_edges(continuation)
 
 
 def _bridge_executor() -> Any:
@@ -291,6 +438,13 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
             max_attempts=max_attempts,
         )
         self._provider = provider
+        #: 渲染进模板的 Schema 文本。它是否出现在本次渲染结果里，就是「这份模板
+        #: 要不要 JSON」的判据（见 `_detect_output_mode`）。
+        self._schema_text = json.dumps(
+            self.output_schema.model_json_schema(), ensure_ascii=False, indent=2
+        )
+        self._json_mode = False
+        self._continued = False
 
     def write_prose(
         self,
@@ -333,9 +487,8 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
             "worldbuilding_constraints": json.dumps(
                 worldbuilding_constraints, ensure_ascii=False, indent=2
             ),
-            "output_schema": json.dumps(
-                self.output_schema.model_json_schema(), ensure_ascii=False, indent=2
-            ),
+            # v1 模板用它（JSON 路径）；v2 不引用，未引用的键加载器直接忽略。
+            "output_schema": self._schema_text,
             "length_requirement": _length_requirement(
                 chapter_target_words, chapter_word_tolerance
             ),
@@ -362,14 +515,232 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
         self._word_tolerance = context.get("chapter_word_tolerance")
         return super().run(context, job_id=job_id, node_name=node_name)
 
+    # ---------- 输出模式与额度 ----------
+
+    def _build_prompt_for_retry(self, base_prompt: str, retry_count: int, errors: list[str]) -> str:
+        # 模式在每次 run 的第一次尝试定下，之后的重试沿用：meta.yaml 与 .md 都是现读的，
+        # 长跑中改配置不能让同一次 run 的两次尝试判出不同的模式。
+        if retry_count == 0:
+            self._detect_output_mode(base_prompt)
+        return super()._build_prompt_for_retry(base_prompt, retry_count, errors)
+
+    def _detect_output_mode(self, base_prompt: str) -> None:
+        """meta.yaml 里该版本声明的 `output` 优先；没声明的旧版本按渲染结果里有没有 Schema 判。
+
+        回退分支留给声明字段出现之前、作者基于 v1 新建的版本：它们的模板仍渲染 Schema，
+        判成 JSON 是对的。声明了不认识的值时不猜，`_execute` 里明确失败。
+        """
+        from prompt_versions import OUTPUT_MODES, version_output
+
+        self._mode_error = None
+        declared = version_output(self.prompt_version, load_prompt_metadata(self.agent_id))
+        if declared is None:
+            self._json_mode = self._schema_text in base_prompt
+        elif declared in OUTPUT_MODES:
+            self._json_mode = declared == "json"
+        else:
+            self._json_mode = False
+            self._mode_error = (
+                f"正文写手 Prompt 版本 {self.prompt_version} 声明的输出形式「{declared}」无法识别，"
+                f"只支持 {'、'.join(sorted(OUTPUT_MODES))}。请在 Prompt 编辑器里检查该版本。"
+            )
+
+    def _strict_output_reminder(self, base_prompt: str) -> str:
+        if self._json_mode:
+            return super()._strict_output_reminder(base_prompt)
+        return (
+            "只输出正文本身：不要 JSON、不要标题、不要说明文字、不要代码块。"
+            "按篇幅要求把蓝图里的场景全部写完。"
+        )
+
+    def _worth_retrying(self, error: Exception) -> bool:
+        # 续写过就不再整章重来：续写的每一轮都已计费，整章重写要把这些钱再花一遍，
+        # 而失败原因（上限、思考设置、字数）换个提示多半也不会变。让作者决定。
+        if self._continued:
+            return False
+        return BaseAgent._worth_retrying(error)
+
+    def _budget(self) -> ProseTokenBudget:
+        return prose_token_budget(getattr(self, "_target_words", None),
+                                  getattr(self, "_word_tolerance", None))
+
+    def _check_ceiling(self, budget: ProseTokenBudget) -> None:
+        """模型上限连正文都放不下时，在发请求之前失败（不重试）。"""
+        shortfall = ceiling_shortfall_message(
+            budget, getattr(self, "_target_words", None), self.model_max_output_tokens)
+        if shortfall is not None:
+            # INVALID_REQUEST 不在本层重试白名单里：换个提示也放不下。
+            raise ProviderError(ProviderErrorType.INVALID_REQUEST, shortfall)
+        ceiling = self.model_max_output_tokens
+        if ceiling and ceiling < budget.preferred_tokens:
+            logger.info(
+                "正文写手：模型输出上限 %s 够正文估计的 %s，但不够再加思考预留（共 %s），"
+                "照常发请求；若模型开着思考，正文可能被截断后续写。",
+                ceiling, budget.body_tokens, budget.preferred_tokens,
+            )
+
+    def _complete(self, messages: list[dict[str, Any]], max_tokens: int) -> CompletionResponse:
+        """发一次纯文本请求。流式截断带着已生成正文时，转成与非流式同形的截断响应。"""
+        try:
+            return run_coroutine_sync(
+                self._provider.complete(
+                    CompletionRequest(
+                        model_name=self.model_id.split("/", 1)[-1],
+                        system_prompt=None,
+                        messages=messages,
+                        max_output_tokens=self._output_tokens(max_tokens),
+                        temperature=float(load_prompt_metadata(self.agent_id)["temperature_hint"]),
+                    )
+                ),
+                _bridge_executor,
+            )
+        except ProviderError as error:
+            if error.finish_reason == "length" and error.partial_text and error.usage is not None:
+                return CompletionResponse(
+                    text=error.partial_text, model_name=self.model_id, usage=error.usage,
+                    raw_meta={"finish_reason": "length"},
+                )
+            raise
+
+    # ---------- 执行 ----------
+
     def _execute(self, prompt: str, retry_count: int):
+        self._continued = False
+        if getattr(self, "_mode_error", None):
+            # 配置错，换个提示也修不好：INVALID_REQUEST 不在重试白名单里。
+            raise ProviderError(ProviderErrorType.INVALID_REQUEST, self._mode_error)
+        budget = self._budget()
+        self._check_ceiling(budget)
+        if self._json_mode:
+            return self._execute_json(prompt, budget)
+        return self._execute_plain(prompt, budget)
+
+    def _execute_plain(self, prompt: str, budget: ProseTokenBudget):
+        """纯文本路径：先记账，再清理外壳；截断时从断点续写。"""
+        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+        response = self._complete(messages, budget.preferred_tokens)
+        # 先记账再解析（架构守卫强制）：清理或校验失败也已经花了钱（规格 3.3）。
+        self._charge(response.usage)
+        spent = response.usage
+        truncated = response.raw_meta.get("finish_reason") == "length"
+        try:
+            text = self._usable_text(response.text or "", truncated, response.usage)
+        except AgentOutputFormatError as error:
+            # 与 JSON 路径同一判据：输出用满了额度，换个提示重来多半还是用满。
+            error.retryable = error.retryable and (
+                response.usage.output_tokens < self._output_tokens(budget.preferred_tokens))
+            raise
+
+        rounds = 0
+        while truncated:
+            if rounds >= MAX_CONTINUATIONS:
+                raise self._exhausted(rounds, text, response.usage)
+            over = self._over_budget()
+            if over is not None:
+                # 用量已在 _charge 里累计，异常不再带 usage，免得 run() 重复记账。
+                raise ProviderError(
+                    ProviderErrorType.INVALID_REQUEST,
+                    f"正文在第 {rounds + 1} 段被输出上限截断，续写前已超出成本上限，未再续写。",
+                    finish_reason="length",
+                )
+            self._continued = True
+            rounds += 1
+            response = self._complete(
+                [*messages, {"role": "assistant", "content": text},
+                 {"role": "user", "content": CONTINUE_INSTRUCTION}],
+                self._continuation_tokens(budget, text),
+            )
+            self._charge(response.usage)
+            spent = _add_usage(spent, response.usage)
+            truncated = response.raw_meta.get("finish_reason") == "length"
+            piece = (_keep_complete_part(response.text or "") if truncated
+                     else _clean_plain_text(response.text or ""))
+            piece = _drop_repeated_head(text, piece)
+            if piece:
+                text = text + _paragraph_separator(text) + piece
+
+        return AgentExecutionResult(output=self._assemble(text), usage=spent)
+
+    def _usable_text(self, raw: str, truncated: bool, usage: TokenUsage) -> str:
+        """第一次响应里能用的正文。截断时只留完整部分，一个完整句子都没有就失败。"""
+        if not truncated:
+            text = _clean_plain_text(raw)
+            if not text:
+                raise ProviderError(ProviderErrorType.EMPTY_RESPONSE,
+                                    "模型返回了空正文。" + reasoning_split_note(usage))
+            return text
+        # 原样交给 _keep_complete_part：它要看原文是否以换行结尾来判断末段写没写完。
+        kept = _keep_complete_part(raw.lstrip("\r\n "))
+        if kept.startswith("{") or kept.startswith("```"):
+            # 模型没照纯文本模板写、又被截断：半截 JSON 或代码块没有可靠的断点。
+            kept = ""
+        if not kept:
+            raise ProviderError(
+                ProviderErrorType.INVALID_RESPONSE,
+                "正文在第一个完整句子之前就被输出上限截断，没有可以续写的断点。"
+                + reasoning_split_note(usage)
+                + "可以调大写手模型的输出上限，或在模型配置里降低思考。",
+                finish_reason="length",
+            )
+        return kept
+
+    def _continuation_tokens(self, budget: ProseTokenBudget, text: str) -> int:
+        """每次续写按剩余所需申请额度；没有目标字数时沿用整章偏好值。"""
+        if budget.upper_words is None:
+            return budget.preferred_tokens
+        written = _han_count(text)
+        remaining = max(budget.upper_words - written, MIN_CONTINUATION_WORDS)
+        return tokens_for_words(remaining) + (budget.preferred_tokens - budget.body_tokens)
+
+    def _exhausted(self, rounds: int, text: str, usage: TokenUsage) -> ProviderError:
+        return ProviderError(
+            ProviderErrorType.INVALID_RESPONSE,
+            f"正文续写 {rounds} 次后仍被输出上限截断（已写 {_han_count(text)} 个汉字），"
+            "本次没有交付正文，已产生的用量已记账。"
+            + reasoning_split_note(usage)
+            + "可以给写手换一个输出上限更高的模型、在模型配置里降低思考，或调低本章目标字数。",
+            finish_reason="length",
+        )
+
+    def _assemble(self, text: str) -> ProseDraft:
+        """本地组装 ProseDraft：字数、段数从正文统计，再按目标区间终验。
+
+        拼接过的整章同样要过这道终验。续写过的不重试由 `_worth_retrying` 负责。
+        """
+        draft = ProseDraft(content=text, word_count=_han_count(text),
+                           paragraph_count=_paragraph_count(text))
+        self._check_range(draft, retryable=True)
+        return draft
+
+    def _check_range(self, draft: ProseDraft, *, retryable: bool) -> None:
+        """字数终验：低于下限作废重写，高于上限照常交付。
+
+        两边不对称是刻意的（2026-10-26）。偏短通常是把整章压成梗概，只有重写能改；
+        偏长是写多了，作者删比整章重写便宜得多，而重写一次要再付全部输出额度。
+        规格 29.3 本就把 too_long 定为 minor：章节详情的字数报告会照常标出，不静默。
+        """
+        target, tolerance = getattr(self, "_target_words", None), getattr(self, "_word_tolerance", None)
+        if target and target > 0 and tolerance is not None and 0 <= tolerance < 1:
+            lower, upper = int(target * (1 - tolerance)), int(target * (1 + tolerance))
+            if draft.word_count < lower:
+                raise AgentOutputFormatError(
+                    f"正文实测{draft.word_count}个汉字，要求{lower}到{upper}字。请完整展开全部场景，使整章达到目标；不得修改统计数字冒充完成。",
+                    retryable=retryable,
+                )
+            if draft.word_count > upper:
+                logger.info("正文写手：实测 %s 个汉字，高于上限 %s，照常交付，由字数报告标为偏长。",
+                            draft.word_count, upper)
+
+    def _execute_json(self, prompt: str, budget: ProseTokenBudget):
+        """v1 的 JSON 路径。只把额度换成按目标字数计算，其余与改造前一致。"""
+        max_tokens = self._output_tokens(budget.preferred_tokens)
         response = run_coroutine_sync(
             self._provider.complete(
                 CompletionRequest(
                     model_name=self.model_id.split("/", 1)[-1],
                     system_prompt=None,
                     messages=[{"role": "user", "content": prompt}],
-                    max_output_tokens=self._output_tokens(8192),  # 正文可能较长
+                    max_output_tokens=self._output_tokens(budget.preferred_tokens),
                     temperature=float(load_prompt_metadata(self.agent_id)["temperature_hint"]),
                     response_schema=self.output_schema.model_json_schema(),
                 )
@@ -396,7 +767,7 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
         except json.JSONDecodeError as error:
             raise AgentOutputFormatError(
                 f"模型响应不是合法 JSON（{error.msg}，第 {error.lineno} 行第 {error.colno} 列）。",
-                retryable=response.usage.output_tokens < self._output_tokens(8192),
+                retryable=response.usage.output_tokens < max_tokens,
             ) from error
 
         if not isinstance(payload, dict):
@@ -405,18 +776,29 @@ class ProseWriterAgent(BaseAgent[ProseDraft]):
         # 先校验原始字段与类型，再从完整正文复核统计；不信任模型自报字数。
         draft = self.output_schema.model_validate(payload)
         draft = draft.model_copy(update={
-            "word_count": len(re.findall(r"[\u4e00-\u9fff]", draft.content)),
-            "paragraph_count": len([p for p in re.split(r"\n\s*\n", draft.content) if p.strip()]),
+            "word_count": _han_count(draft.content),
+            "paragraph_count": _paragraph_count(draft.content),
         })
-        target, tolerance = getattr(self, "_target_words", None), getattr(self, "_word_tolerance", None)
-        if target and target > 0 and tolerance is not None and 0 <= tolerance < 1:
-            lower, upper = int(target * (1 - tolerance)), int(target * (1 + tolerance))
-            if not lower <= draft.word_count <= upper:
-                raise AgentOutputFormatError(
-                    f"正文实测{draft.word_count}个汉字，要求{lower}到{upper}字。请完整展开全部场景，使整章达到目标；不得修改统计数字冒充完成。",
-                    retryable=response.usage.output_tokens < self._output_tokens(8192),
-                )
+        self._check_range(draft, retryable=response.usage.output_tokens < max_tokens)
         return AgentExecutionResult(
             output=draft,
             usage=response.usage,
         )
+
+
+def _han_count(text: str) -> int:
+    """目标字数的计数口径：只数汉字，不含标点与空格（规格 29.3）。"""
+    return len(re.findall(r"[一-鿿]", text))
+
+
+def _paragraph_count(text: str) -> int:
+    return len([p for p in re.split(r"\n\s*\n", text) if p.strip()])
+
+
+def _add_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
+    return TokenUsage(
+        input_tokens=left.input_tokens + right.input_tokens,
+        output_tokens=left.output_tokens + right.output_tokens,
+        cached_tokens=left.cached_tokens + right.cached_tokens,
+        reasoning_tokens=left.reasoning_tokens + right.reasoning_tokens,
+    )

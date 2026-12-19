@@ -29,6 +29,11 @@ def _prompt_text(agent_id: str, version: str = "v1") -> str:
     return (_PROMPTS / agent_id / f"{version}.md").read_text(encoding="utf-8")
 
 
+#: 整章写作的两份模板。v2（纯文本，当前默认）与 v1（JSON，作者可固定）的创作规则
+#: 相同，文笔守卫两份都要钉：只钉 v1 的话，实际生效的那份退化了也不会红。
+_WHOLE_CHAPTER_VERSIONS = ("v1", "v2")
+
+
 class TestStyleReminderIsReferenced:
     """`shared/style_reminder.md` 必须被写手引用。
 
@@ -36,8 +41,9 @@ class TestStyleReminderIsReferenced:
     一个没人引用的文风片段等于没有文风要求。
     """
 
-    def test_prose_writer_references_style_reminder(self) -> None:
-        text = _prompt_text("prose_writer")
+    @pytest.mark.parametrize("version", _WHOLE_CHAPTER_VERSIONS)
+    def test_prose_writer_references_style_reminder(self, version: str) -> None:
+        text = _prompt_text("prose_writer", version)
         assert "{{style_reminder}}" in text, (
             "prose_writer 没有引用 {{style_reminder}}。"
             "断了这条引用，写手就回到「只有结构约束、没有句子层要求」的状态。"
@@ -81,8 +87,9 @@ class TestStyleReminderIsReferenced:
 class TestProseWriterPromptHasCraftGuidance:
     """写手 prompt 必须包含文笔指导，不能只有结构合规。"""
 
-    def test_declares_style_inputs(self) -> None:
-        text = _prompt_text("prose_writer")
+    @pytest.mark.parametrize("version", _WHOLE_CHAPTER_VERSIONS)
+    def test_declares_style_inputs(self, version: str) -> None:
+        text = _prompt_text("prose_writer", version)
         for variable in ("{{style_profile}}", "{{craft_reference}}"):
             assert variable in text, (
                 f"prose_writer 的 INPUT 缺 {variable}。"
@@ -91,21 +98,26 @@ class TestProseWriterPromptHasCraftGuidance:
                 "无法被遵守。"
             )
 
-    def test_forbids_summary_sentences_and_connectives(self) -> None:
+    @pytest.mark.parametrize("version", _WHOLE_CHAPTER_VERSIONS)
+    def test_forbids_summary_sentences_and_connectives(self, version: str) -> None:
         """两条最高频的 AI 味写法必须在禁止事项里点名。"""
-        text = _prompt_text("prose_writer")
+        text = _prompt_text("prose_writer", version)
         assert "总结句" in text, "prose_writer 没有禁止用总结句代替场景。"
         assert "论述文连接词" in text, "prose_writer 没有禁止论述文连接词开头。"
 
-    def test_has_flat_counterexample(self) -> None:
+    @pytest.mark.parametrize("version", _WHOLE_CHAPTER_VERSIONS)
+    def test_has_flat_counterexample(self, version: str) -> None:
         """必须有「蓝图全中但文笔平庸」的反例。
 
         这是本 prompt 最重要的一个示例：只给「违反蓝图」的反例，等于告诉
         模型「不违反蓝图就算合格」。旧版正例本身是及格线网文，说明文字只
         解释钩子结构、不解释文笔——等于在教模型写平庸。
+
+        v2 输出纯文本，反例围栏是 `text-bad`；v1 是 `json-bad`。
         """
-        text = _prompt_text("prose_writer")
-        assert "json-bad" in text, "prose_writer 没有任何反例。"
+        text = _prompt_text("prose_writer", version)
+        marker = "json-bad" if version == "v1" else "text-bad"
+        assert marker in text, f"prose_writer/{version} 没有任何反例。"
         # 反例必须明说「没有事实/逻辑错误但仍被退回」，否则模型会以为
         # 只要不出错就行。
         assert "没有任何事实、逻辑或设定错误" in text, (

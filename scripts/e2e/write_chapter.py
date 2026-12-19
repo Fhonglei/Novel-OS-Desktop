@@ -412,7 +412,10 @@ def _compact_calls_ok(client, job_id: str, calls: list[dict], *, planning: int, 
         expected = {"ChapterPlanBundle": planning, "ProseDraft": writing, "ComprehensiveReviewReport": writing}
         counts: dict[str, int] = {}
         for call in completions:
-            title = call.get("schema_title") or "无结构契约（可能来自旧 Crew）"
+            # 写手 v2 不带 Schema，由桩按模板的输出要求认出（`plain_prose`），仍按
+            # 写手的输出契约计数；其余无 Schema 的请求照旧算作意外调用。
+            title = (call.get("schema_title")
+                     or ("ProseDraft" if call.get("plain_prose") else "无结构契约（可能来自旧 Crew）"))
             counts[title] = counts.get(title, 0) + 1
         ok = all(counts.get(title, 0) == count for title, count in expected.items())
         ok = ok and set(counts).issubset(expected)
@@ -1133,10 +1136,12 @@ def _run() -> int:
                           else os.environ["NOVEL_OS_E2E_MODEL"] if LIVE else "stub-writer"),
         "display_name": "实测写手" if LIVE else "桩写手",
         "context_window": 200000,
-        # 真实模式给到 16384：正文写手自己想要 8192，而这一档是模型天花板，
-        # 夹取逻辑取两者的 min（agents/base.py `_output_tokens`）。填 4096 会
-        # 把一章正文截断，那验出来的是「上限设小了」而不是模型的写作能力。
-        "max_output_tokens": 16384 if LIVE else 4096,
+        # 两种模式都给 16384。写手按目标字数申请额度（utils/prose_budget.py）：
+        # 3000 字、容差 20% 约需正文 5400 + 思考预留 8192，这一档是模型天花板，
+        # 夹取逻辑取两者的 min（agents/base.py `_output_tokens`）。桩模式原先填 4096，
+        # 2026-10-26 起生成前预检会判它「放不下正文」直接拒绝——那正是预检该做的，
+        # 但这里要验的是整条管线，不是预检。
+        "max_output_tokens": 16384,
         "supports_structured": True,
         "supports_streaming": True,
         "price_input_per_1m": None if LIVE else 3.0,

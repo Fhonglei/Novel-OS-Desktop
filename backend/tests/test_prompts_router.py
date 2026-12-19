@@ -102,14 +102,30 @@ def test_versions_inherit_usage_and_activation_preserves_default(prompt_client, 
     })
     assert response.status_code == 201, response.text
     assert current_prompt_version(agent, usage, root=root) == source
+    # 默认用途各 Agent 不同（prose_writer 自 2026-10-26 起是 v2），断言的是「不被改动」。
+    default = current_prompt_version(agent, root=root)
     result = prompt_client.put(f'/api/prompts/{agent}/current-version', json={'version': 'v99'})
     assert result.status_code == 200
-    assert result.json()['current_version'] == 'v1'
+    assert result.json()['current_version'] == default
     assert current_prompt_version(agent, usage, root=root) == 'v99'
-    assert current_prompt_version(agent, root=root) == 'v1'
+    assert current_prompt_version(agent, root=root) == default
     meta = prompt_client.get(f'/api/prompts/{agent}').json()
     assert meta['version_usages']['v99'] == usage
     assert prompt_client.get(f'/api/prompts/{agent}/versions/{source}').json()['content'] == old
+
+
+@pytest.mark.parametrize(('source', 'output'), [('v1', 'json'), ('v2', 'plain_text')])
+def test_new_writer_version_inherits_output_mode(prompt_client, source, output):
+    """基于哪份建，就沿用哪份的输出形式；否则新版本会退回按内容猜的路径。"""
+    root = prompts_router._PROMPTS_DIR
+    shutil.copytree(Path(__file__).parents[1] / 'prompts' / 'prose_writer', root / 'prose_writer')
+    old = prompt_client.get(f'/api/prompts/prose_writer/versions/{source}').json()['content']
+    response = prompt_client.post('/api/prompts/prose_writer/versions', json={
+        'version': 'v98', 'content': old, 'based_on': source})
+    assert response.status_code == 201, response.text
+    meta = yaml.safe_load((root / 'prose_writer' / 'meta.yaml').read_text(encoding='utf-8'))
+    entry = next(item for item in meta['versions'] if item['version'] == 'v98')
+    assert entry['output'] == output
 
 
 def test_metadata_replace_failure_removes_only_new_version(prompt_client, monkeypatch):

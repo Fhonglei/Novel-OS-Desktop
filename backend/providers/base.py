@@ -66,6 +66,7 @@ class ProviderError(Exception):
         status_code: int | None = None,
         usage: TokenUsage | None = None,
         finish_reason: str | None = None,
+        partial_text: str | None = None,
     ) -> None:
         super().__init__(message)
         self.error_type = error_type
@@ -76,6 +77,10 @@ class ProviderError(Exception):
         self.usage = usage
         # 保留服务端终止原因，使调用层区分截断和可通过格式提醒纠正的错误。
         self.finish_reason = finish_reason
+        #: 流式汇总在输出达到上限时已经生成的正文。只在**没有工具调用**且用量已核实
+        #: 时填写：调用方（正文写手）要从断点续写，丢掉它等于付了钱又从头再写。
+        #: 仍然是异常而不是成功返回——不读这个属性的调用方照旧把截断当失败。
+        self.partial_text = partial_text
 
     def __str__(self) -> str:
         parts = [self.message]
@@ -154,6 +159,27 @@ class TokenUsage:
     input_tokens: int = 0
     output_tokens: int = 0
     cached_tokens: int = 0
+    #: 输出里有多少是思考 Token，**已含在 output_tokens 内**，只用于诊断文案。
+    #:
+    #: 不参与计费与累计：`output_tokens` 本身已是服务商计费口径，再加一次就重复。
+    #: 0 表示上游没报（Anthropic 协议不单列），不是「没有思考」——文案只在
+    #: 上游确实给出时才写比例，不估算（规格 23.1：说清发生了什么，不编数字）。
+    reasoning_tokens: int = 0
+
+
+def reasoning_split_note(usage: TokenUsage | None) -> str:
+    """上游报了思考 Token 时，写出思考与正文各占多少；没报就返回空串，不估算。
+
+    适配器的空正文文案与正文写手的截断文案共用这一句，口径只在这里定义一次。
+    放在协议层而不是某个适配器里：Agent 只依赖 `providers.base`。
+    """
+    if usage is None or usage.reasoning_tokens <= 0 or usage.output_tokens <= 0:
+        return ""
+    body = usage.output_tokens - usage.reasoning_tokens
+    return (
+        f"本次输出 {usage.output_tokens} token 中思考占 {usage.reasoning_tokens}、"
+        f"正文占 {body}。可在该模型配置的「额外请求参数」里按服务商文档降低思考强度。"
+    )
 
 
 @dataclass(frozen=True)

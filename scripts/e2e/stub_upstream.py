@@ -300,6 +300,10 @@ _PROSE = (
 )
 
 
+#: 正文写手 v2 模板 OUTPUT 段的第一句（截断续写指令里也有）。桩不 import 后端，
+#: 所以照抄一份；模板改了这句，桩会把写手请求答成别的东西，e2e 随即失败。
+PLAIN_PROSE_MARKER = "只输出正文本身"
+
 #: 与 schemas.writing.HookType 同序。桩不 import 后端：它要能独立起。
 _HOOK_TYPES = ("suspense", "crisis", "twist", "promise", "emotion")
 
@@ -406,6 +410,10 @@ class Handler(BaseHTTPRequestHandler):
                 #: —— `drop_params=True` 会静默丢参数，而丢掉 tools 的表现是
                 #: 「AI 光说不做」且没有任何报错。
                 "tool_count": len(body.get("tools") or []),
+                #: 正文写手 v2 的纯文本请求（不带 Schema，`schema_title` 为空）。
+                "plain_prose": "response_format" not in body and any(
+                    PLAIN_PROSE_MARKER in str(m.get("content", "")) for m in body.get("messages", [])
+                ),
                 "prompt_chars": sum(
                     len(str(m.get("content", ""))) for m in body.get("messages", [])
                 ),
@@ -650,6 +658,10 @@ class Handler(BaseHTTPRequestHandler):
         wants_array = False
         if isinstance(schema, dict) and schema.get("title") == "OutlinePatch":
             return json.dumps(_outline_patch_from_prompt(prompt), ensure_ascii=False)
+        if not schema and PLAIN_PROSE_MARKER in prompt:
+            # 正文写手 v2：不带 Schema，只要正文本身。必须排在字段名匹配之前——
+            # 写手 prompt 里嵌着蓝图，`scene_list` 等字段名都在，往下走会答成一份蓝图。
+            return self._plausible({"content": ""}, body)["content"]
         if not (isinstance(schema, dict) and schema):
             schema = _schema_in_prompt(prompt)
             # prompt 里给的 Schema 描述的是「一个元素」，外层要的可能是数组

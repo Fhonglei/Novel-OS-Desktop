@@ -1,9 +1,11 @@
 agent_id: prose_writer
-current_version: v1
+current_version: v2
 versions:
   - version: v1
     created_at: "2025-01-16"
     note: "初始版本：根据蓝图生成章节正文"
+    # 输出形式：写手按它选解析路径；Prompt 编辑器新建版本时从来源继承。
+    output: json
   # 续写用的另一份 prompt。同一个 Agent、同一个能力槽位，但任务不同：
   # v1 写整章（要蓝图、要章末钩子），v1_continue 只接一段（明确禁止收尾）。
   #
@@ -18,5 +20,12 @@ versions:
   - version: v1_continue
     created_at: "2026-08-22"
     note: "续写变体：从光标处接一段，禁止收尾与新造专名"
+  # v2 只改输出形式：只输出正文本身，不再包 JSON（创作规则与 v1 相同）。
+  # 写手按 `output` 选解析路径；没声明的旧版本才看渲染结果里有没有 Schema，
+  # 见 agents/prose_writer.py 文件头。
+  - version: v2
+    created_at: "2026-10-26"
+    note: "纯文本输出：只输出正文本身，截断时从断点续写"
+    output: plain_text
 requires_json_output: false
 temperature_hint: 0.9

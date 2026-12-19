@@ -111,6 +111,7 @@ class ChapterOperationsService:
         if request.blueprint_job_id:
             payload.update(self._confirmed_blueprint(chapter_id, request))
         self._assert_ready_for(required_agents_for_operation("chapter_generate", payload))
+        self._assert_prose_fits_model(payload)
         return self._start(
             chapter_id=chapter_id,
             project_id=request.project_id,
@@ -500,6 +501,32 @@ class ChapterOperationsService:
             self.generation_readiness_gate.assert_ready_for(list(agent_ids))
         except ModelResolutionError as exc:
             raise ChapterOperationUnavailableError(exc.message) from exc
+
+    def _assert_prose_fits_model(self, payload: dict[str, Any]) -> None:
+        """写手模型的输出上限连正文都放不下时，在启动任务之前拒绝。
+
+        写手内部还有同一道检查（最后一道），但那时规划已经跑完、钱已经花了。
+        口径与写手共用 `utils.prose_budget`，两处不会判出不同结论。
+        读的是合并完覆盖之后的 payload：向导里「本次生成」的目标字数优先。
+        没有提供输出上限查询的就绪门（测试替身、旧实现）不拦，与云端告知同一处理。
+        """
+        gate = self.generation_readiness_gate
+        if gate is None or not hasattr(gate, "output_limit_for"):
+            return
+        from utils.prose_budget import ceiling_shortfall_message, prose_token_budget
+
+        target = payload.get("chapter_target_words")
+        tolerance = payload.get("chapter_word_tolerance")
+        budget = prose_token_budget(target, tolerance)
+        if budget.upper_words is None:
+            return
+        try:
+            ceiling = gate.output_limit_for("prose_writer")
+        except ModelResolutionError as exc:
+            raise ChapterOperationUnavailableError(exc.message) from exc
+        message = ceiling_shortfall_message(budget, target, ceiling)
+        if message is not None:
+            raise ChapterOperationUnavailableError(message)
 
     def _assert_cloud_consent(self, operation: str, consented: bool | None) -> None:
         # 旧客户端未声明此字段时保留原契约；新界面始终显式发送本次告知状态。

@@ -57,12 +57,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-web.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dev-web.ps1
 ```
 
-测试必须串行执行，不要用 `pytest -n` 或 xdist——测试共用 D 盘临时目录与
-mock transport 状态，并发会互相污染。
+后端测试默认串行；本地可用 `-n 4`（pytest-xdist）并行，全量约 16 分钟降到 5 分钟。
+2026-10-26 起每个 worker 有独立的 basetemp 子目录与 CrewAI 存储目录
+（`tests/conftest.py`），此前的「共用临时目录」问题已解决，连续三轮并行全量零失败。
+CI 与交付验收仍串行跑；并行下出现**只在并行时**才有的失败，先串行复跑该文件，
+确认是隔离缺口再修，别当成被测代码的问题。前端全量另有自己的限并发要求。
 
 ```powershell
 # 后端全量（在 backend/ 下跑，pytest.ini 的 testpaths 指向 tests/）
 cd backend; python -m pytest
+# 本地并行（可选）
+cd backend; python -m pytest -n 4
 
 # 后端专项
 python -m pytest tests/test_real_providers.py tests/test_models_api.py
