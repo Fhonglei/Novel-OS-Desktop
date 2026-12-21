@@ -16,7 +16,7 @@
 
 新加入的开发者或接手的 AI，按这个顺序读：
 
-1. **仓库根的 [`CLAUDE.md`](../CLAUDE.md)**：环境（一切在 D 盘、`dev-env.ps1` 必须点号引入）、
+1. **仓库根的 [`AGENTS.md`](../AGENTS.md)**：环境（一切在 D 盘、`dev-env.ps1` 必须点号引入）、
    命令、架构红线、模型配置与密钥的约定。不读它，第一条命令就可能跑错。
 2. **仓库根的 [`README.md`](../README.md)**：项目是什么、怎么跑起来、核心约束。
 3. **[`Novel-OS-Desktop-开发规格书.md`](Novel-OS-Desktop-开发规格书.md)**：先读第 0、1 章
