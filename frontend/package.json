@@ -2,6 +2,7 @@
   "name": "novel-os-desktop",
   "private": true,
   "version": "0.1.0",
+  "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "description": "Novel OS Desktop 前端。Tauri + React + TypeScript。",
   "//": "版本号已于 2026-08-13 在 npm 实测存在。规格 9.10 要求精确锁定，不用 ^ 或 ~。",
