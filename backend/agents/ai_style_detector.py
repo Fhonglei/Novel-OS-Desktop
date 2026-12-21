@@ -129,7 +129,7 @@ class AiStyleDetectorAgent(BaseAgent[AiStyleReport]):
             # `ai_style_detection` 而不是 `quality_reasoning`：后者不是
             # `CapabilitySlot` 的合法值。库里 `agents.ai_style_detector` 这一行
             # 写的是 `ai_style_detection`，而这个槽位刻意是**可选**槽位
-            # （未绑定时降级运行并在 UI 明示，见 CLAUDE.md 能力槽位一节）。
+            # （未绑定时降级运行并在 UI 明示，见 AGENTS.md 能力槽位一节）。
             # 槽位名写错会让降级判断找不到对应绑定，本该「降级并说明」的路径
             # 变成按未知槽位处理。
             capability_slot="ai_style_detection",

@@ -15,7 +15,7 @@
 现有测试挡不住它。以 `generation_readiness_gate` 为例：`test_chapters_api.py`
 里那几条都是自己 new 一个 gate 注入进去再断言，所以把 `main.py` 里那一行
 `generation_readiness_gate=resolver` 删掉，**全库测试没有一条会红**——而后果是
-章节生成从此不检查槽位，未绑模型也照样开工（违反规格 18.5、3.2 与 CLAUDE.md
+章节生成从此不检查槽位，未绑模型也照样开工（违反规格 18.5、3.2 与 AGENTS.md
 「不得静默失败或回退到任何内置模型」）。
 
 ## 断言的是「接上了」，不是「工作正常」
@@ -120,7 +120,7 @@ class TestGenerationGateIsWired:
         """章节生成的槽位闸门必须接上。
 
         没接上时 `_assert_generation_ready()` 直接 return，于是未绑模型也能
-        开工——而规格 18.5 与 CLAUDE.md 要求这种情况下按钮置灰并提示，
+        开工——而规格 18.5 与 AGENTS.md 要求这种情况下按钮置灰并提示，
         「不得静默失败或回退到任何内置模型」。
         """
         service = client.app.state.chapter_operations_service

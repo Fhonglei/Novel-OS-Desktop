@@ -14,7 +14,7 @@
 
 三者同时成立才报 `semantic_search_enabled=True`。任一不成立都给出
 `degraded_reason` 指明是哪一项——界面显示已启用而后端什么都没做，
-是 CLAUDE.md 交付纪律明令禁止的静默失败。
+是 AGENTS.md 交付纪律明令禁止的静默失败。
 
 ## 索引指纹文件
 

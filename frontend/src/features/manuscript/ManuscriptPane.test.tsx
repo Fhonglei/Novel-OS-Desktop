@@ -2437,7 +2437,7 @@ describe('任务进度、取消与结果落地（规格 18.6）', () => {
       await act(async () => { toolbarButton(container, '改写').click(); });
       await act(async () => { await vi.advanceTimersByTimeAsync(1300); });
 
-      // CLAUDE.md 记的高频误诊：/v1/v1 拼接被当成「模型不存在」。
+      // AGENTS.md 记的高频误诊：/v1/v1 拼接被当成「模型不存在」。
       await vi.waitFor(() => expect(screen.getByText(/v1\/v1\/messages/)).toBeTruthy());
     } finally {
       vi.useRealTimers();

@@ -305,7 +305,7 @@ export function LibraryNav({
  * ## 为什么把 wire ID 也写进选项文字
  *
  * 显示名不保证唯一：同一个显示名可以在两个 Provider 下对应不同的 wire ID
- * （CLAUDE.md 记的那条）。只显示显示名的话，用户在两份配置之间分不出选的是哪个，
+ * （AGENTS.md 记的那条）。只显示显示名的话，用户在两份配置之间分不出选的是哪个，
  * 而选错的后果是整个库要重建索引。
  */
 function LibraryEmbeddingPicker({

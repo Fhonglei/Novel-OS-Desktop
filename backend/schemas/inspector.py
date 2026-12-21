@@ -279,7 +279,7 @@ class AiStyleFindingsResponse(BaseModel):
 
     `slot_bound` 为 False 时表示 `ai_style_detection` 槽位未绑定。
     规格 3.1 把它定为可选槽位：未绑定时降级运行并在 UI 明示，
-    不得静默跳过（CLAUDE.md 交付纪律）。
+    不得静默跳过（AGENTS.md 交付纪律）。
     """
 
     model_config = _DTO

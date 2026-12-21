@@ -646,7 +646,7 @@ class ModelResolver:
         ):
             slot = row["capability_slot"]
             # 报 wire ID 而不是显示名：显示名不保证唯一，而用户要去改的那条
-            # 配置是按 wire ID 认的（CLAUDE.md：显示名永不参与请求）。
+            # 配置是按 wire ID 认的（AGENTS.md：显示名永不参与请求）。
             label = row["wire_model_id"]
 
             if not row["provider_enabled"]:

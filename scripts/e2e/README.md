@@ -18,7 +18,7 @@ backend\.venv\Scripts\python.exe scripts\e2e\write_chapter.py
 
 ## 为什么不进默认测试集
 
-25 秒起步、真 socket、要拉起服务，而本项目的测试必须串行（见 CLAUDE.md）。
+25 秒起步、真 socket、要拉起服务，而本项目的测试必须串行（见 AGENTS.md）。
 参照 `scripts/check-contrast.py` 的模式：committed、文档齐、手动跑，
 由被守护的代码里一句注释留下指针（这里是 `backend/api/chapters_router.py` 文件头）。
 
@@ -62,7 +62,7 @@ CrewAI 默认开 `tracing` 把正文外发、修订 Agent 被迫编一个 64 位
 
 这一步抓到的是「取了 id 但没取内容」这一类：适配器把 `context_packet_id`
 原样塞给 CrewAI 成员，而成员的 backstory 里写着「你已获得本章设定依据」。
-Agent 不得访问数据库（见 CLAUDE.md 架构红线），拿到 id 等于拿到一串废字符串，
+Agent 不得访问数据库（见 AGENTS.md 架构红线），拿到 id 等于拿到一串废字符串，
 于是模型在没有依据的情况下照样给出 redline / character 类别的审校意见。
 调用侧一切正常，测试全绿，只有把提示词摊开看才发现。
 
@@ -110,4 +110,4 @@ chapter_goal」，没有机器可读的 schema，所以桩按字段名硬编了�
 `chapter_number`」是另一回事，只有真实上游能回答（`NOVEL_OS_E2E_LIVE=1`）。
 改 `intent_dispatcher/v1.md` 的第 9 条时别指望这一步会红。
 
-�ű���������� .tmp/e2e-run/summary.json д������ɶ�ժҪ������������״̬���Ի������ڶ��¼��䴫�ݡ��������͵��ô��������ļ������� API ��Կ���������Ļ����� prompt���ʺ��ύ�� CI ���������ڲ�ͬģ�͵Ľ���Աȡ�
+�ű���������� .tmp/e2e-run/summary.json д������ɶ�ժҪ������������״̬���Ի������ڶ��¼��䴫�ݡ��������͵��ô��������ļ������� API ��Կ���������Ļ����� prompt���ʺ��ύ�� CI ���������ڲ�ͬģ�͵Ľ���Աȡ�

@@ -9,7 +9,7 @@
 * text=auto
 
 # .ps1 刻意不设 eol：现有脚本工作区是 LF 且能正常运行，强制 CRLF 会在下次检出时
-# 改写它们。PowerShell 5.1 的硬要求是含中文的脚本带 BOM（见 CLAUDE.md），与换行无关。
+# 改写它们。PowerShell 5.1 的硬要求是含中文的脚本带 BOM（见 AGENTS.md），与换行无关。
 
 # 二进制：显式声明，不让 Git 按内容猜。
 *.png binary

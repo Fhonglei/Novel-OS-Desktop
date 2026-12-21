@@ -92,7 +92,7 @@ TOKEN = f"e2e-throwaway-{os.urandom(8).hex()}"
 #:   NOVEL_OS_E2E_BASE_URL   例如 https://example-relay.invalid
 #:   NOVEL_OS_E2E_API_KEY    该站点的 key
 #:   NOVEL_OS_E2E_MODEL      wire model ID，必须是该站点 /v1/models 里真有的那个
-#:                           （不是显示名——见 CLAUDE.md「wire ID 与显示名必须分开」）
+#:                           （不是显示名——见 AGENTS.md「wire ID 与显示名必须分开」）
 #:   NOVEL_OS_E2E_PROTOCOL   anthropic | openai_compatible，默认 anthropic
 #:
 #: 嵌入槽位始终留给桩：中转站一般不转发嵌入接口，而嵌入是可选槽位，

@@ -357,7 +357,7 @@ class TestAgentCapabilitySlotsAreReal:
 
     后果不是崩溃，是**统计错**：按槽位聚合用量、排查「哪个槽位在烧钱」、
     或者按槽位查「这个模型被哪些 Agent 用了」时，这些行对不上任何槽位，
-    静默漏掉。这正是 CLAUDE.md 说的「不会立刻报错、很久之后才发现」那一类。
+    静默漏掉。这正是 AGENTS.md 说的「不会立刻报错、很久之后才发现」那一类。
     """
 
     def test_declared_slots_are_valid_enum_values(self) -> None:
@@ -1114,7 +1114,7 @@ class TestNoHardcodedModels:
 
         而扫原始全文会把注释与 docstring 一起算进去，于是「记下某个模型
         实测有什么坑」这件事变成违规。项目约定恰恰要求注释写「为什么」
-        并记录踩过的坑（CLAUDE.md），两条规则在全文扫描下直接对立。
+        并记录踩过的坑（AGENTS.md），两条规则在全文扫描下直接对立。
 
         2026-09-03 这条守卫就是这样红的：`providers/base.py` 的 docstring
         里写着「实测某个模型会被 litellm 在本地拒掉」——那是最有价值的

@@ -166,7 +166,7 @@ class WorkflowAgentFactory:
         此前一律走 `_create`，未绑定时解析器按设计抛 `ModelNotBoundError`，而节点
         没有任何降级处理——开写预检不查这个可选槽位（`REQUIRED_GENERATION_AGENT_IDS`
         里没有它），于是任务放行、正文写完、到审校前一步才失败，调用费已经花掉。
-        这违反规格 3.4、15.2 与 CLAUDE.md「可选槽位未绑定时降级运行」。
+        这违反规格 3.4、15.2 与 AGENTS.md「可选槽位未绑定时降级运行」。
 
         降级在这里可以做到完全等价：检测器只跑本地规则层与统计层，模型层按
         硬约束不实现，`detect_ai_style` 从不碰 provider，报告里也已写明

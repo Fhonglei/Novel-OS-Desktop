@@ -776,7 +776,7 @@ class TestChapterFindingMatrix:
     ) -> None:
         """`ai_style_detection` 是可选槽位：未绑定时降级要在 UI 明示。
 
-        规格 3.1、CLAUDE.md 能力槽位一节：不得静默跳过。文案要说清是「槽位没绑」
+        规格 3.1、AGENTS.md 能力槽位一节：不得静默跳过。文案要说清是「槽位没绑」
         而不是笼统的「没跑过」——前者用户能自己解决。
         """
         make_job(db, project_id, chapter_id=chapter_id)

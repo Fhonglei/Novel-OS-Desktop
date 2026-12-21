@@ -127,7 +127,7 @@ class ToolName(str, Enum):
 #:
 #: 写成显式常量而不是靠名字前缀推导（`read_` 开头就是只读）：那种约定会在
 #: 有人加一个叫 `read_and_fix_names` 的工具时静默失效，而失效的表现是
-#: 一个写操作绕过了确认闸门 —— 按 CLAUDE.md 的说法，这类违规会在几十章之后
+#: 一个写操作绕过了确认闸门 —— 按 AGENTS.md 的说法，这类违规会在几十章之后
 #: 表现为「设定莫名其妙变了」，届时极难追查。
 TOOL_KINDS: dict[ToolName, ToolKind] = {
     ToolName.READ_TASK_RECORD: ToolKind.READ,

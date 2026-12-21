@@ -4,13 +4,13 @@
 
 脚本本身早就写好了，覆盖 200 多个色对，实算 WCAG AA。但它一直是**手动跑**的：
 `docs/history/ui-implementation-handoff.md:120` 写着「改任何色值后必须跑」，
-`docs/history/ui-redesign-mapping.md:310` 也写着，`CLAUDE.md` 的交付纪律也在说这件事。
+`docs/history/ui-redesign-mapping.md:310` 也写着，`AGENTS.md` 的交付纪律也在说这件事。
 
 反复写「必须跑」正说明它不会自动被跑。代价是实测出来的：2026-09-10 的 UI 审查
 在浅色主题下量到章节条文本对比度 **1.19:1**——底几乎和字一个颜色。那个缺陷从进
 主干到被发现，中间所有 pytest 与 vitest 全绿，因为没有任何自动化在调这个脚本。
 
-所以按 CLAUDE.md 那句「用测试守住，比 code review 可靠」，把脚本挂进 pytest。
+所以按 AGENTS.md 那句「用测试守住，比 code review 可靠」，把脚本挂进 pytest。
 它跑得很快（纯算术，无 IO 之外的开销），没有理由不每次都跑。
 
 ## 为什么 import 而不是 subprocess
